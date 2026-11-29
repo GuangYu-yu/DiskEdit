@@ -268,14 +268,14 @@ pub fn decode_result(frame: &Value, id: u64, sid: &str) -> PlatformResult<Reply>
 }
 
 /// 请求帧的字段。
-pub struct Request {
+pub struct GrowRequest {
     pub id: u64,
     pub partition: u32,
     pub filesystem: FsKind,
     pub bytes: u64,
 }
 
-pub fn decode_request(frame: &Value, sid: &str) -> PlatformResult<Request> {
+pub fn decode_request(frame: &Value, sid: &str) -> PlatformResult<GrowRequest> {
     if frame.get("sid").and_then(Value::as_str) != Some(sid) {
         return Err(PlatformError::parse("a request carries a wrong session id"));
     }
@@ -297,7 +297,7 @@ pub fn decode_request(frame: &Value, sid: &str) -> PlatformResult<Request> {
         .get("bytes")
         .and_then(Value::as_u64)
         .ok_or_else(|| PlatformError::parse("a request has no target size"))?;
-    Ok(Request {
+    Ok(GrowRequest {
         id,
         partition,
         filesystem,

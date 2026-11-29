@@ -65,28 +65,35 @@ fn command_tokens(args: &[String], name: &str) -> Result<Tokens, UsageError> {
     Tokens::scan(args, &values, &switches)
 }
 
+type Parser = fn(&[String]) -> Result<Request, UsageError>;
+
+/// 顶层命令名到解析器的路由表；名字集合与声明面的首段由用例锁住。
+const ROUTES: &[(&str, Parser)] = &[
+    ("layout", parse_layout),
+    ("records", parse_records),
+    ("check", parse_check),
+    ("new", parse_new),
+    ("add", parse_add),
+    ("delete", parse_delete),
+    ("set", parse_set),
+    ("move", parse_move),
+    ("copy", parse_copy),
+    ("mkfs", parse_mkfs),
+    ("resize", parse_resize),
+    ("undo", parse_undo),
+    ("replay", parse_replay),
+    ("release", parse_release),
+];
+
 /// 解析一条只读命令。
 pub fn parse(args: &[String]) -> Result<Request, UsageError> {
     let Some(command) = args.first() else {
         return Err(UsageError::new("missing command"));
     };
     let rest = &args[1..];
-    match command.as_str() {
-        "layout" => parse_layout(rest),
-        "records" => parse_records(rest),
-        "check" => parse_check(rest),
-        "new" => parse_new(rest),
-        "add" => parse_add(rest),
-        "delete" => parse_delete(rest),
-        "set" => parse_set(rest),
-        "move" => parse_move(rest),
-        "copy" => parse_copy(rest),
-        "mkfs" => parse_mkfs(rest),
-        "resize" => parse_resize(rest),
-        "undo" => parse_undo(rest),
-        "replay" => parse_replay(rest),
-        "release" => parse_release(rest),
-        other => Err(UsageError::new(format!("unknown command `{other}`"))),
+    match ROUTES.iter().find(|(name, _)| name == &command.as_str()) {
+        Some((_, parser)) => parser(rest),
+        None => Err(UsageError::new(format!("unknown command `{command}`"))),
     }
 }
 
@@ -930,6 +937,16 @@ fn push_option(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_command_names_match_the_declared_surface() {
+        use std::collections::BTreeSet;
+        let declared: BTreeSet<&str> = declare::declared_entries()
+            .map(|name| name.split(' ').next().expect("命令名非空"))
+            .collect();
+        let routed: BTreeSet<&str> = ROUTES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(routed, declared, "解析路由与命令声明不一致");
+    }
 
     fn parse_words(words: &[&str]) -> Result<Request, UsageError> {
         let args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();

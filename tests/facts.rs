@@ -1,0 +1,697 @@
+//! 可枚举面的满射锚点：工具全集与登记元素双向相等，豁免与检查用例各有登记。
+//!
+//! 七个面各自有一个全集入口；这里不另存清单，全集在运行时取自入口本身。
+//! 登记表只写"某个元素归哪个写点、由哪条用例守住"。
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use diskedit::app::cli::declared_entries;
+use diskedit::app::report::LayoutField;
+use diskedit_core::fs::{ContentKind, FsKind};
+
+/// 可枚举的面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Face {
+    CoreArea,
+    Command,
+    ExitCode,
+    FsKind,
+    LayoutField,
+    CatalogRow,
+    Doc,
+}
+
+impl Face {
+    fn name(self) -> &'static str {
+        match self {
+            Face::CoreArea => "CoreArea",
+            Face::Command => "Command",
+            Face::ExitCode => "ExitCode",
+            Face::FsKind => "FsKind",
+            Face::LayoutField => "LayoutField",
+            Face::CatalogRow => "CatalogRow",
+            Face::Doc => "Doc",
+        }
+    }
+}
+
+/// 元素与写点的关系。
+#[derive(Clone, Copy)]
+enum Kind {
+    /// 元素的每个取值都对应一处写点。
+    Mapped,
+    /// 元素由写点派生，另有一条用例守住分叉。
+    Derived,
+}
+
+impl Kind {
+    fn describe(self) -> &'static str {
+        match self {
+            Kind::Mapped => "映射",
+            Kind::Derived => "派生",
+        }
+    }
+}
+
+/// 豁免的类别。
+#[derive(Clone, Copy)]
+enum Exemption {
+    /// 内部结构，没有对外事实。
+    Internal,
+    /// 叙述性内容，不是机械事实。
+    Narrative,
+    /// 由生成器产出。
+    Generated,
+}
+
+impl Exemption {
+    fn describe(self) -> &'static str {
+        match self {
+            Exemption::Internal => "内部",
+            Exemption::Narrative => "叙述",
+            Exemption::Generated => "生成",
+        }
+    }
+}
+
+/// 一个面的登记：全集元素、写点路径、层级、关系与守用例。
+struct FaceSpec {
+    face: Face,
+    elements: &'static [&'static str],
+    owner: &'static str,
+    kind: Kind,
+    check: &'static str,
+}
+
+/// 不进满射核对的元素及其理由。
+struct Exempted {
+    face: Face,
+    element: &'static str,
+    reason: &'static str,
+    exemption: Exemption,
+}
+
+const FACES: &[FaceSpec] = &[
+    FaceSpec {
+        face: Face::CoreArea,
+        elements: &[
+            "evidence.rs",
+            "fingerprint.rs",
+            "fs",
+            "geometry",
+            "lib.rs",
+            "policy",
+            "record",
+            "region",
+            "table",
+        ],
+        owner: "crates/core/src",
+        kind: Kind::Mapped,
+        check: "",
+    },
+    FaceSpec {
+        face: Face::Command,
+        elements: &[
+            "layout",
+            "records list",
+            "records verify",
+            "records show",
+            "undo",
+            "replay",
+            "release",
+            "resize",
+            "move",
+            "copy",
+            "delete",
+            "set",
+            "check",
+            "mkfs",
+            "new",
+            "add",
+        ],
+        owner: "src/app/cli/declare.rs",
+        kind: Kind::Derived,
+        check: "tests/inventory.rs::entry_matrix_matches_the_declared_entries",
+    },
+    FaceSpec {
+        face: Face::ExitCode,
+        elements: &[
+            "SUCCESS",
+            "INTERNAL",
+            "USAGE",
+            "REFUSED",
+            "ENVIRONMENT",
+            "PARTIAL",
+            "UNSUPPORTED",
+        ],
+        owner: "src/app/report/exit.rs",
+        kind: Kind::Derived,
+        check: "tests/contract.rs::outcomes_and_refusals_map_to_the_seven_codes",
+    },
+    FaceSpec {
+        face: Face::FsKind,
+        elements: &[
+            "Squashfs", "Erofs", "Ext", "Xfs", "Btrfs", "F2fs", "Exfat", "Vfat", "Ntfs", "HfsPlus",
+            "Apfs", "Bcachefs", "Jfs", "Reiserfs", "Udf",
+        ],
+        owner: "crates/core/src/fs/profile.rs",
+        kind: Kind::Mapped,
+        check: "",
+    },
+    FaceSpec {
+        face: Face::LayoutField,
+        elements: &[
+            "label",
+            "damaged",
+            "sector_size",
+            "size_bytes",
+            "disk_guid",
+            "last_part",
+            "partitions",
+        ],
+        owner: "src/app/report/mod.rs",
+        kind: Kind::Derived,
+        check: "tests/report_fields.rs::layout_json_and_text_cover_every_defined_field",
+    },
+    FaceSpec {
+        face: Face::CatalogRow,
+        elements: &[
+            "squashfs",
+            "erofs",
+            "ext",
+            "xfs",
+            "btrfs",
+            "f2fs",
+            "exfat",
+            "vfat",
+            "ntfs",
+            "hfsplus",
+            "apfs",
+            "bcachefs",
+            "jfs",
+            "reiserfs",
+            "udf",
+            "swap",
+            "lvm2_pv",
+            "luks",
+            "bitlocker",
+            "unknown",
+        ],
+        owner: "crates/core/src/fs/catalog.rs",
+        kind: Kind::Derived,
+        check: "tests/invariants.rs::every_content_kind_has_exactly_one_catalog_row",
+    },
+    FaceSpec {
+        face: Face::Doc,
+        elements: &[
+            "catalogue.json",
+            "policy.md",
+            "en/capability-matrix.md",
+            "en/exit-codes.md",
+            "en/internals.md",
+            "en/interop.md",
+            "en/reference.md",
+            "zh/capability-matrix.md",
+            "zh/exit-codes.md",
+            "zh/internals.md",
+            "zh/interop.md",
+            "zh/reference.md",
+        ],
+        owner: "docs",
+        kind: Kind::Derived,
+        check: "tests/generated_docs.rs::generated_docs_match_their_sources",
+    },
+];
+
+const EXEMPT: &[Exempted] = &[
+    Exempted {
+        face: Face::CoreArea,
+        element: "lib.rs",
+        reason: "模块声明与再导出，没有独立事实",
+        exemption: Exemption::Internal,
+    },
+    Exempted {
+        face: Face::Doc,
+        element: "policy.md",
+        reason: "设计理由，不是机械事实",
+        exemption: Exemption::Narrative,
+    },
+    Exempted {
+        face: Face::Doc,
+        element: "en/internals.md",
+        reason: "设计理由，不是机械事实",
+        exemption: Exemption::Narrative,
+    },
+    Exempted {
+        face: Face::Doc,
+        element: "en/interop.md",
+        reason: "设计理由，不是机械事实",
+        exemption: Exemption::Narrative,
+    },
+    Exempted {
+        face: Face::Doc,
+        element: "zh/internals.md",
+        reason: "设计理由，不是机械事实",
+        exemption: Exemption::Narrative,
+    },
+    Exempted {
+        face: Face::Doc,
+        element: "zh/interop.md",
+        reason: "设计理由，不是机械事实",
+        exemption: Exemption::Narrative,
+    },
+    Exempted {
+        face: Face::Doc,
+        element: "catalogue.json",
+        reason: "由 docsgen 生成，逐字比对用例已覆盖",
+        exemption: Exemption::Generated,
+    },
+];
+
+/// 每个面的工具全集。
+#[derive(Default)]
+struct Derived {
+    core_area: BTreeSet<String>,
+    command: BTreeSet<String>,
+    exit_code: BTreeSet<String>,
+    fs_kind: BTreeSet<String>,
+    layout_field: BTreeSet<String>,
+    catalog_row: BTreeSet<String>,
+    doc: BTreeSet<String>,
+}
+
+impl Derived {
+    fn get(&self, face: Face) -> &BTreeSet<String> {
+        match face {
+            Face::CoreArea => &self.core_area,
+            Face::Command => &self.command,
+            Face::ExitCode => &self.exit_code,
+            Face::FsKind => &self.fs_kind,
+            Face::LayoutField => &self.layout_field,
+            Face::CatalogRow => &self.catalog_row,
+            Face::Doc => &self.doc,
+        }
+    }
+
+    fn set_of(&mut self, face: Face) -> &mut BTreeSet<String> {
+        match face {
+            Face::CoreArea => &mut self.core_area,
+            Face::Command => &mut self.command,
+            Face::ExitCode => &mut self.exit_code,
+            Face::FsKind => &mut self.fs_kind,
+            Face::LayoutField => &mut self.layout_field,
+            Face::CatalogRow => &mut self.catalog_row,
+            Face::Doc => &mut self.doc,
+        }
+    }
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn entries(directory: &Path) -> Vec<std::fs::DirEntry> {
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", directory.display()))
+        .map(|entry| entry.expect("目录项可读"))
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    entries
+}
+
+fn core_areas(base: &Path) -> BTreeSet<String> {
+    let directory = base.join("crates/core/src");
+    let mut names = BTreeSet::new();
+    for entry in entries(&directory) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() || path.extension().and_then(|extension| extension.to_str()) == Some("rs")
+        {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+fn docs(base: &Path) -> BTreeSet<String> {
+    let directory = base.join("docs");
+    let mut paths = BTreeSet::new();
+    collect_docs(&directory, &directory, &mut paths);
+    paths
+}
+
+fn collect_docs(directory: &Path, base: &Path, paths: &mut BTreeSet<String>) {
+    for entry in entries(directory) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_docs(&path, base, paths);
+        } else {
+            let relative = path.strip_prefix(base).expect("路径位于 docs 之下");
+            paths.insert(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// 从源码文本里取 `pub const <大写名>: u8 = ...` 的常量名。
+fn exit_codes(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("pub const ") else {
+            continue;
+        };
+        let Some((name, _)) = rest.split_once(": u8 =") else {
+            continue;
+        };
+        let name = name.trim();
+        let uppercase = !name.is_empty()
+            && name.chars().all(|character| {
+                character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+            });
+        if uppercase {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+fn real_derived() -> Derived {
+    let base = root();
+    let mut derived = Derived::default();
+    derived.set_of(Face::CoreArea).extend(core_areas(&base));
+    derived
+        .set_of(Face::Command)
+        .extend(declared_entries().map(str::to_owned));
+    derived
+        .set_of(Face::ExitCode)
+        .extend(exit_codes(include_str!("../src/app/report/exit.rs")));
+    derived
+        .set_of(Face::FsKind)
+        .extend(FsKind::ALL.iter().map(|kind| format!("{kind:?}")));
+    derived
+        .set_of(Face::LayoutField)
+        .extend(LayoutField::ALL.iter().map(|field| field.name().to_owned()));
+    derived
+        .set_of(Face::CatalogRow)
+        .extend(ContentKind::ALL.iter().map(|kind| kind.as_str().to_owned()));
+    derived.set_of(Face::Doc).extend(docs(&base));
+    derived
+}
+
+/// 检查用例引用形如 `tests/xxx.rs::fn_name`，文件存在且含该函数定义。
+fn check_exists(base: &Path, reference: &str) -> bool {
+    let Some((file, function)) = reference.split_once("::") else {
+        return false;
+    };
+    let path = base.join(file);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    text.contains(&format!("fn {function}("))
+}
+
+fn audit(
+    faces: &[FaceSpec],
+    derived: &Derived,
+    exempted: &[Exempted],
+    base: &Path,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+
+    for spec in faces {
+        let available = derived.get(spec.face);
+        let registered: BTreeSet<String> = spec
+            .elements
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+
+        let missing: Vec<&str> = available
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !registered.contains(*name))
+            .collect();
+        if !missing.is_empty() {
+            errors.push(format!(
+                "{} 未登记：{}",
+                spec.face.name(),
+                missing.join("、")
+            ));
+        }
+
+        let unknown: Vec<&str> = spec
+            .elements
+            .iter()
+            .copied()
+            .filter(|name| !available.contains(*name))
+            .collect();
+        if !unknown.is_empty() {
+            errors.push(format!(
+                "{} 登记了不存在：{}",
+                spec.face.name(),
+                unknown.join("、")
+            ));
+        }
+
+        let exempt_here: BTreeSet<&str> = exempted
+            .iter()
+            .filter(|item| item.face == spec.face)
+            .map(|item| item.element)
+            .collect();
+        let live = spec
+            .elements
+            .iter()
+            .any(|name| !exempt_here.contains(*name));
+        if live && !base.join(spec.owner).exists() {
+            errors.push(format!(
+                "{} 的写点不存在：{}（{}）",
+                spec.face.name(),
+                spec.owner,
+                spec.kind.describe()
+            ));
+        }
+
+        match spec.kind {
+            Kind::Mapped => {
+                if !spec.check.is_empty() && !check_exists(base, spec.check) {
+                    errors.push(format!(
+                        "{} 的检查用例不存在：{}",
+                        spec.face.name(),
+                        spec.check
+                    ));
+                }
+            }
+            Kind::Derived => {
+                if spec.check.is_empty() {
+                    errors.push(format!("{} 是派生面却没有检查用例", spec.face.name()));
+                } else if !check_exists(base, spec.check) {
+                    errors.push(format!(
+                        "{} 的检查用例不存在：{}",
+                        spec.face.name(),
+                        spec.check
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut seen: BTreeSet<(Face, &str)> = BTreeSet::new();
+    for item in exempted {
+        if item.reason.trim().is_empty() {
+            errors.push(format!(
+                "{} 的豁免 {} 缺少理由（{}）",
+                item.face.name(),
+                item.element,
+                item.exemption.describe()
+            ));
+        }
+        if !seen.insert((item.face, item.element)) {
+            errors.push(format!(
+                "{} 的豁免 {} 重复登记",
+                item.face.name(),
+                item.element
+            ));
+        }
+        match faces.iter().find(|spec| spec.face == item.face) {
+            Some(spec) => {
+                if !spec.elements.contains(&item.element) {
+                    errors.push(format!(
+                        "{} 的豁免 {} 不在登记元素里",
+                        item.face.name(),
+                        item.element
+                    ));
+                }
+            }
+            None => errors.push(format!(
+                "{} 的豁免 {} 没有对应面",
+                item.face.name(),
+                item.element
+            )),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+#[test]
+fn every_face_covers_its_enumerated_set() {
+    let base = root();
+    audit(FACES, &real_derived(), EXEMPT, &base)
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+}
+
+/// 最小合法夹具：一个面、一个元素，写点指向仓库里真实存在的文件。
+fn fixture() -> (Vec<FaceSpec>, Derived, Vec<Exempted>) {
+    let faces = vec![FaceSpec {
+        face: Face::CoreArea,
+        elements: &["alpha"],
+        owner: "src/docsgen.rs",
+        kind: Kind::Mapped,
+        check: "",
+    }];
+    let mut derived = Derived::default();
+    derived.set_of(Face::CoreArea).insert("alpha".to_owned());
+    (faces, derived, Vec::new())
+}
+
+#[test]
+fn positive_controls_reject_each_defect() {
+    let base = root();
+
+    let (faces, derived, exempted) = fixture();
+    assert!(
+        audit(&faces, &derived, &exempted, &base).is_ok(),
+        "夹具本身应通过"
+    );
+
+    let (faces, mut derived, exempted) = fixture();
+    derived.set_of(Face::CoreArea).insert("beta".to_owned());
+    let errors = audit(&faces, &derived, &exempted, &base).expect_err("工具全集多出的元素应被拒绝");
+    assert!(
+        errors.iter().any(|error| error.contains("未登记")),
+        "{errors:?}"
+    );
+
+    let (mut faces, derived, exempted) = fixture();
+    faces[0].elements = &["alpha", "beta"];
+    let errors = audit(&faces, &derived, &exempted, &base).expect_err("登记多出的元素应被拒绝");
+    assert!(
+        errors.iter().any(|error| error.contains("登记了不存在")),
+        "{errors:?}"
+    );
+
+    let (faces, derived, _) = fixture();
+    let exempted = vec![Exempted {
+        face: Face::CoreArea,
+        element: "gamma",
+        reason: "示例理由",
+        exemption: Exemption::Narrative,
+    }];
+    let errors = audit(&faces, &derived, &exempted, &base).expect_err("豁免未登记元素应被拒绝");
+    assert!(
+        errors.iter().any(|error| error.contains("gamma")),
+        "{errors:?}"
+    );
+
+    let (faces, derived, _) = fixture();
+    let exempted = vec![Exempted {
+        face: Face::CoreArea,
+        element: "alpha",
+        reason: "",
+        exemption: Exemption::Internal,
+    }];
+    let errors = audit(&faces, &derived, &exempted, &base).expect_err("豁免缺少理由应被拒绝");
+    assert!(
+        errors.iter().any(|error| error.contains("缺少理由")),
+        "{errors:?}"
+    );
+
+    let (mut faces, derived, exempted) = fixture();
+    faces[0].owner = "src/nope.rs";
+    let errors = audit(&faces, &derived, &exempted, &base).expect_err("不存在的写点应被拒绝");
+    assert!(
+        errors.iter().any(|error| error.contains("src/nope.rs")),
+        "{errors:?}"
+    );
+
+    let (mut faces, derived, exempted) = fixture();
+    faces[0].kind = Kind::Derived;
+    faces[0].check = "tests/nope.rs::nope";
+    let errors = audit(&faces, &derived, &exempted, &base).expect_err("不存在的检查用例应被拒绝");
+    assert!(
+        errors.iter().any(|error| error.contains("tests/nope.rs")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn exit_codes_are_declared_only_in_exit_rs() {
+    let base = root();
+    let mut located: Vec<(String, Vec<String>)> = Vec::new();
+    let mut stack = vec![base.join("src")];
+    while let Some(directory) = stack.pop() {
+        for entry in entries(&directory) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()));
+                let names = exit_codes(&text);
+                if !names.is_empty() {
+                    let relative = path
+                        .strip_prefix(&base)
+                        .expect("路径位于仓库根之下")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    located.push((relative, names));
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        located.len(),
+        1,
+        "退出码只在 src/app/report/exit.rs 声明：{located:?}"
+    );
+    assert_eq!(located[0].0, "src/app/report/exit.rs");
+    assert_eq!(located[0].1.len(), 7, "退出码恰好七处：{located:?}");
+    let unique: BTreeSet<&str> = located[0].1.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), 7, "七个常量名互不重复");
+}
+
+fn assert_unique(label: &str, names: Vec<String>) {
+    let mut seen = BTreeSet::new();
+    for name in &names {
+        assert!(!name.is_empty(), "{label} 存在空名字");
+        assert!(seen.insert(name.clone()), "{label} 名字重复：{name}");
+    }
+}
+
+#[test]
+fn enumerated_names_are_unique() {
+    assert_unique(
+        "FsKind",
+        FsKind::ALL.iter().map(|kind| format!("{kind:?}")).collect(),
+    );
+    assert_unique(
+        "LayoutField",
+        LayoutField::ALL
+            .iter()
+            .map(|field| field.name().to_owned())
+            .collect(),
+    );
+    assert_unique(
+        "CatalogRow",
+        ContentKind::ALL
+            .iter()
+            .map(|kind| kind.as_str().to_owned())
+            .collect(),
+    );
+    assert_unique("Command", declared_entries().map(str::to_owned).collect());
+}

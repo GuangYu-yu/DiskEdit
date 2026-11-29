@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::platform::{Platform, host};
 
-use super::protocol::{self, Reply, Request};
+use super::protocol::{self, GrowRequest, Reply};
 use super::qemu::GUEST_DISK;
 
 /// 引导脚本用来标记"已从 init 启动"的环境变量。
@@ -189,7 +189,7 @@ fn write_segments(
 }
 
 /// 在来宾里把分区上的文件系统撑满分区；先挂载，工具运行后回读，再卸载。
-fn grow(platform: &dyn Platform, request: &Request) -> Reply {
+fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
     let device = match platform.partition_device(Path::new(GUEST_DISK), request.partition) {
         Ok(device) => device,
         Err(error) => return Reply::Failed(error.to_string()),

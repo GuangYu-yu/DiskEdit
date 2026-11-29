@@ -4,6 +4,8 @@
 
 use std::process::Command;
 
+mod fixtures;
+
 fn run(argv: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
         .args(argv)
@@ -52,8 +54,7 @@ fn every_command_help_is_ascii_only() {
 
 #[test]
 fn layout_json_is_ascii_only() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let image = root.join("target/fixtures/s1/gpt.img");
+    let image = fixtures::prepare().join("gpt.img");
     let argv = vec!["layout", image.to_str().expect("路径应为 UTF-8"), "--json"];
     let output = run(&argv);
     assert_ascii(&argv, &output);
