@@ -65,39 +65,19 @@ fn command_tokens(args: &[String], name: &str) -> Result<Tokens, UsageError> {
     Tokens::scan(args, &values, &switches)
 }
 
-type Parser = fn(&[String]) -> Result<Request, UsageError>;
-
-/// 顶层命令名到解析器的路由表；名字集合与声明面的首段由用例锁住。
-const ROUTES: &[(&str, Parser)] = &[
-    ("layout", parse_layout),
-    ("records", parse_records),
-    ("check", parse_check),
-    ("new", parse_new),
-    ("add", parse_add),
-    ("delete", parse_delete),
-    ("set", parse_set),
-    ("move", parse_move),
-    ("copy", parse_copy),
-    ("mkfs", parse_mkfs),
-    ("resize", parse_resize),
-    ("undo", parse_undo),
-    ("replay", parse_replay),
-    ("release", parse_release),
-];
-
-/// 解析一条只读命令。
+/// 解析一条命令：路由与解析器都取自命令面声明。
 pub fn parse(args: &[String]) -> Result<Request, UsageError> {
     let Some(command) = args.first() else {
         return Err(UsageError::new("missing command"));
     };
     let rest = &args[1..];
-    match ROUTES.iter().find(|(name, _)| name == &command.as_str()) {
-        Some((_, parser)) => parser(rest),
+    match declare::parser_for(command) {
+        Some(parser) => parser(rest),
         None => Err(UsageError::new(format!("unknown command `{command}`"))),
     }
 }
 
-fn parse_layout(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_layout(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "layout")?;
     let target = one_target(&tokens, "layout")?;
     if target.partition.is_some() {
@@ -114,7 +94,7 @@ fn parse_layout(args: &[String]) -> Result<Request, UsageError> {
     .with_sector_size(sector_size(&tokens)?))
 }
 
-fn parse_records(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_records(args: &[String]) -> Result<Request, UsageError> {
     let Some(subcommand) = args.first() else {
         return Err(UsageError::new("records needs list, verify or show"));
     };
@@ -181,7 +161,7 @@ fn parse_records(args: &[String]) -> Result<Request, UsageError> {
     }
 }
 
-fn parse_check(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_check(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "check")?;
     let target = one_target(&tokens, "check")?;
     let partition = target
@@ -190,7 +170,7 @@ fn parse_check(args: &[String]) -> Result<Request, UsageError> {
     Ok(Request::new(target, Command::Check { partition }).with_sector_size(sector_size(&tokens)?))
 }
 
-fn parse_mkfs(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_mkfs(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "mkfs")?;
     confirm_gate(&tokens, "mkfs", false)?;
     if tokens.positionals.len() != 2 {
@@ -215,7 +195,7 @@ fn parse_mkfs(args: &[String]) -> Result<Request, UsageError> {
 }
 
 /// `undo`/`replay`/`release`：三个恢复入口，各自回滚、回放或放弃记录。
-fn parse_undo(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_undo(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "undo")?;
     confirm_gate(&tokens, "undo", false)?;
     let target = one_target(&tokens, "undo")?;
@@ -230,7 +210,7 @@ fn parse_undo(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-fn parse_replay(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_replay(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "replay")?;
     confirm_gate(&tokens, "replay", false)?;
     let target = one_target(&tokens, "replay")?;
@@ -245,7 +225,7 @@ fn parse_replay(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-fn parse_release(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_release(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "release")?;
     confirm_gate(&tokens, "release", false)?;
     let target = one_target(&tokens, "release")?;
@@ -267,7 +247,7 @@ fn parse_release(args: &[String]) -> Result<Request, UsageError> {
 
 /// `resize`：分区与文件系统一起扩缩；SIZE、`--end` 与 `--grow-to-end` 三选一。
 /// `--fs-only` 走文件系统形态：离线 `<TARGET>:N`，或挂载点在线 `<MOUNTPOINT> [BYTES]`。
-fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "resize")?;
     if tokens.has("--fs-only") {
         return parse_resize_fs_only(&tokens);
@@ -441,7 +421,7 @@ fn parse_size_spec(raw: &str) -> Result<SizeSpec, UsageError> {
     Ok(SizeSpec::Absolute(absolute_size(raw)?))
 }
 
-fn parse_new(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_new(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "new")?;
     confirm_gate(&tokens, "new", false)?;
     let target = one_target(&tokens, "new")?;
@@ -469,7 +449,7 @@ fn parse_new(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-fn parse_add(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_add(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "add")?;
     let dry_run = tokens.has("--dry-run");
     confirm_gate(&tokens, "add", dry_run)?;
@@ -518,7 +498,7 @@ fn parse_add(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(tokens.has("--yes")))
 }
 
-fn parse_delete(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_delete(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "delete")?;
     confirm_gate(&tokens, "delete", false)?;
     let target = one_target(&tokens, "delete")?;
@@ -533,7 +513,7 @@ fn parse_delete(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-fn parse_set(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "set")?;
     confirm_gate(&tokens, "set", false)?;
     if tokens.positionals.len() < 2 {
@@ -599,7 +579,7 @@ fn parse_set(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-fn parse_move(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_move(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "move")?;
     confirm_gate(&tokens, "move", false)?;
     let target = one_target(&tokens, "move")?;
@@ -623,7 +603,7 @@ fn parse_move(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-fn parse_copy(args: &[String]) -> Result<Request, UsageError> {
+pub(super) fn parse_copy(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "copy")?;
     confirm_gate(&tokens, "copy", false)?;
     let target = one_target(&tokens, "copy")?;
@@ -938,14 +918,52 @@ fn push_option(
 mod tests {
     use super::*;
 
+    /// 每个声明的入口都要有一条最小 argv：解析成功，且产出的枚举变体对回同一条声明。
     #[test]
-    fn routed_command_names_match_the_declared_surface() {
+    fn every_declared_entry_routes_to_its_own_parser() {
         use std::collections::BTreeSet;
-        let declared: BTreeSet<&str> = declare::declared_entries()
-            .map(|name| name.split(' ').next().expect("命令名非空"))
-            .collect();
-        let routed: BTreeSet<&str> = ROUTES.iter().map(|(name, _)| *name).collect();
-        assert_eq!(routed, declared, "解析路由与命令声明不一致");
+
+        let samples: &[(&[&str], &str)] = &[
+            (&["layout", "disk.img"], "layout"),
+            (&["records", "list", "disk.img"], "records list"),
+            (
+                &[
+                    "records",
+                    "verify",
+                    "disk.img",
+                    "AABBCCDDEEFF00112233445566778899",
+                ],
+                "records verify",
+            ),
+            (&["records", "show", "disk.img"], "records show"),
+            (
+                &["resize", "disk.img:1", "--grow-to-end", "--yes"],
+                "resize",
+            ),
+            (&["move", "disk.img:2", "--start", "5000", "--yes"], "move"),
+            (&["copy", "disk.img:1", "--start", "5000", "--yes"], "copy"),
+            (&["delete", "disk.img:1", "--yes"], "delete"),
+            (&["set", "disk.img:1", "label", "x", "--yes"], "set"),
+            (&["check", "disk.img:2"], "check"),
+            (&["mkfs", "disk.img:1", "ext4", "--yes"], "mkfs"),
+            (&["undo", "disk.img", "--yes"], "undo"),
+            (&["replay", "disk.img", "--yes"], "replay"),
+            (&["release", "disk.img", "--yes"], "release"),
+            (&["new", "disk.img", "--yes"], "new"),
+            (&["add", "disk.img", "1M", "--yes"], "add"),
+        ];
+        let covered: BTreeSet<&str> = samples.iter().map(|(_, entry)| *entry).collect();
+        let declared: BTreeSet<&str> = declare::declared_entries().collect();
+        assert_eq!(covered, declared, "每个声明入口都要有一条样本");
+        for (words, entry) in samples {
+            let request = parse_words(words)
+                .unwrap_or_else(|error| panic!("{entry} 的最小 argv 应解析成功：{error:?}"));
+            assert_eq!(
+                request.command().entry_name(),
+                *entry,
+                "{words:?} 走到了别的解析器"
+            );
+        }
     }
 
     fn parse_words(words: &[&str]) -> Result<Request, UsageError> {

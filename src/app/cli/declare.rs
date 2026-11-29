@@ -3,6 +3,14 @@
 //! 帮助、用法校验与命令面 JSON 都读这同一张表；
 //! 声明与实现不一致时，守卫用例会直接失败。声明只写数据，不含任何目标事实。
 
+use crate::app::observe::Request;
+
+use super::parse::{
+    UsageError, parse_add, parse_check, parse_copy, parse_delete, parse_layout, parse_mkfs,
+    parse_move, parse_new, parse_records, parse_release, parse_replay, parse_resize, parse_set,
+    parse_undo,
+};
+
 /// 命令在顶层帮助里的分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -148,10 +156,14 @@ pub fn arity(option: &str) -> Option<Arity> {
         .map(|(_, arity)| *arity)
 }
 
+/// 一条命令的解析器：读取该命令冒号后的参数，产出请求或用法错误。
+pub type Parser = fn(&[String]) -> Result<Request, UsageError>;
+
 /// 一条命令的全部声明。
 #[derive(Clone, Copy, Debug)]
 pub struct CommandDef {
     pub name: &'static str,
+    pub parse: Parser,
     pub group: Group,
     pub summary: &'static str,
     pub variants: &'static [Variant],
@@ -195,6 +207,7 @@ impl CommandDef {
 pub const COMMANDS: &[CommandDef] = &[
     CommandDef {
         name: "layout",
+        parse: parse_layout,
         group: Group::Everyday,
         summary: "show the partition table and per-partition layout",
         variants: &[variant(
@@ -209,6 +222,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "records list",
+        parse: parse_records,
         group: Group::Everyday,
         summary: "list recovery record directory entries",
         variants: &[variant(
@@ -223,6 +237,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "records verify",
+        parse: parse_records,
         group: Group::Everyday,
         summary: "verify one recovery record",
         variants: &[variant(
@@ -237,6 +252,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "records show",
+        parse: parse_records,
         group: Group::Everyday,
         summary: "show the recovery record site of a target",
         variants: &[variant("<TARGET>", &[], &[], TargetSuffix::Whole, true)],
@@ -245,6 +261,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "undo",
+        parse: parse_undo,
         group: Group::Everyday,
         summary: "roll back the recorded write and remove the recovery record",
         variants: &[variant(
@@ -259,6 +276,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "replay",
+        parse: parse_replay,
         group: Group::Everyday,
         summary: "replay the recorded table regions of a completed move",
         variants: &[variant(
@@ -273,6 +291,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "release",
+        parse: parse_release,
         group: Group::Everyday,
         summary: "give up a recovery record and keep the writes it describes",
         variants: &[variant(
@@ -287,6 +306,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "resize",
+        parse: parse_resize,
         group: Group::Everyday,
         summary: "resize a partition and its filesystem",
         variants: &[
@@ -331,6 +351,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "move",
+        parse: parse_move,
         group: Group::Everyday,
         summary: "relocate a partition",
         variants: &[variant(
@@ -345,6 +366,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "copy",
+        parse: parse_copy,
         group: Group::Everyday,
         summary: "copy a partition to a new location and add its entry",
         variants: &[variant(
@@ -359,6 +381,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "delete",
+        parse: parse_delete,
         group: Group::Everyday,
         summary: "delete a partition entry",
         variants: &[variant(
@@ -373,6 +396,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "set",
+        parse: parse_set,
         group: Group::Everyday,
         summary: "set a partition or filesystem attribute",
         variants: &[
@@ -432,6 +456,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "check",
+        parse: parse_check,
         group: Group::Everyday,
         summary: "check the filesystem in a partition",
         variants: &[variant(
@@ -446,6 +471,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "mkfs",
+        parse: parse_mkfs,
         group: Group::Everyday,
         summary: "create a filesystem in a partition",
         variants: &[variant(
@@ -460,6 +486,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "new",
+        parse: parse_new,
         group: Group::LowLevel,
         summary: "create a fresh partition table",
         variants: &[variant(
@@ -474,6 +501,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "add",
+        parse: parse_add,
         group: Group::LowLevel,
         summary: "add a partition",
         variants: &[variant(
@@ -498,6 +526,14 @@ pub const COMMANDS: &[CommandDef] = &[
 /// 按名字查声明；`records` 的子命令用空格拼接。
 pub fn find(name: &str) -> Option<&'static CommandDef> {
     COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// 顶层命令名对应的解析器；`records` 的三个子命令共用同一个解析器。
+pub fn parser_for(command: &str) -> Option<Parser> {
+    COMMANDS
+        .iter()
+        .find(|entry| entry.name.split(' ').next() == Some(command))
+        .map(|entry| entry.parse)
 }
 
 /// 某个入口会不会写；未声明的名字按写处理。

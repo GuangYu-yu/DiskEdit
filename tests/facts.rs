@@ -10,6 +10,8 @@ use diskedit::app::cli::declared_entries;
 use diskedit::app::report::LayoutField;
 use diskedit_core::fs::{ContentKind, FsKind};
 
+mod support;
+
 /// 可枚举的面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Face {
@@ -407,7 +409,29 @@ fn check_exists(base: &Path, reference: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
-    text.contains(&format!("fn {function}("))
+    support::code_only(&text).contains(&format!("fn {function}("))
+}
+
+/// 元素在写点上可观察：目录写点下要有同名项，文件写点的正文里要有这个名字。
+fn observed_at_write_point(base: &Path, owner: &str, element: &str) -> bool {
+    let path = base.join(owner);
+    if path.is_dir() {
+        return path.join(element).exists();
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    contains_token(&support::code_only(&text), element)
+}
+
+/// 按标识符边界找名字，避免 `Ext` 命中 `Ext2`。
+fn contains_token(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + name.len()..].chars().next();
+        before.is_none_or(|character| !character.is_alphanumeric() && character != '_')
+            && after.is_none_or(|character| !character.is_alphanumeric() && character != '_')
+    })
 }
 
 fn audit(
@@ -473,6 +497,20 @@ fn audit(
 
         match spec.kind {
             Kind::Mapped => {
+                for element in spec
+                    .elements
+                    .iter()
+                    .filter(|name| !exempt_here.contains(*name))
+                {
+                    if !observed_at_write_point(base, spec.owner, element) {
+                        errors.push(format!(
+                            "{} 的元素 {} 在写点 {} 上观察不到",
+                            spec.face.name(),
+                            element,
+                            spec.owner
+                        ));
+                    }
+                }
                 if !spec.check.is_empty() && !check_exists(base, spec.check) {
                     errors.push(format!(
                         "{} 的检查用例不存在：{}",
@@ -544,23 +582,32 @@ fn every_face_covers_its_enumerated_set() {
         .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
 }
 
-/// 最小合法夹具：一个面、一个元素，写点指向仓库里真实存在的文件。
+/// 最小合法夹具：一个面、一个元素，写点是一个临时文件。
 fn fixture() -> (Vec<FaceSpec>, Derived, Vec<Exempted>) {
     let faces = vec![FaceSpec {
         face: Face::CoreArea,
-        elements: &["alpha"],
-        owner: "src/docsgen.rs",
+        elements: &["Alpha"],
+        owner: "src/write.rs",
         kind: Kind::Mapped,
         check: "",
     }];
     let mut derived = Derived::default();
-    derived.set_of(Face::CoreArea).insert("alpha".to_owned());
+    derived.set_of(Face::CoreArea).insert("Alpha".to_owned());
     (faces, derived, Vec::new())
+}
+
+/// 夹具用的临时目录：写点文件里写着夹具元素，不依赖仓库里的真实文件。
+fn fixture_base() -> PathBuf {
+    let base = std::env::temp_dir().join(format!("diskedit-facts-{}", std::process::id()));
+    let src = base.join("src");
+    std::fs::create_dir_all(&src).expect("临时目录可建");
+    std::fs::write(src.join("write.rs"), "pub struct Alpha;\n").expect("夹具文件可写");
+    base
 }
 
 #[test]
 fn positive_controls_reject_each_defect() {
-    let base = root();
+    let base = fixture_base();
 
     let (faces, derived, exempted) = fixture();
     assert!(
@@ -626,6 +673,20 @@ fn positive_controls_reject_each_defect() {
         errors.iter().any(|error| error.contains("tests/nope.rs")),
         "{errors:?}"
     );
+
+    let (mut faces, mut derived, exempted) = fixture();
+    faces[0].elements = &["Alpha", "Beta"];
+    derived.set_of(Face::CoreArea).insert("Beta".to_owned());
+    let errors =
+        audit(&faces, &derived, &exempted, &base).expect_err("写点上观察不到的元素应被拒绝");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("Beta") && error.contains("观察不到")),
+        "{errors:?}"
+    );
+
+    std::fs::remove_dir_all(&base).expect("临时目录可移除");
 }
 
 #[test]

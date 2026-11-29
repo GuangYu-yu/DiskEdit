@@ -5,6 +5,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+mod support;
+
 /// 一个类型的定义位置。
 struct MintPoint {
     name: &'static str,
@@ -69,8 +71,8 @@ fn registered_names_are_unique() {
 #[test]
 fn each_type_is_minted_at_its_registered_file() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    audit(MINT_POINTS, &rust_sources(base), base)
-        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let sources = rust_sources(base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    audit(MINT_POINTS, &sources, base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
 }
 
 #[test]
@@ -88,6 +90,23 @@ fn a_second_mint_site_is_reported() {
         errors.iter().any(|error| error.contains("b.rs")),
         "应指出第二处定义的文件：{errors:?}"
     );
+}
+
+#[test]
+fn a_commented_or_quoted_definition_is_not_a_second_mint_site() {
+    let points = [MintPoint {
+        name: "Plan",
+        path: "a.rs",
+    }];
+    let sources = [
+        (PathBuf::from("a.rs"), "pub struct Plan;".to_owned()),
+        (
+            PathBuf::from("b.rs"),
+            "// pub struct Plan;\n/* pub struct Plan; */\nconst NOTE: &str = \"pub struct Plan\";\n"
+                .to_owned(),
+        ),
+    ];
+    audit(&points, &sources, Path::new("")).expect("注释与字面量里的同形文本不应算作定义");
 }
 
 /// 每个登记类型恰好定义一次，且定义文件就是登记的文件。
@@ -120,49 +139,64 @@ fn audit(
     }
 }
 
-/// 生产源码：`src` 与各 crate 的 `src`。
-fn rust_sources(base: &Path) -> Vec<(PathBuf, String)> {
+/// 生产源码：`src` 与各 crate 的 `src`；读不到任何一处都是错误，不当作空。
+fn rust_sources(base: &Path) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
     let mut roots = vec![base.join("src")];
-    if let Ok(entries) = std::fs::read_dir(base.join("crates")) {
-        for entry in entries.flatten() {
-            let src = entry.path().join("src");
-            if src.is_dir() {
-                roots.push(src);
+    let mut errors = Vec::new();
+    match std::fs::read_dir(base.join("crates")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let src = entry.path().join("src");
+                if src.is_dir() {
+                    roots.push(src);
+                }
             }
         }
+        Err(error) => errors.push(format!(
+            "读取 {} 失败：{error}",
+            base.join("crates").display()
+        )),
     }
     let mut files = Vec::new();
     for root in roots {
-        collect(&root, &mut files);
+        collect(&root, &mut files, &mut errors);
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
-    files
+    if errors.is_empty() {
+        Ok(files)
+    } else {
+        Err(errors)
+    }
 }
 
-fn collect(directory: &Path, files: &mut Vec<(PathBuf, String)>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
+fn collect(directory: &Path, files: &mut Vec<(PathBuf, String)>, errors: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            errors.push(format!("读取 {} 失败：{error}", directory.display()));
+            return;
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect(&path, files);
+            collect(&path, files, errors);
         } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            files.push((path, text));
+            match std::fs::read_to_string(&path) {
+                Ok(text) => files.push((path, text)),
+                Err(error) => errors.push(format!("读取 {} 失败：{error}", path.display())),
+            }
         }
     }
 }
 
 /// 统计 `pub <keyword> <name>` 的出现次数，要求名字后面是边界字符（不是标识符）。
 fn defines(source: &str, keyword: &str, name: &str) -> usize {
+    let code = support::code_only(source);
     let marker = format!("pub {keyword} {name}");
-    source
-        .match_indices(&marker)
+    code.match_indices(&marker)
         .filter(|(index, _)| {
-            let rest = &source[index + marker.len()..];
+            let rest = &code[index + marker.len()..];
             rest.chars()
                 .next()
                 .is_none_or(|next| !next.is_alphanumeric() && next != '_')
