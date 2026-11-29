@@ -20,6 +20,7 @@ pub struct ConfirmedPlan {
     request_digest: [u8; 32],
     identity: Fingerprint,
     occupancy: Option<OccupancySnapshot>,
+    stamp: Option<[u8; 32]>,
 }
 
 impl ConfirmedPlan {
@@ -43,6 +44,11 @@ impl ConfirmedPlan {
     /// 判定层留下的占用现场；`None` 表示这份计划不涉及占用比对。
     pub fn occupancy(&self) -> Option<&OccupancySnapshot> {
         self.occupancy.as_ref()
+    }
+
+    /// 计划期的整表摘要；`None` 表示这份计划不要求比对表内容。
+    pub fn stamp(&self) -> Option<[u8; 32]> {
+        self.stamp
     }
 }
 
@@ -79,5 +85,6 @@ pub fn confirm(
         request_digest: plan.request_digest(),
         identity: planned,
         occupancy: plan.occupancy().cloned(),
+        stamp: plan.stamp(),
     })
 }

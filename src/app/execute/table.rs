@@ -6,13 +6,12 @@
 
 use std::path::Path;
 
-use diskedit_core::table::stamp::{stamp_regions, table_stamp};
-
 use super::digest::{Digest, digest, read_region};
 use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, OccupancyScope, Step, StepKind};
+use crate::app::observe::new::stamp_of;
 use crate::platform::{Occupancy, Platform, PlatformResult, TargetHandle};
 
 /// 读原像与摘要时分段大小。
@@ -349,12 +348,9 @@ fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
 }
 
 fn current_stamp(handle: &mut dyn TargetHandle, sector_size: u64) -> Result<[u8; 32], ExecError> {
-    let mut sectors = Vec::new();
-    for region in stamp_regions(handle.len(), sector_size) {
-        sectors.push(read_region(handle, region, CHUNK)?);
-    }
-    let parts: Vec<&[u8]> = sectors.iter().map(Vec::as_slice).collect();
-    Ok(table_stamp(&parts))
+    stamp_of(handle, handle.len(), sector_size).map_err(|error| {
+        ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
+    })
 }
 
 /// 把执行错误归档为可报告的终态。

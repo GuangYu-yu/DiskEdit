@@ -1647,7 +1647,9 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
-    let plan = plan.with_occupancy(occupancy_snapshot(snapshot));
+    let plan = plan
+        .with_occupancy(occupancy_snapshot(snapshot))
+        .with_stamp(snapshot.stamp);
     match &snapshot.prior {
         PriorState::Absent => {}
         PriorState::Unreadable => {

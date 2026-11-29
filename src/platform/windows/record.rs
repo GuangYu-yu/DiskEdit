@@ -50,6 +50,22 @@ pub fn write(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
     }
 }
 
+/// 以追加方式写记录位置；记录必须已由 [`write`] 建立。
+pub fn append(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| PlatformError::io(path, error))?;
+    if !metadata.is_file() {
+        return Err(PlatformError::parse("a record path is not a regular file"));
+    }
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|error| PlatformError::io(path, error))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_data())
+        .map_err(|error| PlatformError::io(path, error))
+}
+
 /// 删除记录位置；不存在视为成功。
 pub fn remove(path: &Path) -> PlatformResult<()> {
     match std::fs::remove_file(path) {

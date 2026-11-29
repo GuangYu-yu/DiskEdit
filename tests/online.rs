@@ -174,6 +174,10 @@ impl Platform for Fake {
         Ok(())
     }
 
+    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+        Ok(())
+    }
+
     fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -930,6 +934,15 @@ impl Platform for LivePlatform {
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
         Ok(())
     }
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {

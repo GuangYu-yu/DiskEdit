@@ -7,7 +7,7 @@ use diskedit_core::fs::{ContentKind, FsKind, Program, Verb, catalog};
 
 use crate::platform::{MountFacts, Occupancy, Platform};
 
-use super::new::{PriorState, prior_state};
+use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{CaptureError, TargetFacts, open_path, open_target, record_state};
 use super::table::{self, PartitionView, TableView};
@@ -39,6 +39,8 @@ pub struct FilesystemSnapshot {
     pub tools: Vec<(Program, bool)>,
     /// 挂载点形态的挂载事实；分区形态为 `None`。
     pub mount: Option<MountFacts>,
+    /// 计划期整张分区表的摘要；执行端在首个写步骤前重算并比对。
+    pub stamp: [u8; 32],
 }
 
 /// 采集文件系统命令的现场。
@@ -65,6 +67,7 @@ pub fn capture(
     let is_partition_node = platform.is_partition_node(&target.path);
     let prior = prior_state(&record);
     let sector_size = handle.sector_size().unwrap_or(target.sector_size);
+    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size)?;
     let selector = selector_of(request.command());
     let selected = selector
         .and_then(|selector| resolve(&view, selector))
@@ -101,6 +104,7 @@ pub fn capture(
         selected,
         tools,
         mount: None,
+        stamp,
     })
 }
 
@@ -151,6 +155,8 @@ fn capture_mounted(
     let record = record_state(platform, &target)?;
     let prior = prior_state(&record);
     let selected = view.find(number).map(PartitionFacts::from);
+    let sector_size = handle.sector_size().unwrap_or(target.sector_size);
+    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size)?;
     let tools = selected
         .as_ref()
         .map_or_else(Vec::new, |partition| {
@@ -171,6 +177,7 @@ fn capture_mounted(
         selected,
         tools,
         mount: Some(facts),
+        stamp,
     })
 }
 

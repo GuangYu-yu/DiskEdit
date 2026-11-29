@@ -8,7 +8,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
@@ -160,6 +160,10 @@ impl Platform for LinuxPlatform {
         record::write(path, bytes)
     }
 
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::append(path, bytes)
+    }
+
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
         record::remove(path)
     }
@@ -174,6 +178,9 @@ impl Platform for LinuxPlatform {
         // `code: None` 回答，不能让调用方以为目标一个字节都没动。
         let child = Command::new(executable)
             .args(args)
+            // 采集输出而不让它继承到本进程的终端：调用方按 ToolRun 判断结局。
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| PlatformError::io(Path::new(executable), error))?;
         match child.wait_with_output() {

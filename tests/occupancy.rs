@@ -161,6 +161,15 @@ impl Platform for Memory {
             .insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
     }
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
+        Ok(())
+    }
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
         self.files.lock().unwrap().remove(path);
         Ok(())

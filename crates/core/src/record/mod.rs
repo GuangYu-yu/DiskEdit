@@ -8,7 +8,7 @@ pub mod frame;
 pub mod header;
 pub mod recover;
 
-pub use codec::{DecodedRecord, RecordError, decode, encode};
+pub use codec::{DecodedRecord, RecordError, decode, encode, encode_frame};
 pub use frame::{Frame, FrameKind, Preimage};
 pub use header::{HEADER_LEN, MAGIC, RecordHeader};
 pub use recover::{ManualReason, RecoveryExpectation, RecoveryPlan, recover};

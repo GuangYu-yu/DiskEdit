@@ -200,7 +200,7 @@ fn capture_mbr(
     Ok((captured, sites))
 }
 
-pub(super) fn stamp_of(
+pub(crate) fn stamp_of(
     handle: &dyn TargetHandle,
     total_bytes: u64,
     sector_size: u64,

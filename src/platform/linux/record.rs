@@ -28,6 +28,11 @@ pub fn write(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
     write_at(path, bytes).map_err(|error| PlatformError::io(path, error))
 }
 
+/// 以追加方式写记录位置；记录必须已由 [`write`] 建立。
+pub fn append(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+    append_at(path, bytes).map_err(|error| PlatformError::io(path, error))
+}
+
 /// 删除记录位置；不存在视为成功。
 pub fn remove(path: &Path) -> PlatformResult<()> {
     remove_at(path).map_err(|error| PlatformError::io(path, error))
@@ -106,6 +111,29 @@ fn write_at(path: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(unlink_in(&directory, &temporary));
     }
     result.and_then(|()| sync(&directory))
+}
+
+fn append_at(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (directory, name) = open_parent(path)?;
+    let raw = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(raw) };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a record path is not a regular file",
+        ));
+    }
+    file.write_all(bytes)?;
+    file.sync_data()
 }
 
 fn remove_at(path: &Path) -> io::Result<()> {

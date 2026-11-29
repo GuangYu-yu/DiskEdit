@@ -93,6 +93,8 @@ struct Memory {
     files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
     /// 每次记录写入的字节，按写入顺序保存。
     record_writes: Mutex<Vec<Vec<u8>>>,
+    /// 每次记录追加的字节，按追加顺序保存。
+    record_appends: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Memory {
@@ -101,6 +103,7 @@ impl Memory {
             bytes: Arc::new(Mutex::new(bytes)),
             files: Mutex::new(BTreeMap::new()),
             record_writes: Mutex::new(Vec::new()),
+            record_appends: Mutex::new(Vec::new()),
         }
     }
 
@@ -110,6 +113,10 @@ impl Memory {
 
     fn record_writes(&self) -> Vec<Vec<u8>> {
         self.record_writes.lock().unwrap().clone()
+    }
+
+    fn record_appends(&self) -> Vec<Vec<u8>> {
+        self.record_appends.lock().unwrap().clone()
     }
 }
 
@@ -167,6 +174,17 @@ impl Platform for Memory {
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
         self.record_writes.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
+        self.record_appends.lock().unwrap().push(bytes.to_vec());
         Ok(())
     }
 
@@ -429,6 +447,23 @@ fn first_written_record() -> Vec<u8> {
         .into_iter()
         .next()
         .expect("搬移开始前必须先落一条记录")
+}
+
+#[test]
+fn a_relocation_appends_progress_frames_to_its_record() {
+    // 记录前缀只写一次，之后的进度帧以追加方式落盘；否则记录字节会随进度平方增长。
+    let source_lba = 8;
+    let sectors = 16;
+    let bytes = filled_sectors(TOTAL / SECTOR);
+    let stamp = stamp_of(&bytes);
+    let memory = Memory::new(bytes);
+    let plan = move_plan(stamp, source_lba, sectors, -(source_lba as i64), false);
+    let outcome = relocate::run(&memory, Path::new("memory"), &plan);
+    assert!(outcome.succeeded(), "搬移应完成：{:?}", outcome.reason());
+    assert!(
+        !memory.record_appends().is_empty(),
+        "搬移进度必须以追加方式写进记录"
+    );
 }
 
 #[test]

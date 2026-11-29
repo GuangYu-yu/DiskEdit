@@ -91,7 +91,6 @@ pub(crate) fn admit(plan: RecoveryPlan, discard_replay: bool, path: &str) -> Res
             ManualReason::HeaderCrc
             | ManualReason::ShortHeader { .. }
             | ManualReason::PayloadTooLarge(_)
-            | ManualReason::ExcessBytes(_)
             | ManualReason::BodyCrc => Err(Refusal::RecordDamaged {
                 why: format!(
                     "the record at {path} cannot be read as this implementation's layout: {why}"

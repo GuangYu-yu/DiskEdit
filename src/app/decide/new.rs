@@ -133,6 +133,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         Ok(plan) => Decision::Execute {
             plan: plan
                 .with_request_digest(request_digest)
+                .with_stamp(snapshot.stamp)
                 .with_occupancy(OccupancySnapshot {
                     scope: OccupancyScope::Target,
                     occupancy: snapshot.occupancy.clone(),

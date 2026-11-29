@@ -11,9 +11,11 @@ use diskedit_core::region::Region;
 
 use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
-use crate::app::decide::{ConfirmedPlan, PropertyValue, Step, StepKind};
+use crate::app::decide::{Access, ConfirmedPlan, PropertyValue, Step, StepKind};
 use crate::app::observe::ContentProperty;
-use crate::platform::{LoopBinding, Occupancy, Platform, TargetKind, ToolRun};
+use crate::app::observe::new::stamp_of;
+use crate::app::observe::table;
+use crate::platform::{LoopBinding, Occupancy, Platform, TargetHandle, TargetKind, ToolRun};
 
 /// 意图记录里的固定标签：一次文件系统改写。
 const FS_INTENT: &[u8] = b"filesystem";
@@ -357,89 +359,104 @@ fn run_online_native(
     }
 }
 
-/// 在线扩容之后回读：ext 与 btrfs 必须长到分区末尾；其余族没有可用的只读探针时
-/// 按"已写、待恢复"报告，而不是凭工具退出码当作成功。
+/// 在线扩缩之后回读：有只读探针的家族必须真的到位，其余族按"已写、待恢复"
+/// 报告，而不是凭工具退出码当作成功。
 fn verify_online_size(
     platform: &dyn Platform,
     online: &Online<'_>,
 ) -> Result<(), (ExecError, bool)> {
-    let device = online.device.display().to_string();
-    match online.filesystem {
+    let probe = if online.filesystem == FsKind::Xfs {
+        online.mount_point
+    } else {
+        online.device
+    };
+    let direction = if online.shrink {
+        SizeDirection::Shrink
+    } else {
+        SizeDirection::Grow
+    };
+    verify_size(platform, online.filesystem, probe, online.bytes, direction)
+        .map_err(|error| (error, true))
+}
+
+/// 尺寸核对的方向：扩容要求到得了目标，收缩要求不超过目标。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizeDirection {
+    Grow,
+    Shrink,
+}
+
+/// 尺寸判据的唯一入口：按文件系统族运行只读探针，并按方向核对目标字节数。
+///
+/// `probe_path` 是探针要读的对象：XFS 的 `-n` 读挂载点，其余族读设备。
+/// 没有只读探针的族返回 [`ExecError::Unsupported`]，绝不凭工具退出码当作成功。
+fn verify_size(
+    platform: &dyn Platform,
+    kind: FsKind,
+    probe_path: &Path,
+    expected: u64,
+    direction: SizeDirection,
+) -> Result<(), ExecError> {
+    let path = probe_path.display().to_string();
+    match kind {
         FsKind::Ext => {
-            let run = platform
-                .run(Program::Dumpe2fs, &["-h".to_owned(), device])
-                .map_err(|error| (ExecError::from(error), true))?;
-            ensure_probe_ran(platform, Program::Dumpe2fs, &run)?;
-            verify_ext_size(&run, online.bytes).map_err(|error| (error, true))
+            let run = probe(platform, Program::Dumpe2fs, &["-h".to_owned(), path])?;
+            verify_ext_size(&run, expected)
         }
-        // btrfs 的超级块直接给出总字节数与分配单元，不需要挂载状态；`-f` 是只读的
-        // 全量输出。扩容时 `total_bytes` 必须覆盖到区间末端（落在最后一个 sectorsize
-        // 内）才算长到位；收缩时只要不大于请求值即可——工具退 0 而超级块仍是旧尺寸
-        // 时不能报成功。
+        FsKind::Ntfs => {
+            let run = probe(
+                platform,
+                Program::Ntfsresize,
+                &["--info".to_owned(), "--force".to_owned(), path],
+            )?;
+            verify_ntfs_size(&run, expected, direction)
+        }
         FsKind::Btrfs => {
-            let run = platform
-                .run(
-                    Program::Btrfs,
-                    &[
-                        "inspect-internal".to_owned(),
-                        "dump-super".to_owned(),
-                        "-f".to_owned(),
-                        device,
-                    ],
-                )
-                .map_err(|error| (ExecError::from(error), true))?;
-            ensure_probe_ran(platform, Program::Btrfs, &run)?;
-            verify_btrfs_size(&run, online.bytes, online.shrink).map_err(|error| (error, true))
+            let run = probe(
+                platform,
+                Program::Btrfs,
+                &[
+                    "inspect-internal".to_owned(),
+                    "dump-super".to_owned(),
+                    "-f".to_owned(),
+                    path,
+                ],
+            )?;
+            verify_btrfs_size(&run, expected, direction == SizeDirection::Shrink)
         }
-        // XFS 的只读几何探针（`-n` 不写盘）打印当前几何；`data` 行给出数据区块数与块大小，
-        // 内部日志就在数据区内，所以块数乘块大小应覆盖到分区末尾。
         FsKind::Xfs => {
-            let mount = online.mount_point.display().to_string();
-            let run = platform
-                .run(Program::XfsGrowfs, &["-n".to_owned(), mount])
-                .map_err(|error| (ExecError::from(error), true))?;
-            ensure_probe_ran(platform, Program::XfsGrowfs, &run)?;
-            verify_xfs_size(&run, online.bytes).map_err(|error| (error, true))
+            let run = probe(platform, Program::XfsGrowfs, &["-n".to_owned(), path])?;
+            verify_xfs_size(&run, expected)
         }
         FsKind::Squashfs
         | FsKind::Erofs
         | FsKind::F2fs
         | FsKind::Exfat
         | FsKind::Vfat
-        | FsKind::Ntfs
         | FsKind::HfsPlus
         | FsKind::Apfs
         | FsKind::Bcachefs
         | FsKind::Jfs
         | FsKind::Reiserfs
-        | FsKind::Udf => Err((
-            ExecError::Postcondition(
-                "no read-back probe is available for this filesystem after the online grow"
-                    .to_owned(),
-            ),
-            true,
-        )),
+        | FsKind::Udf => Err(ExecError::Unsupported(format!(
+            "no read-back size probe is available for {}",
+            kind.as_str()
+        ))),
     }
 }
 
-/// 只读探针本身失败：文件系统可能已被工具改过，按"已写、待恢复"报告。
-fn ensure_probe_ran(
-    platform: &dyn Platform,
-    program: Program,
-    run: &ToolRun,
-) -> Result<(), (ExecError, bool)> {
+/// 运行一次只读探针；退出码非零即按"探针失败"报错，不解析半截输出。
+fn probe(platform: &dyn Platform, program: Program, args: &[String]) -> Result<ToolRun, ExecError> {
+    let run = platform.run(program, args).map_err(ExecError::from)?;
     if run.code == Some(0) {
-        return Ok(());
+        return Ok(run);
     }
-    Err((
-        ExecError::Postcondition(format!(
-            "{} exited {}: {}",
-            platform.tool_name(program),
-            code_text(run.code),
-            run.stderr.trim()
-        )),
-        true,
-    ))
+    Err(ExecError::Postcondition(format!(
+        "{} exited {}: {}",
+        platform.tool_name(program),
+        code_text(run.code),
+        run.stderr.trim()
+    )))
 }
 
 /// 本机没有在线工具时交给虚拟机载体；没有载体就按"不支持"拒绝，而不是照常尝试。
@@ -549,6 +566,63 @@ impl FsAction {
     }
 }
 
+/// 首个写目标字节的步骤号。
+fn first_target_write(steps: &[Step]) -> Option<usize> {
+    steps
+        .iter()
+        .position(|step| step.access() == Access::WritesTarget)
+}
+
+/// 持锁后的落点复核：首个写步骤重算整表摘要，且目标分区仍覆盖计划区间。
+///
+/// 摘要只认证写入发生前的表；后续步骤（表已按计划改写）不再比对摘要，但仍要
+/// 确认目标分区号仍落在步骤声明的起点与长度上。整盘文件系统没有分区表可核对，
+/// 只按身份与长度复核；读不出表或分区不存在即拒绝。
+fn verify_plan_landing(
+    handle: &dyn TargetHandle,
+    plan: &ConfirmedPlan,
+    step_index: usize,
+    action: &FsAction,
+    region: Region,
+) -> Result<(), ExecError> {
+    // 整盘文件系统（分区号为 0）没有可核对的分区表，只按身份与长度复核。
+    let partition = action.partition();
+    if partition == 0 {
+        return Ok(());
+    }
+    let view = table::observe(handle, None, handle.sector_size())?;
+    let sector_size = view
+        .sector_size()
+        .or_else(|| handle.resolved_sector_size())
+        .ok_or_else(|| {
+            ExecError::IdentityChanged("the target no longer reports a sector size".to_owned())
+        })?;
+    if first_target_write(plan.steps()) == Some(step_index) {
+        let expected = plan.stamp().ok_or_else(|| {
+            ExecError::InvalidPlan("the filesystem plan carries no table stamp".to_owned())
+        })?;
+        let current = stamp_of(handle, handle.len(), sector_size).map_err(|error| {
+            ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
+        })?;
+        if current != expected {
+            return Err(ExecError::IdentityChanged(
+                "the target bytes changed after the plan was made".to_owned(),
+            ));
+        }
+    }
+    let found = view.find(partition).ok_or_else(|| {
+        ExecError::IdentityChanged(format!(
+            "partition {partition} is no longer in the partition table"
+        ))
+    })?;
+    if found.base_bytes != region.start() || found.bytes < region.len() {
+        return Err(ExecError::IdentityChanged(format!(
+            "partition {partition} no longer covers the planned region"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn execute_plan(
     platform: &dyn Platform,
     target: &Path,
@@ -558,13 +632,15 @@ pub(super) fn execute_plan(
     ensure_block_capability(platform, target).map_err(|error| (error, false))?;
     // 锁前核对一次身份，持锁后再核对一次。
     check_identity(platform, target, plan).map_err(|error| (error, false))?;
-    let total_bytes = platform
+    let probe = platform
         .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), false))?
-        .len();
+        .map_err(|error| (ExecError::from(error), false))?;
+    let total_bytes = probe.len();
     let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
         .map_err(|error| (error, false))?;
     check_identity(platform, target, plan).map_err(|error| (error, false))?;
+    verify_plan_landing(probe.as_ref(), plan, step_index, &action, region)
+        .map_err(|error| (error, false))?;
 
     let device = resolve_device(
         platform,
@@ -1025,7 +1101,6 @@ fn grow_plan(kind: FsKind) -> Option<GrowPlan> {
         FsKind::Ext => vec![
             (Program::E2fsck, vec!["-fp".to_owned()]),
             (Program::Resize2fs, Vec::new()),
-            (Program::Dumpe2fs, Vec::new()),
         ],
         FsKind::Ntfs => vec![(Program::Ntfsresize, vec!["-f".to_owned(), "-f".to_owned()])],
         FsKind::F2fs => vec![
@@ -1073,28 +1148,29 @@ pub(super) fn grow(
     match plan {
         GrowPlan::InPlace(ops) => {
             let mut touched = false;
-            let mut last = None;
             for (program, mut args) in ops {
                 args.push(device.display().to_string());
                 match run_checked(platform, program, &args) {
-                    Ok(run) => {
-                        touched = true;
-                        last = Some((program, run));
-                    }
+                    Ok(_) => touched = true,
                     Err((error, spawned)) => {
                         return Err((error, touched || spawned));
                     }
                 }
             }
-            // 扩到分区容量之后回读几何：工具报成功不等于文件系统真的长满了。
-            if kind == FsKind::Ext
-                && let Some((Program::Dumpe2fs, run)) = last
-            {
-                verify_ext_size(&run, bytes).map_err(|error| (error, touched))?;
+            // 有只读探针的家族回读核对；F2fs 在档案表里没有探针，维持以工具退出码
+            // 为结果，不在执行层臆造一条命令。
+            if matches!(kind, FsKind::Ext | FsKind::Ntfs) {
+                verify_size(platform, kind, device, bytes, SizeDirection::Grow)
+                    .map_err(|error| (error, touched))?;
             }
             Ok(())
         }
-        GrowPlan::Mounted(ops) => grow_mounted(platform, device, &ops),
+        GrowPlan::Mounted(ops) => grow_mounted(
+            platform,
+            device,
+            &ops,
+            Some((kind, bytes, SizeDirection::Grow)),
+        ),
     }
 }
 
@@ -1110,45 +1186,26 @@ pub(super) fn shrink(
         FsKind::Ext => {
             // 尺寸后缀 `s` 以 512 字节扇区计。
             let sectors = bytes / 512;
-            let last = run_sequence(
+            run_sequence(
                 platform,
                 &[
                     (Program::E2fsck, vec!["-fp".to_owned(), dev.clone()]),
                     (Program::Resize2fs, vec![dev.clone(), format!("{sectors}s")]),
-                    (Program::Dumpe2fs, vec![dev.clone()]),
                 ],
             )?;
-            if let Some((Program::Dumpe2fs, run)) = last {
-                verify_ext_size(&run, bytes).map_err(|error| (error, true))?;
-            }
-            Ok(())
+            verify_size(platform, kind, device, bytes, SizeDirection::Shrink)
+                .map_err(|error| (error, true))
         }
         FsKind::Ntfs => {
-            // 收缩后做对称回读：只读卷信息探针报当前卷尺寸，必须不大于请求值。
-            // 工具报成功不等于卷真的缩了；字段缺失即拒绝，不猜默认值。
             run_sequence(
                 platform,
                 &[(
                     Program::Ntfsresize,
-                    vec![
-                        "-f".to_owned(),
-                        "--size".to_owned(),
-                        bytes.to_string(),
-                        dev.clone(),
-                    ],
+                    vec!["-f".to_owned(), "--size".to_owned(), bytes.to_string(), dev],
                 )],
             )?;
-            let probe = run_sequence(
-                platform,
-                &[(
-                    Program::Ntfsresize,
-                    vec!["--info".to_owned(), "--force".to_owned(), dev],
-                )],
-            )?;
-            if let Some((Program::Ntfsresize, run)) = probe {
-                verify_ntfs_size(&run, bytes).map_err(|error| (error, true))?;
-            }
-            Ok(())
+            verify_size(platform, kind, device, bytes, SizeDirection::Shrink)
+                .map_err(|error| (error, true))
         }
         // 多设备 btrfs 收缩不受支持：任何成员设备都不能单独改小。占用证据在挂载前
         // 由目标自己的 superblock 给出，所以未挂载也能拒绝，且不写任何字节。
@@ -1175,6 +1232,7 @@ pub(super) fn shrink(
                         btrfs_size(bytes),
                     ],
                 )],
+                Some((kind, bytes, SizeDirection::Shrink)),
             )
         }
         FsKind::Xfs
@@ -1214,10 +1272,15 @@ fn run_sequence(
     Ok(last)
 }
 
-pub(super) fn grow_mounted(
+/// 临时挂载后运行外部工具，再卸载。
+///
+/// `verify` 给出家族、目标字节数与方向：挂载期间的核对（XFS 的 `-n` 读挂载点）
+/// 必须在卸载之前完成；失败按"已写、待恢复"报告，但仍然先卸载。
+fn grow_mounted(
     platform: &dyn Platform,
     device: &Path,
     ops: &[(Program, Vec<String>)],
+    verify: Option<(FsKind, u64, SizeDirection)>,
 ) -> Result<(), (ExecError, bool)> {
     let mount_point = platform
         .temporary_directory("mount")
@@ -1253,6 +1316,20 @@ pub(super) fn grow_mounted(
                 failure = Some(error);
                 break;
             }
+        }
+    }
+    // 挂载期间的核对必须在卸载之前做；失败的核对算"工具已写过"。
+    if failure.is_none()
+        && let Some((kind, bytes, direction)) = verify
+    {
+        let probe = if kind == FsKind::Xfs {
+            mount_point.as_path()
+        } else {
+            device
+        };
+        if let Err(error) = verify_size(platform, kind, probe, bytes, direction) {
+            touched = true;
+            failure = Some(error);
         }
     }
 
@@ -1447,17 +1524,33 @@ fn leading_field(text: &str, name: &str) -> Option<u64> {
     })
 }
 
-/// NTFS 收缩后的对称回读：只读卷信息探针的 `Current volume size` 必须
-/// 不大于请求字节数（工具可能缩到略小于请求的可用尺寸）。字段缺失即拒绝，不猜。
-fn verify_ntfs_size(run: &ToolRun, expected: u64) -> Result<(), ExecError> {
+/// NTFS 的对称回读：只读卷信息探针的 `Current volume size` 必须到位。
+///
+/// 收缩要求不大于请求值（工具可能缩到略小于请求的可用尺寸）；扩容要求不小于
+/// 目标并落在卷的分配单元内，避免"工具退 0 而卷还是旧的"被当作成功。
+fn verify_ntfs_size(
+    run: &ToolRun,
+    expected: u64,
+    direction: SizeDirection,
+) -> Result<(), ExecError> {
     let total = ntfs_current_size(&run.stdout).ok_or_else(|| {
         ExecError::Postcondition(
             "the ntfs info probe did not report \"Current volume size\"".to_owned(),
         )
     })?;
-    if total > expected {
+    if direction == SizeDirection::Shrink {
+        if total > expected {
+            return Err(ExecError::Postcondition(format!(
+                "the filesystem is still {total} bytes, more than the requested {expected} bytes"
+            )));
+        }
+        return Ok(());
+    }
+    let unit = ntfs_cluster_size(&run.stdout).unwrap_or(1).max(1);
+    if total > expected || expected - total >= unit {
         return Err(ExecError::Postcondition(format!(
-            "the filesystem is still {total} bytes, more than the requested {expected} bytes"
+            "the filesystem is {total} bytes, not the expected {expected} bytes rounded to its \
+             {unit}-byte clusters"
         )));
     }
     Ok(())
@@ -1467,6 +1560,17 @@ fn verify_ntfs_size(run: &ToolRun, expected: u64) -> Result<(), ExecError> {
 fn ntfs_current_size(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("Current volume size:")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
+/// 卷信息探针的 `Cluster size : <bytes> bytes` 行取值；缺失时不猜默认值。
+fn ntfs_cluster_size(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let (name, rest) = line.trim().split_once(':')?;
+        if name.trim() != "Cluster size" {
+            return None;
+        }
         rest.split_whitespace().next()?.parse().ok()
     })
 }
@@ -1791,7 +1895,210 @@ fn failure(error: ExecError, touched: bool) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::platform::{
+        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock, TargetKind,
+    };
+
+    /// 只回答外部工具调用的平台替身：尺寸核对只走只读探针，其余端口不应被调用。
+    #[derive(Default)]
+    struct Probe {
+        replies: Mutex<VecDeque<ToolRun>>,
+        calls: Mutex<Vec<(Program, Vec<String>)>>,
+    }
+
+    impl Probe {
+        fn with(stdout: &str) -> Self {
+            Self {
+                replies: Mutex::new(VecDeque::from([ToolRun {
+                    code: Some(0),
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                }])),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(Program, Vec<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Platform for Probe {
+        fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+            Err(PlatformError::not_supported("no target in this test"))
+        }
+        fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+            Err(PlatformError::not_supported("no target in this test"))
+        }
+        fn path_kind(&self, _path: &Path) -> TargetKind {
+            TargetKind::Other
+        }
+        fn is_partition_node(&self, _path: &Path) -> bool {
+            false
+        }
+        fn identity(
+            &self,
+            _path: &Path,
+        ) -> PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+            Err(PlatformError::not_supported("no identity in this test"))
+        }
+        fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+            Ok(Occupancy::Idle)
+        }
+        fn state_root(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn is_directory(&self, _path: &Path) -> bool {
+            false
+        }
+        fn list_record_entries(
+            &self,
+            _root: &Path,
+            _name: &str,
+        ) -> PlatformResult<Vec<std::path::PathBuf>> {
+            Ok(Vec::new())
+        }
+        fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
+            Ok(RecordEntry::Absent)
+        }
+        fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun> {
+            self.calls.lock().unwrap().push((program, args.to_vec()));
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| PlatformError::parse("unexpected probe"))
+        }
+        fn tool_available(&self, _program: Program) -> bool {
+            true
+        }
+        fn tool_name(&self, _program: Program) -> &'static str {
+            "probe"
+        }
+        fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+            Err(PlatformError::not_supported("no loop in this test"))
+        }
+        fn partition_device(
+            &self,
+            _disk: &Path,
+            _number: u32,
+        ) -> PlatformResult<std::path::PathBuf> {
+            Err(PlatformError::not_supported("no partitions in this test"))
+        }
+        fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+            Ok(vec![0u8; len])
+        }
+        fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn temporary_directory(&self, _tag: &str) -> PlatformResult<std::path::PathBuf> {
+            Err(PlatformError::not_supported("no temp in this test"))
+        }
+        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+            Err(PlatformError::not_supported("no lock in this test"))
+        }
+    }
+
+    fn geometry(blocks: u64, size: u64) -> String {
+        format!("Block count: {blocks}\nBlock size: {size}\n")
+    }
+
+    #[test]
+    fn size_checks_run_the_family_probe_and_enforce_the_direction() {
+        let device = Path::new("target-with-prefix");
+
+        let ext = Probe::with(&geometry(100, 1024));
+        assert!(verify_size(&ext, FsKind::Ext, device, 100 * 1024, SizeDirection::Grow).is_ok());
+        assert_eq!(
+            ext.calls(),
+            vec![(
+                Program::Dumpe2fs,
+                vec!["-h".to_owned(), "target-with-prefix".to_owned()]
+            )]
+        );
+
+        let short = Probe::with(&geometry(100, 1024));
+        assert!(
+            verify_size(
+                &short,
+                FsKind::Ext,
+                device,
+                100 * 1024 + 1024,
+                SizeDirection::Grow
+            )
+            .is_err()
+        );
+
+        let ntfs = Probe::with(
+            "Current volume size: 104857600 bytes (105 MB)\nCluster size               : 4096 bytes\n",
+        );
+        assert!(
+            verify_size(
+                &ntfs,
+                FsKind::Ntfs,
+                device,
+                104_857_600,
+                SizeDirection::Grow
+            )
+            .is_ok()
+        );
+        assert_eq!(ntfs.calls()[0].0, Program::Ntfsresize);
+
+        let btrfs = Probe::with("sectorsize             4096\ntotal_bytes            104857600\n");
+        assert!(
+            verify_size(
+                &btrfs,
+                FsKind::Btrfs,
+                device,
+                104_857_600,
+                SizeDirection::Shrink
+            )
+            .is_ok()
+        );
+        assert_eq!(btrfs.calls()[0].0, Program::Btrfs);
+
+        let mount = Path::new("/mnt");
+        let xfs = Probe::with("data     bsize=4096 blocks=25600\n");
+        assert!(verify_size(&xfs, FsKind::Xfs, mount, 4096 * 25600, SizeDirection::Grow).is_ok());
+        assert_eq!(
+            xfs.calls(),
+            vec![(Program::XfsGrowfs, vec!["-n".to_owned(), "/mnt".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn a_family_without_a_probe_is_unsupported_not_success() {
+        let probe = Probe::default();
+        let error = verify_size(
+            &probe,
+            FsKind::F2fs,
+            Path::new("target-with-prefix"),
+            1 << 20,
+            SizeDirection::Grow,
+        )
+        .expect_err("没有探针必须报错");
+        assert!(matches!(error, ExecError::Unsupported(_)), "{error:?}");
+        assert!(probe.calls().is_empty(), "没有探针时不得调用工具");
+    }
 
     fn args_of(kind: MkfsKind, label: Option<&str>) -> (Program, Vec<String>) {
         mkfs_invocation(kind, label).expect("家庭有建卷程序")
@@ -1837,11 +2144,11 @@ mod tests {
             stderr: String::new(),
         };
         assert!(
-            verify_ntfs_size(&run, 104_857_600).is_ok(),
+            verify_ntfs_size(&run, 104_857_600, SizeDirection::Shrink).is_ok(),
             "恰好相等应通过"
         );
         assert!(
-            verify_ntfs_size(&run, 104_857_599).is_err(),
+            verify_ntfs_size(&run, 104_857_599, SizeDirection::Shrink).is_err(),
             "卷仍大于请求值应拒绝"
         );
         let missing = ToolRun {
@@ -1850,8 +2157,35 @@ mod tests {
             stderr: String::new(),
         };
         assert!(
-            verify_ntfs_size(&missing, 104_857_600).is_err(),
+            verify_ntfs_size(&missing, 104_857_600, SizeDirection::Shrink).is_err(),
             "字段缺失必须拒绝而不猜"
+        );
+    }
+
+    #[test]
+    fn ntfs_grow_readback_requires_the_volume_to_reach_the_partition() {
+        let run = ToolRun {
+            code: Some(0),
+            stdout: "Current volume size: 104857600 bytes (105 MB)\n\
+                     Cluster size               : 4096 bytes\n"
+                .to_owned(),
+            stderr: String::new(),
+        };
+        assert!(
+            verify_ntfs_size(&run, 104_857_600, SizeDirection::Grow).is_ok(),
+            "长到分区末尾应通过"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_600 + 2048, SizeDirection::Grow).is_ok(),
+            "落在分配单元内应通过"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_600 + 4096, SizeDirection::Grow).is_err(),
+            "仍短一个分配单元应拒绝"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_599, SizeDirection::Grow).is_err(),
+            "卷大于目标应拒绝"
         );
     }
 

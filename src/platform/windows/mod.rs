@@ -109,6 +109,10 @@ impl Platform for WindowsPlatform {
         record::write(path, bytes)
     }
 
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::append(path, bytes)
+    }
+
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
         record::remove(path)
     }

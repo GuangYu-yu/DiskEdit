@@ -74,7 +74,7 @@ pub fn finish(
     note: String,
 ) -> Decision {
     let plan = match plan {
-        Ok(plan) => plan,
+        Ok(plan) => plan.with_stamp(snapshot.stamp),
         Err(refusal) => return Decision::Refuse(refusal),
     };
     match &snapshot.prior {

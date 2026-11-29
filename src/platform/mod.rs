@@ -146,6 +146,17 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            fn append_record(
+                &self,
+                _path: &std::path::Path,
+                _bytes: &[u8],
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-appending backend in this build"
+                )))
+            }
+
             fn remove_record(
                 &self,
                 _path: &std::path::Path,
@@ -675,6 +686,11 @@ pub trait Platform: Send + Sync {
 
     /// 以覆盖方式写记录位置：父目录 fd 锚定，同目录临时名落盘后原子改名。
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
+
+    /// 以追加方式把一段帧写到已存在的记录位置，并同步文件。
+    ///
+    /// 记录的前缀由 [`Self::write_record`] 一次写下，之后的帧只追加，不重写头部。
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
 
     /// 删除记录位置：父目录 fd 锚定，删除后同步目录；不存在视为成功。
     fn remove_record(&self, path: &Path) -> PlatformResult<()>;

@@ -1,11 +1,12 @@
 //! 记录的整体编解码：头、载荷前缀与帧序列。
 //!
-//! 严格解码要求载荷长度与 CRC 全部成立、帧序列完整且序号连续；前缀恢复见
-//! [`super::recover`]。编码顺序固定，任一字段变化都会改变长度或校验值。
+//! 头部声明的长度与 CRC 只认证载荷前缀；前缀之后可以继续追加帧，每帧自带 CRC
+//! 与连续序号。解码因此按前缀校验、按帧线性解析到文件末尾：末尾的残片视为一次
+//! 被打断的追加，而不是错误。前缀恢复见 [`super::recover`]。
 
 use super::frame::{Frame, FrameError};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
-use super::{BODY_LEN, RecordBody};
+use super::{BODY_LEN, MAX_PAYLOAD_BYTES, RecordBody};
 use crate::fingerprint::Fingerprint;
 use crate::table::crc32;
 
@@ -31,8 +32,6 @@ pub enum RecordError {
     PayloadTooLarge(u32),
     /// 载荷前缀自身的 CRC 不符。
     BodyCrcMismatch,
-    /// 载荷之后还有多余字节。
-    TrailingBytes,
     /// 帧字节不足。
     FrameIncomplete,
     /// 帧 CRC 不符。
@@ -70,7 +69,6 @@ impl std::fmt::Display for RecordError {
                 write!(f, "record payload length {len} exceeds the limit")
             }
             Self::BodyCrcMismatch => f.write_str("record body CRC does not match"),
-            Self::TrailingBytes => f.write_str("record has trailing bytes after the payload"),
             Self::FrameIncomplete => f.write_str("record frame is incomplete"),
             Self::FrameCrcMismatch { seq } => write!(f, "record frame {seq} CRC does not match"),
             Self::FrameSequence { expected, actual } => {
@@ -124,7 +122,9 @@ impl From<FrameError> for RecordError {
     }
 }
 
-/// 编码一份记录。载荷超过上限或帧字段越界时返回错误。
+/// 编码一份记录的前缀。载荷超过上限或帧字段越界时返回错误。
+///
+/// 前缀之后的帧用 [`encode_frame`] 逐帧追加，不重写头部。
 pub fn encode(body: &RecordBody, frames: &[Frame]) -> Result<Vec<u8>, RecordError> {
     let mut payload = Vec::new();
     encode_body(body, &mut payload);
@@ -139,33 +139,51 @@ pub fn encode(body: &RecordBody, frames: &[Frame]) -> Result<Vec<u8>, RecordErro
     Ok(out)
 }
 
-/// 严格解码一份记录：长度、两段 CRC、前缀 CRC、帧序列全部成立才返回。
+/// 编码单帧，供追加写入使用；帧字段越界时返回错误。
+pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, RecordError> {
+    let mut out = Vec::new();
+    frame.encode_into(&mut out)?;
+    Ok(out)
+}
+
+/// 解码一份记录：前缀 CRC 成立后，按帧线性解析到文件末尾。
+///
+/// 末尾不足一帧的残片是一次被中断的追加，解码在最后一个完整帧处停止；
+/// 完整帧的 CRC、序号或终态之后的帧有问题仍然报错。
 pub fn decode(bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
     let header = RecordHeader::parse(bytes)?;
-    let payload = &bytes[HEADER_LEN..];
-    if payload.len() < header.payload_len as usize {
+    let available = &bytes[HEADER_LEN..];
+    let declared = header.payload_len as usize;
+    if available.len() < declared {
         return Err(RecordError::TooShort {
-            needed: HEADER_LEN + header.payload_len as usize,
+            needed: HEADER_LEN + declared,
             actual: bytes.len(),
         });
     }
-    if payload.len() > header.payload_len as usize {
-        return Err(RecordError::TrailingBytes);
+    if available.len() > MAX_PAYLOAD_BYTES as usize {
+        return Err(RecordError::PayloadTooLarge(
+            u32::try_from(available.len()).unwrap_or(u32::MAX),
+        ));
     }
-    if crc32(payload) != header.payload_crc {
+    if crc32(&available[..declared]) != header.payload_crc {
         return Err(RecordError::PayloadCrcMismatch);
     }
-    let body = decode_body(payload)?;
+    let body = decode_body(&available[..declared])?;
     let mut frames = Vec::new();
     let mut offset = BODY_LEN;
-    while offset < payload.len() {
-        let (frame, used) = Frame::parse(&payload[offset..])?;
-        check_sequence(&frames, &frame)?;
-        if !frames.is_empty() && frames.last().is_some_and(|prev| prev.kind.is_terminal()) {
-            return Err(RecordError::FramesAfterTerminal);
+    while offset < available.len() {
+        match Frame::parse(&available[offset..]) {
+            Ok((frame, used)) => {
+                check_sequence(&frames, &frame)?;
+                if frames.last().is_some_and(|prev| prev.kind.is_terminal()) {
+                    return Err(RecordError::FramesAfterTerminal);
+                }
+                frames.push(frame);
+                offset += used;
+            }
+            Err(FrameError::Incomplete) => break,
+            Err(error) => return Err(error.into()),
         }
-        frames.push(frame);
-        offset += used;
     }
     Ok(DecodedRecord { body, frames })
 }
@@ -318,9 +336,36 @@ mod tests {
     }
 
     #[test]
-    fn trailing_bytes_are_rejected() {
-        let mut bytes = encode(&body(), &[]).expect("编码应成立");
-        bytes.push(0);
-        assert_eq!(decode(&bytes), Err(RecordError::TrailingBytes));
+    fn appended_frames_are_read_without_rewriting_the_header() {
+        let prefix = encode(&body(), &[frame(0)]).expect("编码应成立");
+        let mut bytes = prefix.clone();
+        bytes.extend_from_slice(&encode_frame(&frame(1)).expect("编码应成立"));
+        bytes.extend_from_slice(&encode_frame(&frame(2)).expect("编码应成立"));
+        let decoded = decode(&bytes).expect("追加帧应可解码");
+        assert_eq!(decoded.frames, vec![frame(0), frame(1), frame(2)]);
+        assert_eq!(&bytes[..prefix.len()], prefix.as_slice(), "头部保持原样");
+    }
+
+    #[test]
+    fn a_partial_appended_frame_stops_at_the_last_complete_one() {
+        let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
+        bytes.extend_from_slice(&encode_frame(&frame(1)).expect("编码应成立"));
+        let tail = encode_frame(&frame(2)).expect("编码应成立");
+        bytes.extend_from_slice(&tail[..tail.len() - 1]);
+        let decoded = decode(&bytes).expect("残片不是错误");
+        assert_eq!(decoded.frames, vec![frame(0), frame(1)]);
+    }
+
+    #[test]
+    fn a_corrupt_appended_frame_is_rejected() {
+        let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
+        let mut appended = encode_frame(&frame(1)).expect("编码应成立");
+        let last = appended.len() - 1;
+        appended[last] ^= 0xff;
+        bytes.extend_from_slice(&appended);
+        assert_eq!(
+            decode(&bytes),
+            Err(RecordError::FrameCrcMismatch { seq: 1 })
+        );
     }
 }

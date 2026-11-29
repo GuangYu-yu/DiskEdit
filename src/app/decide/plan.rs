@@ -20,6 +20,9 @@ pub struct Plan {
     /// 计划期的占用现场；`None` 表示这份计划没有采集占用（不适用），
     /// 与探测读不出的 [`crate::platform::Occupancy::Unknown`] 不同。
     occupancy: Option<OccupancySnapshot>,
+    /// 计划期整张分区表的摘要；执行端在首个写步骤前重算并比对。`None` 表示这份
+    /// 计划不涉及表内容（例如恢复流程），执行端不会凭它放行文件系统写入。
+    stamp: Option<[u8; 32]>,
 }
 
 impl Plan {
@@ -38,6 +41,7 @@ impl Plan {
             identity: Some(identity),
             request: None,
             occupancy: None,
+            stamp: None,
         })
     }
 
@@ -50,6 +54,7 @@ impl Plan {
             identity: None,
             request: None,
             occupancy: None,
+            stamp: None,
         }
     }
 
@@ -71,7 +76,14 @@ impl Plan {
             identity: Some(identity),
             request: None,
             occupancy: None,
+            stamp: None,
         })
+    }
+
+    /// 绑定计划期的整表摘要；执行端在首个写步骤前据此拒绝已被改写的目标。
+    pub fn with_stamp(mut self, stamp: [u8; 32]) -> Self {
+        self.stamp = Some(stamp);
+        self
     }
 
     /// 绑定跨次稳定的请求摘要；记录用它判断能否续跑。
@@ -106,6 +118,11 @@ impl Plan {
     /// 计划期的占用现场；`None` 表示这份计划不涉及占用比对。
     pub fn occupancy(&self) -> Option<&OccupancySnapshot> {
         self.occupancy.as_ref()
+    }
+
+    /// 计划期的整表摘要；`None` 表示这份计划不要求比对表内容。
+    pub fn stamp(&self) -> Option<[u8; 32]> {
+        self.stamp
     }
 
     /// 是否包含写目标字节的步骤。

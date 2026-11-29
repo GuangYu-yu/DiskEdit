@@ -100,6 +100,10 @@ impl Platform for ReadOnlyHost {
         Err(unwired())
     }
 
+    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
     fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
         Err(unwired())
     }

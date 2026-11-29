@@ -8,7 +8,9 @@
 use std::path::PathBuf;
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{self, Frame, FrameKind, RecordBody, length_generation};
+use diskedit_core::record::{
+    self, Frame, FrameKind, HEADER_LEN, MAX_PAYLOAD_BYTES, RecordBody, length_generation,
+};
 use diskedit_core::region::Region;
 
 use super::{LOCK_FILE, Mint, preimage};
@@ -48,6 +50,8 @@ pub(crate) struct Session<'a> {
     session: SessionId,
     minted: Vec<u64>,
     table_registered: bool,
+    /// 记录文件里头部之后的字节数；追加帧据此判断是否需要压实。
+    payload_len: usize,
 }
 
 impl<'a> Session<'a> {
@@ -133,6 +137,7 @@ impl<'a> Session<'a> {
             // 续跑保留盘上记录的载荷前缀：长度代次以记录写下时为准。
             let body = decoded.body;
             let frames = decoded.frames;
+            let payload_len = bytes.len() - HEADER_LEN;
             return Ok((
                 Self {
                     platform,
@@ -144,6 +149,7 @@ impl<'a> Session<'a> {
                     session: SessionId::next(),
                     minted: Vec::new(),
                     table_registered,
+                    payload_len,
                 },
                 resume,
             ));
@@ -183,6 +189,7 @@ impl<'a> Session<'a> {
                 session: SessionId::next(),
                 minted: Vec::new(),
                 table_registered: false,
+                payload_len: encoded.len() - HEADER_LEN,
             },
             None,
         ))
@@ -221,7 +228,7 @@ impl<'a> Session<'a> {
         intent.extend_from_slice(&cursor.to_le_bytes());
         intent.extend_from_slice(&digest);
         self.append(Frame {
-            seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+            seq: 0,
             kind: FrameKind::Progress,
             completed: true,
             irreversible: true,
@@ -239,7 +246,7 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let frame = Frame {
-            seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+            seq: 0,
             kind: FrameKind::Preimage,
             completed: true,
             irreversible: false,
@@ -260,7 +267,7 @@ impl<'a> Session<'a> {
     /// 决定报告哪一种"已写"。
     pub(crate) fn commit(&mut self) -> Commit {
         let frame = Frame {
-            seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+            seq: 0,
             kind: FrameKind::Committed,
             completed: true,
             irreversible: false,
@@ -276,21 +283,90 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn append(&mut self, frame: Frame) -> Result<(), (ExecError, bool)> {
-        let mut frames = self.frames.clone();
-        frames.push(frame);
-        let encoded = record::encode(&self.body, &frames).map_err(|error| {
+    fn append(&mut self, mut frame: Frame) -> Result<(), (ExecError, bool)> {
+        // 序号由追加点统一给出；压实会重排已有帧，调用点预先算出的序号不作数。
+        frame.seq = u32::try_from(self.frames.len()).map_err(|_| {
+            (
+                ExecError::Record("record has too many frames".to_owned()),
+                false,
+            )
+        })?;
+        let mut encoded = self.encoded(&frame)?;
+        if self.payload_len + encoded.len() > MAX_PAYLOAD_BYTES as usize {
+            self.compact()?;
+            frame.seq = u32::try_from(self.frames.len()).map_err(|_| {
+                (
+                    ExecError::Record("record has too many frames".to_owned()),
+                    false,
+                )
+            })?;
+            encoded = self.encoded(&frame)?;
+        }
+        self.platform
+            .append_record(&self.file, &encoded)
+            .map_err(|error| (ExecError::from(error), false))?;
+        self.payload_len += encoded.len();
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    fn encoded(&self, frame: &Frame) -> Result<Vec<u8>, (ExecError, bool)> {
+        record::encode_frame(frame).map_err(|error| {
             (
                 ExecError::Record(format!("the record cannot be encoded: {error}")),
+                false,
+            )
+        })
+    }
+
+    /// 把记录压回"意图 + 最新原像 + 最新进度"，再继续追加。
+    ///
+    /// 头部只认证前缀，重写前缀即可丢掉不再需要的中间进度帧；保留最新进度是
+    /// 为了续跑游标不倒退，保留原像是为了表区仍可回滚。
+    fn compact(&mut self) -> Result<(), (ExecError, bool)> {
+        let kept = compact_frames(&self.frames);
+        let encoded = record::encode(&self.body, &kept).map_err(|error| {
+            (
+                ExecError::Record(format!("the record cannot be compacted: {error}")),
                 false,
             )
         })?;
         self.platform
             .write_record(&self.file, &encoded)
             .map_err(|error| (ExecError::from(error), false))?;
-        self.frames = frames;
+        self.payload_len = encoded.len() - HEADER_LEN;
+        self.frames = kept;
         Ok(())
     }
+}
+
+/// 压实后的帧集合：保留首帧意图、最新原像帧与最新进度帧，并重排序号。
+fn compact_frames(frames: &[Frame]) -> Vec<Frame> {
+    let mut kept: Vec<Frame> = Vec::new();
+    if let Some(intent) = frames
+        .first()
+        .filter(|frame| frame.kind == FrameKind::Intent)
+    {
+        kept.push(intent.clone());
+    }
+    if let Some(preimage) = frames
+        .iter()
+        .rev()
+        .find(|frame| frame.kind == FrameKind::Preimage)
+    {
+        kept.push(preimage.clone());
+    }
+    if let Some(progress) = frames
+        .iter()
+        .rev()
+        .find(|frame| frame.kind == FrameKind::Progress)
+    {
+        kept.push(progress.clone());
+    }
+    for (seq, frame) in kept.iter_mut().enumerate() {
+        frame.seq = u32::try_from(seq).unwrap_or(u32::MAX);
+    }
+    kept
 }
 
 fn progress_of(intent: &[u8]) -> (u64, [u8; 16]) {
@@ -306,4 +382,38 @@ pub(super) fn spec_total_bytes(spec: &[u8]) -> Option<u64> {
     let at = spec.len().checked_sub(8)?;
     let tail: [u8; 8] = spec.get(at..)?.try_into().ok()?;
     Some(u64::from_le_bytes(tail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(seq: u32, kind: FrameKind) -> Frame {
+        Frame {
+            seq,
+            kind,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compaction_keeps_the_intent_the_latest_preimage_and_the_latest_progress() {
+        let frames = vec![
+            frame(0, FrameKind::Intent),
+            frame(1, FrameKind::Progress),
+            frame(2, FrameKind::Progress),
+            frame(3, FrameKind::Preimage),
+        ];
+        let kept = compact_frames(&frames);
+        let kinds: Vec<FrameKind> = kept.iter().map(|frame| frame.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![FrameKind::Intent, FrameKind::Preimage, FrameKind::Progress]
+        );
+        let sequences: Vec<u32> = kept.iter().map(|frame| frame.seq).collect();
+        assert_eq!(sequences, vec![0, 1, 2], "序号必须重新连续");
+    }
 }

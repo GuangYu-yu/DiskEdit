@@ -186,7 +186,6 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
         }
         RecordError::ForeignFormat { .. }
         | RecordError::PayloadTooLarge(_)
-        | RecordError::TrailingBytes
         | RecordError::FrameSequence { .. }
         | RecordError::UnknownFrameKind(_)
         | RecordError::ReservedFrameFlags(_)

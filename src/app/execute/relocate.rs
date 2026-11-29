@@ -8,13 +8,13 @@ use std::path::Path;
 
 use diskedit_core::region::Region;
 use diskedit_core::table::relocate::{self, ChunkSpan};
-use diskedit_core::table::stamp::{stamp_regions, table_stamp};
 
 use super::digest::{Hasher, read_region};
 use super::transaction::{Commit, RelocateSession};
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
+use crate::app::observe::new::stamp_of;
 use crate::platform::{Platform, TargetHandle};
 
 /// 读原像与摘要时分段大小。
@@ -439,12 +439,9 @@ fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
 }
 
 fn current_stamp(handle: &mut dyn TargetHandle, sector_size: u64) -> Result<[u8; 32], ExecError> {
-    let mut sectors = Vec::new();
-    for region in stamp_regions(handle.len(), sector_size) {
-        sectors.push(read_region(handle, region, CHUNK)?);
-    }
-    let parts: Vec<&[u8]> = sectors.iter().map(Vec::as_slice).collect();
-    Ok(table_stamp(&parts))
+    stamp_of(handle, handle.len(), sector_size).map_err(|error| {
+        ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
+    })
 }
 
 fn lba_region(lba: u64, sectors: u64, sector_size: u64) -> Result<Region, (ExecError, bool)> {

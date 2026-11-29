@@ -244,43 +244,34 @@ impl<'a> RecordSession<'a> {
                 "no irreversible step was declared".to_owned(),
             ));
         }
-        self.rewrite_append(FrameKind::Progress, true, true, Vec::new())
+        self.append_frame(FrameKind::Progress, true, true, Vec::new())
     }
 
-    /// 读回记录、追加一帧并整条重编码落盘。
-    fn rewrite_append(
+    /// 追加一帧并同步记录文件；头部前缀保持不变。
+    fn append_frame(
         &mut self,
         kind: FrameKind,
         completed: bool,
         irreversible: bool,
         intent: Vec<u8>,
     ) -> Result<(), ExecError> {
-        let Some(existing) = crate::app::observe::records::read_bytes(self.platform, &self.file)
-            .map_err(ExecError::from)?
-        else {
-            return Err(ExecError::Record(
-                "the record vanished before it was completed".to_owned(),
-            ));
-        };
-        let mut decoded =
-            record::decode(&existing).map_err(|error| ExecError::Record(error.to_string()))?;
-        let seq = u32::try_from(decoded.frames.len())
-            .map_err(|_| ExecError::Record("record has too many frames".to_owned()))?;
-        decoded.frames.push(Frame {
-            seq,
+        let frame = Frame {
+            seq: self.sequence,
             kind,
             completed,
             irreversible,
             intent,
             regions: Vec::new(),
-        });
-        let encoded = record::encode(&decoded.body, &decoded.frames)
-            .map_err(|error| ExecError::Record(error.to_string()))?;
+        };
+        let encoded =
+            record::encode_frame(&frame).map_err(|error| ExecError::Record(error.to_string()))?;
         self.platform
-            .write_record(&self.file, &encoded)
+            .append_record(&self.file, &encoded)
             .map_err(ExecError::from)?;
-        // 下一条追加帧（例如提交帧）接着用这个序号，不能与刚追加的重复。
-        self.sequence = seq + 1;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| ExecError::Record("record has too many frames".to_owned()))?;
         Ok(())
     }
 
@@ -305,14 +296,13 @@ impl<'a> RecordSession<'a> {
 
     /// 追加提交帧、落盘并删除记录。
     ///
-    /// 终态必须整条重写：只追加一帧而不更新头部时，恢复器按头声明长度截取载荷，
-    /// 看不到这条终态，会把已提交的写入当成待回滚。重写后即使删除记录前崩溃，
-    /// 盘上也已是完整的已提交记录。
+    /// 终态帧追加在记录末尾并同步；删除记录前崩溃时，盘上仍是一条带终态帧的
+    /// 完整前缀，恢复器据此报已提交并只需清理。
     pub fn commit(&mut self) -> Result<(), ExecError> {
         if !self.registered {
             return Err(ExecError::Record("no preimage was registered".to_owned()));
         }
-        self.rewrite_append(FrameKind::Committed, true, false, Vec::new())?;
+        self.append_frame(FrameKind::Committed, true, false, Vec::new())?;
         self.platform
             .remove_record(&self.file)
             .map_err(ExecError::from)?;
@@ -374,10 +364,12 @@ mod tests {
     #[derive(Default)]
     struct Memory {
         files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-        /// 置位后下一次记录写入失败，随后自动复位。
-        fail_next_write: AtomicBool,
+        /// 置位后下一次记录追加失败，随后自动复位。
+        fail_next_append: AtomicBool,
         /// 置位后下一次记录删除失败，随后自动复位。
         fail_next_remove: AtomicBool,
+        /// 记录位置累计写入的字节数（覆盖写与追加都计入）。
+        state_bytes: std::sync::atomic::AtomicUsize,
     }
 
     impl Memory {
@@ -392,6 +384,10 @@ mod tests {
 
         fn has_record(&self) -> bool {
             self.files.lock().unwrap().contains_key(&record_path())
+        }
+
+        fn state_bytes(&self) -> usize {
+            self.state_bytes.load(Ordering::SeqCst)
         }
     }
 
@@ -430,13 +426,24 @@ mod tests {
             })
         }
         fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            if self.fail_next_write.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record write failure"));
-            }
             self.files
                 .lock()
                 .unwrap()
                 .insert(path.to_path_buf(), bytes.to_vec());
+            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            if self.fail_next_append.swap(false, Ordering::SeqCst) {
+                return Err(PlatformError::parse("injected record append failure"));
+            }
+            self.files
+                .lock()
+                .unwrap()
+                .entry(path.to_path_buf())
+                .or_default()
+                .extend_from_slice(bytes);
+            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
             Ok(())
         }
         fn remove_record(&self, path: &Path) -> PlatformResult<()> {
@@ -600,12 +607,33 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_append_frames_instead_of_rewriting_the_record() {
+        // 每次 checkpoint 只写一帧；若退回"整条重写"，累计字节会随帧数平方增长。
+        let memory = Memory::default();
+        let (mut session, _) =
+            RelocateSession::prepare(&memory, IDENTITY, [0x66u8; 32], b"diskedit-relocate-v1")
+                .expect("准备应成立");
+        let baseline = memory.state_bytes();
+        let checkpoints = 64u64;
+        for cursor in 0..checkpoints {
+            session
+                .checkpoint(cursor, [0xCD; 16])
+                .expect("进度帧应落盘");
+        }
+        let written = memory.state_bytes() - baseline;
+        assert!(
+            written < usize::try_from(checkpoints).expect("可表示") * 128,
+            "追加应随帧数线性增长，实际写入 {written} 字节"
+        );
+    }
+
+    #[test]
     fn a_commit_whose_terminal_frame_is_lost_is_unfinished_not_clean() {
         let memory = Memory::default();
         let (mut session, _) =
             RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], b"diskedit-relocate-v1")
                 .expect("准备应成立");
-        memory.fail_next_write.store(true, Ordering::SeqCst);
+        memory.fail_next_append.store(true, Ordering::SeqCst);
         assert!(
             matches!(session.commit(), Commit::Unfinished(_)),
             "终态帧没落盘时不能报成已提交"

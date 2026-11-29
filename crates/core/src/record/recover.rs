@@ -4,11 +4,11 @@
 //! 不完整或 CRC 不符的帧之前停止是安全的：该帧对应的写入尚未发生。
 //! 恢复器不看时钟、不读目标，结果只由记录字节与当前指纹决定。
 
-use super::BODY_LEN;
 use super::codec::decode_body;
 use super::frame::{Frame, FrameError, FrameKind};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
 use super::length_generation;
+use super::{BODY_LEN, MAX_PAYLOAD_BYTES};
 use crate::fingerprint::Fingerprint;
 
 /// 恢复结论。
@@ -40,8 +40,6 @@ pub enum ManualReason {
     ShortHeader { needed: usize, actual: usize },
     /// 头声明的载荷长度超过实现上限。
     PayloadTooLarge(u32),
-    /// 记录字节比头声明的载荷长：追加帧时没有同步重写头。
-    ExcessBytes(usize),
     /// 载荷固定前缀的 CRC 不符。
     BodyCrc,
     /// 载荷 CRC 与头声明不符。
@@ -63,10 +61,6 @@ impl std::fmt::Display for ManualReason {
                 "record is shorter than its header: need {needed} bytes, got {actual}"
             ),
             Self::PayloadTooLarge(len) => write!(f, "declared payload length {len} is too large"),
-            Self::ExcessBytes(count) => write!(
-                f,
-                "record carries {count} bytes past the length its header declares"
-            ),
             Self::BodyCrc => f.write_str("record payload prefix CRC mismatch"),
             Self::PayloadCrc => f.write_str("record payload CRC mismatch"),
             Self::DifferentTarget => f.write_str("record targets a different device"),
@@ -114,20 +108,21 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
             return needs_manual(ManualReason::PayloadTooLarge(len));
         }
     };
-    let available = bytes.len() - HEADER_LEN;
+    let available = &bytes[HEADER_LEN..];
     let declared = header.payload_len as usize;
-    // 记录只由"整条重写"产生：头声明的长度就是载荷的全部长度。多出字节只可能
-    // 来自"追加了帧却没更新头"，那种记录里的终态不可见，不能按前缀解释成更早
-    // 的状态——否则已提交的写入会被当成待回滚。
-    if available > declared {
-        return needs_manual(ManualReason::ExcessBytes(available - declared));
+    if available.len() > MAX_PAYLOAD_BYTES as usize {
+        return needs_manual(ManualReason::PayloadTooLarge(
+            u32::try_from(available.len()).unwrap_or(u32::MAX),
+        ));
     }
-    let payload = &bytes[HEADER_LEN..];
-    if payload.len() < BODY_LEN {
+    if available.len() < BODY_LEN {
         // 前缀未写全：没有任何帧完整落盘，因此没有目标写入发生。
         return RecoveryPlan::RollBack { frames: Vec::new() };
     }
-    let body = match decode_body(payload) {
+    // 前缀之后允许追加帧；头部 CRC 只认证到它声明的长度为止。前缀未写全时
+    // 无法核对 CRC，按截断前缀继续解析到已有帧为止。
+    let prefix_end = declared.min(available.len());
+    let body = match decode_body(&available[..prefix_end]) {
         Ok(body) => body,
         Err(_) => return needs_manual(ManualReason::BodyCrc),
     };
@@ -140,10 +135,12 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
     if body.length_generation == 0 || current != body.length_generation {
         return needs_manual(ManualReason::GenerationMismatch);
     }
-    if available == declared && crate::table::crc32(payload) != header.payload_crc {
+    if available.len() >= declared
+        && crate::table::crc32(&available[..declared]) != header.payload_crc
+    {
         return needs_manual(ManualReason::PayloadCrc);
     }
-    let frames = match parse_prefix(payload) {
+    let frames = match parse_frames(available) {
         Ok(frames) => frames,
         Err(why) => return needs_manual(ManualReason::Frames(why)),
     };
@@ -156,7 +153,7 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
     }
 }
 
-fn parse_prefix(payload: &[u8]) -> Result<Vec<Frame>, String> {
+fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut offset = BODY_LEN;
     while offset < payload.len() {
@@ -339,19 +336,31 @@ mod tests {
     }
 
     #[test]
-    fn frames_appended_without_rewriting_the_header_are_refused() {
-        // 帧格式定案为"整条重写"：只追加帧而不更新头时，追加部分不可见。这种记录
-        // 不能按前缀读成"更早的状态"，否则已提交的写入会被当成待回滚；它是两头
-        // 不一致的记录，交人工判定。
+    fn appended_frames_after_the_prefix_take_part_in_the_conclusion() {
+        // 头部只认证前缀；前缀之后追加的帧只要完整，就参与最后结论。
         let all = all_frames();
-        let mut bytes = bytes_with(&all[..2]);
-        let mut extra = Vec::new();
-        frame::Frame::encode_into(&all[2], &mut extra).expect("编码应成立");
-        bytes.extend_from_slice(&extra);
-        assert!(matches!(
-            recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual { .. }
-        ));
+        let mut bytes = bytes_with(&all[..1]);
+        let mut appended = Vec::new();
+        frame::Frame::encode_into(&all[1], &mut appended).expect("编码应成立");
+        bytes.extend_from_slice(&appended);
+        match recover(&bytes, expectation(TARGET)) {
+            RecoveryPlan::Replay { frames } => assert_eq!(frames, all[..2].to_vec()),
+            other => panic!("expected replay, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_partial_appended_frame_is_ignored() {
+        // 追加写到一半就被打断：残片不属于任何完整帧，恢复停在上一条完整帧。
+        let all = all_frames();
+        let mut bytes = bytes_with(&all[..1]);
+        let mut tail = Vec::new();
+        frame::Frame::encode_into(&all[2], &mut tail).expect("编码应成立");
+        bytes.extend_from_slice(&tail[..tail.len() - 1]);
+        match recover(&bytes, expectation(TARGET)) {
+            RecoveryPlan::RollBack { frames } => assert_eq!(frames, all[..1].to_vec()),
+            other => panic!("expected rollback, got {other:?}"),
+        }
     }
 
     #[test]
