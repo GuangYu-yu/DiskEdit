@@ -597,8 +597,12 @@ fn fixture() -> (Vec<FaceSpec>, Derived, Vec<Exempted>) {
 }
 
 /// 夹具用的临时目录：写点文件里写着夹具元素，不依赖仓库里的真实文件。
+///
+/// 每个进程内递增编号，同一进程并行调用也不会共用并互删。
 fn fixture_base() -> PathBuf {
-    let base = std::env::temp_dir().join(format!("diskedit-facts-{}", std::process::id()));
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("diskedit-facts-{}-{serial}", std::process::id()));
     let src = base.join("src");
     std::fs::create_dir_all(&src).expect("临时目录可建");
     std::fs::write(src.join("write.rs"), "pub struct Alpha;\n").expect("夹具文件可写");

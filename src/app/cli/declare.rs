@@ -652,6 +652,29 @@ fn options_in_syntax(syntax: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// 首段相同的入口必须共用一个解析器；否则 `parser_for` 取先声明的那个会静默走错。
+    #[test]
+    fn each_top_level_name_resolves_to_one_parser() {
+        use std::collections::BTreeMap;
+
+        let mut resolved: BTreeMap<&str, Parser> = BTreeMap::new();
+        for command in COMMANDS {
+            let token = command.name.split(' ').next().expect("命令名非空");
+            match resolved.get(token) {
+                None => {
+                    resolved.insert(token, command.parse);
+                }
+                Some(parser) => assert!(
+                    std::ptr::fn_addr_eq(*parser, command.parse),
+                    "{token} 的入口指向了不同的解析器"
+                ),
+            }
+        }
+        for token in resolved.keys() {
+            assert!(parser_for(token).is_some(), "{token} 没有解析器");
+        }
+    }
+
     #[test]
     fn every_command_declares_a_default_variant_at_most_once() {
         for command in COMMANDS {

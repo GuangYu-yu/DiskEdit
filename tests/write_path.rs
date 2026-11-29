@@ -6,6 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
+use support::code_only;
+
+mod support;
+
 /// 允许出现原始写入的位置：写通道自身。
 const CHANNEL: &str = "src/app/execute/write.rs";
 
@@ -39,14 +43,6 @@ fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-/// 去掉行注释后再匹配，避免注释里的示例把守卫绊红。
-fn code_only(text: &str) -> String {
-    text.lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn scan(root: &Path) -> Scan {

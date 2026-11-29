@@ -7,6 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
+use support::code_only;
+
+mod support;
+
 /// 受守卫的判定层：判定与它直接消费的 LVM 决策代码。
 const LAYERS: [&str; 2] = ["src/app/decide", "src/app/lvm.rs"];
 
@@ -40,14 +44,6 @@ fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-/// 去掉行注释后再匹配，避免注释里的示例把守卫绊红。
-fn code_only(text: &str) -> String {
-    text.lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn offences(root: &Path) -> Vec<String> {
