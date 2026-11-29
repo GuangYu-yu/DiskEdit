@@ -170,15 +170,24 @@ impl Platform for LinuxPlatform {
 
     fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun> {
         let executable = tools::executable(program);
-        let output = Command::new(executable)
+        // `Err` 只表示"程序没启动"；启动之后等不到退出状态属于结局不可知，用
+        // `code: None` 回答，不能让调用方以为目标一个字节都没动。
+        let child = Command::new(executable)
             .args(args)
-            .output()
+            .spawn()
             .map_err(|error| PlatformError::io(Path::new(executable), error))?;
-        Ok(ToolRun {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        match child.wait_with_output() {
+            Ok(output) => Ok(ToolRun {
+                code: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }),
+            Err(error) => Ok(ToolRun {
+                code: None,
+                stdout: String::new(),
+                stderr: format!("cannot collect {executable}'s status: {error}"),
+            }),
+        }
     }
 
     fn check_arguments(&self, program: Program) -> &'static [&'static str] {

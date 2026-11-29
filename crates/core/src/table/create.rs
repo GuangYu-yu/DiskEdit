@@ -470,11 +470,12 @@ impl TableProbe {
     }
 }
 
-/// 既有分区占用的字节区间。
+/// 既有分区占用的字节区间，半开 `[start, end)`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionSpan {
     pub label: String,
     pub start: u64,
+    /// 区间末端（不含）。调用方必须按半开区间构造；闭区间的末扇区在此之外。
     pub end: u64,
 }
 
@@ -494,20 +495,27 @@ pub struct Conflict {
 }
 
 /// 第一个与写入区间重叠的既有分区。
-pub fn first_conflict(regions: &[LabeledRegion], spans: &[PartitionSpan]) -> Option<Conflict> {
+///
+/// 区间倒置或越界不是"没有冲突"：那是判不了，按错误返回，调用方不得继续写表。
+pub fn first_conflict(
+    regions: &[LabeledRegion],
+    spans: &[PartitionSpan],
+) -> Result<Option<Conflict>, TableError> {
     for span in spans {
-        let occupied = Region::new(span.start, span.end).ok()?;
+        let occupied = Region::new(span.start, span.end).map_err(|_| {
+            TableError::InvalidGeometry("an existing partition span is inverted or out of range")
+        })?;
         for written in regions {
             if written.region.overlaps(occupied) {
-                return Some(Conflict {
+                return Ok(Some(Conflict {
                     partition: span.label.clone(),
                     written: written.label,
                     written_region: written.region,
-                });
+                }));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// 所有采集区间是否全零（至少一段）。
@@ -671,9 +679,26 @@ mod tests {
             start: 2048,
             end: 4096,
         }];
-        let conflict = first_conflict(&regions, &spans).expect("应重叠");
+        let conflict = first_conflict(&regions, &spans)
+            .expect("区间合法")
+            .expect("应重叠");
         assert_eq!(conflict.partition, "GPT partition 1");
         assert_eq!(conflict.written, "primary entry array");
+    }
+
+    #[test]
+    fn an_inverted_partition_span_is_an_error_not_a_clean_disk() {
+        // 判不了与"没冲突"必须分开：倒置的既有区间不得让整盘被判为可写。
+        let regions = [LabeledRegion {
+            label: "primary entry array",
+            region: Region::new(1024, 4096).expect("区间"),
+        }];
+        let spans = [PartitionSpan {
+            label: "broken entry".to_owned(),
+            start: 4096,
+            end: 2048,
+        }];
+        assert!(first_conflict(&regions, &spans).is_err());
     }
 
     #[test]

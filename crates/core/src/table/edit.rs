@@ -256,8 +256,18 @@ pub struct GptTable {
 
 impl GptTable {
     /// 容器的最后一个 LBA。
-    pub fn last_lba(&self) -> u64 {
-        self.total_bytes / self.sector_size - 1
+    ///
+    /// 扇区大小为零或容器容不下一整个扇区时没有末 LBA：按畸形几何拒绝，不除零、
+    /// 不回绕。
+    pub fn last_lba(&self) -> Result<u64, TableError> {
+        let sectors = self
+            .total_bytes
+            .checked_div(self.sector_size)
+            .filter(|sectors| *sectors > 0)
+            .ok_or(TableError::InvalidGeometry(
+                "the container is smaller than one sector",
+            ))?;
+        Ok(sectors - 1)
     }
 
     /// 已定义条目的区间，按条目顺序。
@@ -356,7 +366,7 @@ impl GptTable {
         let count = self.header.number_of_partition_entries;
         let entry_size = self.header.size_of_partition_entry;
         let sector = self.sector_size;
-        let last_lba = self.last_lba();
+        let last_lba = self.last_lba()?;
         let span = entry_array_span(count, entry_size, sector)?;
         let backup_array_lba = last_lba
             .checked_sub(span)
@@ -585,6 +595,12 @@ pub fn add_mbr(
     total_lba: u64,
 ) -> Result<(Vec<u8>, u32), EditError> {
     check_mbr_add_type(os_type)?;
+    // 结果扇区末尾要写 0x55AA；输入不足一整扇区时不能靠索引写进不存在的字节。
+    if lba0.len() < MBR_SIGNATURE_OFFSET + 2 {
+        return Err(EditError::UnusableTable(
+            "the MBR sector is shorter than 512 bytes",
+        ));
+    }
     if total_lba < 2 {
         return Err(EditError::OutOfRange {
             start,

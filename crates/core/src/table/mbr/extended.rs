@@ -23,10 +23,12 @@ pub fn walk_extended(
         if visited.contains(&current) {
             return Err(TableError::ExtendedChainLoop { lba: current });
         }
-        visited.push(current);
-        if logical.len() >= MAX_LOGICAL {
+        // 上界按访问步数计：没有数据槽的 EBR 只推进链、不产生逻辑分区，只数逻辑
+        // 分区会让一条纯链接链逐扇区读到盘尾。
+        if visited.len() >= MAX_LOGICAL {
             return Err(TableError::ExtendedChainTooLong { max: MAX_LOGICAL });
         }
+        visited.push(current);
         let sector = read(current)?;
         if sector.len() < MBR_ENTRY_BASE + 2 * MBR_ENTRY_BYTES {
             return Err(TableError::BufferTooSmall {
@@ -151,6 +153,16 @@ mod tests {
         });
         assert_eq!(
             result,
+            Err(TableError::ExtendedChainTooLong { max: MAX_LOGICAL })
+        );
+    }
+
+    #[test]
+    fn a_chain_of_empty_data_slots_is_bounded_by_the_steps_it_takes() {
+        // 数据槽全空、每级只把链推进一个扇区：逻辑分区一个也没有，但步数必须被截住。
+        let image = ebr(Some((0x0F, 1, 0)), None);
+        assert_eq!(
+            walk_extended(1, |_| Ok(image.clone())),
             Err(TableError::ExtendedChainTooLong { max: MAX_LOGICAL })
         );
     }

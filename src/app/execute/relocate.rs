@@ -126,22 +126,22 @@ fn execute(
             false,
         ));
     }
-    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
-    if current != stamp {
-        return Err((
-            ExecError::IdentityChanged(
-                "the target bytes changed after the plan was made".to_owned(),
-            ),
-            false,
-        ));
-    }
-
     let spec = spec_bytes(&data, sector_size, handle.len());
     let (mut session, recorded) =
         RelocateSession::prepare(platform, plan.identity(), plan.digest(), &spec)?;
     if !super::identity_still_matches(platform, target, plan.identity()) {
         return Err((
             ExecError::IdentityChanged("target identity changed after planning".to_owned()),
+            false,
+        ));
+    }
+    // 摘要核对必须与写入同处一锁：锁外算完再等锁，另一个实例可以在中间写完并提交。
+    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
+    if current != stamp {
+        return Err((
+            ExecError::IdentityChanged(
+                "the target bytes changed after the plan was made".to_owned(),
+            ),
             false,
         ));
     }

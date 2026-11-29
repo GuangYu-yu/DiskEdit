@@ -74,22 +74,23 @@ pub(super) fn execute_plan(
             false,
         ));
     }
-    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
-    if current != stamp {
-        return Err((
-            ExecError::IdentityChanged(
-                "the target bytes changed after the plan was made".to_owned(),
-            ),
-            false,
-        ));
-    }
-
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
     // 持锁后重探身份：计划指向的对象必须仍是当前对象。
     if !super::identity_still_matches(platform, target, plan.identity()) {
         return Err((
             ExecError::IdentityChanged("target identity changed after planning".to_owned()),
+            false,
+        ));
+    }
+    // 摘要核对必须与写入同处一锁：锁外算完再等锁，另一个实例可以在中间写完并提交，
+    // 这里就会拿它之前的几何覆盖掉它的表。
+    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
+    if current != stamp {
+        return Err((
+            ExecError::IdentityChanged(
+                "the target bytes changed after the plan was made".to_owned(),
+            ),
             false,
         ));
     }

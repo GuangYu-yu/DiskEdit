@@ -355,7 +355,7 @@ fn a_mismatched_region_is_refused_and_kept() {
 }
 
 #[test]
-fn a_fully_written_table_is_replayed_back_to_the_preimage() {
+fn a_recorded_table_write_is_completed_to_the_postimage() {
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0xBBu8; SECTOR];
     let memory = Memory::with_target(after.clone());
@@ -371,8 +371,8 @@ fn a_fully_written_table_is_replayed_back_to_the_preimage() {
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(
         memory.target.lock().unwrap().as_slice(),
-        original.as_slice(),
-        "写后字节应被写回原像"
+        after.as_slice(),
+        "replay 补完记录里的表区写入，落到写后字节"
     );
     assert!(memory.get(&record_path()).is_none());
 }
@@ -463,7 +463,7 @@ fn a_target_that_no_longer_proves_its_identity_is_not_rolled_back() {
 }
 
 #[test]
-fn a_torn_write_with_one_break_point_is_replayed() {
+fn a_torn_table_write_is_completed_to_the_postimage() {
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0xBBu8; SECTOR];
     let mut torn = original.clone();
@@ -479,9 +479,55 @@ fn a_torn_write_with_one_break_point_is_replayed() {
     );
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
+    assert_eq!(memory.target.lock().unwrap().as_slice(), after.as_slice());
+    assert!(memory.get(&record_path()).is_none());
+}
+
+#[test]
+fn a_partial_move_without_a_table_write_is_refused_by_replay() {
+    // 数据步已经不可逆地写过，记录里却没有表区写后字节：向前完成无处可写，退回旧表
+    // 又会让自重叠搬移留下的唯一副本失去指向。保留记录，交用户重跑或显式 release。
+    let memory = Memory::with_target(vec![0xAAu8; SECTOR]);
+    let mut progress = intent_frame();
+    progress.seq = 1;
+    progress.kind = FrameKind::Progress;
+    progress.completed = true;
+    progress.irreversible = true;
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), progress]),
+    );
+    let plan = confirmed(
+        RecoverMode::ReplayTableOnly,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert!(!recovered(&outcome), "{:?}", outcome.reason());
+    assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
+    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0xAAu8; SECTOR]);
+}
+
+#[test]
+fn replay_writes_the_postimage_when_the_table_is_still_the_preimage() {
+    // 数据步已搬完、表步只登记未写：向前完成必须把表区写成写后字节，
+    // 不能因为"盘面仍是原像"就当成无需回写而清掉记录。
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let memory = Memory::with_target(original.clone());
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
+    );
+    let plan = confirmed(
+        RecoverMode::ReplayTableOnly,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(
         memory.target.lock().unwrap().as_slice(),
-        original.as_slice()
+        after.as_slice(),
+        "向前完成必须落写后字节"
     );
     assert!(memory.get(&record_path()).is_none());
 }

@@ -27,7 +27,9 @@ pub fn adopt(
     pmbr: PmbrSize,
     lba0: &[u8],
 ) -> Result<Repaired, Refusal> {
-    let last_lba = table.last_lba();
+    let last_lba = table.last_lba().map_err(|error| Refusal::TableDamaged {
+        why: error.to_string(),
+    })?;
     let action = repair_action(
         &table.header,
         &table.entries,

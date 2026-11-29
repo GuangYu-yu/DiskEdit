@@ -131,7 +131,7 @@ fn rollback(
             if mode == RecoverMode::Undo && data_may_have_moved(&frames) {
                 return Decision::Refuse(Refusal::RecoveryRefused {
                     why: "the record holds data-region steps that may already have moved; \
-                          use `diskedit replay` to restore only the partition table"
+                          use `diskedit replay` to finish the partition table write"
                         .to_owned(),
                 });
             }

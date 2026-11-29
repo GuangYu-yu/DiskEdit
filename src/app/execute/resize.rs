@@ -191,15 +191,26 @@ fn execute(
             StepKind::ShrinkFilesystem { .. } | StepKind::LvmPvShrink { .. }
         )
     });
+    let mut touched = false;
     if shrink {
-        // 收缩：PV / 文件系统先缩，成功后才改表。
+        // 收缩：PV / 文件系统先缩，成功后才改表。前一段成功即已在盘上留下不可逆
+        // 改动，后一段的失败必须按"已写"报告，不能把手势退回"未写"。
         if has_lvm {
-            super::lvm::execute_plan(platform, target, plan)?;
+            stage(
+                super::lvm::execute_plan(platform, target, plan),
+                &mut touched,
+            )?;
         }
         if has_fs {
-            super::filesystem::execute_plan(platform, target, plan)?;
+            stage(
+                super::filesystem::execute_plan(platform, target, plan),
+                &mut touched,
+            )?;
         }
-        super::table::execute_plan(platform, target, plan, true)
+        stage(
+            super::table::execute_plan(platform, target, plan, true),
+            &mut touched,
+        )
     } else {
         // swap 重建的身份取自旧首部：读不出来时在写表之前停下，不留下"表已扩、
         // 重建身份丢了"的待恢复状态。
@@ -208,14 +219,40 @@ fn execute(
                 .map_err(|error| (error, false))?;
         }
         // 扩容：先提交分区表，再扩 PV / 文件系统。
-        let unsynced = super::table::execute_plan(platform, target, plan, true)?;
+        let unsynced = stage(
+            super::table::execute_plan(platform, target, plan, true),
+            &mut touched,
+        )?;
         if has_fs {
-            super::filesystem::execute_plan(platform, target, plan)?;
+            stage(
+                super::filesystem::execute_plan(platform, target, plan),
+                &mut touched,
+            )?;
         }
         if has_lvm {
-            super::lvm::execute_plan(platform, target, plan)?;
+            stage(
+                super::lvm::execute_plan(platform, target, plan),
+                &mut touched,
+            )?;
         }
         Ok(unsynced)
+    }
+}
+
+/// 串联一个写阶段：成功后把"已写"记为真，失败时把本阶段的"已写"与前序阶段合并。
+///
+/// 阶段返回值里的布尔只描述该阶段自己写过没有；串联处必须累计，否则后一阶段在
+/// 写任何字节之前失败时，前一阶段已落盘的不可逆改动会被报成"未写"。
+fn stage<T>(
+    result: Result<T, (ExecError, bool)>,
+    touched: &mut bool,
+) -> Result<T, (ExecError, bool)> {
+    match result {
+        Ok(value) => {
+            *touched = true;
+            Ok(value)
+        }
+        Err((error, wrote)) => Err((error, *touched || wrote)),
     }
 }
 

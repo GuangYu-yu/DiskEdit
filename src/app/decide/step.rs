@@ -192,6 +192,37 @@ pub enum StepKind {
 }
 
 impl StepKind {
+    /// 计划摘要里的类型码：一型一码，新增变体必须在此取一个未用过的值。
+    ///
+    /// 编码与「码值即类型」的唯一出处；摘要按码区分计划，两型共码会让两份不同
+    /// 的计划得到同一摘要。
+    pub const fn tag(&self) -> u8 {
+        match self {
+            Self::Inspect => 1,
+            Self::Check { .. } => 2,
+            Self::ListRecords => 3,
+            Self::VerifyRecord { .. } => 4,
+            Self::ScanRecords => 5,
+            Self::WriteTable { .. } => 6,
+            Self::AddPartition { .. } => 7,
+            Self::DeletePartition { .. } => 8,
+            Self::ResizePartition { .. } => 9,
+            Self::SetProperty { .. } => 10,
+            Self::MakeFilesystem { .. } => 11,
+            Self::GrowFilesystem { .. } => 12,
+            Self::ShrinkFilesystem { .. } => 13,
+            Self::CopyPartition { .. } => 14,
+            Self::MovePartition { .. } => 15,
+            Self::RefreshKernelView { .. } => 16,
+            Self::RecoverRecords { .. } => 17,
+            Self::GrowFilesystemOnline { .. } => 18,
+            Self::LvmPvShrink { .. } => 19,
+            Self::ShrinkFilesystemOnline { .. } => 20,
+            Self::RebuildSwap { .. } => 21,
+            Self::LvmGrowChain { .. } => 22,
+        }
+    }
+
     /// 该步骤的影响方式。
     pub const fn access(&self) -> Access {
         match self {

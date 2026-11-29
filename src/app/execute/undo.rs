@@ -1,10 +1,11 @@
-//! `undo` 的唯一执行器：持锁、锁内重探身份、按记录回写原像。
+//! `undo` 与 `replay` 的执行器：持锁、锁内重探身份、按记录改目标。
 //!
 //! 准入顺序：取记录目录锁 → 锁内重探身份 → 锁内重读记录 → 再按纯恢复器的结论
-//! 动作。回滚先做只读判定：当前字节必须是本工具写后的样子、停在写前/写后之间的
-//! 唯一断点，或已经是原像；三者之外一律拒绝并保留记录，绝不覆盖外部改动。判定
-//! 通过后逆序写回原像并读回核对。清理先回读再删除、删除后对目录 `fsync`。
-//! `replay` 复用这里的回放通路，`release` 复用这里的锁内现场准备与错误归档。
+//! 动作。两个入口写的是记录里的同一对字节中的一侧：`undo` 写回原像，`replay`
+//! 写回表区的写后字节，把已搬移作业的表步补完。先做只读判定：当前字节必须是
+//! 本工具写后的样子、停在写前/写后之间的唯一断点，或已经是目标字节；三者之外
+//! 一律拒绝并保留记录，绝不覆盖外部改动。判定通过后逆序写入并读回核对。清理先
+//! 回读再删除、删除后对目录 `fsync`。`release` 复用这里的锁内现场准备与错误归档。
 
 use std::path::{Path, PathBuf};
 
@@ -179,8 +180,8 @@ fn rollback(
         RecoveryPlan::NeedsManual { why } => Err((ExecError::Record(why.to_string()), false)),
         RecoveryPlan::RollBack { frames } | RecoveryPlan::Replay { frames } => {
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
-            // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。`replay` 只回放
-            // 表区原像，仍可继续；彻底放弃走 `release`。
+            // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
+            // `release`。
             if mode == RecoverMode::Undo && frames.iter().any(|frame| frame.irreversible) {
                 return Err((
                     ExecError::Record(
@@ -191,16 +192,53 @@ fn rollback(
                     false,
                 ));
             }
-            let plan = preimages(&frames).map_err(|error| (error, false))?;
-            let pending = admit_replay(platform, target, &plan).map_err(|error| (error, false))?;
+            let items = preimages(&frames).map_err(|error| (error, false))?;
+            let payload = match mode {
+                RecoverMode::Undo => Payload::Original,
+                RecoverMode::ReplayTableOnly => {
+                    // 数据步已经不可逆地搬过：没有表区写后字节就无处向前完成，退回旧表
+                    // 又会让唯一的完整副本失去指向。两条路都不安全，交回用户重跑或显式放弃。
+                    if items.is_empty() && frames.iter().any(|frame| frame.irreversible) {
+                        return Err((
+                            ExecError::Record(
+                                "the move copied data but the record holds no table write to \
+                                 complete; rerun the same command to finish it, or use `release` \
+                                 to abandon the record"
+                                    .to_owned(),
+                            ),
+                            false,
+                        ));
+                    }
+                    if items.iter().any(|item| item.after.is_empty()) {
+                        return Err((
+                            ExecError::Record(
+                                "the record holds a table preimage without the bytes this tool \
+                                 wrote there; the table write cannot be completed"
+                                    .to_owned(),
+                            ),
+                            false,
+                        ));
+                    }
+                    Payload::After
+                }
+                RecoverMode::Release { .. } => {
+                    unreachable!("release is rejected before the record is read")
+                }
+            };
+            let pending =
+                admit_restore(platform, target, &items, payload).map_err(|error| (error, false))?;
             let wrote = if pending {
-                replay(platform, target, &plan)?
+                restore(platform, target, &items, payload)?
             } else {
                 false
             };
             clear(platform, file, &bytes).map_err(|error| (error, wrote))?;
 
-            Ok(Outcome::rolled_back())
+            Ok(match mode {
+                RecoverMode::Undo => Outcome::rolled_back(),
+                RecoverMode::ReplayTableOnly => Outcome::completed(),
+                RecoverMode::Release { .. } => unreachable!("已在上面排除"),
+            })
         }
     }
 }
@@ -340,12 +378,12 @@ fn read_virtual(
     Ok(buffer)
 }
 
-/// 回滚完成后的整段字节：先写的条目后叠加，因此逆序覆盖。
-fn rolled_back_image(preimages: &[Preimage]) -> Result<Vec<(u64, Vec<u8>)>, ExecError> {
+/// 回写完成后的整段字节：先写的条目后叠加，因此逆序覆盖。
+fn image_of(preimages: &[Preimage], payload: Payload) -> Result<Vec<(u64, Vec<u8>)>, ExecError> {
     let mut image: Vec<(u64, Vec<u8>)> = Vec::new();
     for item in preimages.iter().rev() {
         let offset = item.region.start();
-        let mut merged = item.data.clone();
+        let mut merged = item.bytes(payload).to_vec();
         let end = offset + merged.len() as u64;
         // 让新段覆盖已有段的重叠部分。
         let mut next: Vec<(u64, Vec<u8>)> = Vec::with_capacity(image.len() + 1);
@@ -381,20 +419,40 @@ fn target_matches_image(
     Ok(true)
 }
 
+/// 只用一侧字节回写：原像（回滚）或写后字节（向前完成）。
+#[derive(Clone, Copy, Debug)]
+enum Payload {
+    /// 写前字节。
+    Original,
+    /// 写后字节。
+    After,
+}
+
+impl Preimage {
+    /// 这一侧要落盘的字节。
+    fn bytes(&self, payload: Payload) -> &[u8] {
+        match payload {
+            Payload::Original => &self.data,
+            Payload::After => &self.after,
+        }
+    }
+}
+
 /// 只读判定"盘面是否还需要回写"。返回 `true` 表示至少一条要写。
 ///
 /// 每条的当前字节必须是原像、写后字节，或停在两者之间唯一断点的撕裂值；
 /// 其余情况说明盘面被外部改过，拒绝并保留记录。
-fn admit_replay(
+fn admit_restore(
     platform: &dyn Platform,
     target: &Path,
     preimages: &[Preimage],
+    payload: Payload,
 ) -> Result<bool, ExecError> {
     if preimages.is_empty() {
         return Ok(false);
     }
     let handle = platform.open_target_read_only(target)?;
-    let image = rolled_back_image(preimages)?;
+    let image = image_of(preimages, payload)?;
     if target_matches_image(|at, len| read_exact(handle.as_ref(), at, len), &image)? {
         return Ok(false);
     }
@@ -403,23 +461,26 @@ fn admit_replay(
     let mut pending = false;
     for item in preimages.iter().rev() {
         let offset = item.region.start();
+        let wanted = item.bytes(payload);
         let now = read_virtual(
             |at, len| read_exact(handle.as_ref(), at, len),
             offset,
-            item.data.len(),
+            wanted.len(),
             &patches,
         )?;
-        if now != item.data {
+        if now != wanted {
             let torn = match RecordedWrite::of(&now, &item.after, &item.data) {
                 Some(RecordedWrite::After) => None,
                 Some(RecordedWrite::Torn { cut }) => Some(cut),
                 Some(RecordedWrite::Original) => {
-                    patches.push((offset, item.data.clone()));
+                    // 盘面仍是原像，而要落的字节是写后字节：这条必须写。
+                    pending = true;
+                    patches.push((offset, wanted.to_vec()));
                     continue;
                 }
                 None => {
                     return Err(ExecError::Record(format!(
-                        "target bytes at [{}..{}) no longer hold the recorded preimage or the bytes this tool wrote there — the disk changed outside this tool; replaying would overwrite that change (B24)",
+                        "target bytes at [{}..{}) no longer hold the recorded preimage or the bytes this tool wrote there — the disk changed outside this tool; restoring would overwrite that change (B24)",
                         item.region.start(),
                         item.region.end()
                     )));
@@ -429,49 +490,51 @@ fn admit_replay(
                 && let Err(first) = tears.record(offset + cut as u64)
             {
                 return Err(ExecError::Record(format!(
-                    "an interrupted write shows up at offset {first} and again at offset {} — one write stops in one place, so two separate break points mean the disk changed outside this tool; refusing to replay (B24)",
+                    "an interrupted write shows up at offset {first} and again at offset {} — one write stops in one place, so two separate break points mean the disk changed outside this tool; refusing to restore (B24)",
                     offset + cut as u64
                 )));
             }
             pending = true;
         }
-        patches.push((offset, item.data.clone()));
+        patches.push((offset, wanted.to_vec()));
     }
     Ok(pending)
 }
 
-/// 逆序写回原像，随后按并集图像读回核对。首个字节写出去之后的任何失败都按待恢复报告。
-fn replay(
+/// 逆序写入选定的一侧字节，随后按并集图像读回核对。首个字节写出去之后的任何失败都按待恢复报告。
+fn restore(
     platform: &dyn Platform,
     target: &Path,
     preimages: &[Preimage],
+    payload: Payload,
 ) -> Result<bool, (ExecError, bool)> {
     let mut handle = platform
         .open_target(target)
         .map_err(|error| (ExecError::from(error), false))?;
     let declared: Vec<Region> = preimages.iter().map(|item| item.region).collect();
-    // 回滚写入也走唯一写通道：原始写原语只留在通道内部，授权来自记录里的原像。
+    // 恢复写入也走唯一写通道：原始写原语只留在通道内部，授权来自记录里的字节。
     let mut channel = super::WriteChannel::for_recovery(handle.as_mut(), &declared);
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut wrote = false;
     for item in preimages.iter().rev() {
         let offset = item.region.start();
+        let wanted = item.bytes(payload);
         let now = read_virtual(
             |at, len| channel.read_exact(at, len),
             offset,
-            item.data.len(),
+            wanted.len(),
             &patches,
         )
         .map_err(|error| (error, wrote))?;
-        if now == item.data {
-            patches.push((offset, item.data.clone()));
+        if now == wanted {
+            patches.push((offset, wanted.to_vec()));
             continue;
         }
         // 判定与写之间不再留窗口：这里重新按同一判据核对。
         if RecordedWrite::of(&now, &item.after, &item.data).is_none() {
             return Err((
                 ExecError::Record(format!(
-                    "target bytes at [{}..{}) changed while replaying — refusing to overwrite the foreign edit (B24)",
+                    "target bytes at [{}..{}) changed while restoring — refusing to overwrite the foreign edit (B24)",
                     item.region.start(),
                     item.region.end()
                 )),
@@ -479,19 +542,20 @@ fn replay(
             ));
         }
         channel
-            .write(item.region, &item.data)
+            .write(item.region, wanted)
             .map_err(|error| (error, wrote))?;
         wrote = true;
-        patches.push((offset, item.data.clone()));
+        patches.push((offset, wanted.to_vec()));
     }
     channel.barrier().map_err(|error| (error, wrote))?;
-    let image = rolled_back_image(preimages).map_err(|error| (error, wrote))?;
+    let image = image_of(preimages, payload).map_err(|error| (error, wrote))?;
     if !target_matches_image(|at, len| channel.read_exact(at, len), &image)
         .map_err(|error| (error, wrote))?
     {
         return Err((
             ExecError::Io(
-                "the rollback wrote the preimages but the target holds different bytes".to_owned(),
+                "the restore wrote the recorded bytes but the target holds different bytes"
+                    .to_owned(),
             ),
             wrote,
         ));

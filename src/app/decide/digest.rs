@@ -105,24 +105,24 @@ fn push_bytes(lanes: &mut [Lane; 4], bytes: &[u8]) {
 
 fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
     match kind {
-        StepKind::Inspect => out.push(1),
+        StepKind::Inspect => out.push(kind.tag()),
         StepKind::Check { partition } => {
-            out.push(2);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
         }
-        StepKind::ListRecords => out.push(3),
+        StepKind::ListRecords => out.push(kind.tag()),
         StepKind::VerifyRecord { token } => {
-            out.push(4);
+            out.push(kind.tag());
             out.extend_from_slice(token.as_bytes());
         }
-        StepKind::ScanRecords => out.push(5),
+        StepKind::ScanRecords => out.push(kind.tag()),
         StepKind::WriteTable {
             format,
             segment_size,
             stamp,
             segments,
         } => {
-            out.push(6);
+            out.push(kind.tag());
             out.push(format_tag(*format));
             out.extend_from_slice(&segment_size.to_le_bytes());
             out.extend_from_slice(stamp);
@@ -143,7 +143,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             part_number,
             unique,
         } => {
-            out.push(7);
+            out.push(kind.tag());
             out.push(format_tag(*format));
             out.extend_from_slice(&start_lba.to_le_bytes());
             out.extend_from_slice(&sectors.to_le_bytes());
@@ -165,7 +165,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             }
         }
         StepKind::DeletePartition { format, partition } => {
-            out.push(8);
+            out.push(kind.tag());
             out.push(format_tag(*format));
             out.extend_from_slice(&partition.to_le_bytes());
         }
@@ -175,7 +175,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             start_lba,
             sectors,
         } => {
-            out.push(9);
+            out.push(kind.tag());
             out.push(format_tag(*format));
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(&start_lba.to_le_bytes());
@@ -187,7 +187,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             value,
             content,
         } => {
-            out.push(10);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.push(property_tag(*property));
             out.extend_from_slice(content.as_str().as_bytes());
@@ -204,7 +204,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             label,
         } => {
-            out.push(11);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(filesystem.as_str().as_bytes());
             match label {
@@ -220,7 +220,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             bytes,
         } => {
-            out.push(12);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(filesystem.as_str().as_bytes());
             out.extend_from_slice(&bytes.to_le_bytes());
@@ -230,7 +230,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             bytes,
         } => {
-            out.push(13);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(filesystem.as_str().as_bytes());
             out.extend_from_slice(&bytes.to_le_bytes());
@@ -242,7 +242,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             sectors,
             chunk,
         } => {
-            out.push(14);
+            out.push(kind.tag());
             out.extend_from_slice(&source.to_le_bytes());
             out.extend_from_slice(&source_lba.to_le_bytes());
             out.extend_from_slice(&start_lba.to_le_bytes());
@@ -256,7 +256,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             chunk,
             ntfs_hidden,
         } => {
-            out.push(15);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(&source_lba.to_le_bytes());
             out.extend_from_slice(&offset_sectors.to_le_bytes());
@@ -269,7 +269,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             start_bytes,
             bytes,
         } => {
-            out.push(16);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(&start_bytes.to_le_bytes());
             out.extend_from_slice(&bytes.to_le_bytes());
@@ -277,7 +277,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             out.push(0);
         }
         StepKind::RecoverRecords { mode } => {
-            out.push(17);
+            out.push(kind.tag());
             out.push(recover_tag(*mode));
         }
         StepKind::GrowFilesystemOnline {
@@ -288,7 +288,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             bytes,
         } => {
-            out.push(18);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(filesystem.as_str().as_bytes());
             out.push(0);
@@ -306,7 +306,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             bytes,
         } => {
-            out.push(20);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(filesystem.as_str().as_bytes());
             out.push(0);
@@ -321,7 +321,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             start_bytes,
             bytes,
         } => {
-            out.push(19);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(&start_bytes.to_le_bytes());
             out.extend_from_slice(&bytes.to_le_bytes());
@@ -331,7 +331,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             start_bytes,
             bytes,
         } => {
-            out.push(21);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(&start_bytes.to_le_bytes());
             out.extend_from_slice(&bytes.to_le_bytes());
@@ -344,7 +344,7 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             grow_lv,
             lv,
         } => {
-            out.push(20);
+            out.push(kind.tag());
             out.extend_from_slice(&partition.to_le_bytes());
             out.extend_from_slice(&start_bytes.to_le_bytes());
             out.extend_from_slice(&old_bytes.to_le_bytes());
@@ -400,5 +400,138 @@ const fn strength_tag(identity: Fingerprint) -> u8 {
     match identity.strength() {
         Strength::Strong => 1,
         Strength::Unusable => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
+    use diskedit_core::table::Guid;
+
+    use super::*;
+
+    /// 每个变体一份代表；类型码必须两两不同，否则两份不同的计划会得到同一摘要。
+    #[test]
+    fn every_step_kind_has_its_own_tag() {
+        let path = PathBuf::from("disk");
+        let kinds = vec![
+            StepKind::Inspect,
+            StepKind::Check { partition: 1 },
+            StepKind::ListRecords,
+            StepKind::VerifyRecord {
+                token: "0123".to_owned(),
+            },
+            StepKind::ScanRecords,
+            StepKind::WriteTable {
+                format: TableFormat::Gpt,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: Vec::new(),
+            },
+            StepKind::AddPartition {
+                format: TableFormat::Mbr,
+                start_lba: 0,
+                sectors: 1,
+                type_guid: Guid([0; 16]),
+                name: "p".to_owned(),
+                part_number: None,
+                unique: None,
+            },
+            StepKind::DeletePartition {
+                format: TableFormat::Gpt,
+                partition: 1,
+            },
+            StepKind::ResizePartition {
+                format: TableFormat::Gpt,
+                partition: 1,
+                start_lba: 0,
+                sectors: 1,
+            },
+            StepKind::SetProperty {
+                partition: 1,
+                property: ContentProperty::Label,
+                value: PropertyValue::Text("p".to_owned()),
+                content: ContentKind::Unknown,
+            },
+            StepKind::MakeFilesystem {
+                partition: 1,
+                filesystem: MkfsKind::Ext4,
+                label: None,
+            },
+            StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: FsKind::Ext,
+                bytes: 0,
+            },
+            StepKind::ShrinkFilesystem {
+                partition: 1,
+                filesystem: FsKind::Ext,
+                bytes: 0,
+            },
+            StepKind::CopyPartition {
+                source: 1,
+                source_lba: 0,
+                start_lba: 0,
+                sectors: 1,
+                chunk: 1,
+            },
+            StepKind::MovePartition {
+                partition: 1,
+                source_lba: 0,
+                offset_sectors: 1,
+                chunk: 1,
+                ntfs_hidden: false,
+            },
+            StepKind::RefreshKernelView {
+                disk: path.clone(),
+                partition: 1,
+                start_bytes: 0,
+                bytes: 0,
+            },
+            StepKind::RecoverRecords {
+                mode: RecoverMode::Undo,
+            },
+            StepKind::GrowFilesystemOnline {
+                mount_point: path.clone(),
+                device: path.clone(),
+                disk: path.clone(),
+                partition: 1,
+                filesystem: FsKind::Ext,
+                bytes: 0,
+            },
+            StepKind::ShrinkFilesystemOnline {
+                mount_point: path.clone(),
+                device: path.clone(),
+                disk: path.clone(),
+                partition: 1,
+                filesystem: FsKind::Btrfs,
+                bytes: 0,
+            },
+            StepKind::LvmPvShrink {
+                partition: 1,
+                start_bytes: 0,
+                bytes: 0,
+            },
+            StepKind::RebuildSwap {
+                partition: 1,
+                start_bytes: 0,
+                bytes: 0,
+            },
+            StepKind::LvmGrowChain {
+                partition: 1,
+                start_bytes: 0,
+                old_bytes: 0,
+                new_bytes: 0,
+                grow_lv: false,
+                lv: None,
+            },
+        ];
+        let mut tags: Vec<u8> = kinds.iter().map(StepKind::tag).collect();
+        let count = tags.len();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(count, tags.len(), "两个步骤种类共用了同一个类型码");
     }
 }
