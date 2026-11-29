@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use support::code_only;
-
 mod support;
+
+use support::code_only;
 
 /// 允许出现原始写入的位置：写通道自身。
 const CHANNEL: &str = "src/app/execute/write.rs";

@@ -7,9 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use support::code_only;
-
 mod support;
+
+use support::code_only;
 
 /// 受守卫的判定层：判定与它直接消费的 LVM 决策代码。
 const LAYERS: [&str; 2] = ["src/app/decide", "src/app/lvm.rs"];

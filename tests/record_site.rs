@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use support::code_only;
-
 mod support;
+
+use support::code_only;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
