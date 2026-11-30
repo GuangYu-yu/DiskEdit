@@ -343,10 +343,11 @@ mod tests {
         let mut appended = Vec::new();
         frame::Frame::encode_into(&all[1], &mut appended).expect("编码应成立");
         bytes.extend_from_slice(&appended);
-        match recover(&bytes, expectation(TARGET)) {
-            RecoveryPlan::Replay { frames } => assert_eq!(frames, all[..2].to_vec()),
-            other => panic!("expected replay, got {other:?}"),
-        }
+        let plan = recover(&bytes, expectation(TARGET));
+        let RecoveryPlan::Replay { frames } = plan else {
+            panic!("expected replay, got {plan:?}");
+        };
+        assert_eq!(frames, all[..2].to_vec());
     }
 
     #[test]
@@ -357,10 +358,11 @@ mod tests {
         let mut tail = Vec::new();
         frame::Frame::encode_into(&all[2], &mut tail).expect("编码应成立");
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
-        match recover(&bytes, expectation(TARGET)) {
-            RecoveryPlan::RollBack { frames } => assert_eq!(frames, all[..1].to_vec()),
-            other => panic!("expected rollback, got {other:?}"),
-        }
+        let plan = recover(&bytes, expectation(TARGET));
+        let RecoveryPlan::RollBack { frames } = plan else {
+            panic!("expected rollback, got {plan:?}");
+        };
+        assert_eq!(frames, all[..1].to_vec());
     }
 
     #[test]
