@@ -75,11 +75,7 @@ impl GptHeader {
     /// `entry_array` 是条目数组的逻辑载荷（`count * entry_size` 字节）。条目数组 CRC
     /// 在这里按实际字节重算，不再信任 `self.entry_array_crc32`——调用方无须、也不得
     /// 各自重算，避免头内 CRC 与写出的数组脱节。
-    pub fn serialize(
-        &self,
-        sector_len: usize,
-        entry_array: &[u8],
-    ) -> Result<Vec<u8>, TableError> {
+    pub fn serialize(&self, sector_len: usize, entry_array: &[u8]) -> Result<Vec<u8>, TableError> {
         if (self.header_size as usize) < GPT_MIN_HEADER_SIZE as usize
             || self.header_size as usize > sector_len
         {

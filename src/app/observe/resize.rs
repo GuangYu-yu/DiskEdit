@@ -137,9 +137,11 @@ pub fn capture_resize(
     // 都是 `Unknown`，不折叠成"未挂载/空闲"；整盘占用看不到分区级的 dm 持有者，所以
     // 不再按"内容是否识别为 PV"决定要不要探分区，而是只要选中就探。
     let partition_usage = match &selected {
-        Some(partition) if target.kind.is_block_device() => {
-            Some(capture_partition_usage(platform, &target.path, partition.number))
-        }
+        Some(partition) if target.kind.is_block_device() => Some(capture_partition_usage(
+            platform,
+            &target.path,
+            partition.number,
+        )),
         _ => None,
     };
     let online = match (&partition_usage, &selected) {
@@ -153,7 +155,11 @@ pub fn capture_resize(
                     partition: partition.number,
                 })
             }
-            _ => None,
+            // 未挂载、挂载在别处或读不出：没有在线事实，按离线路径走。
+            Probe::Known(PartitionMount::NotMounted)
+            | Probe::Known(PartitionMount::Elsewhere { .. })
+            | Probe::Known(PartitionMount::Ambiguous)
+            | Probe::Unknown { .. } => None,
         },
         _ => None,
     };
@@ -296,7 +302,11 @@ fn capture_mounted(
                 disk,
                 partition: number,
             }),
-            _ => None,
+            // 未挂载、挂载在别处或读不出：没有在线事实，按离线路径走。
+            Probe::Known(PartitionMount::NotMounted)
+            | Probe::Known(PartitionMount::Elsewhere { .. })
+            | Probe::Known(PartitionMount::Ambiguous)
+            | Probe::Unknown { .. } => None,
         },
         None => None,
     };

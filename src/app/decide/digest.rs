@@ -452,13 +452,7 @@ mod tests {
     #[test]
     fn the_request_digest_binds_the_target_capacity_and_identity_source() {
         let identity = Fingerprint::strong([0x21; 32]);
-        let same = request_digest(
-            Some(identity),
-            TableFormat::Gpt,
-            false,
-            512,
-            1 << 20,
-        );
+        let same = request_digest(Some(identity), TableFormat::Gpt, false, 512, 1 << 20);
         assert_eq!(
             same,
             request_digest(Some(identity), TableFormat::Gpt, false, 512, 1 << 20)

@@ -464,9 +464,7 @@ mod tests {
         let mut header = primary_header(last, last, 0);
         header.number_of_partition_entries = 64;
         let array = vec![0u8; 64 * 128];
-        let sector = header
-            .serialize(SECTOR, &array)
-            .expect("序列化应成功");
+        let sector = header.serialize(SECTOR, &array).expect("序列化应成功");
         assert_eq!(
             parse_primary(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry(

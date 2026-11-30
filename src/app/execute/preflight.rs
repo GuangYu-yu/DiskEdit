@@ -78,7 +78,10 @@ fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<()
         Generation::new(floor.get().saturating_add(1)),
     )
     .require_generation(floor);
-    let Observation::Known { value: observed, .. } = attested else {
+    let Observation::Known {
+        value: observed, ..
+    } = attested
+    else {
         return Err(ExecError::IdentityChanged(
             "the handle identity predates the observation the plan was made on".to_owned(),
         ));
@@ -122,9 +125,31 @@ fn verify_stamp(
 /// 计划要核对的写前摘要。
 fn expected_stamp(plan: &ConfirmedPlan) -> Option<[u8; 32]> {
     plan.stamp().or_else(|| {
+        // 只带写表步骤的计划（直接构造的测试计划）没有计划级摘要，回退到该步骤
+        // 记录的写前摘要；两个来源在判定层是同一个值。
         plan.steps().iter().find_map(|step| match &step.kind {
             StepKind::WriteTable { stamp, .. } => Some(*stamp),
-            _ => None,
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::AddPartition { .. }
+            | StepKind::DeletePartition { .. }
+            | StepKind::ResizePartition { .. }
+            | StepKind::SetProperty { .. }
+            | StepKind::MakeFilesystem { .. }
+            | StepKind::GrowFilesystem { .. }
+            | StepKind::ShrinkFilesystem { .. }
+            | StepKind::RebuildSwap { .. }
+            | StepKind::GrowFilesystemOnline { .. }
+            | StepKind::ShrinkFilesystemOnline { .. }
+            | StepKind::LvmPvShrink { .. }
+            | StepKind::LvmGrowChain { .. }
+            | StepKind::CopyPartition { .. }
+            | StepKind::MovePartition { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => None,
         })
     })
 }

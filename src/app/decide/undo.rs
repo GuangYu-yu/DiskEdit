@@ -424,8 +424,7 @@ mod tests {
             Decision::Refuse(Refusal::RecoveryRefused { why }) => {
                 assert!(why.contains("content and digest disagree"), "{why}");
             }
-            other
-            @ (Decision::Report { .. }
+            other @ (Decision::Report { .. }
             | Decision::Unchanged { .. }
             | Decision::Execute { .. }
             | Decision::Refuse(_)) => panic!("expected a digest refusal, got {other:?}"),

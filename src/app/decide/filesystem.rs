@@ -10,9 +10,7 @@ use crate::app::observe::table::TableView;
 use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector, PriorState};
 
 use super::plan::PartitionGeometry;
-use super::{
-    Decision, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
-};
+use super::{Decision, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal};
 
 /// 写命令的公共前置：分区节点、表形态、占用。
 pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal> {

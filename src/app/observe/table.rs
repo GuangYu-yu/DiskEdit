@@ -136,10 +136,14 @@ pub fn observe(
         return Err(candidates_unreadable(handle, &failures));
     }
     match read_mbr(handle)? {
-        Some(view) => Ok(TableView::Mbr(view)),
-        None => Ok(match damaged {
+        MbrRead::View(view) => Ok(TableView::Mbr(view)),
+        MbrRead::Absent => Ok(match damaged {
             Some((sector_size, why)) => TableView::Damaged { sector_size, why },
             None => TableView::None,
+        }),
+        MbrRead::Damaged(why) => Ok(TableView::Damaged {
+            sector_size: MBR_SECTOR,
+            why,
         }),
     }
 }
@@ -232,7 +236,18 @@ fn read_gpt(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<GptRe
         ));
     }
     let array_lba = header.partition_entry_lba;
-    let primary_array = read_bytes(handle, sector_offset(array_lba, sector_size)?, array_bytes as usize)?;
+    // 条目数组的位置由不可信的头部给出：数组越出介质的头部是损坏的表，判为
+    // damaged，绝不让它的 LBA 驱动越界读。
+    let array_offset = sector_offset(array_lba, sector_size)?;
+    if array_offset
+        .checked_add(u64::from(array_bytes))
+        .is_none_or(|end| end > handle.len())
+    {
+        return Ok(GptRead::Damaged(
+            "GPT entry array lies beyond the target".to_owned(),
+        ));
+    }
+    let primary_array = read_bytes(handle, array_offset, array_bytes as usize)?;
     let span = (array_bytes as u64).div_ceil(sector_size);
     let backup_header_offset = sector_offset(last_lba, sector_size)?;
     let backup_header = read_or_empty(handle, backup_header_offset, sector_size as usize)?;
@@ -253,13 +268,29 @@ fn read_gpt(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<GptRe
         GptEvidence::Absent => Ok(GptRead::Absent),
         GptEvidence::Damaged(error) => Ok(GptRead::Damaged(format!("GPT: {error:?}"))),
         GptEvidence::Usable(copy) => {
-            let partitions = copy
+            let mut partitions = Vec::new();
+            for (index, entry) in copy
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| !entry.partition_type_guid.is_zero())
-                .map(|(index, entry)| gpt_partition(handle, sector_size, index, entry))
-                .collect::<PlatformResult<Vec<_>>>()?;
+            {
+                // 条目区间越出介质同样判为损坏：GPT 条目的 LBA 由盘面给出，
+                // 不能作为读取偏移直接信任。
+                let base = entry.starting_lba.saturating_mul(sector_size);
+                let bytes = entry
+                    .ending_lba
+                    .saturating_sub(entry.starting_lba)
+                    .saturating_add(1)
+                    .saturating_mul(sector_size);
+                if base.saturating_add(bytes) > handle.len() {
+                    return Ok(GptRead::Damaged(format!(
+                        "GPT entry {} claims bytes beyond the target",
+                        index + 1
+                    )));
+                }
+                partitions.push(gpt_partition(handle, sector_size, index, entry)?);
+            }
             Ok(GptRead::Hit(GptView {
                 sector_size,
                 disk_guid: guid_text(copy.header.disk_guid),
@@ -318,24 +349,40 @@ fn read_or_empty(handle: &dyn TargetHandle, offset: u64, len: usize) -> Platform
     read_bytes(handle, offset, len)
 }
 
-fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<Option<MbrView>> {
+/// MBR 读出的三种结局：无表、可用视图、表自认的分区越出介质。
+enum MbrRead {
+    /// 没有 MBR 签名，或目标装不下一个扇区。
+    Absent,
+    /// 可用视图。
+    View(MbrView),
+    /// 有签名，但某个条目声称的字节范围越出目标：表与介质不一致，不是读故障。
+    Damaged(String),
+}
+
+fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<MbrRead> {
     let sector = read_or_empty(handle, 0, MBR_SECTOR_BYTES)?;
     if sector.len() < MBR_SECTOR_BYTES {
-        return Ok(None);
+        return Ok(MbrRead::Absent);
     }
     let mbr = match mbr_primary::parse(&sector) {
         Ok(mbr) => mbr,
-        Err(TableError::MbrSignatureMissing) => return Ok(None),
+        Err(TableError::MbrSignatureMissing) => return Ok(MbrRead::Absent),
         Err(error) => return Err(PlatformError::parse(format!("MBR: {error:?}"))),
     };
     if is_protective(&mbr) {
         // 保护性 MBR 只是 GPT 的占位；GPT 不可用时不算 MBR 表。
-        return Ok(None);
+        return Ok(MbrRead::Absent);
     }
+    let media_bytes = handle.len();
     let mut partitions = Vec::new();
     for (index, entry) in mbr.entries.iter().enumerate() {
         if entry.is_empty() || entry.is_extended() {
             continue;
+        }
+        // 条目区间越出介质说明表与盘面不一致：判为表损坏，绝不让它的 LBA 驱动
+        // 越界读——残槽里的样式字节会被解析成指向任意偏移的"分区"。
+        if let Some(why) = mbr_entry_damage(entry, media_bytes) {
+            return Ok(MbrRead::Damaged(why));
         }
         partitions.push(mbr_partition(
             handle,
@@ -345,12 +392,22 @@ fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<Option<MbrView>> {
     }
     if let Some(extended) = mbr.extended() {
         let base = u64::from(extended.start_lba);
-        let end = base
-            .checked_add(u64::from(extended.size_lba))
-            .ok_or_else(|| PlatformError::parse("extended container overflows"))?;
+        let end = match base.checked_add(u64::from(extended.size_lba)) {
+            Some(end) if end * MBR_SECTOR <= media_bytes.max(1) => end,
+            _ => {
+                return Ok(MbrRead::Damaged(
+                    "MBR extended container claims bytes beyond the target".to_owned(),
+                ));
+            }
+        };
         let logicals = walk_extended(base, (base, end), |lba| {
             let offset = sector_offset(lba, MBR_SECTOR)
                 .map_err(|_| TableError::InvalidGeometry("logical sector offset overflow"))?;
+            if offset + MBR_SECTOR_BYTES as u64 > media_bytes {
+                return Err(TableError::InvalidGeometry(
+                    "extended boot record lies beyond the target",
+                ));
+            }
             let mut buffer = vec![0u8; MBR_SECTOR_BYTES];
             read_exact(handle, offset, &mut buffer)
                 .map_err(|_| TableError::InvalidGeometry("cannot read extended boot record"))?;
@@ -358,6 +415,9 @@ fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<Option<MbrView>> {
         })
         .map_err(|error| PlatformError::parse(format!("MBR extended chain: {error:?}")))?;
         for (index, entry) in logicals.into_iter().enumerate() {
+            if let Some(why) = mbr_entry_damage(&entry, media_bytes) {
+                return Ok(MbrRead::Damaged(why));
+            }
             partitions.push(mbr_partition(
                 handle,
                 u32::try_from(index + 5).unwrap_or(u32::MAX),
@@ -365,10 +425,26 @@ fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<Option<MbrView>> {
             )?);
         }
     }
-    Ok(Some(MbrView {
+    Ok(MbrRead::View(MbrView {
         sector_size: MBR_SECTOR,
         partitions,
     }))
+}
+
+/// 一个 MBR 条目声称的字节范围是否越出介质；越出即表损坏。
+fn mbr_entry_damage(entry: &MbrEntry, media_bytes: u64) -> Option<String> {
+    let first = u64::from(entry.start_lba).checked_mul(MBR_SECTOR)?;
+    let bytes = u64::from(entry.size_lba).checked_mul(MBR_SECTOR)?;
+    if bytes == 0 {
+        return None;
+    }
+    let end = first.checked_add(bytes)?;
+    (end > media_bytes).then(|| {
+        format!(
+            "MBR entry claims bytes {}..{}, beyond the {}-byte target",
+            first, end, media_bytes
+        )
+    })
 }
 
 fn mbr_partition(

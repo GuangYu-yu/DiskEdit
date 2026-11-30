@@ -22,6 +22,7 @@ use crate::app::observe::{
     TableFormat, TypeSelector,
 };
 
+use super::plan::PartitionGeometry;
 use super::report::{AddPreview, Report};
 use super::step::{
     Displacement, PropertyValue, Step, StepKind, TableSegment, lba_bytes, sectors_ceil,
@@ -31,7 +32,6 @@ use super::{
     DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
     repair,
 };
-use super::plan::PartitionGeometry;
 
 /// 判定 `move`：保持长度，把分区内容与条目平移到新起点。
 pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {

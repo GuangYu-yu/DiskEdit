@@ -229,11 +229,11 @@ pub const CASES: &[Case] = &[
         stderr: "",
     },
     Case {
-        name: "records list on a missing target still succeeds",
+        name: "records list on a missing target is refused",
         argv: &["records", "list", "target/fixtures/s1/missing.img"],
-        exit: 0,
-        stdout: "\"records\":[]",
-        stderr: "note:",
+        exit: 3,
+        stdout: "",
+        stderr: "refused:",
     },
     Case {
         name: "records verify without a record",

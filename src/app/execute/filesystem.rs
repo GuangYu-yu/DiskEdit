@@ -70,9 +70,9 @@ fn execute_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Result<(), (
     let online = online_facts(step).map_err(|error| (error, false))?;
     // 在线步骤直接改写挂载分区上的字节：工具启动之前过同一道写前重验闸。
     let probe = platform
-        .open_target_read_only(&online.disk)
+        .open_target_read_only(online.disk)
         .map_err(|error| (ExecError::from(error), false))?;
-    super::preflight::gate(platform, &online.disk, plan, probe.as_ref(), None)
+    super::preflight::gate(platform, online.disk, plan, probe.as_ref(), None)
         .map_err(|error| (error, false))?;
     execute_online_step(platform, plan, step)
 }
@@ -1851,8 +1851,8 @@ mod tests {
 
     use super::*;
     use crate::platform::{
-        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle,
-        TargetKind,
+        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock,
+        TargetHandle, TargetKind,
     };
 
     /// 只回答外部工具调用的平台替身：尺寸核对只走只读探针，其余端口不应被调用。

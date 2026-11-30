@@ -70,11 +70,9 @@ pub fn walk_extended(
             // 逻辑分区的绝对起止同样必须在容器内；否则写路径会拿到越界区间。
             ensure_in_container(start, base, end)?;
             if data.size_lba > 0 {
-                let last = start
-                    .checked_add(u64::from(data.size_lba) - 1)
-                    .ok_or(TableError::InvalidGeometry(
-                        "logical partition end overflow",
-                    ))?;
+                let last = start.checked_add(u64::from(data.size_lba) - 1).ok_or(
+                    TableError::InvalidGeometry("logical partition end overflow"),
+                )?;
                 ensure_in_container(last, base, end)?;
             }
             logical.push(MbrEntry {

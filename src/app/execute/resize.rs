@@ -73,13 +73,9 @@ fn execute_online(
         super::filesystem::execute_online_step(platform, plan, step)?;
         super::table::execute_plan(platform, &disk, plan, false)
             .map_err(|(error, _)| (error, true))?;
-        if let Err(error) = platform.resize_partition_live(
-            &disk,
-            partition,
-            start_bytes,
-            bytes,
-            plan.identity(),
-        ) {
+        if let Err(error) =
+            platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
+        {
             return Ok(Some(format!(
                 "partition table written but kernel sync failed: {error}"
             )));
@@ -160,7 +156,27 @@ fn execute_pv_online(
 fn sector_size_of(plan: &ConfirmedPlan) -> Option<u64> {
     plan.steps().iter().find_map(|step| match &step.kind {
         StepKind::WriteTable { segment_size, .. } => Some(*segment_size),
-        _ => None,
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::AddPartition { .. }
+        | StepKind::DeletePartition { .. }
+        | StepKind::ResizePartition { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::GrowFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::RebuildSwap { .. }
+        | StepKind::GrowFilesystemOnline { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::LvmPvShrink { .. }
+        | StepKind::LvmGrowChain { .. }
+        | StepKind::CopyPartition { .. }
+        | StepKind::MovePartition { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => None,
     })
 }
 

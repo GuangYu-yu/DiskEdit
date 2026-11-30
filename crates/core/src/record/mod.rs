@@ -85,8 +85,7 @@ pub mod seal {
 
         /// 追加一个长度前缀字段。
         pub fn field(&mut self, bytes: &[u8]) {
-            self.inner
-                .update(&(bytes.len() as u64).to_le_bytes());
+            self.inner.update((bytes.len() as u64).to_le_bytes());
             self.inner.update(bytes);
         }
 

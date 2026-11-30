@@ -266,11 +266,7 @@ impl TargetHandle for WindowsHandle {
         }
         let (volume_serial, file_index) =
             identity::file_id(&self.file).map_err(|error| PlatformError::io(&self.path, error))?;
-        Ok(file_fingerprint(
-            volume_serial,
-            file_index,
-            metadata.len(),
-        ))
+        Ok(file_fingerprint(volume_serial, file_index, metadata.len()))
     }
 
     fn sector_size(&self) -> Option<u64> {

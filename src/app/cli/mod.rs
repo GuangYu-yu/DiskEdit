@@ -278,15 +278,6 @@ fn capture_failed(
         observe::CaptureError::SectorSizeOnBlockDevice => unreachable!("上面已处理"),
     };
     match request.command() {
-        // `records list` 在目标读不到时仍然给出空列表，并以成功退出。
-        Command::RecordsList { .. } => {
-            eprintln!("note: {why}");
-            conclude(
-                platform,
-                request,
-                decide::records::list(None, platform.state_root()),
-            )
-        }
         // 装不下一个扇区的目标对 `check` 等于没有分区表；对 `layout` 是读失败。
         Command::Check { .. } if matches!(error, observe::CaptureError::TooSmall { .. }) => {
             conclude(
@@ -302,6 +293,7 @@ fn capture_failed(
             exit::ENVIRONMENT
         }
         Command::Layout { .. }
+        | Command::RecordsList { .. }
         | Command::RecordsShow
         | Command::RecordsVerify { .. }
         | Command::Resize(_)

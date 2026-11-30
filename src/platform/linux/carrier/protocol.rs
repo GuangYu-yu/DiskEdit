@@ -60,8 +60,8 @@ pub fn read_frame_within(
     let mut line = Vec::new();
     loop {
         match reader.fill_buf() {
-            Ok(buffer) if buffer.is_empty() => {
-                // 与 read_frame 一致：整条流结束才报关闭，行中结束按已有内容解析。
+            // `fill_buf` 在流末尾返回空切片：整条流结束才报关闭，行中结束按已有内容解析。
+            Ok([]) => {
                 if line.is_empty() {
                     return Err(PlatformError::parse("the carrier closed its output"));
                 }
@@ -84,8 +84,7 @@ pub fn read_frame_within(
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                wait_for(fd, libc::POLLIN, deadline)
-                    .map_err(|error| wait_error(error, timeout))?;
+                wait_for(fd, libc::POLLIN, deadline).map_err(|error| wait_error(error, timeout))?;
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {

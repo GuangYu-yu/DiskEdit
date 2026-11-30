@@ -21,8 +21,27 @@ pub fn list(snapshot: Option<&RecordSnapshot>, root: Option<PathBuf>) -> Decisio
                 target: snapshot.target.display.clone(),
             });
         }
-        if let (Some(bytes), Some(path)) = (&snapshot.record.bytes, &snapshot.record.file) {
-            records.push(entry(path, bytes));
+        match (&snapshot.record.bytes, &snapshot.record.unavailable) {
+            (Some(bytes), _) => {
+                let Some(path) = &snapshot.record.file else {
+                    return Decision::Refuse(Refusal::RecordDirectoryUnresolved {
+                        target: snapshot.target.display.clone(),
+                    });
+                };
+                records.push(entry(path, bytes));
+            }
+            // 记录位置存在但读不出字节：如实拒绝，不能把"读不到"折成空列表。
+            (None, Some(_)) => {
+                let path =
+                    snapshot.record.file.clone().unwrap_or_else(|| {
+                        snapshot.record.directory.clone().expect("目录已判非空")
+                    });
+                return Decision::Refuse(Refusal::RecordUnreadable {
+                    path: path.display().to_string(),
+                });
+            }
+            // 没有记录：空列表是如实答案。
+            (None, None) => {}
         }
     }
     let report = RecordsReport {
@@ -40,9 +59,25 @@ pub fn list(snapshot: Option<&RecordSnapshot>, root: Option<PathBuf>) -> Decisio
 /// 校验一条记录。
 pub fn verify(snapshot: &RecordSnapshot, token: &str) -> Decision {
     let Some(bytes) = &snapshot.record.bytes else {
-        return Decision::Refuse(Refusal::RecordNotFound {
-            token: token.to_owned(),
-        });
+        // "读不到"与"没有这条记录"是两个结论：读不到要保留现场人工检查，
+        // 不存在才按未找到拒绝。
+        return match &snapshot.record.unavailable {
+            Some(_) => {
+                let path = snapshot.record.file.clone().unwrap_or_else(|| {
+                    snapshot
+                        .record
+                        .directory
+                        .clone()
+                        .expect("记录目录未解析时字节必然缺席")
+                });
+                Decision::Refuse(Refusal::RecordUnreadable {
+                    path: path.display().to_string(),
+                })
+            }
+            None => Decision::Refuse(Refusal::RecordNotFound {
+                token: token.to_owned(),
+            }),
+        };
     };
     let id = record_id(bytes);
     if id != token {

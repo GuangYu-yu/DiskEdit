@@ -157,7 +157,8 @@ mod tests {
             Fingerprint::unusable([0x22; 32]),
             Fingerprint::declared("export-a"),
         ] {
-            let decoded = Fingerprint::from_persisted(fingerprint.bytes(), fingerprint.source_flags());
+            let decoded =
+                Fingerprint::from_persisted(fingerprint.bytes(), fingerprint.source_flags());
             assert_eq!(decoded, fingerprint);
             assert_eq!(decoded.strength(), fingerprint.strength());
             assert_eq!(decoded.is_declared(), fingerprint.is_declared());

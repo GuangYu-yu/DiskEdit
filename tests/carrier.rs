@@ -200,16 +200,13 @@ mod bounded {
         let mut reader = BufReader::new(ours);
 
         let started = Instant::now();
-        let error = protocol::read_frame_within(&mut reader, fd, WAIT)
-            .expect_err("从不回帧的对端必须超时");
+        let error =
+            protocol::read_frame_within(&mut reader, fd, WAIT).expect_err("从不回帧的对端必须超时");
         assert!(
             error.to_string().contains("no carrier frame within"),
             "{error}"
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "等待必须有界"
-        );
+        assert!(started.elapsed() < Duration::from_secs(5), "等待必须有界");
 
         drop(reader);
         // 句柄随读取端一起释放：对端再读得到 EOF，而不是继续等待一个活着的连接。
@@ -228,16 +225,14 @@ mod bounded {
     fn a_half_written_frame_still_times_out() {
         // 对端只写了半帧、永不换行：读取不能因为缓冲里有字节就无限等下去。
         let (ours, mut theirs) = UnixStream::pair().expect("建立本地套接字对");
-        theirs
-            .write_all(b"{\"v\":1,\"type\":")
-            .expect("写半帧");
+        theirs.write_all(b"{\"v\":1,\"type\":").expect("写半帧");
         ours.set_nonblocking(true).expect("本端非阻塞");
         let fd = ours.as_raw_fd();
         let mut reader = BufReader::new(ours);
 
         let started = Instant::now();
-        let error = protocol::read_frame_within(&mut reader, fd, WAIT)
-            .expect_err("半帧之后必须超时");
+        let error =
+            protocol::read_frame_within(&mut reader, fd, WAIT).expect_err("半帧之后必须超时");
         assert!(
             error.to_string().contains("no carrier frame within"),
             "{error}"
@@ -275,10 +270,7 @@ mod bounded {
         let error = protocol::emit_within(&mut ours, fd, &frame, WAIT)
             .expect_err("对端不读时写出必须有界失败");
         assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
-        assert!(
-            error.to_string().contains("timed out writing"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("timed out writing"), "{error}");
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "写出等待必须有界"

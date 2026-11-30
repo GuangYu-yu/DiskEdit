@@ -214,7 +214,8 @@ mod tests {
 
     #[test]
     fn the_region_digest_binds_the_start_and_length() {
-        let bytes = vec![0x5au8; 4096];
+        // 夹具长度必须覆盖两个区间的并集：第二个区间从 512 起，需要 4608 字节。
+        let bytes = vec![0x5au8; 512 + 4096];
         let mut left = ShortReader {
             bytes: bytes.clone(),
             per_read: usize::MAX,

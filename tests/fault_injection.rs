@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use diskedit::app::decide::plan::PartitionGeometry;
 use diskedit::app::decide::step::TableSegment;
-use diskedit::app::decide::{
-    OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm,
-};
+use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
 use diskedit::app::execute::{ExecutionState, Outcome};
@@ -297,8 +295,14 @@ impl Platform for Memory {
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))
     }
-    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Err(PlatformError::not_supported("no partitions"))
+    /// 假端口模拟一台带分区节点的整盘：分区设备按真实命名规则派生（`memory1`），
+    /// 其占用与整盘同源。分区级占用探测（挂载/swap/holders）因此可以如常完成。
+    fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+        let name = disk
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
+        Ok(disk.with_file_name(format!("{name}{number}")))
     }
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
         Ok(vec![0u8; len])
@@ -700,8 +704,12 @@ fn table_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
 }
 
 /// 带一条 MBR 分区（起点 LBA 8，共 8 扇区）的盘面。
+///
+/// 空闲条目槽位必须真实为空：残留的填充字节会被解析成"已用分区"，其残留 LBA
+/// 指向介质之外，观察层按表损坏拒绝。
 fn mbr_bytes() -> Vec<u8> {
     let mut bytes = initial_bytes();
+    bytes[446..510].fill(0);
     let entry = 446;
     bytes[entry + 4] = 0x83;
     bytes[entry + 8..entry + 12].copy_from_slice(&8u32.to_le_bytes());
@@ -792,7 +800,12 @@ fn geometry_that_changed_since_planning_is_refused_before_writing() {
     let memory = Memory::new(bytes.clone(), Faults::default());
     let outcome = table::run(&memory, Path::new("memory"), &plan);
     assert_eq!(outcome.state(), ExecutionState::Unwritten);
-    assert_eq!(exit_of(&outcome), REFUSED);
+    assert_eq!(
+        exit_of(&outcome),
+        REFUSED,
+        "几何变化必须按拒绝上报：{:?}",
+        outcome.reason()
+    );
     assert_eq!(memory.target.lock().unwrap().as_slice(), bytes.as_slice());
 }
 
@@ -812,8 +825,16 @@ fn unchanged_evidence_lets_the_table_write_commit() {
     .expect("计划可确认");
     let memory = Memory::new(bytes, Faults::default());
     let outcome = table::run(&memory, Path::new("memory"), &plan);
-    assert_eq!(exit_of(&outcome), SUCCESS);
-    assert_eq!(&memory.target.lock().unwrap()[..SECTOR as usize], &[0x11u8; 512]);
+    assert_eq!(
+        exit_of(&outcome),
+        SUCCESS,
+        "证据未变时表写应提交：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(
+        &memory.target.lock().unwrap()[..SECTOR as usize],
+        &[0x11u8; 512]
+    );
 }
 
 #[test]

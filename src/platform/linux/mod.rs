@@ -673,8 +673,8 @@ fn own_mountinfo() -> PlatformResult<Vec<MountEntry>> {
 /// 进程已退出（`NotFound`）正常跳过；`mountinfo` 存在却读不出来是"查询失败"，上行
 /// 为错误，由调用方转成 `Unknown`——不能静默跳过，否则跨命名空间的占用会被读成空闲。
 fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
-    let entries = std::fs::read_dir("/proc")
-        .map_err(|error| PlatformError::io(Path::new("/proc"), error))?;
+    let entries =
+        std::fs::read_dir("/proc").map_err(|error| PlatformError::io(Path::new("/proc"), error))?;
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -864,7 +864,8 @@ fn file_fingerprint(metadata: &std::fs::Metadata) -> Fingerprint {
     Fingerprint::strong(hasher.finalize().into())
 }
 
-fn block_identity(path: &Path, metadata: &std::fs::Metadata) -> PlatformResult<Fingerprint> {    let name = path
+fn block_identity(path: &Path, metadata: &std::fs::Metadata) -> PlatformResult<Fingerprint> {
+    let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| PlatformError::parse("block device path has no name"))?;

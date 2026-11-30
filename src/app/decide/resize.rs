@@ -17,6 +17,7 @@ use crate::app::observe::{
 use crate::platform::Occupancy;
 
 use super::filesystem;
+use super::plan::PartitionGeometry;
 use super::report::{Report, ResizePreview};
 use super::step::{
     Displacement, Step, StepKind, TableSegment, lba_bytes, sectors_floor, span_bytes, span_sectors,
@@ -24,7 +25,6 @@ use super::step::{
 use super::{
     DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
 };
-use super::plan::PartitionGeometry;
 
 /// 判定一次 `resize`。
 pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
@@ -1173,7 +1173,10 @@ fn pv_online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Option<Decisi
     }
     let usage = snapshot.partition_usage.as_ref()?;
     // 活动 swap 不能走在线 PV；swap 未知同样不能证明可安全处理，交回占用闸拒绝。
-    if matches!(usage.swap_active, Probe::Known(true) | Probe::Unknown { .. }) {
+    if matches!(
+        usage.swap_active,
+        Probe::Known(true) | Probe::Unknown { .. }
+    ) {
         return None;
     }
     // 只有分区设备被 dm 持有（`Used`）才是在线；`Idle` 走离线 PV 链，`Unknown` 交给占用闸。
@@ -1710,23 +1713,46 @@ fn geometry_snapshot(snapshot: &ResizeSnapshot, plan: &Plan) -> Vec<PartitionGeo
         });
     }
     for step in plan.steps() {
-        let (number, start_lba, sectors) = match &step.kind {
+        let geometry = match &step.kind {
             StepKind::MovePartition {
                 partition,
                 source_lba,
                 ..
-            } => (
+            } => Some((
                 *partition,
                 *source_lba,
                 step.regions.first().map(|region| region.len() / sector),
-            ),
+            )),
             StepKind::CopyPartition {
                 source,
                 source_lba,
                 sectors,
                 ..
-            } => (*source, *source_lba, Some(*sectors)),
-            _ => continue,
+            } => Some((*source, *source_lba, Some(*sectors))),
+            // 数据步之外的动作不登记几何：其余步骤声明的是表与元数据区间。
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::WriteTable { .. }
+            | StepKind::AddPartition { .. }
+            | StepKind::DeletePartition { .. }
+            | StepKind::ResizePartition { .. }
+            | StepKind::SetProperty { .. }
+            | StepKind::MakeFilesystem { .. }
+            | StepKind::GrowFilesystem { .. }
+            | StepKind::ShrinkFilesystem { .. }
+            | StepKind::RebuildSwap { .. }
+            | StepKind::GrowFilesystemOnline { .. }
+            | StepKind::ShrinkFilesystemOnline { .. }
+            | StepKind::LvmPvShrink { .. }
+            | StepKind::LvmGrowChain { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => None,
+        };
+        let Some((number, start_lba, sectors)) = geometry else {
+            continue;
         };
         let Some(sectors) = sectors.filter(|sectors| *sectors > 0) else {
             continue;
