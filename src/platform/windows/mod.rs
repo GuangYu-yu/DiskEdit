@@ -67,7 +67,11 @@ impl Platform for WindowsPlatform {
         let file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
         let (volume_serial, file_index) =
             identity::file_id(&file).map_err(|error| PlatformError::io(path, error))?;
-        Ok(file_fingerprint(volume_serial, file_index, metadata.len()))
+        Ok(file_fingerprint(
+            u64::from(volume_serial),
+            file_index,
+            metadata.len(),
+        ))
     }
 
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
@@ -266,7 +270,11 @@ impl TargetHandle for WindowsHandle {
         }
         let (volume_serial, file_index) =
             identity::file_id(&self.file).map_err(|error| PlatformError::io(&self.path, error))?;
-        Ok(file_fingerprint(volume_serial, file_index, metadata.len()))
+        Ok(file_fingerprint(
+            u64::from(volume_serial),
+            file_index,
+            metadata.len(),
+        ))
     }
 
     fn sector_size(&self) -> Option<u64> {
