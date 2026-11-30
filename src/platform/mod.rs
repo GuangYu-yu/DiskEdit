@@ -270,6 +270,11 @@ macro_rules! unsupported_platform {
     };
 }
 
+// 以路径导入给平台子树使用：`mod macos` 在宏定义之前展开，裸词宏在子模块里不可见。
+// 只有 macOS 子树消费这个再导出；其它宿主不会编译到它，故按目标平台收窄，避免未用告警。
+#[cfg(target_os = "macos")]
+pub(crate) use unsupported_platform;
+
 unsupported_platform!(UnsupportedPlatform, "this host");
 
 /// 会写目标的宿主家族。
