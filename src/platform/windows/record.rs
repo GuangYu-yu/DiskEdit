@@ -6,10 +6,16 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::platform::{PlatformError, PlatformResult, RecordEntry};
+
+/// 与 Linux 侧 `O_NOFOLLOW` 对应：打开最后一级时不解析重解析点。
+/// 检查与打开之间路径被换成链接时，句柄落在链接本身上而不是链接目标，
+/// 打开后按元数据拒绝，窗口即告封闭。
+const OPEN_REPARSE_POINT_ITSELF: u32 = 0x0020_0000;
 
 /// 读取记录位置；不是普通文件时给出明确结论，只有真读不到才是错误。
 pub fn read(path: &Path) -> PlatformResult<RecordEntry> {
@@ -21,7 +27,19 @@ pub fn read(path: &Path) -> PlatformResult<RecordEntry> {
     if !metadata.is_file() {
         return Ok(RecordEntry::NotARecoveryFile);
     }
-    let mut file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT_ITSELF)
+        .open(path)
+        .map_err(|error| PlatformError::io(path, error))?;
+    let follows = file
+        .metadata()
+        .map_err(|error| PlatformError::io(path, error))?
+        .file_type()
+        .is_symlink();
+    if follows {
+        return Ok(RecordEntry::NotARecoveryFile);
+    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| PlatformError::io(path, error))?;
@@ -59,8 +77,17 @@ pub fn append(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
     }
     let mut file = OpenOptions::new()
         .append(true)
+        .custom_flags(OPEN_REPARSE_POINT_ITSELF)
         .open(path)
         .map_err(|error| PlatformError::io(path, error))?;
+    let follows = file
+        .metadata()
+        .map_err(|error| PlatformError::io(path, error))?
+        .file_type()
+        .is_symlink();
+    if follows {
+        return Err(PlatformError::parse("a record path is not a regular file"));
+    }
     file.write_all(bytes)
         .and_then(|()| file.sync_data())
         .map_err(|error| PlatformError::io(path, error))

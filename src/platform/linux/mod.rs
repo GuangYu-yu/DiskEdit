@@ -4,7 +4,7 @@
 //! [`crate::platform::Platform`] 与 [`crate::platform::TargetHandle`] 的中立形状。
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -184,11 +184,20 @@ impl Platform for LinuxPlatform {
             .spawn()
             .map_err(|error| PlatformError::io(Path::new(executable), error))?;
         match child.wait_with_output() {
-            Ok(output) => Ok(ToolRun {
-                code: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }),
+            Ok(output) => {
+                // 成功时调用方不会复读输出，把原样字节转写到本进程 stderr，
+                // 保留工具的进度与诊断可见性；失败时由错误文案引用 stderr。
+                if output.status.code() == Some(0) {
+                    let mut terminal = io::stderr().lock();
+                    let _ = terminal.write_all(&output.stdout);
+                    let _ = terminal.write_all(&output.stderr);
+                }
+                Ok(ToolRun {
+                    code: output.status.code(),
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                })
+            }
             Err(error) => Ok(ToolRun {
                 code: None,
                 stdout: String::new(),

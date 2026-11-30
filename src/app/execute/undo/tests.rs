@@ -807,6 +807,39 @@ fn a_record_with_non_monotonic_frames_is_refused_before_writing() {
 }
 
 #[test]
+fn a_compacted_record_still_replays_to_the_postimage() {
+    // 搬移续跑把记录压回"意图 + 最新表区原像 + 最新进度"并重排序号。恢复入口
+    // 按帧种类取内容，不得依赖压实前的帧序与编号：压完再崩，续跑仍须落到写后字节。
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let mut intent = intent_frame();
+    intent.seq = 0;
+    let mut preimage = preimage_frame_with(&original, &after);
+    preimage.seq = 1;
+    let mut progress = intent_frame();
+    progress.seq = 2;
+    progress.kind = FrameKind::Progress;
+    progress.completed = true;
+    let memory = Memory::with_target(original.clone());
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent, preimage, progress]),
+    );
+    let plan = confirmed(
+        RecoverMode::ReplayTableOnly,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert!(recovered(&outcome), "{:?}", outcome.reason());
+    assert_eq!(
+        memory.target.lock().unwrap().as_slice(),
+        after.as_slice(),
+        "压实后的记录续跑仍须落到写后字节"
+    );
+    assert!(memory.get(&record_path()).is_none());
+}
+
+#[test]
 fn an_unfinished_irreversible_record_is_not_reported_as_rollback() {
     // 不可逆步骤（建卷、改数据区）没有原像可回滚。若在外部动作之后、终态帧之前中断，
     // 记录末帧是未完成的不可逆意图：恢复不得报告"已回滚"并删掉记录，必须交人工判定。
