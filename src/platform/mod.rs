@@ -9,13 +9,6 @@
 
 pub mod probe;
 
-#[cfg(target_os = "linux")]
-pub mod linux;
-#[cfg(target_os = "macos")]
-pub mod macos;
-#[cfg(target_os = "windows")]
-pub mod windows;
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -270,12 +263,16 @@ macro_rules! unsupported_platform {
     };
 }
 
-// 以路径导入给平台子树使用：`mod macos` 在宏定义之前展开，裸词宏在子模块里不可见。
-// 只有 macOS 子树消费这个再导出；其它宿主不会编译到它，故按目标平台收窄，避免未用告警。
-#[cfg(target_os = "macos")]
-pub(crate) use unsupported_platform;
-
 unsupported_platform!(UnsupportedPlatform, "this host");
+
+// 平台子树必须在宏定义之后声明：子模块里的裸词宏调用依赖定义先于模块展开。
+// 这不是格式偏好，而是 `macro_rules!` 的词法作用域规则。
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 /// 会写目标的宿主家族。
 ///
