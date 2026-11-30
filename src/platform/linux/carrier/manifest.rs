@@ -90,7 +90,10 @@ fn artifact(value: &Value, name: &str, root: &Path) -> PlatformResult<PathBuf> {
     let relative = field(entry, "path")?;
     let path = inside(root, relative, name)?;
     let declared = hex32(field(entry, "sha256")?, &format!("manifest.{name}.sha256"))?;
-    let actual = digest_file(&path)?;
+    // 只打开一次：canonicalize 之后到取摘要之间不再有换文件的窗口。
+    let mut handle =
+        fs::File::open(&path).map_err(|error| PlatformError::io(&path, error))?;
+    let actual = digest_handle(&mut handle, &path)?;
     if declared != actual {
         return Err(bad(format!(
             "the bundle's {name} does not match manifest.{name}.sha256 (declared {}, read {})",
@@ -157,8 +160,8 @@ fn show(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub(crate) fn digest_file(path: &Path) -> PlatformResult<[u8; 32]> {
-    let mut file = fs::File::open(path).map_err(|error| PlatformError::io(path, error))?;
+/// 对已打开的句柄取摘要；`path` 只用于错误文案。
+fn digest_handle(file: &mut fs::File, path: &Path) -> PlatformResult<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     loop {

@@ -39,8 +39,16 @@ pub enum TableError {
         first: u64,
         last: u64,
     },
+    /// 已定义的 GPT 条目两两重叠（1 起的条目号）。
+    OverlappingEntries { first: usize, second: usize },
     /// MBR 引导签名缺失。
     MbrSignatureMissing,
+    /// 扩展链的起始 EBR 落在 LBA0。
+    ExtendedChainStartZero,
+    /// 扩展链或其中的记录指向容器 `[base, end)` 之外。
+    ExtendedChainOutOfRange { lba: u64, base: u64, end: u64 },
+    /// 扩展链中的已用记录带了非法的引导指示字节。
+    ExtendedEntryBoot { lba: u64, boot: u8 },
     /// 扩展链超过给定上限仍未结束。
     ExtendedChainTooLong { max: usize },
     /// 扩展链出现环或回指自身。
@@ -83,7 +91,21 @@ impl fmt::Display for TableError {
                 f,
                 "entry {index} [{start}, {end}] is outside the usable range [{first}, {last}]"
             ),
+            Self::OverlappingEntries { first, second } => {
+                write!(f, "entries {first} and {second} overlap")
+            }
             Self::MbrSignatureMissing => write!(f, "MBR boot signature is absent"),
+            Self::ExtendedChainStartZero => {
+                write!(f, "extended partition chain starts at LBA 0")
+            }
+            Self::ExtendedChainOutOfRange { lba, base, end } => write!(
+                f,
+                "extended chain points at LBA {lba}, outside the container [{base}, {end})"
+            ),
+            Self::ExtendedEntryBoot { lba, boot } => write!(
+                f,
+                "extended entry at LBA {lba} has boot indicator 0x{boot:02X}"
+            ),
             Self::ExtendedChainTooLong { max } => {
                 write!(f, "extended partition chain exceeds {max} entries")
             }

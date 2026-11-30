@@ -412,6 +412,27 @@ fn gpt_placement_rejects_address_space_overflow() {
 }
 
 #[test]
+fn an_out_of_range_partition_region_is_refused_instead_of_panicking() {
+    use diskedit::app::decide::Refusal;
+    use diskedit::app::decide::filesystem::region;
+    use diskedit::app::observe::PartitionFacts;
+    use diskedit_core::fs::ContentKind;
+
+    // 表项起点加长度越过 64 位地址空间：判定层给出结构化拒绝，而不是 panic。
+    let overflow = PartitionFacts {
+        number: 1,
+        base_bytes: u64::MAX - 1,
+        bytes: 8,
+        content: ContentKind::Unknown,
+    };
+    assert!(
+        matches!(region(&overflow), Err(Refusal::GeometryUnknown { .. })),
+        "越界表项必须转成拒绝，实际：{:?}",
+        region(&overflow)
+    );
+}
+
+#[test]
 fn an_unusable_identity_cannot_plan_a_write() {
     use diskedit::app::decide::{Plan, Refusal};
     use diskedit::app::report::exit::{UNSUPPORTED, exit_of_refusal};

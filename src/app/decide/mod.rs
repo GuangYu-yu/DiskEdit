@@ -28,10 +28,28 @@ pub use refusal::Refusal;
 pub use report::Report;
 pub use step::{Access, PropertyValue, Step, StepKind};
 
+use diskedit_core::region::{Region, RegionError};
+
+use crate::app::observe::{PartitionUsageFacts, Probe};
 use crate::platform::{Occupancy, PartitionMount};
 
 /// 1 MiB 的字节数。
 pub(crate) const MIB: u64 = 1024 * 1024;
+
+/// 由字节起点与长度构造区间。
+///
+/// 判定层只消费观察层给出的表项几何；越界的表项在这里转成结构化拒绝，而不是
+/// panic。这是判定层唯一的区间构造入口，所有调用点共用同一份映射。
+pub(crate) fn region_of_span(start: u64, len: u64) -> Result<Region, Refusal> {
+    Region::sized(start, len).map_err(|error| match error {
+        RegionError::Overflow { .. } => Refusal::GeometryUnknown {
+            why: "the region end overflows the byte offset".to_owned(),
+        },
+        RegionError::Inverted { .. } => Refusal::GeometryUnknown {
+            why: "the region start exceeds its end".to_owned(),
+        },
+    })
+}
 
 /// 未给出 `--chunk` 时搬移/复制内容的块大小。
 pub(crate) const DEFAULT_CHUNK: u64 = 4 << 20;
@@ -59,12 +77,114 @@ pub enum OccupancyScope {
     TargetThenPartition { number: u32 },
 }
 
-/// 计划期所选分区的挂载与 swap 现场。
+/// 计划期所选分区的挂载、swap 与分区设备占用现场。
+///
+/// 三项都用 [`Probe`] 记录：计划只可能在全部 `Known(空闲)` 时产生，执行前重探得到
+/// 的 `Unknown` 会与计划里的 `Known` 不等，从而拒绝写盘。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionUsage {
     pub number: u32,
-    pub mount: PartitionMount,
-    pub swap_active: bool,
+    pub mount: Probe<PartitionMount>,
+    pub swap_active: Probe<bool>,
+    pub occupancy: Probe<Occupancy>,
+}
+
+/// 占用三态的统一准入：只有确定空闲放行。
+///
+/// 整目标 `Used` 与 `Unknown`、分区挂载/swap/holders 的 `Used` 与 `Unknown` 都拒绝；
+/// 只有 `Idle`/`Known(NotMounted|false|Idle)` 才继续。所有写入口都走这里，不各写一份。
+pub(crate) fn admit_usage(
+    occupancy: &Occupancy,
+    partition: Option<&PartitionUsageFacts>,
+) -> Option<Refusal> {
+    admit_whole_occupancy(occupancy).or_else(|| partition.and_then(admit_partition_usage))
+}
+
+/// 整目标占用：`Used` 与 `Unknown` 都拒绝。
+pub(crate) fn admit_whole_occupancy(occupancy: &Occupancy) -> Option<Refusal> {
+    match occupancy {
+        Occupancy::Idle => None,
+        Occupancy::Used { evidence } => Some(Refusal::Occupied {
+            evidence: evidence.clone(),
+        }),
+        Occupancy::Unknown { why } => Some(Refusal::OccupancyUnknown { why: why.clone() }),
+    }
+}
+
+/// 分区级使用：挂载、swap、holders 三项都要确定空闲。
+pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<Refusal> {
+    admit_partition_mount(usage.number, &usage.mount, false)
+        .or_else(|| admit_partition_swap(usage.number, &usage.swap_active))
+        .or_else(|| admit_partition_occupancy(usage.number, &usage.occupancy))
+}
+
+/// 分区挂载：`Unknown` 拒绝；`Elsewhere`/`Ambiguous` 拒绝；`Here` 仅在线路径允许。
+pub(crate) fn admit_partition_mount(
+    number: u32,
+    mount: &Probe<PartitionMount>,
+    allow_here: bool,
+) -> Option<Refusal> {
+    match mount {
+        Probe::Unknown { why } => Some(Refusal::OccupancyUnknown {
+            why: format!("partition #{number} mount state is unknown: {why}"),
+        }),
+        Probe::Known(PartitionMount::NotMounted) => None,
+        Probe::Known(PartitionMount::Here { .. }) if allow_here => None,
+        Probe::Known(PartitionMount::Here { mount_point }) => Some(Refusal::Occupied {
+            evidence: format!(
+                "partition #{number} is mounted at {}",
+                mount_point.display()
+            ),
+        }),
+        Probe::Known(PartitionMount::Elsewhere { mount_point, pid }) => Some(Refusal::TableEdit {
+            why: format!(
+                "partition {number} is mounted at {} in another mount namespace{} — it cannot be \
+                 resized from this one; unmount it there or run inside that namespace",
+                mount_point.display(),
+                match pid {
+                    Some(pid) => format!(" (pid {pid})"),
+                    None => " (the namespace id could not be determined)".to_owned(),
+                }
+            ),
+        }),
+        Probe::Known(PartitionMount::Ambiguous) => Some(Refusal::TableEdit {
+            why: "the partition has more than one mount record in this namespace — unmount the \
+                  stacked layers and retry"
+                .to_owned(),
+        }),
+    }
+}
+
+/// 分区活动 swap：`Unknown` 与活动 swap 都拒绝。
+pub(crate) fn admit_partition_swap(number: u32, swap_active: &Probe<bool>) -> Option<Refusal> {
+    match swap_active {
+        Probe::Unknown { why } => Some(Refusal::OccupancyUnknown {
+            why: format!("partition #{number} swap state is unknown: {why}"),
+        }),
+        Probe::Known(true) => Some(Refusal::Occupied {
+            evidence: format!("partition #{number} is active swap"),
+        }),
+        Probe::Known(false) => None,
+    }
+}
+
+/// 分区设备占用：`Unknown`、`Used`、以及内层 `Unknown` 都拒绝。
+pub(crate) fn admit_partition_occupancy(
+    number: u32,
+    occupancy: &Probe<Occupancy>,
+) -> Option<Refusal> {
+    match occupancy {
+        Probe::Unknown { why } => Some(Refusal::OccupancyUnknown {
+            why: format!("partition #{number} usage is unknown: {why}"),
+        }),
+        Probe::Known(Occupancy::Idle) => None,
+        Probe::Known(Occupancy::Used { evidence }) => Some(Refusal::Occupied {
+            evidence: evidence.clone(),
+        }),
+        Probe::Known(Occupancy::Unknown { why }) => {
+            Some(Refusal::OccupancyUnknown { why: why.clone() })
+        }
+    }
 }
 
 /// 一次判定的结果。

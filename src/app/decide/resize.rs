@@ -11,8 +11,8 @@ use diskedit_core::table::edit::{self, GptTable};
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 use crate::app::observe::{
-    Command, FilesystemSnapshot, PartitionSelector, PriorState, Request, ResizeRequest, SizeSpec,
-    TableFacts, TableFormat,
+    Command, FilesystemSnapshot, PartitionSelector, PriorState, Probe, Request, ResizeRequest,
+    SizeSpec, TableFacts, TableFormat,
 };
 use crate::platform::Occupancy;
 
@@ -24,6 +24,7 @@ use super::step::{
 use super::{
     DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
 };
+use super::plan::PartitionGeometry;
 
 /// 判定一次 `resize`。
 pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
@@ -424,10 +425,9 @@ impl Resizable {
             } => {
                 let bytes = edit::resize_mbr(lba0, number, start, new_end, *total_lba)
                     .map_err(|error| error.to_string())?;
-                Ok(vec![Segment {
-                    region: region(0, bytes.len() as u64),
-                    bytes,
-                }])
+                let region = super::region_of_span(0, bytes.len() as u64)
+                    .map_err(|error| error.describe())?;
+                Ok(vec![Segment { region, bytes }])
             }
         }
     }
@@ -598,13 +598,14 @@ fn pv_chain_step(
         // 才能构造，读取失败不折成"末端为零"。
         let allocated = proven::ExtentEnd::prove(facts)?;
         allocated.fits_within(geometry.new_bytes)?;
+        let region = super::region_of_span(start_bytes, geometry.old_bytes)?;
         return Ok(Some(Step::new(
             StepKind::LvmPvShrink {
                 partition: geometry.number,
                 start_bytes,
                 bytes: geometry.new_bytes,
             },
-            vec![region(start_bytes, geometry.old_bytes)],
+            vec![region],
         )));
     }
     let lv = if resize.grow_lv {
@@ -656,6 +657,7 @@ fn pv_chain_step(
     } else {
         None
     };
+    let region = super::region_of_span(start_bytes, geometry.new_bytes)?;
     Ok(Some(Step::new(
         StepKind::LvmGrowChain {
             partition: geometry.number,
@@ -665,7 +667,7 @@ fn pv_chain_step(
             grow_lv: resize.grow_lv,
             lv,
         },
-        vec![region(start_bytes, geometry.new_bytes)],
+        vec![region],
     )))
 }
 
@@ -924,16 +926,8 @@ fn table_step(
 /// 无分区表（superfloppy）的 resize：文件系统占整盘，唯一有意义的动作是把它撑到
 /// 容器末端；缩与"超过容器"都无分区边界可依，拒绝。
 fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
-    match &snapshot.occupancy {
-        Occupancy::Idle => {}
-        Occupancy::Used { evidence } => {
-            return Decision::Refuse(Refusal::Occupied {
-                evidence: evidence.clone(),
-            });
-        }
-        Occupancy::Unknown { why } => {
-            return Decision::Refuse(Refusal::OccupancyUnknown { why: why.clone() });
-        }
+    if let Some(refusal) = super::admit_whole_occupancy(&snapshot.occupancy) {
+        return Decision::Refuse(refusal);
     }
     if let Some(selector) = resize.partition {
         let shown = match selector {
@@ -1116,16 +1110,22 @@ fn mbr_resizable(lba0: &[u8], total_lba: u64) -> Result<Resizable, Refusal> {
 /// 在线路径之前的使用事实：别的命名空间里的挂载、活动 swap 都不能在本次处理。
 fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     let selected = snapshot.selected.as_ref();
+    let usage = snapshot.partition_usage.as_ref();
     if let Some(partition) = selected {
-        let in_use = matches!(
-            snapshot.partition_mount,
-            Some(
-                crate::platform::PartitionMount::Here { .. }
-                    | crate::platform::PartitionMount::Elsewhere { .. }
-                    | crate::platform::PartitionMount::Ambiguous
+        let in_use = usage.is_some_and(|usage| {
+            matches!(
+                usage.mount,
+                Probe::Known(
+                    crate::platform::PartitionMount::Here { .. }
+                        | crate::platform::PartitionMount::Elsewhere { .. }
+                        | crate::platform::PartitionMount::Ambiguous
+                )
             )
-        );
-        if partition.content == ContentKind::Lvm2Pv && (snapshot.online.is_some() || in_use) {
+        });
+        let mount_unknown = usage.is_some_and(|usage| matches!(usage.mount, Probe::Unknown { .. }));
+        if partition.content == ContentKind::Lvm2Pv
+            && (snapshot.online.is_some() || in_use || mount_unknown)
+        {
             return Some(Refusal::TableEdit {
                 why: "an LVM2 PV cannot be resized while its partition may be held by active \
                       volumes — the online PV geometry path is not available in this build; \
@@ -1138,37 +1138,21 @@ fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     // 下面两条成因的文案写明被占用的分区号；选中分区读不到时不在这里判断，
     // 交给调用方按既有的"分区缺失/无表"拒绝路径。
     let number = selected.map(|partition| partition.number)?;
-    if let Some(mount) = &snapshot.partition_mount {
-        match mount {
-            crate::platform::PartitionMount::Here { .. }
-            | crate::platform::PartitionMount::NotMounted => {}
-            crate::platform::PartitionMount::Elsewhere { mount_point, pid } => {
-                return Some(Refusal::TableEdit {
-                    why: format!(
-                        "partition {number} is mounted at {} in another mount namespace{} — it \
-                         cannot be resized from this one; unmount it there or run inside that \
-                         namespace",
-                        mount_point.display(),
-                        match pid {
-                            Some(pid) => format!(" (pid {pid})"),
-                            None => " (the namespace id could not be determined)".to_owned(),
-                        }
-                    ),
-                });
-            }
-            crate::platform::PartitionMount::Ambiguous => {
-                return Some(Refusal::TableEdit {
-                    why: "the partition has more than one mount record in this namespace — \
-                          unmount the stacked layers and retry"
-                        .to_owned(),
-                });
-            }
+    super::admit_whole_occupancy(&snapshot.occupancy)?;
+    match usage {
+        Some(usage) => {
+            // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
+            // swap 与未知都拒绝。
+            super::admit_partition_mount(number, &usage.mount, true)?;
+            super::admit_partition_swap(number, &usage.swap_active)?;
         }
-    }
-    if snapshot.swap_active == Some(true) {
-        return Some(Refusal::TableEdit {
-            why: format!("partition {number} is active swap — run swapoff first"),
-        });
+        // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。
+        None if snapshot.target.kind.is_block_device() => {
+            return Some(Refusal::FactUnknown {
+                what: format!("partition #{number} usage was not captured"),
+            });
+        }
+        None => {}
     }
     None
 }
@@ -1187,11 +1171,13 @@ fn pv_online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Option<Decisi
     if !snapshot.target.kind.is_block_device() || snapshot.online.is_some() {
         return None;
     }
-    if snapshot.swap_active == Some(true) {
+    let usage = snapshot.partition_usage.as_ref()?;
+    // 活动 swap 不能走在线 PV；swap 未知同样不能证明可安全处理，交回占用闸拒绝。
+    if matches!(usage.swap_active, Probe::Known(true) | Probe::Unknown { .. }) {
         return None;
     }
-    // 只有被 dm 持有（`Used`）才是在线；`Idle` 走离线 PV 链，`Unknown` 交给占用闸。
-    if !matches!(snapshot.occupancy, Occupancy::Used { .. }) {
+    // 只有分区设备被 dm 持有（`Used`）才是在线；`Idle` 走离线 PV 链，`Unknown` 交给占用闸。
+    if !matches!(usage.occupancy, Probe::Known(Occupancy::Used { .. })) {
         return None;
     }
     Some(pv_online_decide(snapshot, resize, partition))
@@ -1538,6 +1524,10 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         },
         Vec::new(),
     );
+    let fs_region = match super::region_of_span(start_bytes, bytes) {
+        Ok(region) => region,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let filesystem_step = if shrink {
         Step::new(
             StepKind::ShrinkFilesystemOnline {
@@ -1548,7 +1538,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
                 filesystem,
                 bytes,
             },
-            vec![region(start_bytes, bytes)],
+            vec![fs_region],
         )
     } else {
         Step::new(
@@ -1560,7 +1550,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
                 filesystem,
                 bytes,
             },
-            vec![region(start_bytes, bytes)],
+            vec![fs_region],
         )
     };
     // 收缩必须先缩文件系统，再写表与内核视图；扩容次序相反。
@@ -1637,19 +1627,15 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    match &snapshot.occupancy {
-        Occupancy::Idle => None,
-        Occupancy::Used { evidence } => Some(Refusal::Occupied {
-            evidence: evidence.clone(),
-        }),
-        Occupancy::Unknown { why } => Some(Refusal::OccupancyUnknown { why: why.clone() }),
-    }
+    super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
+    let geometry = geometry_snapshot(snapshot, &plan);
     let plan = plan
         .with_occupancy(occupancy_snapshot(snapshot))
-        .with_stamp(snapshot.stamp);
+        .with_stamp(snapshot.stamp)
+        .with_geometry(geometry);
     match &snapshot.prior {
         PriorState::Absent => {}
         PriorState::Unreadable => {
@@ -1678,36 +1664,82 @@ fn record_path(snapshot: &ResizeSnapshot) -> String {
 
 /// 本次观察得到的占用现场。
 ///
-/// 整目标结论在 PV 路径上先按分区设备（DM 持有者）探到，占用范围随目标形态记录；
-/// 设备形态下所选分区的挂载与 swap 一并带上，执行层据此逐项比对。
+/// 整目标占用按目标形态记录；设备形态下所选分区的挂载、swap 与分区设备占用一并
+/// 带上，执行层据此逐项重探比对。镜像 PV 的收尾允许 dm 持有的 loop，故用 `TargetLvm`。
 fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
     let selected = snapshot.selected.as_ref();
     let is_pv = selected.is_some_and(|partition| partition.content == ContentKind::Lvm2Pv);
-    let scope = if !is_pv {
-        OccupancyScope::Target
-    } else if snapshot.target.kind.is_block_device() {
-        match selected {
-            Some(partition) => OccupancyScope::TargetThenPartition {
-                number: partition.number,
-            },
-            None => OccupancyScope::TargetLvm,
-        }
-    } else {
+    let scope = if is_pv && !snapshot.target.kind.is_block_device() {
         OccupancyScope::TargetLvm
+    } else {
+        OccupancyScope::Target
     };
-    let partition = match (selected, &snapshot.partition_mount, snapshot.swap_active) {
-        (Some(partition), Some(mount), Some(swap_active)) => Some(PartitionUsage {
-            number: partition.number,
-            mount: mount.clone(),
-            swap_active,
-        }),
-        _ => None,
-    };
+    let partition = snapshot
+        .partition_usage
+        .as_ref()
+        .map(|usage| PartitionUsage {
+            number: usage.number,
+            mount: usage.mount.clone(),
+            swap_active: usage.swap_active.clone(),
+            occupancy: usage.occupancy.clone(),
+        });
     OccupancySnapshot {
         scope,
         occupancy: snapshot.occupancy.clone(),
         partition,
     }
+}
+
+/// 本次观察得到的受影响分区几何：所选分区，以及计划要搬移/复制的内容源。
+///
+/// 执行层重读分区表后逐个核对起点与长度；任一不符说明表已被外部改动，写表会让
+/// 计划里的新几何覆盖掉别人的改动，因此拒绝。
+fn geometry_snapshot(snapshot: &ResizeSnapshot, plan: &Plan) -> Vec<PartitionGeometry> {
+    let sector = snapshot.target.sector_size;
+    if sector == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(selected) = &snapshot.selected
+        && let Some(sectors) = span_sectors(selected.first_lba, selected.last_lba)
+    {
+        out.push(PartitionGeometry {
+            number: selected.number,
+            start_lba: selected.first_lba,
+            sectors,
+        });
+    }
+    for step in plan.steps() {
+        let (number, start_lba, sectors) = match &step.kind {
+            StepKind::MovePartition {
+                partition,
+                source_lba,
+                ..
+            } => (
+                *partition,
+                *source_lba,
+                step.regions.first().map(|region| region.len() / sector),
+            ),
+            StepKind::CopyPartition {
+                source,
+                source_lba,
+                sectors,
+                ..
+            } => (*source, *source_lba, Some(*sectors)),
+            _ => continue,
+        };
+        let Some(sectors) = sectors.filter(|sectors| *sectors > 0) else {
+            continue;
+        };
+        out.push(PartitionGeometry {
+            number,
+            start_lba,
+            sectors,
+        });
+    }
+    out.sort_by_key(|geometry| geometry.number);
+    out.dedup();
+    out
 }
 
 fn unusable(snapshot: &ResizeSnapshot) -> Refusal {
@@ -1789,7 +1821,7 @@ impl Relocation {
                 chunk: DEFAULT_CHUNK,
                 ntfs_hidden: self.ntfs_hidden,
             },
-            vec![region(start_bytes, len_bytes)],
+            vec![super::region_of_span(start_bytes, len_bytes)?],
         ))
     }
 }
@@ -1843,10 +1875,6 @@ fn plan_relocations(
     // 右移先动最右侧的，落盘顺序与数据搬运的依赖一致。
     planned.sort_by_key(|relocation| std::cmp::Reverse(relocation.old_start));
     Ok(planned)
-}
-
-fn region(start: u64, len: u64) -> diskedit_core::region::Region {
-    diskedit_core::region::Region::sized(start, len).expect("由当前盘面导出的区间自洽")
 }
 
 // ---------------------------------------------------------------------------
@@ -1935,13 +1963,17 @@ fn fs_offline(snapshot: &FilesystemSnapshot) -> Decision {
     if let Some((program, _)) = snapshot.tools.iter().find(|(_, available)| !available) {
         return Decision::Refuse(Refusal::ToolMissing { program: *program });
     }
+    let region = match filesystem::region(partition) {
+        Ok(region) => region,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let step = Step::new(
         StepKind::GrowFilesystem {
             partition: partition.number,
             filesystem,
             bytes: partition.bytes,
         },
-        vec![filesystem::region(partition)],
+        vec![region],
     );
     filesystem::finish(
         snapshot,
@@ -2030,6 +2062,10 @@ fn filesystem_online(snapshot: &FilesystemSnapshot, requested: Option<&SizeSpec>
             why: "the target gives no comparable identity".to_owned(),
         });
     };
+    let region = match filesystem::region(selected) {
+        Ok(region) => region,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let step = Step::new(
         StepKind::GrowFilesystemOnline {
             mount_point,
@@ -2039,7 +2075,7 @@ fn filesystem_online(snapshot: &FilesystemSnapshot, requested: Option<&SizeSpec>
             filesystem,
             bytes: selected.bytes,
         },
-        vec![filesystem::region(selected)],
+        vec![region],
     );
     filesystem::finish(
         snapshot,

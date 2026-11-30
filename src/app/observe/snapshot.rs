@@ -9,11 +9,88 @@ use std::path::PathBuf;
 use diskedit_core::fingerprint::{Fingerprint, Strength};
 use diskedit_core::geometry::SectorSize;
 
-use crate::platform::{Occupancy, Platform, PlatformError, PlatformResult, TargetKind};
+use crate::platform::{
+    Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, TargetKind,
+};
 
 use super::records::{self, RecordState};
 use super::table::{self, TableView};
 use super::{Command, Request};
+
+/// 一项"采集可能失败"的事实。
+///
+/// `Known` 是确实探到的值；`Unknown` 是没探到——读失败、平台不支持、跨命名空间读不到都
+/// 落在它上面。禁止再用 `Option` 同时表示"确实没有"和"没查到"：前者是 `Known`，后者是
+/// `Unknown`，判定层据此只放行 `Known(空闲)`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe<T> {
+    /// 已探到的事实。
+    Known(T),
+    /// 没探到，附原因。
+    Unknown { why: String },
+}
+
+impl<T> Probe<T> {
+    /// 确实探到的事实。
+    pub fn known(value: T) -> Self {
+        Self::Known(value)
+    }
+
+    /// 没探到的事实。
+    pub fn unknown(why: impl Into<String>) -> Self {
+        Self::Unknown { why: why.into() }
+    }
+
+    /// 把端口调用的结果转成三态；失败不折叠成"没有"。
+    pub fn from_result(result: PlatformResult<T>, what: &str) -> Self {
+        match result {
+            Ok(value) => Self::Known(value),
+            Err(error) => Self::Unknown {
+                why: format!("{what} could not be probed: {error}"),
+            },
+        }
+    }
+}
+
+/// 一个分区的使用事实：挂载、活动 swap、分区设备占用。
+///
+/// 这三项都可能采集失败，统一用 [`Probe`] 表达；任一项 `Unknown` 都由判定层拒绝。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionUsageFacts {
+    pub number: u32,
+    pub mount: Probe<PartitionMount>,
+    pub swap_active: Probe<bool>,
+    /// 分区设备自身的占用（holders/挂载/swap）；镜像形态不适用。
+    pub occupancy: Probe<Occupancy>,
+}
+
+/// 采集一个分区的使用事实；任何一项读不到都留下 `Unknown`，不折成"没有"。
+pub fn capture_partition_usage(
+    platform: &dyn Platform,
+    disk: &std::path::Path,
+    number: u32,
+) -> PartitionUsageFacts {
+    let mount = Probe::from_result(
+        platform.partition_mount(disk, number),
+        "the partition mount state",
+    );
+    let swap_active = Probe::from_result(
+        platform.swap_active(disk, number),
+        "the partition swap state",
+    );
+    let occupancy = Probe::from_result(
+        platform
+            .partition_device(disk, number)
+            .and_then(|device| platform.occupancy(&device)),
+        "the partition usage",
+    );
+    PartitionUsageFacts {
+        number,
+        mount,
+        swap_active,
+        occupancy,
+    }
+}
 
 /// 快照采集失败。
 #[derive(Debug)]

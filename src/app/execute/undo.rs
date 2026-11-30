@@ -73,6 +73,8 @@ pub(super) struct Site {
     pub(super) file: PathBuf,
     /// 锁内读到的记录字节；没有记录时为 `None`。
     pub(super) bytes: Option<Vec<u8>>,
+    /// 记录目录上的独占锁；生命周期覆盖整个写路径，不能只活到准入结束。
+    _lock: Box<dyn crate::platform::StateLock>,
 }
 
 /// 锁内现场准入：建目录、取锁、重探身份、读记录。
@@ -93,7 +95,7 @@ pub(super) fn prepare(
     platform
         .create_directory_all(&directory)
         .map_err(|error| (ExecError::from(error), false))?;
-    let _lock = platform
+    let lock = platform
         .lock_state(&directory.join(LOCK_FILE))
         .map_err(|error| (ExecError::from(error), false))?;
     // 持锁后重探身份，计划指向的对象必须仍是当前对象。
@@ -110,6 +112,7 @@ pub(super) fn prepare(
         directory,
         file,
         bytes,
+        _lock: lock,
     })
 }
 

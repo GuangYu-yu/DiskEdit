@@ -1,7 +1,8 @@
 //! 目标指纹与其可比较等级。
 //!
 //! 指纹只回答"这两次观测是不是同一个目标"。只有 [`Strength::Strong`] 的指纹
-//! 才能用于写入与记录身份；不可用等级不构成身份，比较一律不成立。
+//! 才能用于写入与记录身份；不可用等级不构成身份，比较一律不成立。身份来源
+//! （设备事实还是用户声明）也是身份的一部分：来源不同就不能互相认定。
 
 /// 指纹的可比较等级。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,11 @@ pub enum Strength {
     /// 不足以识别目标。
     Unusable,
 }
+
+/// 载荷来源标记：该指纹不可用于比较。
+const FLAG_UNUSABLE: u8 = 0b01;
+/// 载荷来源标记：身份来自用户声明的名字。
+const FLAG_DECLARED: u8 = 0b10;
 
 /// 目标的稳定指纹：等级 + 32 字节。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,18 +52,40 @@ impl Fingerprint {
     /// 同一个载体续跑必须沿用同一个名字，换了名字就找不到原有记录。
     /// 只用于自动身份不可得的目标；能被设备自身稳定识别的目标不使用它。
     pub fn declared(name: &str) -> Self {
-        // 32 字节由四个不同种子的 FNV-1a 展开；算法固定、跨版本稳定，仅供相等比较。
-        let mut bytes = [0u8; 32];
-        for (index, chunk) in bytes.chunks_mut(8).enumerate() {
-            let seed = 0xcbf2_9ce4_8422_2325u64
-                .wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            chunk.copy_from_slice(&fnv1a64_seeded(name.as_bytes(), seed).to_le_bytes());
-        }
+        // 32 字节由规范编码经 SHA-256 展开；算法固定、跨版本稳定，仅供相等比较。
+        let bytes = crate::record::seal::digest(crate::record::seal::DECLARED_DOMAIN, |encoder| {
+            encoder.field(name.as_bytes());
+        });
         Self {
             strength: Strength::Strong,
             bytes,
             declared: true,
         }
+    }
+
+    /// 由记录里持久化的字节与来源标记重建指纹。
+    ///
+    /// 未定义的标记位被忽略；载荷前缀自带 CRC，来源标记被改写会先在 CRC 处暴露。
+    pub const fn from_persisted(bytes: [u8; 32], flags: u8) -> Self {
+        let strength = if flags & FLAG_UNUSABLE == 0 {
+            Strength::Strong
+        } else {
+            Strength::Unusable
+        };
+        Self {
+            strength,
+            bytes,
+            declared: flags & FLAG_DECLARED != 0,
+        }
+    }
+
+    /// 记录载荷里使用的来源标记。
+    pub const fn source_flags(self) -> u8 {
+        let strength = match self.strength {
+            Strength::Strong => 0,
+            Strength::Unusable => FLAG_UNUSABLE,
+        };
+        strength | if self.declared { FLAG_DECLARED } else { 0 }
     }
 
     pub const fn strength(self) -> Strength {
@@ -73,22 +101,13 @@ impl Fingerprint {
         self.bytes
     }
 
-    /// 两个指纹是否指向同一目标；任一方不可比较时结论为否。
+    /// 两个指纹是否指向同一目标；任一方不可比较，或来源等级不同，结论为否。
     pub fn matches(self, other: Self) -> bool {
         self.strength == Strength::Strong
             && other.strength == Strength::Strong
+            && self.declared == other.declared
             && self.bytes == other.bytes
     }
-}
-
-/// 带种子的 FNV-1a 64，用于把声明名稳定展开成指纹字节。
-fn fnv1a64_seeded(bytes: &[u8], seed: u64) -> u64 {
-    let mut hash = seed;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 #[cfg(test)]
@@ -129,5 +148,29 @@ mod tests {
         assert!(first.is_declared());
         assert!(!Fingerprint::strong([0x42; 32]).is_declared());
         assert!(!Fingerprint::unusable([0; 32]).is_declared());
+    }
+
+    #[test]
+    fn persisted_source_flags_survive_a_round_trip() {
+        for fingerprint in [
+            Fingerprint::strong([0x11; 32]),
+            Fingerprint::unusable([0x22; 32]),
+            Fingerprint::declared("export-a"),
+        ] {
+            let decoded = Fingerprint::from_persisted(fingerprint.bytes(), fingerprint.source_flags());
+            assert_eq!(decoded, fingerprint);
+            assert_eq!(decoded.strength(), fingerprint.strength());
+            assert_eq!(decoded.is_declared(), fingerprint.is_declared());
+        }
+    }
+
+    #[test]
+    fn the_identity_source_is_part_of_the_comparison() {
+        let named = Fingerprint::declared("export-a");
+        // 同一串字节，但来源不是用户声明：不能与声明身份互相认定。
+        let device = Fingerprint::from_persisted(named.bytes(), 0);
+        assert!(!device.is_declared());
+        assert!(!named.matches(device));
+        assert!(named.matches(Fingerprint::declared("export-a")));
     }
 }

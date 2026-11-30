@@ -57,13 +57,17 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     {
         return Decision::Refuse(Refusal::PropertyRefused { why });
     }
+    let region = match region(partition) {
+        Ok(region) => region,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let step = Step::new(
         StepKind::MakeFilesystem {
             partition: partition.number,
             filesystem: *filesystem,
             label: label.clone(),
         },
-        vec![region(partition)],
+        vec![region],
     );
     finish(
         snapshot,

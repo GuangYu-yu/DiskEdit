@@ -10,9 +10,8 @@ use super::digest::{Digest, digest, read_region};
 use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::step::TableSegment;
-use crate::app::decide::{ConfirmedPlan, OccupancyScope, Step, StepKind};
-use crate::app::observe::new::stamp_of;
-use crate::platform::{Occupancy, Platform, PlatformResult, TargetHandle};
+use crate::app::decide::{ConfirmedPlan, Step, StepKind};
+use crate::platform::Platform;
 
 /// 读原像与摘要时分段大小。
 const CHUNK: usize = 1 << 20;
@@ -47,20 +46,11 @@ pub(super) fn execute_plan(
                 false,
             )
         })?;
-    let (segment_size, stamp, segments) = table_parts(step)?;
-    occupancy_unchanged(platform, target, plan).map_err(|error| (error, false))?;
+    let (segment_size, segments) = table_parts(step)?;
     match super::filesystem::ensure_block_capability(platform, target) {
         Ok(()) => {}
         Err(error @ ExecError::Unsupported(_)) if refresh => {
-            return execute_via_carrier(
-                platform,
-                target,
-                plan,
-                segment_size,
-                stamp,
-                segments,
-                error,
-            );
+            return execute_via_carrier(platform, target, plan, segment_size, segments, error);
         }
         Err(error) => return Err((error, false)),
     }
@@ -75,24 +65,9 @@ pub(super) fn execute_plan(
     }
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
-    // 持锁后重探身份：计划指向的对象必须仍是当前对象。
-    if !super::identity_still_matches(platform, target, plan.identity()) {
-        return Err((
-            ExecError::IdentityChanged("target identity changed after planning".to_owned()),
-            false,
-        ));
-    }
-    // 摘要核对必须与写入同处一锁：锁外算完再等锁，另一个实例可以在中间写完并提交，
-    // 这里就会拿它之前的几何覆盖掉它的表。
-    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
-    if current != stamp {
-        return Err((
-            ExecError::IdentityChanged(
-                "the target bytes changed after the plan was made".to_owned(),
-            ),
-            false,
-        ));
-    }
+    // 持锁后的唯一重验：身份取自句柄，摘要与占用取自已打开的目标。
+    super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
+        .map_err(|error| (error, false))?;
 
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
@@ -146,7 +121,6 @@ fn execute_via_carrier(
     target: &Path,
     plan: &ConfirmedPlan,
     segment_size: u64,
-    stamp: [u8; 32],
     segments: &[TableSegment],
     unsupported: ExecError,
 ) -> Result<Option<String>, (ExecError, bool)> {
@@ -164,23 +138,11 @@ fn execute_via_carrier(
             false,
         ));
     }
-    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
-    if current != stamp {
-        return Err((
-            ExecError::IdentityChanged(
-                "the target bytes changed after the plan was made".to_owned(),
-            ),
-            false,
-        ));
-    }
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
-    if !super::identity_still_matches(platform, target, plan.identity()) {
-        return Err((
-            ExecError::IdentityChanged("target identity changed after planning".to_owned()),
-            false,
-        ));
-    }
+    // 载体写的是同一块盘的字节：交出去之前同样过写前重验闸。
+    super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
+        .map_err(|error| (error, false))?;
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
         let bytes =
@@ -224,102 +186,16 @@ fn execute_via_carrier(
     }
 }
 
-/// 写表前重探占用，并与计划期的快照逐项比对；任何差异都拒绝。
-///
-/// 计划不携带占用现场时没有可比对的项（不适用，例如纯文件系统计划）。占用读不
-/// 出来同样拒绝：不能证明目标空闲时不能写表。搬移/复制在自己的写表步之前也调用
-/// 这里，两条写路径共用同一份判据与探测范围。
-pub(super) fn occupancy_unchanged(
-    platform: &dyn Platform,
-    target: &Path,
-    plan: &ConfirmedPlan,
-) -> Result<(), ExecError> {
-    let Some(snapshot) = plan.occupancy() else {
-        return Ok(());
-    };
-    let observed = reprobe(platform, target, snapshot.scope.clone()).map_err(|error| {
-        ExecError::IdentityChanged(format!("the target's usage could not be probed: {error}"))
-    })?;
-    if observed != snapshot.occupancy {
-        return Err(ExecError::IdentityChanged(format!(
-            "the target's usage changed after planning: {}, now {}",
-            usage_summary(&snapshot.occupancy),
-            usage_summary(&observed)
-        )));
-    }
-    let Some(partition) = &snapshot.partition else {
-        return Ok(());
-    };
-    let mount = platform
-        .partition_mount(target, partition.number)
-        .map_err(|error| {
-            ExecError::IdentityChanged(format!(
-                "partition #{} usage could not be probed: {error}",
-                partition.number
-            ))
-        })?;
-    if mount != partition.mount {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition #{} mount changed after planning",
-            partition.number
-        )));
-    }
-    let swap_active = platform
-        .swap_active(target, partition.number)
-        .map_err(|error| {
-            ExecError::IdentityChanged(format!(
-                "partition #{} swap usage could not be probed: {error}",
-                partition.number
-            ))
-        })?;
-    if swap_active != partition.swap_active {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition #{} swap usage changed after planning",
-            partition.number
-        )));
-    }
-    Ok(())
-}
-
-/// 按计划记录的占用范围重新探测整目标占用。
-fn reprobe(
-    platform: &dyn Platform,
-    target: &Path,
-    scope: OccupancyScope,
-) -> PlatformResult<Occupancy> {
-    match scope {
-        OccupancyScope::Target => platform.occupancy(target),
-        OccupancyScope::TargetLvm => platform.occupancy_for_lvm(target),
-        OccupancyScope::TargetThenPartition { number } => {
-            let base = platform.occupancy_for_lvm(target)?;
-            if !matches!(base, Occupancy::Idle) {
-                return Ok(base);
-            }
-            let device = platform.partition_device(target, number)?;
-            platform.occupancy(&device)
-        }
-    }
-}
-
-fn usage_summary(occupancy: &Occupancy) -> String {
-    match occupancy {
-        Occupancy::Idle => "idle".to_owned(),
-        Occupancy::Used { evidence } => format!("in use ({evidence})"),
-        Occupancy::Unknown { why } => format!("unknown ({why})"),
-    }
-}
-
-/// 表写步骤的三元组：扇区大小、写前摘要、分段。
-type TableWrite<'a> = (u64, [u8; 32], &'a [TableSegment]);
+/// 表写步骤的二元组：扇区大小与分段；写前摘要由统一闸自行取用。
+type TableWrite<'a> = (u64, &'a [TableSegment]);
 
 fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
     match &step.kind {
         StepKind::WriteTable {
             segment_size,
-            stamp,
             segments,
             ..
-        } => Ok((*segment_size, *stamp, segments)),
+        } => Ok((*segment_size, segments)),
         StepKind::Inspect
         | StepKind::Check { .. }
         | StepKind::ListRecords
@@ -345,12 +221,6 @@ fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
             false,
         )),
     }
-}
-
-fn current_stamp(handle: &mut dyn TargetHandle, sector_size: u64) -> Result<[u8; 32], ExecError> {
-    stamp_of(handle, handle.len(), sector_size).map_err(|error| {
-        ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
-    })
 }
 
 /// 把执行错误归档为可报告的终态。

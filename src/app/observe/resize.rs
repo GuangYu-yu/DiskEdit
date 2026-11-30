@@ -13,7 +13,10 @@ use crate::platform::{MountFacts, Occupancy, PartitionMount, Platform, TargetKin
 use super::edit::{self, TableFacts};
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
-use super::snapshot::{CaptureError, TargetFacts, open_target, record_state};
+use super::snapshot::{
+    CaptureError, PartitionUsageFacts, Probe, TargetFacts, capture_partition_usage, open_target,
+    record_state,
+};
 use super::table::{self, PartitionView, TableView};
 use super::{Command, PartitionSelector, Request, ResizeRequest, SizeSpec};
 
@@ -40,10 +43,8 @@ pub struct ResizeSnapshot {
     pub lvm: Option<LvmFacts>,
     /// 所选分区正在本命名空间里挂载时的在线现场；离线形态为 `None`。
     pub online: Option<OnlineFacts>,
-    /// 设备形态下所选分区在全部可读挂载命名空间里的使用情况。
-    pub partition_mount: Option<PartitionMount>,
-    /// 设备形态下所选分区是否是活动 swap。
-    pub swap_active: Option<bool>,
+    /// 设备形态下所选分区的使用事实（挂载、活动 swap、分区设备占用）；镜像形态为 `None`。
+    pub partition_usage: Option<PartitionUsageFacts>,
     /// 收缩 ext 时的最小字节估算（只读探针报的最小块数 × 超级块报的块大小）。
     /// 非 ext、非收缩、`--no-fs`、在线形态或工具缺失时为 `None`；探针本身失败为
     /// `Some(Err)`，由判定层折成 `MinimumSizeUnknown` 拒绝。
@@ -126,41 +127,34 @@ pub fn capture_resize(
     let is_pv = selected
         .as_ref()
         .is_some_and(|partition| partition.content == ContentKind::Lvm2Pv);
-    let occupancy = if is_pv && target.kind.is_block_device() {
-        // 整盘占用看不到分区级的 holders（dm/LV 持有 PV 分区）；PV 的离线路径要能在
-        // 仍被持有的分区上写表，必须先单独确认该分区空闲。
-        let base = platform.occupancy_for_lvm(&target.path)?;
-        match &selected {
-            Some(partition) if matches!(base, Occupancy::Idle) => {
-                let device = platform.partition_device(&target.path, partition.number)?;
-                platform.occupancy(&device)?
-            }
-            _ => base,
-        }
-    } else if is_pv {
+    // PV 镜像的 loop 被 dm 栈持有时仍可收尾；其余形态按整目标占用判定。
+    let occupancy = if is_pv && !target.kind.is_block_device() {
         platform.occupancy_for_lvm(&target.path)?
     } else {
         occupancy
     };
-    // 设备形态：所选分区可能正被挂载或用作 swap。整盘占用看不到分区级使用，
-    // 必须在锁前如实采集；读不出来就是采集失败，不折叠成"未挂载"。
-    let (partition_mount, swap_active) = match &selected {
-        Some(partition) if target.kind.is_block_device() => (
-            Some(platform.partition_mount(&target.path, partition.number)?),
-            Some(platform.swap_active(&target.path, partition.number)?),
-        ),
-        _ => (None, None),
-    };
-    let online = match (&partition_mount, &selected) {
-        (Some(PartitionMount::Here { mount_point }), Some(partition)) if !is_pv => {
-            let device = platform.partition_device(&target.path, partition.number)?;
-            Some(OnlineFacts {
-                mount_point: mount_point.clone(),
-                device,
-                disk: target.path.clone(),
-                partition: partition.number,
-            })
+    // 设备形态：所选分区的挂载、swap 与 holders 都要在锁前如实采集。任何一项读不到
+    // 都是 `Unknown`，不折叠成"未挂载/空闲"；整盘占用看不到分区级的 dm 持有者，所以
+    // 不再按"内容是否识别为 PV"决定要不要探分区，而是只要选中就探。
+    let partition_usage = match &selected {
+        Some(partition) if target.kind.is_block_device() => {
+            Some(capture_partition_usage(platform, &target.path, partition.number))
         }
+        _ => None,
+    };
+    let online = match (&partition_usage, &selected) {
+        (Some(usage), Some(partition)) if !is_pv => match &usage.mount {
+            Probe::Known(PartitionMount::Here { mount_point }) => {
+                let device = platform.partition_device(&target.path, partition.number)?;
+                Some(OnlineFacts {
+                    mount_point: mount_point.clone(),
+                    device,
+                    disk: target.path.clone(),
+                    partition: partition.number,
+                })
+            }
+            _ => None,
+        },
         _ => None,
     };
     let mut programs = match (&selected, whole_content) {
@@ -216,8 +210,7 @@ pub fn capture_resize(
         tools,
         lvm,
         online,
-        partition_mount,
-        swap_active,
+        partition_usage,
         min_bytes,
     })
 }
@@ -291,14 +284,28 @@ fn capture_mounted(
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
         .collect();
-    let swap_active = Some(platform.swap_active(&target.path, number)?);
+    // 在线形态：目标就是用户已挂载的挂载点，占用闸改由在线前置处理；这里仍如实
+    // 探测整盘占用与分区级使用，读不到就是 `Unknown`，不再硬编码成空闲。
+    let occupancy = platform.occupancy(&target.path)?;
+    let partition_usage = Some(capture_partition_usage(platform, &target.path, number));
+    let online = match &partition_usage {
+        Some(usage) => match &usage.mount {
+            Probe::Known(PartitionMount::Here { mount_point }) => Some(OnlineFacts {
+                mount_point: mount_point.clone(),
+                device,
+                disk,
+                partition: number,
+            }),
+            _ => None,
+        },
+        None => None,
+    };
     Ok(ResizeSnapshot {
         target: TargetFacts {
             sector_size,
             ..target
         },
-        // 在线形态跳过占用闸：目标正被用户的挂载占用。
-        occupancy: Occupancy::Idle,
+        occupancy,
         record,
         prior,
         view,
@@ -310,14 +317,8 @@ fn capture_mounted(
         selected,
         tools,
         lvm: None,
-        online: Some(OnlineFacts {
-            mount_point: path.to_path_buf(),
-            device,
-            disk,
-            partition: number,
-        }),
-        partition_mount: None,
-        swap_active,
+        online,
+        partition_usage,
         min_bytes: None,
     })
 }

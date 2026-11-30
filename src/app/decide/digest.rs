@@ -1,137 +1,89 @@
-//! 计划摘要：把目标指纹与步骤序列折叠成 32 字节。
+//! 计划摘要：把目标身份、身份来源、步骤序列与容量折叠成 32 字节。
 //!
-//! 摘要是确认与记录使用的比对值，不是密码学签名；四条独立的 FNV-1a 通道
-//! 足以发现计划内容被改动。
+//! 摘要统一走 [`diskedit_core::record::seal`] 的规范编码与 SHA-256：每个字段先写
+//! 8 字节小端长度再写内容，身份来源等级与目标容量都是独立字段，变长字段不再直接
+//! 拼接。摘要用于确认与记录比对，不是密码学签名。
 
 use diskedit_core::fingerprint::{Fingerprint, Strength};
+use diskedit_core::record::seal;
 
 use super::step::{Access, PropertyValue, Step, StepKind};
 use crate::app::observe::{ContentProperty, RecoverMode, TableFormat};
 
-/// FNV-1a 64 位的偏移基值；计划摘要与区域摘要都从同一个种子开始。
-pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a 64 位的乘法素数；计划摘要与区域摘要共用同一条通道。
-pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
 /// 计算摘要。
 pub fn plan_digest(identity: Option<Fingerprint>, steps: &[Step]) -> [u8; 32] {
-    let mut lanes = [Lane::new(FNV_OFFSET_BASIS); 4];
-    match identity {
-        Some(identity) => {
-            push_bytes(&mut lanes, b"identity");
-            push_bytes(&mut lanes, &identity.bytes());
-            push_bytes(&mut lanes, &[strength_tag(identity)]);
+    seal::digest(seal::PLAN_DOMAIN, |encoder| {
+        encode_identity(encoder, identity);
+        encoder.u64(steps.len() as u64);
+        for step in steps {
+            encoder.u8(access_tag(step.access()));
+            encode_kind(encoder, &step.kind);
+            encoder.u64(step.regions.len() as u64);
+            for region in &step.regions {
+                encoder.u64(region.start());
+                encoder.u64(region.end());
+            }
         }
-        None => push_bytes(&mut lanes, b"no-identity"),
-    }
-    for step in steps {
-        push_bytes(&mut lanes, &[access_tag(step.access())]);
-        let mut encoded = Vec::new();
-        encode_kind(&mut encoded, &step.kind);
-        push_bytes(&mut lanes, &encoded);
-        push_bytes(&mut lanes, &(step.regions.len() as u64).to_le_bytes());
-        for region in &step.regions {
-            push_bytes(&mut lanes, &region.start().to_le_bytes());
-            push_bytes(&mut lanes, &region.end().to_le_bytes());
-        }
-    }
-    let mut out = [0u8; 32];
-    let (chunks, _) = out.as_chunks_mut::<8>();
-    for (slot, lane) in chunks.iter_mut().zip(lanes) {
-        slot.copy_from_slice(&lane.finish().to_le_bytes());
-    }
-    out
+    })
 }
 
-/// 请求摘要：只绑定"新建哪张表、是否覆盖、块大小与目标身份"，不含随机 GUID。
+/// 请求摘要：绑定"新建哪张表、是否覆盖、块大小、目标身份与目标容量"，不含随机
+/// GUID。
 ///
-/// 记录的续跑判定用它：同一请求重跑得到同一摘要，因此可以从中断处继续；
-/// 而完整计划摘要仍绑定实际写出的每个字节。
+/// 记录的续跑判定用它：同一请求重跑得到同一摘要，因此可以从中断处继续；容量
+/// 进入摘要，同一请求落在大不相同的目标上不会得到同一个续跑键。完整计划摘要
+/// 仍绑定实际写出的每个字节。
 pub fn request_digest(
     identity: Option<Fingerprint>,
     format: TableFormat,
     overwrite: bool,
     sector_size: u64,
+    capacity_bytes: u64,
 ) -> [u8; 32] {
-    let mut lanes = [Lane::new(FNV_OFFSET_BASIS); 4];
+    seal::digest(seal::REQUEST_DOMAIN, |encoder| {
+        encode_identity(encoder, identity);
+        encoder.field(b"new-table");
+        encoder.u8(format_tag(format));
+        encoder.u8(u8::from(overwrite));
+        encoder.u64(sector_size);
+        encoder.u64(capacity_bytes);
+    })
+}
+
+/// 身份字段的唯一编码：等级与来源等级都进入摘要。
+fn encode_identity(encoder: &mut seal::Encoder, identity: Option<Fingerprint>) {
     match identity {
         Some(identity) => {
-            push_bytes(&mut lanes, b"identity");
-            push_bytes(&mut lanes, &identity.bytes());
-            push_bytes(&mut lanes, &[strength_tag(identity)]);
+            encoder.field(b"identity");
+            encoder.field(&identity.bytes());
+            encoder.u8(strength_tag(identity));
+            encoder.u8(u8::from(identity.is_declared()));
         }
-        None => push_bytes(&mut lanes, b"no-identity"),
-    }
-    push_bytes(&mut lanes, b"new-table");
-    push_bytes(&mut lanes, &[format_tag(format), u8::from(overwrite)]);
-    push_bytes(&mut lanes, &sector_size.to_le_bytes());
-    let mut out = [0u8; 32];
-    let (chunks, _) = out.as_chunks_mut::<8>();
-    for (slot, lane) in chunks.iter_mut().zip(lanes) {
-        slot.copy_from_slice(&lane.finish().to_le_bytes());
-    }
-    out
-}
-
-#[derive(Clone, Copy)]
-struct Lane(u64);
-
-impl Lane {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn feed(&mut self, byte: u8) {
-        self.0 ^= u64::from(byte);
-        self.0 = self.0.wrapping_mul(FNV_PRIME);
-    }
-
-    const fn finish(self) -> u64 {
-        self.0
+        None => encoder.field(b"no-identity"),
     }
 }
 
-fn push_bytes(lanes: &mut [Lane; 4], bytes: &[u8]) {
-    for (index, lane) in lanes.iter_mut().enumerate() {
-        // 每条通道加入通道号，避免不同通道对同一输入产生相同序列。
-        lane.feed(index as u8);
-        lane.feed(0x7c);
-        for byte in bytes {
-            lane.feed(*byte);
-        }
-    }
-}
-
-fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
+fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind) {
+    encoder.u8(kind.tag());
     match kind {
-        StepKind::Inspect => out.push(kind.tag()),
-        StepKind::Check { partition } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-        }
-        StepKind::ListRecords => out.push(kind.tag()),
-        StepKind::VerifyRecord { token } => {
-            out.push(kind.tag());
-            out.extend_from_slice(token.as_bytes());
-        }
-        StepKind::ScanRecords => out.push(kind.tag()),
+        StepKind::Inspect | StepKind::ListRecords | StepKind::ScanRecords => {}
+        StepKind::Check { partition } => encoder.u32(*partition),
+        StepKind::VerifyRecord { token } => encoder.field(token.as_bytes()),
         StepKind::WriteTable {
             format,
             segment_size,
             stamp,
             segments,
         } => {
-            out.push(kind.tag());
-            out.push(format_tag(*format));
-            out.extend_from_slice(&segment_size.to_le_bytes());
-            out.extend_from_slice(stamp);
-            out.extend_from_slice(&(segments.len() as u64).to_le_bytes());
+            encoder.u8(format_tag(*format));
+            encoder.u64(*segment_size);
+            encoder.field(stamp);
+            encoder.u64(segments.len() as u64);
             for segment in segments {
-                out.extend_from_slice(&segment.region.start().to_le_bytes());
-                out.extend_from_slice(&segment.region.end().to_le_bytes());
-                out.extend_from_slice(&(segment.bytes.len() as u64).to_le_bytes());
-                out.extend_from_slice(&segment.bytes);
+                encoder.u64(segment.region.start());
+                encoder.u64(segment.region.end());
+                encoder.u64(segment.bytes.len() as u64);
+                encoder.field(&segment.bytes);
             }
         }
         StepKind::AddPartition {
@@ -143,31 +95,29 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             part_number,
             unique,
         } => {
-            out.push(kind.tag());
-            out.push(format_tag(*format));
-            out.extend_from_slice(&start_lba.to_le_bytes());
-            out.extend_from_slice(&sectors.to_le_bytes());
-            out.extend_from_slice(&type_guid.0);
-            out.extend_from_slice(name.as_bytes());
+            encoder.u8(format_tag(*format));
+            encoder.u64(*start_lba);
+            encoder.u64(*sectors);
+            encoder.field(&type_guid.0);
+            encoder.field(name.as_bytes());
             match part_number {
                 Some(number) => {
-                    out.push(1);
-                    out.extend_from_slice(&number.to_le_bytes());
+                    encoder.u8(1);
+                    encoder.u32(*number);
                 }
-                None => out.push(0),
+                None => encoder.u8(0),
             }
             match unique {
                 Some(guid) => {
-                    out.push(1);
-                    out.extend_from_slice(&guid.0);
+                    encoder.u8(1);
+                    encoder.field(&guid.0);
                 }
-                None => out.push(0),
+                None => encoder.u8(0),
             }
         }
         StepKind::DeletePartition { format, partition } => {
-            out.push(kind.tag());
-            out.push(format_tag(*format));
-            out.extend_from_slice(&partition.to_le_bytes());
+            encoder.u8(format_tag(*format));
+            encoder.u32(*partition);
         }
         StepKind::ResizePartition {
             format,
@@ -175,11 +125,10 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             start_lba,
             sectors,
         } => {
-            out.push(kind.tag());
-            out.push(format_tag(*format));
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(&start_lba.to_le_bytes());
-            out.extend_from_slice(&sectors.to_le_bytes());
+            encoder.u8(format_tag(*format));
+            encoder.u32(*partition);
+            encoder.u64(*start_lba);
+            encoder.u64(*sectors);
         }
         StepKind::SetProperty {
             partition,
@@ -187,16 +136,15 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             value,
             content,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.push(property_tag(*property));
-            out.extend_from_slice(content.as_str().as_bytes());
+            encoder.u32(*partition);
+            encoder.u8(property_tag(*property));
+            encoder.field(content.as_str().as_bytes());
             match value {
                 PropertyValue::Text(text) => {
-                    out.push(1);
-                    out.extend_from_slice(text.as_bytes());
+                    encoder.u8(1);
+                    encoder.field(text.as_bytes());
                 }
-                PropertyValue::Generate => out.push(2),
+                PropertyValue::Generate => encoder.u8(2),
             }
         }
         StepKind::MakeFilesystem {
@@ -204,36 +152,29 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             label,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(filesystem.as_str().as_bytes());
+            encoder.u32(*partition);
+            encoder.field(filesystem.as_str().as_bytes());
             match label {
                 Some(text) => {
-                    out.push(1);
-                    out.extend_from_slice(text.as_bytes());
+                    encoder.u8(1);
+                    encoder.field(text.as_bytes());
                 }
-                None => out.push(0),
+                None => encoder.u8(0),
             }
         }
         StepKind::GrowFilesystem {
             partition,
             filesystem,
             bytes,
-        } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(filesystem.as_str().as_bytes());
-            out.extend_from_slice(&bytes.to_le_bytes());
         }
-        StepKind::ShrinkFilesystem {
+        | StepKind::ShrinkFilesystem {
             partition,
             filesystem,
             bytes,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(filesystem.as_str().as_bytes());
-            out.extend_from_slice(&bytes.to_le_bytes());
+            encoder.u32(*partition);
+            encoder.field(filesystem.as_str().as_bytes());
+            encoder.u64(*bytes);
         }
         StepKind::CopyPartition {
             source,
@@ -242,12 +183,11 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             sectors,
             chunk,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&source.to_le_bytes());
-            out.extend_from_slice(&source_lba.to_le_bytes());
-            out.extend_from_slice(&start_lba.to_le_bytes());
-            out.extend_from_slice(&sectors.to_le_bytes());
-            out.extend_from_slice(&chunk.to_le_bytes());
+            encoder.u32(*source);
+            encoder.u64(*source_lba);
+            encoder.u64(*start_lba);
+            encoder.u64(*sectors);
+            encoder.u64(*chunk);
         }
         StepKind::MovePartition {
             partition,
@@ -256,12 +196,11 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             chunk,
             ntfs_hidden,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(&source_lba.to_le_bytes());
-            out.extend_from_slice(&offset_sectors.to_le_bytes());
-            out.extend_from_slice(&chunk.to_le_bytes());
-            out.push(u8::from(*ntfs_hidden));
+            encoder.u32(*partition);
+            encoder.u64(*source_lba);
+            encoder.field(&offset_sectors.to_le_bytes());
+            encoder.u64(*chunk);
+            encoder.u8(u8::from(*ntfs_hidden));
         }
         StepKind::RefreshKernelView {
             disk,
@@ -269,17 +208,12 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             start_bytes,
             bytes,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(&start_bytes.to_le_bytes());
-            out.extend_from_slice(&bytes.to_le_bytes());
-            out.extend_from_slice(disk.to_string_lossy().as_bytes());
-            out.push(0);
+            encoder.u32(*partition);
+            encoder.u64(*start_bytes);
+            encoder.u64(*bytes);
+            encoder.field(disk.to_string_lossy().as_bytes());
         }
-        StepKind::RecoverRecords { mode } => {
-            out.push(kind.tag());
-            out.push(recover_tag(*mode));
-        }
+        StepKind::RecoverRecords { mode } => encoder.u8(recover_tag(*mode)),
         StepKind::GrowFilesystemOnline {
             mount_point,
             device,
@@ -287,18 +221,8 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             partition,
             filesystem,
             bytes,
-        } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(filesystem.as_str().as_bytes());
-            out.push(0);
-            out.extend_from_slice(&bytes.to_le_bytes());
-            for path in [disk, device, mount_point] {
-                out.extend_from_slice(path.to_string_lossy().as_bytes());
-                out.push(0);
-            }
         }
-        StepKind::ShrinkFilesystemOnline {
+        | StepKind::ShrinkFilesystemOnline {
             mount_point,
             device,
             disk,
@@ -306,35 +230,26 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             filesystem,
             bytes,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(filesystem.as_str().as_bytes());
-            out.push(0);
-            out.extend_from_slice(&bytes.to_le_bytes());
-            for path in [disk, device, mount_point] {
-                out.extend_from_slice(path.to_string_lossy().as_bytes());
-                out.push(0);
-            }
+            encoder.u32(*partition);
+            encoder.field(filesystem.as_str().as_bytes());
+            encoder.u64(*bytes);
+            encoder.field(disk.to_string_lossy().as_bytes());
+            encoder.field(device.to_string_lossy().as_bytes());
+            encoder.field(mount_point.to_string_lossy().as_bytes());
         }
         StepKind::LvmPvShrink {
             partition,
             start_bytes,
             bytes,
-        } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(&start_bytes.to_le_bytes());
-            out.extend_from_slice(&bytes.to_le_bytes());
         }
-        StepKind::RebuildSwap {
+        | StepKind::RebuildSwap {
             partition,
             start_bytes,
             bytes,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(&start_bytes.to_le_bytes());
-            out.extend_from_slice(&bytes.to_le_bytes());
+            encoder.u32(*partition);
+            encoder.u64(*start_bytes);
+            encoder.u64(*bytes);
         }
         StepKind::LvmGrowChain {
             partition,
@@ -344,18 +259,17 @@ fn encode_kind(out: &mut Vec<u8>, kind: &StepKind) {
             grow_lv,
             lv,
         } => {
-            out.push(kind.tag());
-            out.extend_from_slice(&partition.to_le_bytes());
-            out.extend_from_slice(&start_bytes.to_le_bytes());
-            out.extend_from_slice(&old_bytes.to_le_bytes());
-            out.extend_from_slice(&new_bytes.to_le_bytes());
-            out.push(u8::from(*grow_lv));
+            encoder.u32(*partition);
+            encoder.u64(*start_bytes);
+            encoder.u64(*old_bytes);
+            encoder.u64(*new_bytes);
+            encoder.u8(u8::from(*grow_lv));
             match lv {
                 Some(text) => {
-                    out.push(1);
-                    out.extend_from_slice(text.as_bytes());
+                    encoder.u8(1);
+                    encoder.field(text.as_bytes());
                 }
-                None => out.push(0),
+                None => encoder.u8(0),
             }
         }
     }
@@ -533,5 +447,44 @@ mod tests {
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(count, tags.len(), "两个步骤种类共用了同一个类型码");
+    }
+
+    #[test]
+    fn the_request_digest_binds_the_target_capacity_and_identity_source() {
+        let identity = Fingerprint::strong([0x21; 32]);
+        let same = request_digest(
+            Some(identity),
+            TableFormat::Gpt,
+            false,
+            512,
+            1 << 20,
+        );
+        assert_eq!(
+            same,
+            request_digest(Some(identity), TableFormat::Gpt, false, 512, 1 << 20)
+        );
+        assert_ne!(
+            same,
+            request_digest(Some(identity), TableFormat::Gpt, false, 512, 2 << 20),
+            "同一请求落在大不相同的容量上不能共用续跑键"
+        );
+        let declared = Fingerprint::from_persisted(identity.bytes(), 0b10);
+        assert_ne!(
+            same,
+            request_digest(Some(declared), TableFormat::Gpt, false, 512, 1 << 20),
+            "身份来源等级必须进入请求摘要"
+        );
+    }
+
+    #[test]
+    fn the_plan_digest_binds_the_identity_source() {
+        let identity = Fingerprint::strong([0x21; 32]);
+        let declared = Fingerprint::from_persisted(identity.bytes(), 0b10);
+        let steps = vec![Step::new(StepKind::Inspect, Vec::new())];
+        assert_ne!(
+            plan_digest(Some(identity), &steps),
+            plan_digest(Some(declared), &steps),
+            "同一串字节但来源不同，计划摘要必须不同"
+        );
     }
 }

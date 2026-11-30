@@ -169,19 +169,32 @@ pub fn serialize_entries(
     Ok(raw)
 }
 
-/// 已使用条目的判据：类型 GUID 非零。
+/// 已定义分区的判据：类型 GUID 非零。
+///
+/// 这是"哪些条目是一条分区"的唯一口径；类型为零但残留 LBA 的槽位仍不算分区，
+/// 但它会进入 [`validate_entries`] 的区间/重叠检查，不能借零类型躲过校验。
 pub fn is_used(entry: &PartitionEntry) -> bool {
     !entry.partition_type_guid.is_zero()
 }
 
-/// 条目级校验：已使用条目起止有序且落在可用区间内。
+/// 槽位是否留下了区间痕迹：类型为零但 LBA 非零的条目。
+fn has_residual_range(entry: &PartitionEntry) -> bool {
+    entry.starting_lba != 0 || entry.ending_lba != 0
+}
+
+/// 条目级校验：区间有序、落在可用区内，且全表两两不重叠。
+///
+/// 类型为零但残留 LBA 的条目也要参与区间与重叠检查：否则畸形镜像可以把一段越界或
+/// 与真实分区重叠的区间藏在"空槽"里，流到写路径再被复用。
 pub fn validate_entries(
     entries: &[PartitionEntry],
     first_usable: u64,
     last_usable: u64,
 ) -> Result<(), TableError> {
+    // (1 起的条目号, 起, 止)：已定义分区与残留区间都收进来。
+    let mut ranges = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        if !is_used(entry) {
+        if !is_used(entry) && !has_residual_range(entry) {
             continue;
         }
         if entry.starting_lba > entry.ending_lba {
@@ -199,6 +212,23 @@ pub fn validate_entries(
                 first: first_usable,
                 last: last_usable,
             });
+        }
+        ranges.push((index + 1, entry.starting_lba, entry.ending_lba));
+    }
+    // 按起点排序后只需与当前延伸最远的区间比较，闭区间相接也算重叠。
+    ranges.sort_unstable_by_key(|&(_, start, end)| (start, end));
+    let mut furthest: Option<(usize, u64)> = None;
+    for &(number, start, end) in &ranges {
+        if let Some((other, furthest_end)) = furthest
+            && start <= furthest_end
+        {
+            return Err(TableError::OverlappingEntries {
+                first: other,
+                second: number,
+            });
+        }
+        if furthest.is_none_or(|(_, furthest_end)| end > furthest_end) {
+            furthest = Some((number, end));
         }
     }
     Ok(())
@@ -313,5 +343,76 @@ mod tests {
         };
         assert!(!is_used(&leftover));
         assert_eq!(validate_entries(&[leftover], 34, 100), Ok(()));
+    }
+
+    #[test]
+    fn a_residual_range_cannot_hide_an_overlap_or_escape_the_usable_zone() {
+        // 类型为零但残留一段与真实分区重叠的 LBA：不能因为"空槽"就跳过重叠检查。
+        let leftover = PartitionEntry {
+            starting_lba: 50,
+            ending_lba: 60,
+            ..unused()
+        };
+        assert_eq!(
+            validate_entries(&[used(40, 55), leftover], 34, 100),
+            Err(TableError::OverlappingEntries {
+                first: 1,
+                second: 2
+            })
+        );
+        // 残留区间越出可用区同样要拒绝。
+        assert!(matches!(
+            validate_entries(
+                &[PartitionEntry {
+                    starting_lba: 1,
+                    ending_lba: 99,
+                    ..unused()
+                }],
+                34,
+                100
+            ),
+            Err(TableError::BeyondUsable { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_overlapping_entries_including_touching_bounds() {
+        assert_eq!(
+            validate_entries(&[used(34, 100), used(90, 200)], 34, 200),
+            Err(TableError::OverlappingEntries {
+                first: 1,
+                second: 2
+            })
+        );
+        // 闭区间在同一个 LBA 相接也算重叠。
+        assert!(matches!(
+            validate_entries(&[used(34, 100), used(100, 200)], 34, 200),
+            Err(TableError::OverlappingEntries { .. })
+        ));
+        // 相邻但不相交仍然合法。
+        assert_eq!(
+            validate_entries(&[used(34, 99), used(100, 200)], 34, 200),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_wide_entry_size_reads_each_entry_at_its_stride() {
+        // entry_size = 256：第二条从 256 起，尾部 128 字节不属于任何条目。
+        let mut raw = vec![0u8; 2 * 256];
+        raw[0..16].copy_from_slice(&[1; 16]);
+        raw[32..40].copy_from_slice(&34u64.to_le_bytes());
+        raw[40..48].copy_from_slice(&40u64.to_le_bytes());
+        raw[256..272].copy_from_slice(&[2; 16]);
+        raw[256 + 32..256 + 40].copy_from_slice(&50u64.to_le_bytes());
+        raw[256 + 40..256 + 48].copy_from_slice(&60u64.to_le_bytes());
+        // 尾部塞垃圾，证明它不参与解析。
+        raw[200] = 0xFF;
+        raw[456] = 0xFF;
+        let parsed = parse_entries(&raw, 2, 256).expect("宽条目应可解析");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].starting_lba, 34);
+        assert_eq!(parsed[1].starting_lba, 50);
+        assert_eq!(parsed[1].ending_lba, 60);
     }
 }

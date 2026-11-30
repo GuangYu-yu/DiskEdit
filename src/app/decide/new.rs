@@ -38,12 +38,14 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         });
     };
 
-    // 未收尾的记录：同一请求可以续跑，别的请求必须先把记录处理掉。
+    // 未收尾的记录：同一请求可以续跑，别的请求必须先把记录处理掉。摘要绑定
+    // 目标容量：同一请求落在大不相同的目标上不能共用一条续跑记录。
     let request_digest = request_digest(
         Some(identity),
         format,
         overwrite,
         snapshot.target.sector_size,
+        snapshot.target.bytes,
     );
     let resume = match &snapshot.prior {
         PriorState::Absent => false,

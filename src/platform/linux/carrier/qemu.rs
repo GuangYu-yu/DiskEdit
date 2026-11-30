@@ -5,10 +5,11 @@
 //! 拒绝，避免来宾看到与宿主不同的块尺寸。
 
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 use crate::platform::{PlatformError, PlatformResult};
 
@@ -16,6 +17,9 @@ use super::protocol;
 
 /// 来宾看到的整盘设备。
 pub const GUEST_DISK: &str = "/dev/vda";
+
+/// 写出一帧的上限：管道可写即返回，只有对端长期不读才会触发。
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 一台已启动的来宾。
 pub struct Guest {
@@ -82,7 +86,14 @@ impl Guest {
             PlatformError::not_supported(format!("cannot start {program}: {error}"))
         })?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().map(std::io::BufReader::new);
+        let stdout = child.stdout.take();
+        // 会话用 poll 给每帧读写设截止时间；管道必须非阻塞，等待才能被截止时间打断。
+        if let Err(error) = make_nonblocking(&stdin, &stdout) {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(PlatformError::io(Path::new(GUEST_DISK), error));
+        }
+        let stdout = stdout.map(std::io::BufReader::new);
         Ok(Self {
             child,
             stdin,
@@ -92,20 +103,30 @@ impl Guest {
     }
 
     pub fn write(&mut self, frame: &serde_json::Value) -> PlatformResult<()> {
+        self.write_within(frame, WRITE_TIMEOUT)
+    }
+
+    pub fn write_within(
+        &mut self,
+        frame: &serde_json::Value,
+        timeout: Duration,
+    ) -> PlatformResult<()> {
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| PlatformError::parse("the guest has no protocol input"))?;
-        protocol::emit(stdin, frame)
+        let fd = stdin.as_raw_fd();
+        protocol::emit_within(stdin, fd, frame, timeout)
             .map_err(|error| PlatformError::io(Path::new(GUEST_DISK), error))
     }
 
-    pub fn read(&mut self) -> PlatformResult<serde_json::Value> {
+    pub fn read_within(&mut self, timeout: Duration) -> PlatformResult<serde_json::Value> {
         let stdout = self
             .stdout
             .as_mut()
             .ok_or_else(|| PlatformError::parse("the guest has no protocol output"))?;
-        protocol::read_frame(stdout)
+        let fd = stdout.get_ref().as_raw_fd();
+        protocol::read_frame_within(stdout, fd, timeout)
     }
 
     pub fn terminate(&mut self) {
@@ -118,6 +139,28 @@ impl Drop for Guest {
     fn drop(&mut self) {
         self.terminate();
     }
+}
+
+/// 把承载协议的管道置为非阻塞；失败时调用方负责回收已启动的子进程。
+fn make_nonblocking(
+    stdin: &Option<ChildStdin>,
+    stdout: &Option<ChildStdout>,
+) -> std::io::Result<()> {
+    let fds: [Option<RawFd>; 2] = [
+        stdin.as_ref().map(AsRawFd::as_raw_fd),
+        stdout.as_ref().map(AsRawFd::as_raw_fd),
+    ];
+    for fd in fds.into_iter().flatten() {
+        // SAFETY: fcntl 只读写该描述符自身的状态标志。
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// QEMU 程序名、机器类型与控制台名。

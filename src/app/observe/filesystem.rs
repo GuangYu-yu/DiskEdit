@@ -5,11 +5,14 @@
 
 use diskedit_core::fs::{ContentKind, FsKind, Program, Verb, catalog};
 
-use crate::platform::{MountFacts, Occupancy, Platform};
+use crate::platform::{MountFacts, Occupancy, Platform, TargetKind};
 
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
-use super::snapshot::{CaptureError, TargetFacts, open_path, open_target, record_state};
+use super::snapshot::{
+    CaptureError, PartitionUsageFacts, TargetFacts, capture_partition_usage, open_path,
+    open_target, record_state,
+};
 use super::table::{self, PartitionView, TableView};
 use super::{Command, PartitionSelector, Request};
 
@@ -37,6 +40,8 @@ pub struct FilesystemSnapshot {
     pub selected: Option<PartitionFacts>,
     /// 所选能力需要的程序及其可用性，按执行顺序。
     pub tools: Vec<(Program, bool)>,
+    /// 设备形态下所选分区的使用事实；镜像与在线挂载形态不适用时为 `None`。
+    pub partition_usage: Option<PartitionUsageFacts>,
     /// 挂载点形态的挂载事实；分区形态为 `None`。
     pub mount: Option<MountFacts>,
     /// 计划期整张分区表的摘要；执行端在首个写步骤前重算并比对。
@@ -72,6 +77,15 @@ pub fn capture(
     let selected = selector
         .and_then(|selector| resolve(&view, selector))
         .map(PartitionFacts::from);
+    // 设备形态的分区级使用单独采集；读不到就是 `Unknown`，判定层据此拒绝。
+    let partition_usage = match (&selected, target.kind) {
+        (Some(partition), TargetKind::BlockDevice) => Some(capture_partition_usage(
+            platform,
+            &target.path,
+            partition.number,
+        )),
+        _ => None,
+    };
     let mut tools: Vec<(Program, bool)> = required_programs(request.command(), selected.as_ref())
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
@@ -103,6 +117,7 @@ pub fn capture(
         selector,
         selected,
         tools,
+        partition_usage,
         mount: None,
         stamp,
     })
@@ -165,17 +180,20 @@ fn capture_mounted(
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
         .collect();
+    // 在线形态：目标就是用户已挂载的挂载点，占用闸由在线前置处理；仍如实探测整盘
+    // 占用，读不到就是 `Unknown`，不再硬编码成空闲。
+    let occupancy = platform.occupancy(&target.path)?;
     Ok(FilesystemSnapshot {
         target,
         view,
         record,
-        // 在线形态跳过占用闸：目标正被用户的挂载占用。
-        occupancy: Occupancy::Idle,
+        occupancy,
         prior,
         is_partition_node: false,
         selector: None,
         selected,
         tools,
+        partition_usage: None,
         mount: Some(facts),
         stamp,
     })

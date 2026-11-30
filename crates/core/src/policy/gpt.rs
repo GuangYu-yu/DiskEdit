@@ -286,12 +286,11 @@ fn lba_region(start: u64, len: u64) -> Result<Region, TableError> {
 
 fn region_error(error: crate::region::RegionError) -> TableError {
     match error {
-        crate::region::RegionError::Inverted { start, end } => {
-            TableError::InvalidGeometry(if start > end {
-                "region start exceeds end"
-            } else {
-                "region length overflows the address space"
-            })
+        crate::region::RegionError::Inverted { .. } => {
+            TableError::InvalidGeometry("region start exceeds end")
+        }
+        crate::region::RegionError::Overflow { .. } => {
+            TableError::InvalidGeometry("region length overflows the address space")
         }
     }
 }

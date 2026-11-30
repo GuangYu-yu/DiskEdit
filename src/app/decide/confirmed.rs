@@ -2,11 +2,11 @@
 //!
 //! 只有 [`confirm`] 能产出 [`ConfirmedPlan`]；执行层只接受该类型。
 
-use diskedit_core::evidence::Observation;
+use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 
 use super::OccupancySnapshot;
-use super::plan::Plan;
+use super::plan::{PartitionGeometry, Plan};
 use super::refusal::Refusal;
 use super::step::Step;
 
@@ -19,8 +19,12 @@ pub struct ConfirmedPlan {
     digest: [u8; 32],
     request_digest: [u8; 32],
     identity: Fingerprint,
+    /// 确认时身份观测的来源与代次；执行层据此判断重验观测是否落在同一序列上。
+    identity_source: Source,
+    identity_generation: Generation,
     occupancy: Option<OccupancySnapshot>,
     stamp: Option<[u8; 32]>,
+    geometry: Vec<PartitionGeometry>,
 }
 
 impl ConfirmedPlan {
@@ -41,6 +45,16 @@ impl ConfirmedPlan {
         self.identity
     }
 
+    /// 确认时身份观测的来源；执行层重验时核对来源语义。
+    pub fn identity_source(&self) -> Source {
+        self.identity_source
+    }
+
+    /// 确认时身份观测的代次；执行期重探所得代次不得早于它。
+    pub fn identity_generation(&self) -> Generation {
+        self.identity_generation
+    }
+
     /// 判定层留下的占用现场；`None` 表示这份计划不涉及占用比对。
     pub fn occupancy(&self) -> Option<&OccupancySnapshot> {
         self.occupancy.as_ref()
@@ -49,6 +63,11 @@ impl ConfirmedPlan {
     /// 计划期的整表摘要；`None` 表示这份计划不要求比对表内容。
     pub fn stamp(&self) -> Option<[u8; 32]> {
         self.stamp
+    }
+
+    /// 计划期受影响分区的几何；空表示没有可核对的分区表几何。
+    pub fn geometry(&self) -> &[PartitionGeometry] {
+        &self.geometry
     }
 }
 
@@ -67,8 +86,12 @@ pub fn confirm(
     let planned = plan.identity().ok_or_else(|| Refusal::IdentityUnprovable {
         why: "a read-only plan cannot be confirmed as a write plan".to_owned(),
     })?;
-    let observed = match current {
-        Observation::Known { value, .. } => *value,
+    let (observed, source, generation) = match current {
+        Observation::Known {
+            value,
+            source,
+            generation,
+        } => (*value, *source, *generation),
         Observation::Unknown { why } => {
             return Err(Refusal::IdentityUnprovable { why: why.clone() });
         }
@@ -84,7 +107,10 @@ pub fn confirm(
         digest: plan.digest(),
         request_digest: plan.request_digest(),
         identity: planned,
+        identity_source: source,
+        identity_generation: generation,
         occupancy: plan.occupancy().cloned(),
         stamp: plan.stamp(),
+        geometry: plan.geometry().to_vec(),
     })
 }

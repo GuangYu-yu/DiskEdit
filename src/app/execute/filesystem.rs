@@ -11,11 +11,9 @@ use diskedit_core::region::Region;
 
 use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
-use crate::app::decide::{Access, ConfirmedPlan, PropertyValue, Step, StepKind};
+use crate::app::decide::{ConfirmedPlan, PropertyValue, Step, StepKind};
 use crate::app::observe::ContentProperty;
-use crate::app::observe::new::stamp_of;
-use crate::app::observe::table;
-use crate::platform::{LoopBinding, Occupancy, Platform, TargetHandle, TargetKind, ToolRun};
+use crate::platform::{LoopBinding, Occupancy, Platform, TargetKind, ToolRun};
 
 /// 意图记录里的固定标签：一次文件系统改写。
 const FS_INTENT: &[u8] = b"filesystem";
@@ -69,6 +67,13 @@ struct Online<'a> {
 
 fn execute_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Result<(), (ExecError, bool)> {
     let step = single_online_step(plan.steps()).map_err(|error| (error, false))?;
+    let online = online_facts(step).map_err(|error| (error, false))?;
+    // 在线步骤直接改写挂载分区上的字节：工具启动之前过同一道写前重验闸。
+    let probe = platform
+        .open_target_read_only(&online.disk)
+        .map_err(|error| (ExecError::from(error), false))?;
+    super::preflight::gate(platform, &online.disk, plan, probe.as_ref(), None)
+        .map_err(|error| (error, false))?;
     execute_online_step(platform, plan, step)
 }
 
@@ -566,63 +571,8 @@ impl FsAction {
     }
 }
 
-/// 首个写目标字节的步骤号。
-fn first_target_write(steps: &[Step]) -> Option<usize> {
-    steps
-        .iter()
-        .position(|step| step.access() == Access::WritesTarget)
-}
-
-/// 持锁后的落点复核：首个写步骤重算整表摘要，且目标分区仍覆盖计划区间。
-///
-/// 摘要只认证写入发生前的表；后续步骤（表已按计划改写）不再比对摘要，但仍要
-/// 确认目标分区号仍落在步骤声明的起点与长度上。整盘文件系统没有分区表可核对，
-/// 只按身份与长度复核；读不出表或分区不存在即拒绝。
-fn verify_plan_landing(
-    handle: &dyn TargetHandle,
-    plan: &ConfirmedPlan,
-    step_index: usize,
-    action: &FsAction,
-    region: Region,
-) -> Result<(), ExecError> {
-    // 整盘文件系统（分区号为 0）没有可核对的分区表，只按身份与长度复核。
-    let partition = action.partition();
-    if partition == 0 {
-        return Ok(());
-    }
-    let view = table::observe(handle, None, handle.sector_size())?;
-    let sector_size = view
-        .sector_size()
-        .or_else(|| handle.resolved_sector_size())
-        .ok_or_else(|| {
-            ExecError::IdentityChanged("the target no longer reports a sector size".to_owned())
-        })?;
-    if first_target_write(plan.steps()) == Some(step_index) {
-        let expected = plan.stamp().ok_or_else(|| {
-            ExecError::InvalidPlan("the filesystem plan carries no table stamp".to_owned())
-        })?;
-        let current = stamp_of(handle, handle.len(), sector_size).map_err(|error| {
-            ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
-        })?;
-        if current != expected {
-            return Err(ExecError::IdentityChanged(
-                "the target bytes changed after the plan was made".to_owned(),
-            ));
-        }
-    }
-    let found = view.find(partition).ok_or_else(|| {
-        ExecError::IdentityChanged(format!(
-            "partition {partition} is no longer in the partition table"
-        ))
-    })?;
-    if found.base_bytes != region.start() || found.bytes < region.len() {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition {partition} no longer covers the planned region"
-        )));
-    }
-    Ok(())
-}
-
+/// 首个写目标字节的步骤号由执行层统一的写前重验组件负责；这里只保留文件系统
+/// 动作到块设备视图的映射。
 pub(super) fn execute_plan(
     platform: &dyn Platform,
     target: &Path,
@@ -630,17 +580,18 @@ pub(super) fn execute_plan(
 ) -> Result<(), (ExecError, bool)> {
     let (step_index, action, region) = fs_action(plan.steps()).map_err(|error| (error, false))?;
     ensure_block_capability(platform, target).map_err(|error| (error, false))?;
-    // 锁前核对一次身份，持锁后再核对一次。
-    check_identity(platform, target, plan).map_err(|error| (error, false))?;
     let probe = platform
         .open_target_read_only(target)
         .map_err(|error| (ExecError::from(error), false))?;
     let total_bytes = probe.len();
     let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
         .map_err(|error| (error, false))?;
-    check_identity(platform, target, plan).map_err(|error| (error, false))?;
-    verify_plan_landing(probe.as_ref(), plan, step_index, &action, region)
-        .map_err(|error| (error, false))?;
+    // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
+    // 后续步骤看到的不再是计划前的表。
+    if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
+        super::preflight::gate(platform, target, plan, probe.as_ref(), None)
+            .map_err(|error| (error, false))?;
+    }
 
     let device = resolve_device(
         platform,
@@ -1900,7 +1851,8 @@ mod tests {
 
     use super::*;
     use crate::platform::{
-        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock, TargetKind,
+        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle,
+        TargetKind,
     };
 
     /// 只回答外部工具调用的平台替身：尺寸核对只走只读探针，其余端口不应被调用。

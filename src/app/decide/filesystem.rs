@@ -8,9 +8,11 @@ use diskedit_core::region::Region;
 
 use crate::app::observe::table::TableView;
 use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector, PriorState};
-use crate::platform::Occupancy;
 
-use super::{Decision, Plan, Refusal};
+use super::plan::PartitionGeometry;
+use super::{
+    Decision, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
+};
 
 /// 写命令的公共前置：分区节点、表形态、占用。
 pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal> {
@@ -27,13 +29,7 @@ pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    match &snapshot.occupancy {
-        Occupancy::Idle => None,
-        Occupancy::Used { evidence } => Some(Refusal::Occupied {
-            evidence: evidence.clone(),
-        }),
-        Occupancy::Unknown { why } => Some(Refusal::OccupancyUnknown { why: why.clone() }),
-    }
+    super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
 }
 
 /// 选择器在表里的落点。
@@ -62,9 +58,9 @@ pub fn identity(snapshot: &FilesystemSnapshot) -> Result<Fingerprint, Refusal> {
         })
 }
 
-/// 分区覆盖的字节区间。
-pub fn region(partition: &PartitionFacts) -> Region {
-    Region::sized(partition.base_bytes, partition.bytes).expect("由当前盘面导出的区间自洽")
+/// 分区覆盖的字节区间；表项几何越界时给出结构化拒绝，不在判定层 panic。
+pub fn region(partition: &PartitionFacts) -> Result<Region, Refusal> {
+    super::region_of_span(partition.base_bytes, partition.bytes)
 }
 
 /// 处理未收尾记录：同计划续跑放行，异计划或不可读拒绝。
@@ -74,7 +70,10 @@ pub fn finish(
     note: String,
 ) -> Decision {
     let plan = match plan {
-        Ok(plan) => plan.with_stamp(snapshot.stamp),
+        Ok(plan) => plan
+            .with_stamp(snapshot.stamp)
+            .with_occupancy(occupancy_snapshot(snapshot))
+            .with_geometry(geometry_snapshot(snapshot)),
         Err(refusal) => return Decision::Refuse(refusal),
     };
     match &snapshot.prior {
@@ -101,4 +100,42 @@ fn record_path(snapshot: &FilesystemSnapshot) -> String {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
+}
+
+/// 本次观察得到的占用现场；设备形态下带上所选分区的挂载、swap 与占用。
+fn occupancy_snapshot(snapshot: &FilesystemSnapshot) -> OccupancySnapshot {
+    let partition = snapshot
+        .partition_usage
+        .as_ref()
+        .map(|usage| PartitionUsage {
+            number: usage.number,
+            mount: usage.mount.clone(),
+            swap_active: usage.swap_active.clone(),
+            occupancy: usage.occupancy.clone(),
+        });
+    OccupancySnapshot {
+        scope: OccupancyScope::Target,
+        occupancy: snapshot.occupancy.clone(),
+        partition,
+    }
+}
+
+/// 本次观察到的所选分区几何；整目标形态没有可核对的分区表几何。
+fn geometry_snapshot(snapshot: &FilesystemSnapshot) -> Vec<PartitionGeometry> {
+    let Some(partition) = &snapshot.selected else {
+        return Vec::new();
+    };
+    let sector = snapshot.target.sector_size;
+    if sector == 0 {
+        return Vec::new();
+    }
+    let sectors = partition.bytes / sector;
+    if sectors == 0 {
+        return Vec::new();
+    }
+    vec![PartitionGeometry {
+        number: partition.number,
+        start_lba: partition.base_bytes / sector,
+        sectors,
+    }]
 }

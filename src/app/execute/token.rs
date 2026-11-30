@@ -8,9 +8,9 @@
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use diskedit_core::record::seal;
 use diskedit_core::region::{Region, RegionSet};
 
-use super::digest::{Digest, Hasher};
 use super::transaction::Mint;
 
 /// 一次记录事务的会话标识。
@@ -33,7 +33,7 @@ impl SessionId {
 pub struct Recorded {
     session: SessionId,
     step: u64,
-    region_digest: Digest,
+    region_digest: [u8; 32],
     authority: PhantomData<Mint>,
 }
 
@@ -62,28 +62,51 @@ impl Recorded {
     }
 
     /// 令牌授权的区间集合摘要。
-    pub const fn region_digest(&self) -> Digest {
+    pub const fn region_digest(&self) -> [u8; 32] {
         self.region_digest
     }
 }
 
-/// 一组声明区间的稳定摘要：先排序合并，再按 `(起点, 长度)` 喂给哈希。
+/// 一组声明区间的稳定摘要：先排序合并，再按规范编码（长度前缀的起点、长度）散列。
 ///
 /// 声明顺序不影响结果，因此铸造点与写通道可以各自从同一组区间算出同一个值。
-pub(crate) struct RegionDigest(Digest);
+pub(crate) struct RegionDigest([u8; 32]);
 
 impl RegionDigest {
     pub(crate) fn of(regions: &[Region]) -> Self {
-        let mut hasher = Hasher::new();
         let set = RegionSet::from_regions(regions.iter().copied());
-        for region in set.regions() {
-            hasher.feed_u64(region.start());
-            hasher.feed_u64(region.len());
-        }
-        Self(hasher.finish())
+        let digest = seal::digest(seal::REGION_SET_DOMAIN, |encoder| {
+            encoder.u64(set.regions().len() as u64);
+            for region in set.regions() {
+                encoder.u64(region.start());
+                encoder.u64(region.len());
+            }
+        });
+        Self(digest)
     }
 
-    pub(crate) const fn finish(self) -> Digest {
+    pub(crate) const fn finish(self) -> [u8; 32] {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_region_digest_is_order_insensitive_and_binds_geometry() {
+        let first = Region::sized(0, 512).expect("区间");
+        let second = Region::sized(512, 512).expect("区间");
+        assert_eq!(
+            RegionDigest::of(&[first, second]).finish(),
+            RegionDigest::of(&[second, first]).finish(),
+            "声明顺序不影响区间集合摘要"
+        );
+        assert_ne!(
+            RegionDigest::of(&[first]).finish(),
+            RegionDigest::of(&[Region::sized(0, 1024).expect("区间")]).finish(),
+            "长度进入摘要，相同起点不同长度不能相撞"
+        );
     }
 }

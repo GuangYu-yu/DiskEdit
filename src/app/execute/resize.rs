@@ -55,6 +55,12 @@ fn execute_online(
         unreachable!("按 RefreshKernelView 选出");
     };
     let (disk, partition, start_bytes, bytes) = (disk.clone(), *partition, *start_bytes, *bytes);
+    let probe = platform
+        .open_target_read_only(&disk)
+        .map_err(|error| (ExecError::from(error), false))?;
+    // 收缩路径会先动文件系统字节；首个写步骤之前先过同一道写前重验闸。
+    super::preflight::gate(platform, &disk, plan, probe.as_ref(), sector_size_of(plan))
+        .map_err(|error| (error, false))?;
     let shrink = plan
         .steps()
         .iter()
@@ -67,7 +73,13 @@ fn execute_online(
         super::filesystem::execute_online_step(platform, plan, step)?;
         super::table::execute_plan(platform, &disk, plan, false)
             .map_err(|(error, _)| (error, true))?;
-        if let Err(error) = platform.resize_partition_live(&disk, partition, start_bytes, bytes) {
+        if let Err(error) = platform.resize_partition_live(
+            &disk,
+            partition,
+            start_bytes,
+            bytes,
+            plan.identity(),
+        ) {
             return Ok(Some(format!(
                 "partition table written but kernel sync failed: {error}"
             )));
@@ -76,7 +88,9 @@ fn execute_online(
     }
     // 表阶段：提交记录，但不重读整盘（在线路径随后按分区增量同步）。
     super::table::execute_plan(platform, &disk, plan, false)?;
-    if let Err(error) = platform.resize_partition_live(&disk, partition, start_bytes, bytes) {
+    if let Err(error) =
+        platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
+    {
         return Ok(Some(format!(
             "partition table written but kernel sync failed: {error}"
         )));
@@ -130,7 +144,9 @@ fn execute_pv_online(
     if let Some(note) = super::table::execute_plan(platform, &disk, plan, false)? {
         return Ok(Some(note));
     }
-    if let Err(error) = platform.resize_partition_live(&disk, partition, start_bytes, bytes) {
+    if let Err(error) =
+        platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
+    {
         return Ok(Some(format!(
             "partition table written but kernel sync failed: {error}"
         )));
@@ -138,6 +154,14 @@ fn execute_pv_online(
     // 表与内核视图都就位后再扩 PV；失败即"表与视图已达成、PV 未跟上"。
     super::lvm::execute_plan(platform, &disk, plan)?;
     Ok(None)
+}
+
+/// 计划换算表区摘要所用的逻辑块大小；没有写表步骤时交给句柄解析。
+fn sector_size_of(plan: &ConfirmedPlan) -> Option<u64> {
+    plan.steps().iter().find_map(|step| match &step.kind {
+        StepKind::WriteTable { segment_size, .. } => Some(*segment_size),
+        _ => None,
+    })
 }
 
 /// 计划里的在线文件系统步骤；必须恰好一个。
@@ -191,6 +215,12 @@ fn execute(
             StepKind::ShrinkFilesystem { .. } | StepKind::LvmPvShrink { .. }
         )
     });
+    // 收缩路径的 LVM/PV 步骤先于表写；在第一个写目标字节的阶段之前过闸。
+    let probe = platform
+        .open_target_read_only(target)
+        .map_err(|error| (ExecError::from(error), false))?;
+    super::preflight::gate(platform, target, plan, probe.as_ref(), sector_size_of(plan))
+        .map_err(|error| (error, false))?;
     let mut touched = false;
     if shrink {
         // 收缩：PV / 文件系统先缩，成功后才改表。前一段成功即已在盘上留下不可逆

@@ -17,7 +17,10 @@ use crate::platform::{Occupancy, Platform, TargetHandle};
 
 use super::new::{PriorState, prior_state, read_region, stamp_of};
 use super::records::RecordState;
-use super::snapshot::{CaptureError, TargetFacts, open_target, record_state};
+use super::snapshot::{
+    CaptureError, PartitionUsageFacts, TargetFacts, capture_partition_usage, open_target,
+    record_state,
+};
 use super::table::{self, TableView};
 use super::{Command, PartitionSelector, Request, SetKey, SetRequest};
 
@@ -56,6 +59,9 @@ pub struct EditSnapshot {
     pub facts: Option<TableFacts>,
     pub stamp: [u8; 32],
     pub is_partition_node: bool,
+    /// 受影响分区的使用事实（`move`/`copy` 的源、`delete`/`set` 的目标）；不涉及
+    /// 某个分区时为 `None`。设备形态下逐项采集，`Unknown` 由判定层拒绝。
+    pub partition_usage: Option<PartitionUsageFacts>,
     /// `set label` / `set uuid` 需要的程序及其可用性；其余命令为空。
     pub tools: Vec<(Program, bool)>,
 }
@@ -99,6 +105,7 @@ pub fn capture_edit(
         TableView::Damaged { .. } | TableView::None => None,
     };
     let prior = prior_state(&record);
+    let partition_usage = affected_partition_usage(platform, &target, &view, request);
     let tools = match request.command() {
         Command::Set(set) => set_tools(&view, set, platform),
         Command::Layout { .. }
@@ -129,8 +136,47 @@ pub fn capture_edit(
         facts,
         stamp,
         is_partition_node,
+        partition_usage,
         tools,
     })
+}
+
+/// 采集受影响分区的使用事实：`move`/`copy`/`delete`/`set` 指向的那个分区。
+///
+/// 镜像形态没有分区设备节点，分区级使用不适用，返回 `None`；设备形态只要选中了
+/// 分区就逐项采集，读不到即是 `Unknown`，不由采集层折成"空闲"。
+fn affected_partition_usage(
+    platform: &dyn Platform,
+    target: &TargetFacts,
+    view: &TableView,
+    request: &Request,
+) -> Option<PartitionUsageFacts> {
+    if !target.kind.is_block_device() {
+        return None;
+    }
+    let selector = match request.command() {
+        Command::Move(moved) => moved.partition,
+        Command::Copy(copied) => copied.partition,
+        Command::Delete { partition } => *partition,
+        Command::Set(set) => set.partition,
+        Command::Add(_)
+        | Command::Layout { .. }
+        | Command::RecordsList { .. }
+        | Command::RecordsVerify { .. }
+        | Command::RecordsShow
+        | Command::Resize(_)
+        | Command::Check { .. }
+        | Command::Mkfs { .. }
+        | Command::Undo
+        | Command::Replay
+        | Command::Release { .. }
+        | Command::New { .. } => return None,
+    };
+    let number = match selector {
+        PartitionSelector::Number(number) => view.find(number).map(|partition| partition.number),
+        PartitionSelector::Last => view.last().map(|partition| partition.number),
+    }?;
+    Some(capture_partition_usage(platform, &target.path, number))
 }
 
 /// `set` 的内容属性所需程序；表属性、缺失分区或不支持的内容都没有程序。

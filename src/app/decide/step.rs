@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
+use diskedit_core::geometry::{SectorSize, units};
 use diskedit_core::region::Region;
 use diskedit_core::table::Guid;
 
@@ -17,8 +18,19 @@ pub enum Access {
     ReadOnly,
     /// 写目标字节。
     WritesTarget,
-    /// 改变目标之外的状态，例如内核分区视图或记录目录。
+    /// 改变目标之外的状态，例如内核分区视图或记录目录；也包含回写区间来自
+    /// 记录而非计划的恢复步骤。
     WritesExternalState,
+}
+
+impl Access {
+    /// 该影响方式是否改写目标字节。
+    ///
+    /// 只有 [`Access::WritesTarget`] 落在目标字节上；外部状态与只读都不写目标。
+    /// “写目标”在此处是唯一判据，计划校验与摘要都从这里派生，不再各写一份清单。
+    pub const fn writes_target_bytes(self) -> bool {
+        matches!(self, Self::WritesTarget)
+    }
 }
 
 /// 一段完整的表写入：区间与要落盘的字节。
@@ -231,10 +243,15 @@ impl StepKind {
             | Self::ListRecords
             | Self::VerifyRecord { .. }
             | Self::ScanRecords => Access::ReadOnly,
-            Self::RefreshKernelView { .. }
-            | Self::GrowFilesystemOnline { .. }
-            | Self::ShrinkFilesystemOnline { .. } => Access::WritesExternalState,
-            Self::WriteTable { .. }
+            // 内核视图只改外部视图，不碰目标字节。恢复步骤的回写区间来自记录，
+            // 计划期声明不出来，同样按外部状态处理；执行时再按记录回写。
+            Self::RefreshKernelView { .. } | Self::RecoverRecords { .. } => {
+                Access::WritesExternalState
+            }
+            // 在线扩缩由文件系统工具改写挂载分区上的字节，仍属于写目标。
+            Self::GrowFilesystemOnline { .. }
+            | Self::ShrinkFilesystemOnline { .. }
+            | Self::WriteTable { .. }
             | Self::AddPartition { .. }
             | Self::DeletePartition { .. }
             | Self::ResizePartition { .. }
@@ -244,7 +261,6 @@ impl StepKind {
             | Self::ShrinkFilesystem { .. }
             | Self::RebuildSwap { .. }
             | Self::CopyPartition { .. }
-            | Self::RecoverRecords { .. }
             | Self::LvmPvShrink { .. }
             | Self::LvmGrowChain { .. }
             | Self::MovePartition { .. } => Access::WritesTarget,
@@ -299,33 +315,31 @@ impl Displacement {
     }
 }
 
-/// 字节换算成扇区，向下取整；扇区大小为零即 `None`。
+/// 字节换算成扇区，向下取整；扇区尺寸不在几何允许集合内即 `None`。
+///
+/// 换算与校验只有 core 一份；这里只把字节尺寸换成已校验的 [`SectorSize`]，
+/// 不另写一套整除。
 pub fn sectors_floor(bytes: u64, sector_size: u64) -> Option<u64> {
-    if sector_size == 0 {
-        return None;
-    }
-    Some(bytes / sector_size)
+    let sector = SectorSize::new(sector_size).ok()?;
+    Some(units::sectors_floor(bytes, sector))
 }
 
 /// 字节换算成扇区，向上取整：不足一个扇区也算一整个。
 pub fn sectors_ceil(bytes: u64, sector_size: u64) -> Option<u64> {
-    if sector_size == 0 {
-        return None;
-    }
-    Some(bytes.div_ceil(sector_size))
+    let sector = SectorSize::new(sector_size).ok()?;
+    units::sectors_ceil(bytes, sector)
 }
 
-/// 扇区数换算成字节数；溢出即 `None`。
+/// 扇区数换算成字节数；溢出或扇区尺寸非法即 `None`。
 pub fn sectors_bytes(sectors: u64, sector_size: u64) -> Option<u64> {
-    if sector_size == 0 {
-        return None;
-    }
-    sectors.checked_mul(sector_size)
+    let sector = SectorSize::new(sector_size).ok()?;
+    units::bytes_of_sectors(sectors, sector)
 }
 
-/// 起点 LBA 换算成字节偏移；溢出即 `None`。
+/// 起点 LBA 换算成字节偏移；溢出或扇区尺寸非法即 `None`。
 pub fn lba_bytes(lba: u64, sector_size: u64) -> Option<u64> {
-    sectors_bytes(lba, sector_size)
+    let sector = SectorSize::new(sector_size).ok()?;
+    sector.offset_of(lba)
 }
 
 /// 含两端的 LBA 区间有多少个扇区；区间倒置即 `None`。
@@ -351,13 +365,14 @@ mod tests {
         assert_eq!(sectors_bytes(2, 512), Some(1024));
         assert_eq!(span_sectors(10, 19), Some(10));
         assert_eq!(span_bytes(10, 19, 512), Some(5120));
-        // 零扇区无法换算：调用方必须拒绝，不能拿零当除数。
+        // 零扇区与集合外尺寸都无法换算：调用方必须拒绝，不能拿非法除数继续。
         assert_eq!(sectors_floor(1000, 0), None);
         assert_eq!(sectors_ceil(1000, 0), None);
         assert_eq!(sectors_bytes(1, 0), None);
+        assert_eq!(sectors_floor(1000, 3), None);
         // 极值溢出即 `None`，不回绕。
-        assert_eq!(sectors_bytes(u64::MAX, 2), None);
-        assert_eq!(span_bytes(0, u64::MAX, 2), None);
+        assert_eq!(sectors_bytes(u64::MAX, 512), None);
+        assert_eq!(span_bytes(0, u64::MAX, 512), None);
         // 区间倒置不是"零长度"。
         assert_eq!(span_sectors(10, 9), None);
     }

@@ -28,8 +28,10 @@ use super::step::{
     sectors_floor, span_bytes, span_sectors,
 };
 use super::{
-    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, Plan, Refusal, repair,
+    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
+    repair,
 };
+use super::plan::PartitionGeometry;
 
 /// 判定 `move`：保持长度，把分区内容与条目平移到新起点。
 pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
@@ -135,7 +137,13 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let plan = Plan::write(vec![data, table_step], identity);
+    let plan = Plan::write(vec![data, table_step], identity).map(|plan| {
+        plan.with_geometry(vec![PartitionGeometry {
+            number,
+            start_lba: old_start,
+            sectors: len,
+        }])
+    });
     finish(
         snapshot,
         plan,
@@ -260,7 +268,13 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let plan = Plan::write(vec![data, table_step], identity);
+    let plan = Plan::write(vec![data, table_step], identity).map(|plan| {
+        plan.with_geometry(vec![PartitionGeometry {
+            number,
+            start_lba: entry.starting_lba,
+            sectors: len,
+        }])
+    });
     let number = u32::try_from(slot + 1).expect("条目下标可表示");
     finish_copy(
         snapshot,
@@ -412,8 +426,7 @@ fn region_of(
         .ok_or_else(|| geometry_refusal("the range start overflows the byte offset"))?;
     let len = span_bytes(start_lba, end_lba, sector_size)
         .ok_or_else(|| geometry_refusal("the range length overflows the byte offset"))?;
-    diskedit_core::region::Region::sized(start, len)
-        .map_err(|_| geometry_refusal("the range is not addressable"))
+    super::region_of_span(start, len)
 }
 
 fn geometry_refusal(why: &str) -> Refusal {
@@ -688,8 +701,12 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 Err(error) => return refuse_edit(&error.to_string()),
             };
             let sector_size = bytes.len() as u64;
+            let table_region = match super::region_of_span(0, sector_size) {
+                Ok(region) => region,
+                Err(refusal) => return Decision::Refuse(refusal),
+            };
             let segments = vec![Segment {
-                region: region(0, sector_size),
+                region: table_region,
                 bytes,
             }];
             conclude_add(
@@ -795,8 +812,12 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 Err(error) => return refuse_edit(&error.to_string()),
             };
             let sector_size = lba0.len() as u64;
+            let table_region = match super::region_of_span(0, sector_size) {
+                Ok(region) => region,
+                Err(refusal) => return Decision::Refuse(refusal),
+            };
             let segments = vec![Segment {
-                region: region(0, sector_size),
+                region: table_region,
                 bytes,
             }];
             finish(
@@ -1040,8 +1061,13 @@ fn set_mbr(
             unreachable!("上面的分派已经拦下这些属性")
         }
     };
+    let sector_size = lba0.len() as u64;
+    let table_region = match super::region_of_span(0, sector_size) {
+        Ok(region) => region,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let segments = vec![Segment {
-        region: region(0, lba0.len() as u64),
+        region: table_region,
         bytes,
     }];
     finish(
@@ -1269,6 +1295,10 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         }
     }
 
+    let region = match super::region_of_span(partition.base_bytes, partition.bytes) {
+        Ok(region) => region,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let step = Step::new(
         StepKind::SetProperty {
             partition: number,
@@ -1276,7 +1306,7 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
             value,
             content,
         },
-        vec![region(partition.base_bytes, partition.bytes)],
+        vec![region],
     );
     finish(
         snapshot,
@@ -1307,15 +1337,7 @@ fn precheck(snapshot: &EditSnapshot, command: &str) -> Option<Refusal> {
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    match &snapshot.occupancy {
-        crate::platform::Occupancy::Idle => None,
-        crate::platform::Occupancy::Used { evidence } => Some(Refusal::Occupied {
-            evidence: evidence.clone(),
-        }),
-        crate::platform::Occupancy::Unknown { why } => {
-            Some(Refusal::OccupancyUnknown { why: why.clone() })
-        }
-    }
+    super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
 }
 
 fn unusable(view: &TableView) -> Refusal {
@@ -1406,12 +1428,21 @@ fn record_path(snapshot: &EditSnapshot) -> String {
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
 }
 
-/// 本次观察得到的整目标占用现场；`edit` 不单独探测某个分区。
+/// 本次观察得到的占用现场；设备形态下带上受影响分区的挂载、swap 与占用。
 fn occupancy_snapshot(snapshot: &EditSnapshot) -> OccupancySnapshot {
+    let partition = snapshot
+        .partition_usage
+        .as_ref()
+        .map(|usage| PartitionUsage {
+            number: usage.number,
+            mount: usage.mount.clone(),
+            swap_active: usage.swap_active.clone(),
+            occupancy: usage.occupancy.clone(),
+        });
     OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: snapshot.occupancy.clone(),
-        partition: None,
+        partition,
     }
 }
 
@@ -1440,10 +1471,6 @@ fn table_plan(
         regions,
     );
     Plan::write(vec![step], identity)
-}
-
-fn region(start: u64, len: u64) -> diskedit_core::region::Region {
-    diskedit_core::region::Region::sized(start, len).expect("由当前盘面导出的区间自洽")
 }
 
 #[cfg(test)]

@@ -35,8 +35,12 @@ impl MbrEntry {
         )
     }
 
+    /// 槽位为空的唯一判据：类型字节为零。
+    ///
+    /// 盘上未使用槽位的其余字段（boot、LBA、长度）按规范不参与解释，不能拿来判断
+    /// "是否已用"；否则一个残留 LBA 的空槽会在不同调用点得到不同结论。
     pub fn is_empty(self) -> bool {
-        self.part_type == 0 && self.size_lba == 0
+        self.part_type == 0
     }
 }
 

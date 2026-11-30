@@ -22,8 +22,9 @@ pub use filesystem::{FilesystemSnapshot, PartitionFacts, capture as capture_file
 pub use new::{CapturedRegion, NewSnapshot, PriorRecord, PriorState, capture_new};
 pub use resize::{ResizeSnapshot, capture_resize};
 pub use snapshot::{
-    CaptureError, RecordSiteSnapshot, RecordSnapshot, RecoverSnapshot, Snapshot, TargetFacts,
-    capture, capture_record_site, capture_records, capture_recover,
+    CaptureError, PartitionUsageFacts, Probe, RecordSiteSnapshot, RecordSnapshot, RecoverSnapshot,
+    Snapshot, TargetFacts, capture, capture_partition_usage, capture_record_site, capture_records,
+    capture_recover,
 };
 
 /// 分区表格式。

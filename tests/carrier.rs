@@ -179,6 +179,113 @@ fn run(argv: &[&str]) {
     );
 }
 
+/// 帧读写的超时闸门：不回帧的对端不得让宿主线程永久挂起。
+#[cfg(target_os = "linux")]
+mod bounded {
+    use std::io::{BufReader, ErrorKind, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use diskedit::platform::linux::carrier::protocol;
+
+    const WAIT: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn a_silent_peer_times_out_and_releases_the_channel() {
+        // 对端持有写端却从不回帧：读取必须在截止时间返回，而不是永久阻塞。
+        let (ours, mut theirs) = UnixStream::pair().expect("建立本地套接字对");
+        ours.set_nonblocking(true).expect("本端非阻塞");
+        let fd = ours.as_raw_fd();
+        let mut reader = BufReader::new(ours);
+
+        let started = Instant::now();
+        let error = protocol::read_frame_within(&mut reader, fd, WAIT)
+            .expect_err("从不回帧的对端必须超时");
+        assert!(
+            error.to_string().contains("no carrier frame within"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "等待必须有界"
+        );
+
+        drop(reader);
+        // 句柄随读取端一起释放：对端再读得到 EOF，而不是继续等待一个活着的连接。
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("设置对端读超时");
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            theirs.read(&mut byte).expect("对端可读"),
+            0,
+            "超时后读取端必须关闭"
+        );
+    }
+
+    #[test]
+    fn a_half_written_frame_still_times_out() {
+        // 对端只写了半帧、永不换行：读取不能因为缓冲里有字节就无限等下去。
+        let (ours, mut theirs) = UnixStream::pair().expect("建立本地套接字对");
+        theirs
+            .write_all(b"{\"v\":1,\"type\":")
+            .expect("写半帧");
+        ours.set_nonblocking(true).expect("本端非阻塞");
+        let fd = ours.as_raw_fd();
+        let mut reader = BufReader::new(ours);
+
+        let started = Instant::now();
+        let error = protocol::read_frame_within(&mut reader, fd, WAIT)
+            .expect_err("半帧之后必须超时");
+        assert!(
+            error.to_string().contains("no carrier frame within"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "等待必须有界");
+    }
+
+    #[test]
+    fn a_delivered_frame_is_still_read_within_the_deadline() {
+        // 超时机制不得改变成功路径：正常帧要照旧解析出来。
+        let (ours, mut theirs) = UnixStream::pair().expect("建立本地套接字对");
+        theirs
+            .write_all(b"{\"v\":1,\"type\":\"ready\"}\n")
+            .expect("写完整帧");
+        ours.set_nonblocking(true).expect("本端非阻塞");
+        let fd = ours.as_raw_fd();
+        let mut reader = BufReader::new(ours);
+
+        let frame = protocol::read_frame_within(&mut reader, fd, Duration::from_secs(5))
+            .expect("完整帧应可读");
+        assert_eq!(frame["type"], "ready");
+    }
+
+    #[test]
+    fn a_peer_that_never_reads_limits_writes_to_the_deadline() {
+        // 对端从不读：写满套接字缓冲后必须按截止时间失败，而不是永久阻塞。
+        let (ours, _theirs) = UnixStream::pair().expect("建立本地套接字对");
+        ours.set_nonblocking(true).expect("本端非阻塞");
+        let fd = ours.as_raw_fd();
+        let mut ours = ours;
+        let payload = vec![0u8; 1 << 20];
+        let frame = protocol::write_disk(0, "sid", &[(0, payload.as_slice())]);
+
+        let started = Instant::now();
+        let error = protocol::emit_within(&mut ours, fd, &frame, WAIT)
+            .expect_err("对端不读时写出必须有界失败");
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+        assert!(
+            error.to_string().contains("timed out writing"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "写出等待必须有界"
+        );
+    }
+}
+
 /// 从分区里的 ext 超级块读块数；超级块在分区起点后 1024 字节。
 fn ext_blocks(image: &Path) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};

@@ -23,6 +23,11 @@ pub fn sectors_ceil(bytes: u64, sector: SectorSize) -> Option<u64> {
     }
 }
 
+/// `bytes` 含多少个完整扇区，向下取整。
+pub fn sectors_floor(bytes: u64, sector: SectorSize) -> u64 {
+    bytes / sector.bytes()
+}
+
 /// 扇区数换算为字节数。
 pub fn bytes_of_sectors(sectors: u64, sector: SectorSize) -> Option<u64> {
     sectors.checked_mul(sector.bytes())
@@ -63,6 +68,16 @@ mod tests {
         assert_eq!(sectors_ceil(512, s), Some(1));
         assert_eq!(sectors_ceil(513, s), Some(2));
         assert_eq!(sectors_ceil(1023, s), Some(2));
+    }
+
+    #[test]
+    fn sector_counts_round_down() {
+        let s = sector(512);
+        assert_eq!(sectors_floor(0, s), 0);
+        assert_eq!(sectors_floor(511, s), 0);
+        assert_eq!(sectors_floor(512, s), 1);
+        assert_eq!(sectors_floor(1023, s), 1);
+        assert_eq!(sectors_floor(u64::MAX, s), u64::MAX / 512);
     }
 
     #[test]

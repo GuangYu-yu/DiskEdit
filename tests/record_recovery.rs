@@ -57,6 +57,10 @@ impl TargetHandle for Target {
         Some(SECTOR)
     }
 
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let bytes = self.bytes.lock().unwrap();
         let start = offset as usize;

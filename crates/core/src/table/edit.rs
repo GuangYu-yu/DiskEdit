@@ -10,8 +10,7 @@ use crate::region::Region;
 use crate::table::create::Segment;
 use crate::table::gpt::entries::{PartitionEntry, PartitionName, serialize_entries};
 use crate::table::gpt::header::GptHeader;
-use crate::table::gpt::parse::entry_array_span;
-use crate::table::gpt::write::array_crc;
+use crate::table::gpt::parse::{GptCopyKind, entry_array_span, validate_layout};
 use crate::table::mbr::primary::{
     MBR_ENTRY_BASE, MBR_ENTRY_BYTES, MBR_SIGNATURE_OFFSET, MbrEntry, TYPE_EXTENDED,
     TYPE_EXTENDED_LBA, TYPE_EXTENDED_LINUX, TYPE_PROTECTIVE,
@@ -375,23 +374,27 @@ impl GptTable {
             .checked_mul(entry_size as usize)
             .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
         let array = serialize_entries(entries, count, entry_size, sector as usize)?;
-        let crc = array_crc(&array[..logical]);
+        let payload = &array[..logical];
         let primary = GptHeader {
             primary_lba: PRIMARY_HEADER_LBA,
             backup_lba: last_lba,
             partition_entry_lba: PRIMARY_ARRAY_LBA,
-            entry_array_crc32: crc,
+            // serialize 会按实际数组重算；这里只是占位。
+            entry_array_crc32: 0,
             ..self.header.clone()
         };
         let backup = GptHeader {
             primary_lba: last_lba,
             backup_lba: PRIMARY_HEADER_LBA,
             partition_entry_lba: backup_array_lba,
-            entry_array_crc32: crc,
+            entry_array_crc32: 0,
             ..self.header.clone()
         };
-        let primary_header = primary.serialize(sector as usize)?;
-        let backup_header = backup.serialize(sector as usize)?;
+        // 写路径与解析侧共用同一个校验入口：将要写出的两份副本都必须先过这一关。
+        validate_layout(&primary, entries, last_lba, sector, GptCopyKind::Primary)?;
+        validate_layout(&backup, entries, last_lba, sector, GptCopyKind::Backup)?;
+        let primary_header = primary.serialize(sector as usize, payload)?;
+        let backup_header = backup.serialize(sector as usize, payload)?;
         Ok(vec![
             Segment {
                 region: region(backup_array_lba * sector, array.len() as u64)?,
@@ -633,7 +636,7 @@ pub fn add_mbr(
                 "an existing MBR entry has a type byte but zero sectors; `delete` clears it",
             ));
         }
-        if record.part_type == 0 {
+        if record.is_empty() {
             first_empty.get_or_insert(index);
             continue;
         }
@@ -775,7 +778,7 @@ pub fn resize_mbr(
             continue;
         }
         let record = mbr_record(lba0, other)?;
-        if record.part_type == 0 || record.size_lba == 0 {
+        if record.is_empty() || record.size_lba == 0 {
             continue;
         }
         let used_start = u64::from(record.start_lba);
@@ -823,7 +826,7 @@ pub fn mbr_used_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, E
     let mut used = Vec::new();
     for index in 0..4usize {
         let record = mbr_record(lba0, index)?;
-        if record.part_type == 0 {
+        if record.is_empty() {
             continue;
         }
         let start = u64::from(record.start_lba);
@@ -844,7 +847,7 @@ pub fn mbr_last_live(lba0: &[u8]) -> Result<Option<u32>, EditError> {
     let mut best: Option<(u64, u32)> = None;
     for index in 0..4usize {
         let record = mbr_record(lba0, index)?;
-        if record.part_type == 0 || MBR_CONTAINER_TYPES.contains(&record.part_type) {
+        if record.is_empty() || MBR_CONTAINER_TYPES.contains(&record.part_type) {
             continue;
         }
         let end = u64::from(record.start_lba)
@@ -889,7 +892,7 @@ fn slot_index(number: u32) -> usize {
 
 fn require_live_mbr(lba0: &[u8], number: u32, index: usize) -> Result<u8, EditError> {
     let record = mbr_record(lba0, index)?;
-    if record.part_type == 0 {
+    if record.is_empty() {
         return Err(EditError::PartitionEmpty(number));
     }
     if record.size_lba == 0 {

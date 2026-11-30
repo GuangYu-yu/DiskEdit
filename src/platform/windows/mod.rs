@@ -67,15 +67,7 @@ impl Platform for WindowsPlatform {
         let file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
         let (volume_serial, file_index) =
             identity::file_id(&file).map_err(|error| PlatformError::io(path, error))?;
-        let len = metadata.len();
-        // 与 Unix 侧同样的算法：文件身份加此刻长度。卷序列号参与材料，因为
-        // 文件索引只在卷内唯一；跨卷的两个同名文件不能算同一目标。
-        let mut hasher = Sha256::new();
-        hasher.update(b"file\0");
-        hasher.update(volume_serial.to_le_bytes());
-        hasher.update(file_index.to_le_bytes());
-        hasher.update(len.to_le_bytes());
-        Ok(Fingerprint::strong(hasher.finalize().into()))
+        Ok(file_fingerprint(volume_serial, file_index, metadata.len()))
     }
 
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
@@ -209,6 +201,18 @@ struct ExclusiveLock {
 
 impl StateLock for ExclusiveLock {}
 
+/// 普通文件的稳定身份：卷序列号、文件索引与此刻长度。
+///
+/// 卷序列号参与材料，因为文件索引只在卷内唯一；跨卷的两个同名文件不能算同一目标。
+fn file_fingerprint(volume_serial: u64, file_index: u64, len: u64) -> Fingerprint {
+    let mut hasher = Sha256::new();
+    hasher.update(b"file\0");
+    hasher.update(volume_serial.to_le_bytes());
+    hasher.update(file_index.to_le_bytes());
+    hasher.update(len.to_le_bytes());
+    Fingerprint::strong(hasher.finalize().into())
+}
+
 /// 已打开的 Windows 目标：一个按偏移读写的普通文件。
 struct WindowsHandle {
     path: PathBuf,
@@ -249,6 +253,24 @@ impl TargetHandle for WindowsHandle {
 
     fn kind(&self) -> TargetKind {
         self.kind
+    }
+
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        // 文件标识取自已打开的句柄，不按路径重新打开。
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|error| PlatformError::io(&self.path, error))?;
+        if !metadata.is_file() {
+            return Ok(Fingerprint::unusable([0u8; 32]));
+        }
+        let (volume_serial, file_index) =
+            identity::file_id(&self.file).map_err(|error| PlatformError::io(&self.path, error))?;
+        Ok(file_fingerprint(
+            volume_serial,
+            file_index,
+            metadata.len(),
+        ))
     }
 
     fn sector_size(&self) -> Option<u64> {

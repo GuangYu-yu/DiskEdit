@@ -8,7 +8,6 @@ use crate::region::Region;
 use crate::table::gpt::entries::{PartitionEntry, PartitionName, serialize_entries};
 use crate::table::gpt::header::GptHeader;
 use crate::table::gpt::parse::entry_array_span;
-use crate::table::gpt::write::array_crc;
 use crate::table::mbr::primary::{MbrEntry, TYPE_PROTECTIVE, size_in_lba};
 use crate::table::{
     ENTRY_MIN_BYTES, GPT_MIN_HEADER_SIZE, Guid, MAX_ENTRIES, PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA,
@@ -240,7 +239,6 @@ pub fn gpt_content(
         sector_size as usize,
     )?;
     let logical = DEFAULT_ENTRY_COUNT as usize * DEFAULT_ENTRY_SIZE as usize;
-    let array_crc = array_crc(&array[..logical]);
 
     let base = GptHeader {
         revision: 0x0001_0000,
@@ -253,9 +251,10 @@ pub fn gpt_content(
         number_of_partition_entries: DEFAULT_ENTRY_COUNT,
         size_of_partition_entry: DEFAULT_ENTRY_SIZE,
         header_size: GPT_MIN_HEADER_SIZE,
-        entry_array_crc32: array_crc,
+        // serialize 会按实际数组重算，这里的占位值不会被写出。
+        entry_array_crc32: 0,
     };
-    let primary_header = base.serialize(sector_size as usize)?;
+    let primary_header = base.serialize(sector_size as usize, &array[..logical])?;
 
     let backup = GptHeader {
         primary_lba: layout.last_lba,
@@ -263,7 +262,7 @@ pub fn gpt_content(
         partition_entry_lba: layout.backup_array_lba,
         ..base
     };
-    let backup_header = backup.serialize(sector_size as usize)?;
+    let backup_header = backup.serialize(sector_size as usize, &array[..logical])?;
 
     Ok(GptContent {
         layout,
@@ -357,9 +356,12 @@ pub enum PmbrSize {
 }
 
 /// 判定保护 MBR 的 SizeInLBA；只读 LBA0 前 512 字节。
+///
+/// 缓冲不足 512 字节或逻辑块为零时无法判读，按 `Inconsistent`（拒绝自动修复）返回，
+/// 而不是折叠成 `Normal`：没有可信的 SizeInLBA 就不能声称保护 MBR 已合规。
 pub fn pmbr_size_state(lba0: &[u8], total_bytes: u64, table_sector_size: u64) -> PmbrSize {
     if lba0.len() < MBR_SECTOR_BYTES || table_sector_size == 0 {
-        return PmbrSize::Normal;
+        return PmbrSize::Inconsistent;
     }
     let size = read_u32(lba0, MBR_ENTRY_BASE + 12);
     let expected = size_in_lba(total_bytes / table_sector_size);
@@ -642,6 +644,19 @@ mod tests {
         lba0[446 + 12..446 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             pmbr_size_state(&lba0, 4 * 1024 * 1024, 4096),
+            PmbrSize::Inconsistent
+        );
+    }
+
+    #[test]
+    fn pmbr_unreadable_inputs_are_not_folded_to_normal() {
+        // 短缓冲与零扇区都无法判读 SizeInLBA：按不可自动修复拒绝，而不是静默 Normal。
+        assert_eq!(
+            pmbr_size_state(&[0u8; 511], 4096, 512),
+            PmbrSize::Inconsistent
+        );
+        assert_eq!(
+            pmbr_size_state(&[0u8; 512], 4096, 0),
             PmbrSize::Inconsistent
         );
     }

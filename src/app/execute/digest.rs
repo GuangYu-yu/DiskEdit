@@ -1,27 +1,23 @@
 //! 区域摘要：对写入前后的字节做稳定的 128 位摘要。
 //!
-//! 摘要只用于核对"读回来的字节是否等于写下去的字节"和记录里的原像标识，
-//! 不作为安全边界；实现是两条独立的 64 位流，允许增量喂入，避免把整段区域
-//! 读进内存。
+//! 摘要用于核对"读回来的字节是否等于写下去的字节"、记录里的原像标识，以及
+//! 写入令牌对声明区间的绑定。散列统一走 [`diskedit_core::record::seal`] 的
+//! SHA-256 实现；区域摘要先以长度前缀字段喂入区间起点与长度，再增量喂内容，
+//! 因此内容相同但区间不同的两段不会得到同一个摘要。
 
+use diskedit_core::record::seal;
 use diskedit_core::region::Region;
 
 use super::ExecError;
-use crate::app::decide::digest::{FNV_OFFSET_BASIS, FNV_PRIME};
 use crate::platform::TargetHandle;
 
 /// 128 位区域摘要。
 pub type Digest = [u8; 16];
 
-/// 右通道的混入乘数：黄金比例在 2^64 下的取整。
-const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
-
 /// 增量摘要器。
 #[derive(Clone, Debug)]
 pub struct Hasher {
-    left: u64,
-    right: u64,
-    fed: u64,
+    inner: seal::Hasher,
 }
 
 impl Default for Hasher {
@@ -31,38 +27,27 @@ impl Default for Hasher {
 }
 
 impl Hasher {
-    pub const fn new() -> Self {
+    /// 只覆盖字节内容；记录的 16 字节原像摘要与回读核对共用这一种语义。
+    pub fn new() -> Self {
         Self {
-            left: FNV_OFFSET_BASIS,
-            right: MIX,
-            fed: 0,
+            inner: seal::Hasher::new(seal::CONTENT_DOMAIN),
         }
+    }
+
+    /// 覆盖区间几何与内容：起点、长度作为带长度前缀的字段先进入摘要。
+    fn for_region(region: Region) -> Self {
+        let mut inner = seal::Hasher::new(seal::REGION_DOMAIN);
+        inner.feed_u64(region.start());
+        inner.feed_u64(region.len());
+        Self { inner }
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.left ^= u64::from(*byte);
-            self.left = self.left.wrapping_mul(FNV_PRIME);
-            self.right = self
-                .right
-                .rotate_left(7)
-                .wrapping_add(u64::from(*byte))
-                .wrapping_mul(MIX);
-            self.fed = self.fed.wrapping_add(1);
-        }
-    }
-
-    pub fn feed_u64(&mut self, value: u64) {
-        self.update(&value.to_le_bytes());
+        self.inner.update(bytes);
     }
 
     pub fn finish(&self) -> Digest {
-        let mut digest = [0u8; 16];
-        let left = self.left ^ self.fed.rotate_left(17);
-        let right = self.right ^ self.fed.wrapping_mul(0x2545f4914f6cdd1d);
-        digest[..8].copy_from_slice(&left.to_le_bytes());
-        digest[8..].copy_from_slice(&right.to_le_bytes());
-        digest
+        self.inner.finish16()
     }
 }
 
@@ -75,14 +60,14 @@ pub fn digest(bytes: &[u8]) -> Digest {
 
 /// 读一段区域并增量摘要；按块读取，单次缓冲不超过 `chunk`。
 ///
-/// 摘要只覆盖读满 `region.len()` 之后才计算：任何一次读少于请求长度都按 IO 失败
-/// 返回，不把残缺字节当成区域内容。
+/// 摘要绑定 `region` 的起点与长度，再覆盖读满 `region.len()` 之后的字节：任何
+/// 一次读少于请求长度都按 IO 失败返回，不把残缺字节当成区域内容。
 pub fn hash_region(
     target: &mut dyn TargetHandle,
     region: Region,
     chunk: usize,
 ) -> Result<Digest, ExecError> {
-    let mut hasher = Hasher::new();
+    let mut hasher = Hasher::for_region(region);
     let mut offset = region.start();
     let mut remaining = region.len();
     let mut buffer = vec![0u8; chunk.max(1)];
@@ -219,9 +204,36 @@ mod tests {
             bytes,
             per_read: usize::MAX,
         };
+        let mut expected = Hasher::for_region(region);
+        expected.update(&[0x5au8; 4096]);
         assert_eq!(
             hash_region(&mut full, region, 1 << 20).expect("读满可求摘要"),
-            digest(&[0x5au8; 4096])
+            expected.finish()
+        );
+    }
+
+    #[test]
+    fn the_region_digest_binds_the_start_and_length() {
+        let bytes = vec![0x5au8; 4096];
+        let mut left = ShortReader {
+            bytes: bytes.clone(),
+            per_read: usize::MAX,
+        };
+        let mut right = ShortReader {
+            bytes,
+            per_read: usize::MAX,
+        };
+        let first = Region::sized(0, 4096).expect("区间");
+        let second = Region::sized(512, 4096).expect("区间");
+        assert_ne!(
+            hash_region(&mut left, first, 1 << 20).expect("摘要"),
+            hash_region(&mut right, second, 1 << 20).expect("摘要"),
+            "内容相同但区间不同，摘要必须不同"
+        );
+        assert_ne!(
+            digest(b"same bytes"),
+            Hasher::for_region(first).finish(),
+            "几何参与摘要，不能退化成只散列内容"
         );
     }
 }

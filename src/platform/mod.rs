@@ -547,6 +547,17 @@ pub trait TargetHandle {
     /// 目标的宿主形态。
     fn kind(&self) -> TargetKind;
 
+    /// 从已打开的句柄取稳定身份。
+    ///
+    /// 身份必须由句柄自身（Linux 的 `fstat`、Windows 的文件标识）导出，不允许按
+    /// 路径再 `stat` 一次：路径在打开之后可能已指向别的对象。默认实现显式报"不支持"，
+    /// 调用方按拒绝处理；不返回空身份、也不静默跳过。
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        Err(PlatformError::not_supported(
+            "this handle does not expose its identity",
+        ))
+    }
+
     /// 块设备的逻辑扇区字节数；普通文件没有这一事实。
     fn sector_size(&self) -> Option<u64>;
 
@@ -635,13 +646,16 @@ pub trait Platform: Send + Sync {
     /// 让内核把已存在分区的几何改成给定的起点与长度（`BLKPG_RESIZE_PARTITION`）。
     ///
     /// 用于已挂载分区：整盘重读（`BLKRRPART`）在分区被占用时返回 `EBUSY`，只能按
-    /// 分区增量调整。缺能力时返回 `NotSupported`，调用方据此落"表已写、视图未同步"。
+    /// 分区增量调整。实现必须先在同一独立 fd 上重取身份并与 `expected` 比较，不
+    /// 足以证明是计划目标时拒绝。缺能力时返回 `NotSupported`，调用方据此落"表已写、
+    /// 视图未同步"。
     fn resize_partition_live(
         &self,
         _disk: &Path,
         _partition: u32,
         _start_bytes: u64,
         _len_bytes: u64,
+        _expected: Fingerprint,
     ) -> PlatformResult<()> {
         Err(PlatformError::not_supported(
             "this host cannot resize a partition in the kernel view",

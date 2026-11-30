@@ -8,6 +8,8 @@
 pub enum RegionError {
     /// 起点大于终点。
     Inverted { start: u64, end: u64 },
+    /// 起点加长度溢出 64 位地址空间。
+    Overflow { start: u64, len: u64 },
 }
 
 /// 半开区间 `[start, end)`。
@@ -27,11 +29,13 @@ impl Region {
     }
 
     /// 长度为 `len`、起点为 `start` 的区间。
+    ///
+    /// 溢出与倒置是两种不同的失败：前者说明长度超出地址空间，后者说明边界写反，
+    /// 各用各的变体，不拿 `u64::MAX` 之类的哨兵把两者混在一起。
     pub fn sized(start: u64, len: u64) -> Result<Self, RegionError> {
-        let end = start.checked_add(len).ok_or(RegionError::Inverted {
-            start,
-            end: u64::MAX,
-        })?;
+        let end = start
+            .checked_add(len)
+            .ok_or(RegionError::Overflow { start, len })?;
         Self::new(start, end)
     }
 
@@ -261,6 +265,45 @@ mod tests {
     }
 
     #[test]
+    fn sized_reports_overflow_separately_from_inversion() {
+        // 起点加长度越过 64 位地址空间：溢出，不是倒置。
+        assert_eq!(
+            Region::sized(u64::MAX - 4, 8),
+            Err(RegionError::Overflow {
+                start: u64::MAX - 4,
+                len: 8,
+            })
+        );
+        assert_eq!(
+            Region::sized(u64::MAX, 1),
+            Err(RegionError::Overflow {
+                start: u64::MAX,
+                len: 1,
+            })
+        );
+        // 不溢出时终点不会小于起点，因此不会报倒置。
+        assert_eq!(Region::sized(0, 4), Ok(region(0, 4)));
+    }
+
+    #[test]
+    fn sized_accepts_zero_length_as_empty() {
+        let empty = Region::sized(7, 0).expect("零长度是可构造的空区间");
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        let top = Region::sized(u64::MAX, 0).expect("顶端的零长度区间也可构造");
+        assert!(top.is_empty());
+    }
+
+    #[test]
+    fn sized_holds_the_address_space_boundary() {
+        // 终点恰好落在 u64::MAX 可用；再多一个字节即溢出。
+        let last = Region::sized(u64::MAX - 1, 1).expect("终点落点顶界");
+        assert_eq!(last.end(), u64::MAX);
+        assert_eq!(last.len(), 1);
+        assert!(Region::sized(u64::MAX - 1, 2).is_err());
+    }
+
+    #[test]
     fn empty_region_bounds() {
         let empty = region(7, 7);
         assert!(empty.is_empty());
@@ -275,7 +318,13 @@ mod tests {
         let top = region(u64::MAX - 1, u64::MAX);
         assert_eq!(top.len(), 1);
         assert!(top.contains_offset(u64::MAX - 1));
-        assert!(Region::sized(u64::MAX, 1).is_err());
+        assert_eq!(
+            Region::sized(u64::MAX, 1),
+            Err(RegionError::Overflow {
+                start: u64::MAX,
+                len: 1,
+            })
+        );
     }
 
     #[test]

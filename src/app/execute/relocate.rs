@@ -14,7 +14,6 @@ use super::transaction::{Commit, RelocateSession};
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
-use crate::app::observe::new::stamp_of;
 use crate::platform::{Platform, TargetHandle};
 
 /// 读原像与摘要时分段大小。
@@ -72,9 +71,7 @@ fn execute(
                 false,
             )
         })?;
-    let (segment_size, stamp, segments) = table_parts(table)?;
-    // 搬移也要写表：在写任何目标字节（包括数据步）之前按计划记录的占用范围重探占用。
-    super::table::occupancy_unchanged(platform, target, plan).map_err(|error| (error, false))?;
+    let (segment_size, segments) = table_parts(table)?;
     let data = data_step(plan, segment_size)?;
     let data_index = plan
         .steps()
@@ -129,22 +126,9 @@ fn execute(
     let spec = spec_bytes(&data, sector_size, handle.len());
     let (mut session, recorded) =
         RelocateSession::prepare(platform, plan.identity(), plan.digest(), &spec)?;
-    if !super::identity_still_matches(platform, target, plan.identity()) {
-        return Err((
-            ExecError::IdentityChanged("target identity changed after planning".to_owned()),
-            false,
-        ));
-    }
-    // 摘要核对必须与写入同处一锁：锁外算完再等锁，另一个实例可以在中间写完并提交。
-    let current = current_stamp(handle.as_mut(), segment_size).map_err(|error| (error, false))?;
-    if current != stamp {
-        return Err((
-            ExecError::IdentityChanged(
-                "the target bytes changed after the plan was made".to_owned(),
-            ),
-            false,
-        ));
-    }
+    // 数据步与表步都会写目标字节：搬第一块之前过同一道写前重验闸。
+    super::preflight::gate(platform, target, plan, handle.as_ref(), Some(sector_size))
+        .map_err(|error| (error, false))?;
 
     let layout =
         relocate::layout(data.sectors, sector_size, data.shift, data.chunk).ok_or_else(|| {
@@ -400,17 +384,16 @@ fn data_step(plan: &ConfirmedPlan, sector_size: u64) -> Result<DataStep, (ExecEr
     ))
 }
 
-/// 表写步骤的三元组：扇区大小、写前摘要、分段。
-type TableWrite<'a> = (u64, [u8; 32], &'a [TableSegment]);
+/// 表写步骤的二元组：扇区大小与分段；写前摘要由统一闸自行取用。
+type TableWrite<'a> = (u64, &'a [TableSegment]);
 
 fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
     match &step.kind {
         StepKind::WriteTable {
             segment_size,
-            stamp,
             segments,
             ..
-        } => Ok((*segment_size, *stamp, segments)),
+        } => Ok((*segment_size, segments)),
         StepKind::Inspect
         | StepKind::Check { .. }
         | StepKind::ListRecords
@@ -436,12 +419,6 @@ fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
             false,
         )),
     }
-}
-
-fn current_stamp(handle: &mut dyn TargetHandle, sector_size: u64) -> Result<[u8; 32], ExecError> {
-    stamp_of(handle, handle.len(), sector_size).map_err(|error| {
-        ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
-    })
 }
 
 fn lba_region(lba: u64, sectors: u64, sector_size: u64) -> Result<Region, (ExecError, bool)> {

@@ -15,6 +15,7 @@ use diskedit::app::decide::{
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
 use diskedit::app::execute::{ExecutionState, FailureKind};
+use diskedit::app::observe::Probe;
 use diskedit::app::observe::TableFormat;
 use diskedit::platform::{
     LoopBinding, Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry,
@@ -48,6 +49,9 @@ impl TargetHandle for MemoryTarget {
     }
     fn sector_size(&self) -> Option<u64> {
         Some(SECTOR)
+    }
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let bytes = self.bytes.lock().unwrap();
@@ -266,8 +270,9 @@ fn partition_occupancy(number: u32) -> OccupancySnapshot {
         occupancy: Occupancy::Idle,
         partition: Some(PartitionUsage {
             number,
-            mount: PartitionMount::NotMounted,
-            swap_active: false,
+            mount: Probe::Known(PartitionMount::NotMounted),
+            swap_active: Probe::Known(false),
+            occupancy: Probe::Known(Occupancy::Idle),
         }),
     }
 }

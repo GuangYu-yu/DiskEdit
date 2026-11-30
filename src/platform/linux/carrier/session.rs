@@ -3,6 +3,7 @@
 //! 会话只负责把请求送达来宾并把几何带回来；记录、锁与退出码留在宿主。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -35,6 +36,13 @@ impl Disk {
     }
 }
 
+/// 冷启动（boot/ready）的等待上限：没有硬件加速时 QEMU 启动更慢，留足余量。
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 一次请求结果的等待上限：来宾要完成真实磁盘 I/O，按请求规模留出余量。
+const RESULT_TIMEOUT: Duration = Duration::from_secs(600);
+/// 关闭帧的上限：Drop 里尽力而为，不因对端卡死而拖住句柄回收。
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 一台已握手的来宾。
 pub struct Session {
     guest: Guest,
@@ -51,14 +59,14 @@ impl Session {
             sector,
             &token,
         )?;
-        expect(&mut guest, "boot")?;
+        expect(&mut guest, "boot", BOOT_TIMEOUT)?;
         guest.write(&protocol::hello(
             &token,
             env!("CARGO_PKG_VERSION"),
             disk.len,
             sector,
         ))?;
-        let ready = until(&mut guest, "ready")?;
+        let ready = until(&mut guest, "ready", BOOT_TIMEOUT)?;
         if ready.get("binary_version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")) {
             guest.terminate();
             return Err(PlatformError::not_supported(
@@ -95,7 +103,7 @@ impl Session {
             request.bytes,
         );
         self.guest.write(&frame)?;
-        let reply = until(&mut self.guest, "result")?;
+        let reply = until(&mut self.guest, "result", RESULT_TIMEOUT)?;
         match protocol::decode_result(&reply, 0, &self.sid)? {
             Reply::Applied(report) => Ok(report),
             Reply::Failed(cause) => Err(PlatformError::not_applicable(format!(
@@ -113,7 +121,7 @@ impl Session {
             .collect();
         self.guest
             .write(&protocol::write_disk(0, &self.sid, &writes))?;
-        let reply = until(&mut self.guest, "result")?;
+        let reply = until(&mut self.guest, "result", RESULT_TIMEOUT)?;
         match protocol::decode_result(&reply, 0, &self.sid)? {
             Reply::Applied(_) => Ok(()),
             Reply::Failed(cause) => Err(PlatformError::not_applicable(format!(
@@ -125,20 +133,24 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        drop(self.guest.write(&protocol::shutdown(&self.sid)));
+        // 关闭是尽力而为：即使来宾已经卡死，也只等到 SHUTDOWN_TIMEOUT 就交给 Guest::drop。
+        drop(
+            self.guest
+                .write_within(&protocol::shutdown(&self.sid), SHUTDOWN_TIMEOUT),
+        );
     }
 }
 
-/// 等待指定类型的一帧；其他帧跳过。
-fn until(guest: &mut Guest, wanted: &str) -> PlatformResult<Value> {
+/// 等待指定类型的一帧；其他帧跳过，每帧等待都受 `timeout` 约束。
+fn until(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<Value> {
     loop {
-        let frame = guest.read()?;
+        let frame = guest.read_within(timeout)?;
         if frame.get("type").and_then(Value::as_str) == Some(wanted) {
             return Ok(frame);
         }
     }
 }
 
-fn expect(guest: &mut Guest, wanted: &str) -> PlatformResult<()> {
-    until(guest, wanted).map(|_| ())
+fn expect(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<()> {
+    until(guest, wanted, timeout).map(|_| ())
 }

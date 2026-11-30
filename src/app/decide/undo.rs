@@ -8,7 +8,7 @@
 //! 复用这里的闸门。
 
 use diskedit_core::fingerprint::{Fingerprint, Strength};
-use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover};
+use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover, seal};
 use diskedit_core::region::Region;
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
@@ -204,6 +204,13 @@ fn collect_regions(frames: &[Frame]) -> Result<Vec<Region>, Refusal> {
                     why: "the recorded preimage length and region length disagree".to_owned(),
                 });
             }
+            // 决策层先核对原像字节与登记摘要：摘要不符的原像不能进入回写计划，
+            // 否则执行层会拿到一段来源不明的字节。
+            if seal::content_digest16(&preimage.data) != preimage.digest {
+                return Err(Refusal::RecoveryRefused {
+                    why: "the recorded preimage content and digest disagree".to_owned(),
+                });
+            }
             let region = Region::sized(preimage.offset, preimage.len).map_err(|_| {
                 Refusal::RecoveryRefused {
                     why: "the recorded preimage region is inverted or out of range".to_owned(),
@@ -279,7 +286,7 @@ mod tests {
                 vec![Preimage {
                     offset: 512,
                     len: data.len() as u64,
-                    digest: [0x33; 16],
+                    digest: diskedit_core::record::seal::content_digest16(data),
                     data: data.to_vec(),
                     after: Vec::new(),
                 }]
@@ -400,5 +407,28 @@ mod tests {
             decision,
             Decision::Refuse(Refusal::RecoveryRefused { .. })
         ));
+    }
+
+    #[test]
+    fn a_preimage_whose_digest_disagrees_with_its_bytes_is_refused() {
+        // 决策层必须在产出回写计划之前核对原像摘要；被改过的原像不能进入执行层。
+        let mut preimage = frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]);
+        preimage.regions[0].digest = [0x00; 16];
+        let frames = [frame(0, FrameKind::Intent, false, false, &[]), preimage];
+        let bytes = encode(&body(MIB), &frames).unwrap();
+        let decision = decide(
+            &snapshot(Some(bytes), Occupancy::Idle),
+            &request(Command::Undo),
+        );
+        match decision {
+            Decision::Refuse(Refusal::RecoveryRefused { why }) => {
+                assert!(why.contains("content and digest disagree"), "{why}");
+            }
+            other
+            @ (Decision::Report { .. }
+            | Decision::Unchanged { .. }
+            | Decision::Execute { .. }
+            | Decision::Refuse(_)) => panic!("expected a digest refusal, got {other:?}"),
+        }
     }
 }

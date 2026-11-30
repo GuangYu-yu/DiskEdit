@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use diskedit::app::decide::plan::PartitionGeometry;
 use diskedit::app::decide::step::TableSegment;
-use diskedit::app::decide::{Plan, Step, StepKind, confirm};
+use diskedit::app::decide::{
+    OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm,
+};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
 use diskedit::app::execute::{ExecutionState, Outcome};
@@ -60,6 +63,7 @@ struct FaultTarget {
     counts: Arc<Counts>,
     sector: Option<u64>,
     kind: TargetKind,
+    identity: Fingerprint,
 }
 
 impl TargetHandle for FaultTarget {
@@ -74,6 +78,9 @@ impl TargetHandle for FaultTarget {
     }
     fn sector_size(&self) -> Option<u64> {
         self.sector
+    }
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        Ok(self.identity)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let call = self.counts.reads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -134,6 +141,10 @@ struct Memory {
     read_failure: bool,
     /// 身份探测读失败：不得折成"没有身份"。
     identity_failure: bool,
+    /// 计划与执行之间可改写的目标身份。
+    identity: Mutex<Fingerprint>,
+    /// 计划与执行之间可改写的整目标占用。
+    occupancy: Mutex<Occupancy>,
 }
 
 impl Memory {
@@ -149,6 +160,24 @@ impl Memory {
             scan_files: Vec::new(),
             read_failure: false,
             identity_failure: false,
+            identity: Mutex::new(IDENTITY),
+            occupancy: Mutex::new(Occupancy::Idle),
+        }
+    }
+
+    fn set_identity(&self, identity: Fingerprint) {
+        *self.identity.lock().unwrap() = identity;
+    }
+
+    fn set_occupancy(&self, occupancy: Occupancy) {
+        *self.occupancy.lock().unwrap() = occupancy;
+    }
+
+    fn current_identity(&self) -> Fingerprint {
+        if self.strong_identity {
+            *self.identity.lock().unwrap()
+        } else {
+            Fingerprint::unusable([0u8; 32])
         }
     }
 
@@ -193,6 +222,7 @@ impl Platform for Memory {
             counts: Arc::clone(&self.counts),
             sector: self.sector,
             kind: self.kind,
+            identity: self.current_identity(),
         }))
     }
     fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
@@ -202,6 +232,7 @@ impl Platform for Memory {
             counts: Arc::clone(&self.counts),
             sector: self.sector,
             kind: self.kind,
+            identity: self.current_identity(),
         }))
     }
     fn path_kind(&self, _path: &Path) -> TargetKind {
@@ -221,11 +252,7 @@ impl Platform for Memory {
         if self.identity_failure {
             return Err(PlatformError::parse("injected identity read failure"));
         }
-        if self.strong_identity {
-            Ok(IDENTITY)
-        } else {
-            Ok(Fingerprint::unusable([0u8; 32]))
-        }
+        Ok(self.current_identity())
     }
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
         Ok(PartitionMount::NotMounted)
@@ -234,7 +261,7 @@ impl Platform for Memory {
         Ok(false)
     }
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
+        Ok(self.occupancy.lock().unwrap().clone())
     }
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
@@ -648,8 +675,8 @@ fn a_host_without_a_backend_refuses_with_the_unsupported_code() {
     assert_eq!(code, UNSUPPORTED);
 }
 
-/// 只含一次表写的已确认计划；表区就是 LBA0。
-fn table_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+/// 只含一次表写的写计划；表区就是 LBA0。
+fn table_plan(bytes: &[u8]) -> Plan {
     let region = Region::sized(0, SECTOR).expect("表区区间可构造");
     let step = Step::new(
         StepKind::WriteTable {
@@ -663,9 +690,41 @@ fn table_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY).expect("表计划可构造");
+    Plan::write(vec![step], IDENTITY).expect("表计划可构造")
+}
+
+/// 只含一次表写的已确认计划；表区就是 LBA0。
+fn table_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
-    confirm(plan, true, &current).expect("计划可确认")
+    confirm(table_plan(bytes), true, &current).expect("计划可确认")
+}
+
+/// 带一条 MBR 分区（起点 LBA 8，共 8 扇区）的盘面。
+fn mbr_bytes() -> Vec<u8> {
+    let mut bytes = initial_bytes();
+    let entry = 446;
+    bytes[entry + 4] = 0x83;
+    bytes[entry + 8..entry + 12].copy_from_slice(&8u32.to_le_bytes());
+    bytes[entry + 12..entry + 16].copy_from_slice(&8u32.to_le_bytes());
+    bytes[510] = 0x55;
+    bytes[511] = 0xAA;
+    bytes
+}
+
+fn geometry() -> Vec<PartitionGeometry> {
+    vec![PartitionGeometry {
+        number: 1,
+        start_lba: 8,
+        sectors: 8,
+    }]
+}
+
+fn idle_occupancy() -> OccupancySnapshot {
+    OccupancySnapshot {
+        scope: OccupancyScope::Target,
+        occupancy: Occupancy::Idle,
+        partition: None,
+    }
 }
 
 #[test]
@@ -679,6 +738,82 @@ fn a_target_that_changed_since_the_plan_is_not_written() {
     let outcome = table::run(&memory, Path::new("memory"), &plan);
     assert_eq!(outcome.state(), ExecutionState::Unwritten);
     assert_eq!(exit_of(&outcome), REFUSED);
+}
+
+#[test]
+fn an_identity_that_changed_since_planning_is_refused_before_writing() {
+    // 计划确认后目标被换成另一个对象：句柄自证身份与计划不符，必须按"未写"拒绝。
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    memory.set_identity(Fingerprint::strong([0x99; 32]));
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert_eq!(exit_of(&outcome), REFUSED);
+    assert_eq!(memory.target.lock().unwrap().as_slice(), bytes.as_slice());
+}
+
+#[test]
+fn usage_that_changed_since_planning_is_refused_before_writing() {
+    // 计划期空闲，执行前被挂载：占用快照不再成立，必须拒绝写表。
+    let bytes = initial_bytes();
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let plan = confirm(
+        table_plan(&bytes).with_occupancy(idle_occupancy()),
+        true,
+        &current,
+    )
+    .expect("计划可确认");
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    memory.set_occupancy(Occupancy::Used {
+        evidence: "mounted".to_owned(),
+    });
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert_eq!(exit_of(&outcome), REFUSED);
+    assert_eq!(memory.target.lock().unwrap().as_slice(), bytes.as_slice());
+}
+
+#[test]
+fn geometry_that_changed_since_planning_is_refused_before_writing() {
+    // 计划记录分区 1 起点 LBA 8；执行前表被改成 LBA 9。摘要按改动后的盘面构造，
+    // 因此只有几何一项不成立，拒绝理由必须来自几何而不是摘要。
+    let mut bytes = mbr_bytes();
+    bytes[446 + 8..446 + 12].copy_from_slice(&9u32.to_le_bytes());
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let plan = confirm(
+        table_plan(&bytes)
+            .with_stamp(stamp_of(&bytes))
+            .with_geometry(geometry()),
+        true,
+        &current,
+    )
+    .expect("计划可确认");
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert_eq!(exit_of(&outcome), REFUSED);
+    assert_eq!(memory.target.lock().unwrap().as_slice(), bytes.as_slice());
+}
+
+#[test]
+fn unchanged_evidence_lets_the_table_write_commit() {
+    // 身份、占用、摘要与几何都与计划一致时，闸放行，行为与未加闸时相同。
+    let bytes = mbr_bytes();
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let plan = confirm(
+        table_plan(&bytes)
+            .with_stamp(stamp_of(&bytes))
+            .with_occupancy(idle_occupancy())
+            .with_geometry(geometry()),
+        true,
+        &current,
+    )
+    .expect("计划可确认");
+    let memory = Memory::new(bytes, Faults::default());
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(exit_of(&outcome), SUCCESS);
+    assert_eq!(&memory.target.lock().unwrap()[..SECTOR as usize], &[0x11u8; 512]);
 }
 
 #[test]

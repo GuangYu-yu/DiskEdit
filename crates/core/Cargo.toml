@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 crc = "3"
+sha2 = "0.10"
 
 [lints]
 workspace = true

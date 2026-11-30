@@ -9,6 +9,7 @@ pub mod digest;
 pub mod filesystem;
 pub mod lvm;
 pub mod postcondition;
+pub mod preflight;
 pub mod release;
 pub mod relocate;
 pub mod replay;

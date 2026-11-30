@@ -5,7 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,6 +33,9 @@ impl Platform for LinuxPlatform {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
+            // 不跟随末段符号链接：打开的就是用户看到的那个对象，路径在打开后被
+            // 替换也不会悄悄落到另一个目标上。
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .map_err(|error| PlatformError::io(path, error))?;
         LinuxHandle::open(path.to_path_buf(), file)
@@ -41,6 +44,7 @@ impl Platform for LinuxPlatform {
     fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         let file = OpenOptions::new()
             .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .map_err(|error| PlatformError::io(path, error))?;
         LinuxHandle::open(path.to_path_buf(), file)
@@ -80,8 +84,9 @@ impl Platform for LinuxPlatform {
         partition: u32,
         start_bytes: u64,
         len_bytes: u64,
+        expected: Fingerprint,
     ) -> PlatformResult<()> {
-        resize_partition_live(disk, partition, start_bytes, len_bytes)
+        resize_partition_live(disk, partition, start_bytes, len_bytes, expected)
     }
 
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
@@ -112,12 +117,7 @@ impl Platform for LinuxPlatform {
         if metadata.file_type().is_block_device() {
             return block_identity(path, &metadata);
         }
-        let mut hasher = Sha256::new();
-        hasher.update(b"file\0");
-        hasher.update(metadata.dev().to_le_bytes());
-        hasher.update(metadata.ino().to_le_bytes());
-        hasher.update(metadata.len().to_le_bytes());
-        Ok(Fingerprint::strong(hasher.finalize().into()))
+        Ok(file_fingerprint(&metadata))
     }
 
     fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
@@ -440,6 +440,19 @@ impl TargetHandle for LinuxHandle {
         self.kind
     }
 
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        // 身份取自句柄自身的元数据（fstat），不按路径再取一次。
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|error| PlatformError::io(&self.path, error))?;
+        if metadata.file_type().is_block_device() {
+            block_identity(&self.path, &metadata)
+        } else {
+            Ok(file_fingerprint(&metadata))
+        }
+    }
+
     fn sector_size(&self) -> Option<u64> {
         self.sector_size
     }
@@ -655,11 +668,13 @@ fn own_mountinfo() -> PlatformResult<Vec<MountEntry>> {
         .map_err(|error| PlatformError::io(Path::new("/proc/self/mountinfo"), error))
 }
 
-/// 其他可读挂载命名空间的 `mountinfo`：读不到的进程直接跳过。
-fn other_mountinfo() -> Vec<NamespaceMounts> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
+/// 其他可读挂载命名空间的 `mountinfo`。
+///
+/// 进程已退出（`NotFound`）正常跳过；`mountinfo` 存在却读不出来是"查询失败"，上行
+/// 为错误，由调用方转成 `Unknown`——不能静默跳过，否则跨命名空间的占用会被读成空闲。
+fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|error| PlatformError::io(Path::new("/proc"), error))?;
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -672,11 +687,13 @@ fn other_mountinfo() -> Vec<NamespaceMounts> {
             continue;
         }
         let path = Path::new("/proc").join(&name).join("mountinfo");
-        if let Ok(entries) = read_mountinfo(&path) {
-            found.push((Some(pid), entries));
+        match read_mountinfo(&path) {
+            Ok(entries) => found.push((Some(pid), entries)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(PlatformError::io(&path, error)),
         }
     }
-    found
+    Ok(found)
 }
 
 /// 分区在全部可读挂载命名空间里的使用情况。
@@ -696,7 +713,7 @@ fn partition_mount(disk: &Path, partition: u32) -> PlatformResult<PartitionMount
         n if n > 1 => return Ok(PartitionMount::Ambiguous),
         _ => {}
     }
-    for (pid, entries) in other_mountinfo() {
+    for (pid, entries) in other_mountinfo()? {
         if let Some((_, mount_point)) = entries.into_iter().find(|(dev, _)| *dev == target) {
             return Ok(PartitionMount::Elsewhere { mount_point, pid });
         }
@@ -755,6 +772,7 @@ fn resize_partition_live(
     partition: u32,
     start_bytes: u64,
     len_bytes: u64,
+    expected: Fingerprint,
 ) -> PlatformResult<()> {
     const BLKPG: libc::Ioctl = 0x1269;
     const BLKPG_RESIZE_PARTITION: i32 = 3;
@@ -770,8 +788,24 @@ fn resize_partition_live(
     let file = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(disk)
         .map_err(|error| PlatformError::io(disk, error))?;
+    // 独立 fd 上重取身份（fstat），与计划身份比较：路径可能在写表之后已指向别的
+    // 对象，不能让内核视图调整落到未核对的目标上。
+    let metadata = file
+        .metadata()
+        .map_err(|error| PlatformError::io(disk, error))?;
+    let fingerprint = if metadata.file_type().is_block_device() {
+        block_identity(disk, &metadata)?
+    } else {
+        file_fingerprint(&metadata)
+    };
+    if !expected.is_declared() && !fingerprint.matches(expected) {
+        return Err(PlatformError::not_applicable(
+            "the opened disk is not the target the plan was made for",
+        ));
+    }
     let mut part = BlkpgPartition {
         start,
         length,
@@ -818,8 +852,19 @@ fn block_view_writable(path: &Path) -> bool {
     )
 }
 
-fn block_identity(path: &Path, metadata: &std::fs::Metadata) -> PlatformResult<Fingerprint> {
-    let name = path
+/// 普通文件的稳定身份：设备号、inode 与此刻长度。
+///
+/// 只接受已取得的元数据（`fstat` 或一次性 `stat`），身份材料不依赖路径。
+fn file_fingerprint(metadata: &std::fs::Metadata) -> Fingerprint {
+    let mut hasher = Sha256::new();
+    hasher.update(b"file\0");
+    hasher.update(metadata.dev().to_le_bytes());
+    hasher.update(metadata.ino().to_le_bytes());
+    hasher.update(metadata.len().to_le_bytes());
+    Fingerprint::strong(hasher.finalize().into())
+}
+
+fn block_identity(path: &Path, metadata: &std::fs::Metadata) -> PlatformResult<Fingerprint> {    let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| PlatformError::parse("block device path has no name"))?;

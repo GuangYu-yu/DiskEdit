@@ -51,6 +51,10 @@ impl TargetHandle for ImageHandle {
         Some(512)
     }
 
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let bytes = self.bytes.lock().unwrap();
         let start = usize::try_from(offset).expect("偏移可表示");

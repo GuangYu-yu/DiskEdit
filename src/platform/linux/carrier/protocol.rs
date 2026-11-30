@@ -3,7 +3,10 @@
 //! 解析是严格的：每帧必须带 `v` 与已知 `type`；结果帧必须同时带结论与几何，
 //! 缺项按协议错误结束，不按缺省值补成某一类。
 
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::os::fd::RawFd;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use diskedit_core::fs::FsKind;
 use serde_json::{Value, json};
@@ -41,6 +44,86 @@ pub fn read_frame(reader: &mut impl BufRead) -> PlatformResult<Value> {
             "a carrier frame exceeds the size limit",
         ));
     }
+    parse_frame(line)
+}
+
+/// 有界帧读取：与 [`read_frame`] 共用同一套解析，但每次等待都受 `timeout` 约束。
+///
+/// `fd` 必须是 `reader` 底层的同一个描述符且已置为非阻塞；缓冲为空时
+/// `fill_buf` 返回 `WouldBlock`，这里用 `poll` 等到截止时间再重试。
+pub fn read_frame_within(
+    reader: &mut impl BufRead,
+    fd: RawFd,
+    timeout: Duration,
+) -> PlatformResult<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut line = Vec::new();
+    loop {
+        match reader.fill_buf() {
+            Ok(buffer) if buffer.is_empty() => {
+                // 与 read_frame 一致：整条流结束才报关闭，行中结束按已有内容解析。
+                if line.is_empty() {
+                    return Err(PlatformError::parse("the carrier closed its output"));
+                }
+                break;
+            }
+            Ok(buffer) => {
+                let used = buffer
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(buffer.len(), |at| at + 1);
+                line.extend_from_slice(&buffer[..used]);
+                reader.consume(used);
+                if line.len() > MAX_FRAME {
+                    return Err(PlatformError::parse(
+                        "a carrier frame exceeds the size limit",
+                    ));
+                }
+                if line.last() == Some(&b'\n') {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                wait_for(fd, libc::POLLIN, deadline)
+                    .map_err(|error| wait_error(error, timeout))?;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => {
+                return Err(PlatformError::parse(format!(
+                    "cannot read a carrier frame: {error}"
+                )));
+            }
+        }
+    }
+    parse_frame(line)
+}
+
+/// 有界帧写出：序列化结果与 [`emit`] 相同，只把等待可写的时间限制在 `timeout` 内。
+pub fn emit_within(
+    out: &mut impl Write,
+    fd: RawFd,
+    frame: &Value,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(frame)
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+    bytes.push(b'\n');
+    write_all_within(out, fd, &bytes, timeout).map_err(|error| {
+        if error.kind() == ErrorKind::TimedOut {
+            std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "timed out writing a carrier frame after {} ms",
+                    timeout.as_millis()
+                ),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+fn parse_frame(line: Vec<u8>) -> PlatformResult<Value> {
     let text = String::from_utf8(line)
         .map_err(|_| PlatformError::parse("a carrier frame is not valid UTF-8"))?;
     let text = text.trim();
@@ -60,6 +143,85 @@ pub fn read_frame(reader: &mut impl BufRead) -> PlatformResult<Value> {
         return Err(PlatformError::parse("a carrier frame has no type"));
     }
     Ok(value)
+}
+
+/// 把写入限制在截止时间内完成；管道满时等待可写，而不是永久阻塞。
+fn write_all_within(
+    out: &mut impl Write,
+    fd: RawFd,
+    mut bytes: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !bytes.is_empty() {
+        match out.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "the carrier accepted no bytes",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                wait_for(fd, libc::POLLOUT, deadline)?;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    out.flush()
+}
+
+/// 等到 `fd` 上出现 `events` 或截止时间到达；被信号打断时按剩余时间重试。
+fn wait_for(fd: RawFd, events: libc::c_short, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "deadline reached"));
+        }
+        let millis = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut ready = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: pollfd 位于栈上且 nfds 为 1，poll 只写回 revents。
+        let count = unsafe { libc::poll(&mut ready, 1, millis) };
+        match count {
+            0 => return Err(std::io::Error::new(ErrorKind::TimedOut, "deadline reached")),
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            _ => {
+                if ready.revents & libc::POLLNVAL != 0 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "the carrier descriptor is not open",
+                    ));
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// 读等待失败：把超时化成明确文案的 I/O 失败，不伪造成协议解析错。
+fn wait_error(error: std::io::Error, timeout: Duration) -> PlatformError {
+    if error.kind() == ErrorKind::TimedOut {
+        PlatformError::io(
+            Path::new("carrier"),
+            std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("no carrier frame within {} ms", timeout.as_millis()),
+            ),
+        )
+    } else {
+        PlatformError::io(Path::new("carrier"), error)
+    }
 }
 
 pub fn boot() -> Value {

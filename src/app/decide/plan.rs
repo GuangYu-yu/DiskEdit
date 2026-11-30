@@ -7,7 +7,18 @@ use diskedit_core::fingerprint::{Fingerprint, Strength};
 
 use super::OccupancySnapshot;
 use super::digest::plan_digest;
-use super::step::{Access, Step, StepKind};
+use super::step::Step;
+
+/// 计划期读到的受影响分区几何。
+///
+/// 执行层在首个写目标字节的步骤前重读分区表，逐个核对这些分区的起点与长度；
+/// 任一不符即拒绝。只记录观察到的现状，不记录计划写后的目标值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartitionGeometry {
+    pub number: u32,
+    pub start_lba: u64,
+    pub sectors: u64,
+}
 
 /// 一份有序计划。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +34,8 @@ pub struct Plan {
     /// 计划期整张分区表的摘要；执行端在首个写步骤前重算并比对。`None` 表示这份
     /// 计划不涉及表内容（例如恢复流程），执行端不会凭它放行文件系统写入。
     stamp: Option<[u8; 32]>,
+    /// 计划期受影响分区的起点与长度；执行端重读分区表后逐项比对。
+    geometry: Vec<PartitionGeometry>,
 }
 
 impl Plan {
@@ -42,6 +55,7 @@ impl Plan {
             request: None,
             occupancy: None,
             stamp: None,
+            geometry: Vec::new(),
         })
     }
 
@@ -55,6 +69,7 @@ impl Plan {
             request: None,
             occupancy: None,
             stamp: None,
+            geometry: Vec::new(),
         }
     }
 
@@ -77,6 +92,7 @@ impl Plan {
             request: None,
             occupancy: None,
             stamp: None,
+            geometry: Vec::new(),
         })
     }
 
@@ -95,6 +111,12 @@ impl Plan {
     /// 绑定计划期的占用现场；执行层在写表前据此比对。
     pub fn with_occupancy(mut self, occupancy: OccupancySnapshot) -> Self {
         self.occupancy = Some(occupancy);
+        self
+    }
+
+    /// 绑定计划期受影响分区的几何；执行层重读分区表后逐项比对。
+    pub fn with_geometry(mut self, geometry: Vec<PartitionGeometry>) -> Self {
+        self.geometry = geometry;
         self
     }
 
@@ -125,11 +147,19 @@ impl Plan {
         self.stamp
     }
 
+    /// 计划期受影响分区的几何；空表示这份计划没有可核对的分区表几何。
+    pub fn geometry(&self) -> &[PartitionGeometry] {
+        &self.geometry
+    }
+
     /// 是否包含写目标字节的步骤。
+    ///
+    /// 恢复步骤按记录回写、访问方式记为外部状态，但它们声明的区间就是要写的
+    /// 目标区间，因此也计入。
     pub fn writes_target(&self) -> bool {
         self.steps
             .iter()
-            .any(|step| step.access() == Access::WritesTarget)
+            .any(|step| step.access().writes_target_bytes() || !step.regions.is_empty())
     }
 
     /// 摘要是否与当前步骤一致。
@@ -141,8 +171,9 @@ impl Plan {
 /// 写出前的步骤集合自洽检查：空集合、重复步骤与缺失区间都不是一份可执行计划。
 ///
 /// 空计划会让确认与记录都成立却无事可做；同一步骤出现两次会在执行时重复写同一
-/// 区间；会改写目标字节的步骤不声明区间，计划就说不清这一步要写到哪里。三者在
-/// 计划成形处拒绝，不留给执行层去猜。
+/// 区间；会改写目标字节的步骤不声明区间，计划就说不清这一步要写到哪里。三者都
+/// 在计划成形处拒绝。是否“改写目标字节”只由 `Access::writes_target_bytes` 判定，
+/// 这里不再维护第二份变体清单。
 fn validate_steps(steps: &[Step]) -> Result<(), super::Refusal> {
     if steps.is_empty() {
         return Err(super::Refusal::PlanDigestMismatch);
@@ -151,43 +182,11 @@ fn validate_steps(steps: &[Step]) -> Result<(), super::Refusal> {
         if steps[..index].contains(step) {
             return Err(super::Refusal::PlanDigestMismatch);
         }
-        if writes_target_bytes(&step.kind) && step.regions.is_empty() {
+        if step.access().writes_target_bytes() && step.regions.is_empty() {
             return Err(super::Refusal::PlanDigestMismatch);
         }
     }
     Ok(())
-}
-
-/// 步骤是否会改写目标字节。
-///
-/// 直接写目标的步骤由执行层落盘；在线扩缩由文件系统工具在挂载的分区上改写。
-/// 两者都必须在步骤上声明区间。恢复步骤的回写范围取决于记录内容，内核视图只改
-/// 外部状态，二者不需要声明区间。
-fn writes_target_bytes(kind: &StepKind) -> bool {
-    match kind {
-        StepKind::WriteTable { .. }
-        | StepKind::AddPartition { .. }
-        | StepKind::DeletePartition { .. }
-        | StepKind::ResizePartition { .. }
-        | StepKind::SetProperty { .. }
-        | StepKind::MakeFilesystem { .. }
-        | StepKind::GrowFilesystem { .. }
-        | StepKind::ShrinkFilesystem { .. }
-        | StepKind::RebuildSwap { .. }
-        | StepKind::GrowFilesystemOnline { .. }
-        | StepKind::ShrinkFilesystemOnline { .. }
-        | StepKind::CopyPartition { .. }
-        | StepKind::MovePartition { .. }
-        | StepKind::LvmPvShrink { .. }
-        | StepKind::LvmGrowChain { .. } => true,
-        StepKind::Inspect
-        | StepKind::Check { .. }
-        | StepKind::ListRecords
-        | StepKind::VerifyRecord { .. }
-        | StepKind::ScanRecords
-        | StepKind::RefreshKernelView { .. }
-        | StepKind::RecoverRecords { .. } => false,
-    }
 }
 
 #[cfg(test)]

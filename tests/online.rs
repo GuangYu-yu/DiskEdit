@@ -14,8 +14,8 @@ use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::resize::{LvmFacts, OnlineFacts, ResizeSnapshot};
 use diskedit::app::observe::table::{MbrView, PartitionView, TableView};
 use diskedit::app::observe::{
-    Command, PartitionSelector, PriorState, Request, ResizeRequest, SizeSpec, TableFacts,
-    TableFormat, TargetFacts, TargetSpec,
+    Command, PartitionSelector, PartitionUsageFacts, PriorState, Probe, Request, ResizeRequest,
+    SizeSpec, TableFacts, TableFormat, TargetFacts, TargetSpec,
 };
 use diskedit::app::report::exit;
 use diskedit::platform::{
@@ -462,8 +462,7 @@ fn online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
             disk: PathBuf::from("/dev/sda"),
             partition: 1,
         }),
-        partition_mount: None,
-        swap_active: Some(false),
+        partition_usage: None,
         min_bytes: None,
     }
 }
@@ -589,7 +588,7 @@ fn btrfs_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
 fn offline_ext_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     let mut snapshot = online_snapshot(start, sectors);
     snapshot.online = None;
-    snapshot.partition_mount = None;
+    snapshot.partition_usage = None;
     snapshot.min_bytes = None;
     snapshot
 }
@@ -758,6 +757,9 @@ impl TargetHandle for MemHandle {
     }
     fn sector_size(&self) -> Option<u64> {
         Some(512)
+    }
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let bytes = self.bytes.lock().unwrap();
@@ -981,6 +983,7 @@ impl Platform for LivePlatform {
         partition: u32,
         start_bytes: u64,
         len_bytes: u64,
+        _expected: Fingerprint,
     ) -> PlatformResult<()> {
         self.live
             .lock()
@@ -1348,12 +1351,17 @@ fn pv_online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     let mut snapshot = online_snapshot(start, sectors);
     let content = ContentKind::Lvm2Pv;
     snapshot.target.kind = TargetKind::BlockDevice;
-    snapshot.occupancy = Occupancy::Used {
-        evidence: "held by device-mapper volumes".to_owned(),
-    };
+    // 整盘本身空闲；被 dm 持有的是分区设备，记录在分区级使用事实里。
+    snapshot.occupancy = Occupancy::Idle;
     snapshot.online = None;
-    snapshot.partition_mount = Some(PartitionMount::NotMounted);
-    snapshot.swap_active = Some(false);
+    snapshot.partition_usage = Some(PartitionUsageFacts {
+        number: 1,
+        mount: Probe::Known(PartitionMount::NotMounted),
+        swap_active: Probe::Known(false),
+        occupancy: Probe::Known(Occupancy::Used {
+            evidence: "held by device-mapper volumes".to_owned(),
+        }),
+    });
     if let Some(partition) = snapshot.selected.as_mut() {
         partition.content = content;
     }
@@ -1514,4 +1522,102 @@ fn pv_online_without_kernel_sync_skips_the_pv_chain() {
     assert!(platform.calls().is_empty(), "内核视图未同步时不能动 PV");
     assert_eq!(outcome.state(), ExecutionState::CommittedUnsynced);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+}
+
+// --- 三态占用：Unknown 一律拒绝，确定空闲仍放行 -------------------------------
+
+/// 块设备上的离线分区现场：整盘空闲，分区级使用事实可逐项改写。
+fn block_partition_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
+    let mut snapshot = online_snapshot(start, sectors);
+    snapshot.target.kind = TargetKind::BlockDevice;
+    snapshot.online = None;
+    snapshot.occupancy = Occupancy::Idle;
+    snapshot.partition_usage = Some(PartitionUsageFacts {
+        number: 1,
+        mount: Probe::Known(PartitionMount::NotMounted),
+        swap_active: Probe::Known(false),
+        occupancy: Probe::Known(Occupancy::Idle),
+    });
+    snapshot
+}
+
+fn refuse_of(snapshot: &ResizeSnapshot) -> Refusal {
+    let decision = diskedit::app::decide::resize::decide(
+        snapshot,
+        &resize_request(Some(SizeSpec::Grow), None),
+    );
+    let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
+        panic!("未知/占用必须拒绝：{decision:?}");
+    };
+    refusal
+}
+
+#[test]
+fn an_unknown_partition_mount_is_refused() {
+    let mut snapshot = block_partition_snapshot(2048, 1024);
+    if let Some(usage) = snapshot.partition_usage.as_mut() {
+        usage.mount = Probe::Unknown {
+            why: "permission denied".to_owned(),
+        };
+    }
+    assert!(matches!(
+        refuse_of(&snapshot),
+        Refusal::OccupancyUnknown { .. }
+    ));
+}
+
+#[test]
+fn an_unknown_active_swap_state_is_refused() {
+    let mut snapshot = block_partition_snapshot(2048, 1024);
+    if let Some(usage) = snapshot.partition_usage.as_mut() {
+        usage.swap_active = Probe::Unknown {
+            why: "cannot read /proc/swaps".to_owned(),
+        };
+    }
+    assert!(matches!(
+        refuse_of(&snapshot),
+        Refusal::OccupancyUnknown { .. }
+    ));
+}
+
+#[test]
+fn an_unknown_pv_usage_is_refused() {
+    let mut snapshot = block_partition_snapshot(2048, 1024);
+    let content = ContentKind::Lvm2Pv;
+    if let Some(partition) = snapshot.selected.as_mut() {
+        partition.content = content;
+    }
+    if let Some(usage) = snapshot.partition_usage.as_mut() {
+        usage.occupancy = Probe::Unknown {
+            why: "cannot read the holders".to_owned(),
+        };
+    }
+    assert!(matches!(
+        refuse_of(&snapshot),
+        Refusal::OccupancyUnknown { .. }
+    ));
+}
+
+#[test]
+fn a_definitely_idle_partition_still_resizes() {
+    let snapshot = block_partition_snapshot(2048, 1024);
+    let decision = diskedit::app::decide::resize::decide(
+        &snapshot,
+        &resize_request(Some(SizeSpec::Grow), None),
+    );
+    assert!(
+        matches!(decision, diskedit::app::decide::Decision::Execute { .. }),
+        "确定空闲必须放行：{decision:?}"
+    );
+}
+
+#[test]
+fn a_definitely_held_partition_is_refused() {
+    let mut snapshot = block_partition_snapshot(2048, 1024);
+    if let Some(usage) = snapshot.partition_usage.as_mut() {
+        usage.occupancy = Probe::Known(Occupancy::Used {
+            evidence: "held by dm-0".to_owned(),
+        });
+    }
+    assert!(matches!(refuse_of(&snapshot), Refusal::Occupied { .. }));
 }

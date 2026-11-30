@@ -1,8 +1,10 @@
 //! 记录的整体编解码：头、载荷前缀与帧序列。
 //!
 //! 头部声明的长度与 CRC 只认证载荷前缀；前缀之后可以继续追加帧，每帧自带 CRC
-//! 与连续序号。解码因此按前缀校验、按帧线性解析到文件末尾：末尾的残片视为一次
-//! 被打断的追加，而不是错误。前缀恢复见 [`super::recover`]。
+//! 与连续序号。边界因此是明确的：载荷 CRC 不覆盖追加帧，任何追加帧都由
+//! [`Frame::parse`] 逐帧校验自己的 CRC，损坏帧不会被当成完整帧接受。解码按前缀
+//! 校验、按帧线性解析到文件末尾：末尾的残片视为一次被打断的追加，而不是错误。
+//! 前缀恢复见 [`super::recover`]。
 
 use super::frame::{Frame, FrameError};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
@@ -192,6 +194,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
 pub fn encode_body(body: &RecordBody, out: &mut Vec<u8>) {
     let start = out.len();
     out.extend_from_slice(&body.target.bytes());
+    out.push(body.target.source_flags());
     out.extend_from_slice(&body.length_generation.to_le_bytes());
     out.extend_from_slice(&body.plan_digest);
     let crc = crc32(&out[start..]);
@@ -219,11 +222,10 @@ pub fn decode_body(payload: &[u8]) -> Result<RecordBody, RecordError> {
     let mut fingerprint = [0u8; 32];
     fingerprint.copy_from_slice(&payload[..32]);
     let mut plan_digest = [0u8; 32];
-    plan_digest.copy_from_slice(&payload[40..72]);
+    plan_digest.copy_from_slice(&payload[41..73]);
     Ok(RecordBody {
-        target: Fingerprint::strong(fingerprint),
+        target: Fingerprint::from_persisted(fingerprint, payload[32]),
         length_generation: u64::from_le_bytes([
-            payload[32],
             payload[33],
             payload[34],
             payload[35],
@@ -231,6 +233,7 @@ pub fn decode_body(payload: &[u8]) -> Result<RecordBody, RecordError> {
             payload[37],
             payload[38],
             payload[39],
+            payload[40],
         ]),
         plan_digest,
     })
@@ -251,6 +254,7 @@ pub fn check_sequence(frames: &[Frame], frame: &Frame) -> Result<(), RecordError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fingerprint::Strength;
     use crate::record::frame::{FrameKind, Preimage};
 
     fn body() -> RecordBody {
@@ -289,6 +293,22 @@ mod tests {
         let decoded = decode(&bytes).expect("解码应成立");
         assert_eq!(decoded.body, body());
         assert_eq!(decoded.frames, frames);
+    }
+
+    #[test]
+    fn the_identity_source_survives_the_record() {
+        let mut named = body();
+        named.target = Fingerprint::declared("export-a");
+        let bytes = encode(&named, &[]).expect("编码应成立");
+        let decoded = decode(&bytes).expect("解码应成立");
+        assert_eq!(decoded.body.target, named.target);
+        assert!(decoded.body.target.is_declared(), "声明来源必须落盘并读回");
+
+        let mut unusable = body();
+        unusable.target = Fingerprint::unusable([0x42; 32]);
+        let bytes = encode(&unusable, &[]).expect("编码应成立");
+        let decoded = decode(&bytes).expect("解码应成立");
+        assert_eq!(decoded.body.target.strength(), Strength::Unusable);
     }
 
     #[test]
@@ -362,6 +382,21 @@ mod tests {
         let mut appended = encode_frame(&frame(1)).expect("编码应成立");
         let last = appended.len() - 1;
         appended[last] ^= 0xff;
+        bytes.extend_from_slice(&appended);
+        assert_eq!(
+            decode(&bytes),
+            Err(RecordError::FrameCrcMismatch { seq: 1 })
+        );
+    }
+
+    #[test]
+    fn a_corrupt_byte_inside_an_appended_frame_is_caught_by_its_own_crc() {
+        // 载荷 CRC 只认证到头部声明的长度为止；追加帧不在其覆盖范围内。追加帧
+        // 仍由自带的 CRC 逐帧保护：改动帧内部（而不是尾部 CRC 字段）同样会被发现。
+        let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
+        let mut appended = encode_frame(&frame(1)).expect("编码应成立");
+        let interior = appended.len() - 8;
+        appended[interior] ^= 0xff;
         bytes.extend_from_slice(&appended);
         assert_eq!(
             decode(&bytes),

@@ -178,10 +178,14 @@ fn candidate_sizes(preferred: Option<u64>, kernel: Option<u64>, len: u64) -> Vec
     sizes
 }
 
+/// LBA 到字节偏移；乘法回绕按结构化错误返回，不静默截断。
+fn sector_offset(lba: u64, sector_size: u64) -> PlatformResult<u64> {
+    lba.checked_mul(sector_size)
+        .ok_or_else(|| PlatformError::parse("sector offset overflow"))
+}
+
 fn read_sector(handle: &dyn TargetHandle, lba: u64, sector_size: u64) -> PlatformResult<Vec<u8>> {
-    let offset = lba
-        .checked_mul(sector_size)
-        .ok_or_else(|| PlatformError::parse("sector offset overflow"))?;
+    let offset = sector_offset(lba, sector_size)?;
     let mut buffer = vec![0u8; sector_size as usize];
     read_exact(handle, offset, &mut buffer)?;
     Ok(buffer)
@@ -228,12 +232,16 @@ fn read_gpt(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<GptRe
         ));
     }
     let array_lba = header.partition_entry_lba;
-    let primary_array = read_bytes(handle, array_lba * sector_size, array_bytes as usize)?;
+    let primary_array = read_bytes(handle, sector_offset(array_lba, sector_size)?, array_bytes as usize)?;
     let span = (array_bytes as u64).div_ceil(sector_size);
-    let backup_header_offset = last_lba * sector_size;
+    let backup_header_offset = sector_offset(last_lba, sector_size)?;
     let backup_header = read_or_empty(handle, backup_header_offset, sector_size as usize)?;
     let backup_array_lba = last_lba.saturating_sub(span);
-    let backup_array = read_or_empty(handle, backup_array_lba * sector_size, array_bytes as usize)?;
+    let backup_array = read_or_empty(
+        handle,
+        sector_offset(backup_array_lba, sector_size)?,
+        array_bytes as usize,
+    )?;
     match classify(
         &header_bytes,
         &primary_array,
@@ -336,8 +344,13 @@ fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<Option<MbrView>> {
         )?);
     }
     if let Some(extended) = mbr.extended() {
-        let logicals = walk_extended(extended.start_lba.into(), |lba| {
-            let offset = lba * MBR_SECTOR;
+        let base = u64::from(extended.start_lba);
+        let end = base
+            .checked_add(u64::from(extended.size_lba))
+            .ok_or_else(|| PlatformError::parse("extended container overflows"))?;
+        let logicals = walk_extended(base, (base, end), |lba| {
+            let offset = sector_offset(lba, MBR_SECTOR)
+                .map_err(|_| TableError::InvalidGeometry("logical sector offset overflow"))?;
             let mut buffer = vec![0u8; MBR_SECTOR_BYTES];
             read_exact(handle, offset, &mut buffer)
                 .map_err(|_| TableError::InvalidGeometry("cannot read extended boot record"))?;
@@ -434,6 +447,13 @@ mod tests {
             0xc9, 0x3b,
         ]);
         assert_eq!(guid_text(guid), "C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+    }
+
+    #[test]
+    fn sector_offsets_reject_multiplication_overflow() {
+        assert_eq!(sector_offset(2048, 512).expect("偏移可算"), 1 << 20);
+        assert!(sector_offset(u64::MAX, 4096).is_err());
+        assert!(sector_offset(u64::MAX / 2, 4096).is_err());
     }
 
     #[test]

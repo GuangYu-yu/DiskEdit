@@ -130,10 +130,6 @@ fn parse_copy(
         Err(TableError::MissingSignature) => return ParsedCopy::Absent,
         Err(error) => return ParsedCopy::Damaged(error),
     };
-    let state = match validate_geometry(&header, last_lba, sector_size, view) {
-        Ok(state) => state,
-        Err(error) => return ParsedCopy::Damaged(error),
-    };
     let logical = match (header.number_of_partition_entries as usize)
         .checked_mul(header.size_of_partition_entry as usize)
     {
@@ -166,15 +162,37 @@ fn parse_copy(
     if array_crc(&array[..logical]) != header.entry_array_crc32 {
         return ParsedCopy::Damaged(TableError::EntryArrayCrcMismatch);
     }
-    if let Err(error) = validate_entries(&entries, header.first_usable_lba, header.last_usable_lba)
-    {
-        return ParsedCopy::Damaged(error);
-    }
+    // 头几何与条目校验共用同一个入口；写路径（`GptTable::segments`）也走这里。
+    let state = match validate_layout(&header, &entries, last_lba, sector_size, view) {
+        Ok(state) => state,
+        Err(error) => return ParsedCopy::Damaged(error),
+    };
     ParsedCopy::Usable(GptCopy {
         header,
         entries,
         state,
     })
+}
+
+/// 一份 GPT 副本的完整校验入口：头几何 + 条目形状 + 条目区间/重叠。
+///
+/// 解析侧（[`parse_copy`]）与写路径（`GptTable::segments` 对将要写出的主/备头）都
+/// 只调用这一处，避免两处各写一套判据。`entries` 必须与头声明的条目数一致。
+pub fn validate_layout(
+    header: &GptHeader,
+    entries: &[PartitionEntry],
+    last_lba: u64,
+    sector_size: u64,
+    view: GptCopyKind,
+) -> Result<GptState, TableError> {
+    let state = validate_geometry(header, last_lba, sector_size, view)?;
+    if entries.len() != header.number_of_partition_entries as usize {
+        return Err(TableError::InvalidGeometry(
+            "entry count does not match the array length",
+        ));
+    }
+    validate_entries(entries, header.first_usable_lba, header.last_usable_lba)?;
+    Ok(state)
 }
 
 /// 几何校验：头字段自洽、不越出容器，且条目数组不侵占可用区。
@@ -249,6 +267,16 @@ pub fn validate_geometry(
             }
         }
         GptCopyKind::Backup => {
+            // 备份条目数组必须紧贴在备份头之前：规范布局是 [last_lba - span, last_lba)。
+            // 落在别处说明头被伪造或错位，按几何不成立拒绝，而不是按读到的位置去读。
+            let expected = last_lba
+                .checked_sub(span)
+                .ok_or(invalid("container too small for the backup entry array"))?;
+            if header.partition_entry_lba != expected {
+                return Err(invalid(
+                    "backup entry array is not at its canonical position",
+                ));
+            }
             if header.partition_entry_lba <= header.last_usable_lba {
                 return Err(invalid("backup entry array overlaps the usable range"));
             }
@@ -407,10 +435,10 @@ mod tests {
         let array = serialize_entries(&entries(), 128, 128, SECTOR).expect("序列化应成功");
         let crc = array_crc(&array[..128 * 128]);
         let primary = primary_header(last_lba, last_lba, crc)
-            .serialize(SECTOR)
+            .serialize(SECTOR, &array[..128 * 128])
             .expect("序列化应成功");
         let backup = backup_header(last_lba, crc)
-            .serialize(SECTOR)
+            .serialize(SECTOR, &array[..128 * 128])
             .expect("序列化应成功");
         (primary, array.clone(), backup, array)
     }
@@ -421,7 +449,9 @@ mod tests {
         let (_, array, _, _) = pair(last);
         let mut header = primary_header(last, last, array_crc(&array[..128 * 128]));
         header.revision = 0x0001_0201;
-        let sector = header.serialize(SECTOR).expect("序列化应成功");
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
         assert_eq!(
             parse_primary(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry("revision is newer than 1.2"))
@@ -433,8 +463,10 @@ mod tests {
         let last = 2047;
         let mut header = primary_header(last, last, 0);
         header.number_of_partition_entries = 64;
-        let sector = header.serialize(SECTOR).expect("序列化应成功");
         let array = vec![0u8; 64 * 128];
+        let sector = header
+            .serialize(SECTOR, &array)
+            .expect("序列化应成功");
         assert_eq!(
             parse_primary(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry(
@@ -479,7 +511,7 @@ mod tests {
         let (_, array, _, _) = pair(last);
         let crc = array_crc(&array[..128 * 128]);
         let stale = primary_header(2047, last, crc)
-            .serialize(SECTOR)
+            .serialize(SECTOR, &array[..128 * 128])
             .expect("序列化应成功");
         let ParsedCopy::Usable(copy) = parse_primary(&stale, &array, last, SS) else {
             panic!("主副本应可用");
@@ -519,7 +551,7 @@ mod tests {
         let changed_array = serialize_entries(&changed, 128, 128, SECTOR).expect("序列化应成功");
         let crc = array_crc(&changed_array[..128 * 128]);
         let changed_backup = backup_header(last, crc)
-            .serialize(SECTOR)
+            .serialize(SECTOR, &changed_array[..128 * 128])
             .expect("序列化应成功");
         let evidence = classify(&primary, &array, &changed_backup, &changed_array, last, SS);
         let copy = evidence.usable().expect("主副本应可用");
@@ -549,11 +581,32 @@ mod tests {
         let mut header = backup_header(last, crc);
         // 备份头的 AlternateLBA 必须指回主头 LBA1；指到别处说明副本被篡改或错位。
         header.backup_lba = 7;
-        let sector = header.serialize(SECTOR).expect("序列化应成功");
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
         assert_eq!(
             parse_backup(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry(
                 "backup header reverse pointers contradict its position"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_backup_entry_array_off_its_canonical_position_is_rejected() {
+        let last = 2047;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut header = backup_header(last, crc);
+        // 备份数组应紧贴备份头之前（last_lba - span）；挪到别处说明头被伪造。
+        header.partition_entry_lba = last - 64;
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
+        assert_eq!(
+            parse_backup(&sector, &array, last, SS),
+            ParsedCopy::Damaged(TableError::InvalidGeometry(
+                "backup entry array is not at its canonical position"
             ))
         );
     }
@@ -565,7 +618,9 @@ mod tests {
         let crc = array_crc(&array[..128 * 128]);
         let mut header = backup_header(last, crc);
         header.backup_lba = 7;
-        let backup = header.serialize(SECTOR).expect("序列化应成功");
+        let backup = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
         let zeros = vec![0u8; SECTOR];
         assert!(
             matches!(
