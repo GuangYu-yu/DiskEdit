@@ -131,10 +131,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     // `grow --allow-move` 的天花板：右侧分区整体右移后仍要落在 last usable 之内，
     // 因此可扩的量 = 右侧空隙 + 盘尾余量。
     let grow_ceiling = if relocatable && resize.size.as_ref() == Some(&SizeSpec::Grow) {
-        let tail = match relocation_tail(&table.used_ranges(), old_end, last_usable) {
-            Ok(tail) => tail,
-            Err(refusal) => return Decision::Refuse(refusal),
-        };
+        let tail = relocation_tail(&table.used_ranges(), old_end, last_usable);
         match old_end
             .checked_add(free)
             .and_then(|sum| sum.checked_add(tail))
@@ -391,17 +388,29 @@ impl Resizable {
         }
     }
 
+    /// 表的可用末端。
+    ///
+    /// 解析出的占用末端越过它，说明表自身矛盾；按表损坏拒绝，不把越界折成 0、也不当成空闲。
+    /// 这是"表自相矛盾"的唯一判定处：下游只拿到已核对的末端，不再各自复核。
     fn last_usable(&self) -> Result<u64, Refusal> {
-        match self {
-            Self::Gpt(table) => Ok(table.header.last_usable_lba),
+        let last = match self {
+            Self::Gpt(table) => table.header.last_usable_lba,
             Self::Mbr { total_lba, .. } => {
                 total_lba
                     .checked_sub(1)
                     .ok_or_else(|| Refusal::GeometryUnknown {
                         why: "the MBR total sector count is zero".to_owned(),
-                    })
+                    })?
             }
+        };
+        if let Some((_, end)) = self.used_ranges().into_iter().find(|&(_, end)| end > last) {
+            return Err(Refusal::TableDamaged {
+                why: format!(
+                    "a blocking partition ends at LBA {end}, past the last usable LBA {last}"
+                ),
+            });
         }
+        Ok(last)
     }
 
     fn used_ranges(&self) -> Vec<(u64, u64)> {
@@ -901,7 +910,8 @@ fn filesystem_step(
 /// 时空隙到 last usable。
 ///
 /// 空隙取下列距离的最小者：到 last usable 的距离，以及每个起点位于选中末端右侧的
-/// 占用分区到其起点前一 LBA 的距离。
+/// 占用分区到其起点前一 LBA 的距离。占用末端不越过 last usable：该核对由
+/// `last_usable()` 完成。
 fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
     if old_end >= last_usable {
         return 0;
@@ -918,24 +928,17 @@ fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
 /// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
 /// 时余量即 last usable。
 ///
-/// 占用末端越过 last usable 说明表解析自相矛盾，按表损坏拒绝；越界不能折成 0，
-/// 否则后续加法会把天花板算大。
-fn relocation_tail(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> Result<u64, Refusal> {
+/// 占用末端不越过 last usable：该核对由 `last_usable()` 完成。
+fn relocation_tail(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
     let Some(max_end) = used
         .iter()
         .map(|&(_, end)| end)
         .filter(|&end| end > old_end)
         .max()
     else {
-        return Ok(last_usable);
+        return last_usable;
     };
-    last_usable
-        .checked_sub(max_end)
-        .ok_or_else(|| Refusal::TableDamaged {
-            why: format!(
-                "a blocking partition ends at LBA {max_end}, past the last usable LBA {last_usable}"
-            ),
-        })
+    last_usable - max_end
 }
 
 fn table_step(
@@ -2180,6 +2183,7 @@ mod tests {
     use super::*;
     use crate::app::lvm::LvmError;
     use crate::app::observe::resize::LvmFacts;
+    use diskedit_core::table::{GptHeader, Guid};
 
     #[test]
     fn an_mbr_table_too_short_for_entries_is_not_an_empty_table() {
@@ -2195,17 +2199,54 @@ mod tests {
     }
 
     #[test]
-    fn a_blocking_partition_past_last_usable_is_refused_not_folded_to_zero() {
-        // 占用末端 4096 越过 last usable 3000：占用末端越界按表损坏拒绝。
-        let used = [(2048u64, 4096u64)];
+    fn mbr_used_range_past_last_usable_is_table_damaged() {
+        // 占用末端 4096 越过 last usable 3000：表自身矛盾，按表损坏拒绝。
+        let table = Resizable::Mbr {
+            lba0: Vec::new(),
+            total_lba: 3001,
+            used: vec![(2048u64, 4096u64)],
+        };
         assert!(matches!(
-            relocation_tail(&used, 1024, 3000),
+            table.last_usable(),
             Err(Refusal::TableDamaged { .. })
         ));
-        // 末端落在 last usable 之内：余量可表达。
-        assert_eq!(relocation_tail(&used, 1024, 5000).expect("余量可表达"), 904);
+    }
+
+    #[test]
+    fn gpt_entry_past_last_usable_is_table_damaged() {
+        let mut type_bytes = [0u8; 16];
+        type_bytes[0] = 0x0c;
+        let entry = edit::new_entry(2048, 4096, Guid(type_bytes), Guid::ZERO, "");
+        let table = Resizable::Gpt(GptTable {
+            header: GptHeader {
+                revision: 0x0001_0000,
+                primary_lba: 1,
+                backup_lba: 3000,
+                first_usable_lba: 34,
+                last_usable_lba: 3000,
+                disk_guid: Guid::ZERO,
+                partition_entry_lba: 2,
+                number_of_partition_entries: 128,
+                size_of_partition_entry: 128,
+                header_size: 92,
+                entry_array_crc32: 0,
+            },
+            entries: vec![entry],
+            sector_size: 512,
+            total_bytes: 3001 * 512,
+        });
+        assert!(matches!(
+            table.last_usable(),
+            Err(Refusal::TableDamaged { .. })
+        ));
+    }
+
+    #[test]
+    fn relocation_tail_covers_tail_gap_and_empty_right() {
+        // 末端落在 last usable 之内：余量即 last usable 与最远占用末端之差。
+        assert_eq!(relocation_tail(&[(2048u64, 4096u64)], 1024, 5000), 904);
         // 右侧无占用：盘尾余量即 last usable。
-        assert_eq!(relocation_tail(&[], 1024, 5000).expect("右侧空闲"), 5000);
+        assert_eq!(relocation_tail(&[], 1024, 5000), 5000);
     }
 
     #[test]

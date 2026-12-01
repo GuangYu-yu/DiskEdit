@@ -663,6 +663,27 @@ fn offline_ext_shrink_above_the_probed_minimum_plans_the_shrink() {
 }
 
 #[test]
+fn offline_mbr_entry_past_last_usable_is_refused_as_self_contradictory_table() {
+    let mut snapshot = offline_ext_snapshot(2048, 1024);
+    // 记录末端 4095 越过 total_lba 3001 的 last usable 3000：表自身矛盾，按表损坏拒绝。
+    snapshot.facts = Some(TableFacts::Mbr {
+        lba0: mbr_lba0(2048, 2048),
+        total_lba: 3001,
+    });
+    let decision = diskedit::app::decide::resize::decide(
+        &snapshot,
+        &resize_request(Some(SizeSpec::Grow), None),
+    );
+    let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
+        panic!("表自身矛盾必须拒绝，不能继续算容量：{decision:?}");
+    };
+    assert!(
+        matches!(refusal, Refusal::TableDamaged { .. }),
+        "{refusal:?}"
+    );
+}
+
+#[test]
 fn offline_btrfs_shrink_is_refused_until_mounted() {
     let mut snapshot = btrfs_snapshot(2048, 1024);
     snapshot.online = None;

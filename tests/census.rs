@@ -95,6 +95,90 @@ fn audit_acceptance_split(path: &Path, source: &str, errors: &mut Vec<String>) {
     }
 }
 
+/// "占用末端越过可用末端"只在 `Resizable::last_usable()` 一处判定。
+///
+/// 同一事实只核对一次：上游给出已核对的可用末端后，`free_right`、`relocation_tail`
+/// 等下游只做距离计算，不再各自比较占用末端是否越界；分叉出第二份判据，两层会给出
+/// 相反的拒绝口径。
+#[test]
+fn occupied_end_past_usable_is_checked_only_in_last_usable() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let decide_root = base.join("src/app/decide");
+    let sources = support::collect_text(
+        &[decide_root],
+        &support::WalkOptions::rust_text_track_errors(),
+    )
+    .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    for (path, source) in &sources {
+        audit_usable_boundary(path, source, &mut errors);
+    }
+    assert!(
+        errors.is_empty(),
+        "可用末端越界判据分叉：\n{}",
+        errors.join("\n")
+    );
+}
+
+fn audit_usable_boundary(path: &Path, source: &str, errors: &mut Vec<String>) {
+    let code = support::code_only(&non_test_code(source));
+    let relative = path
+        .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    for (name, body) in function_bodies(&code) {
+        if name == "last_usable" {
+            continue;
+        }
+        if body_flags_past_usable(name, body) {
+            errors.push(format!(
+                "{relative}::{name} 复核了占用末端越过 last usable；该判定只允许在 `last_usable()` 一处"
+            ));
+        }
+    }
+}
+
+/// 允许把"请求末端 / 搬迁计划末端"与可用末端比较的函数。
+///
+/// 这几个函数里的 `end`、`new_end` 是被请求出来的新末端，不是表里已有分区的占用末端；
+/// 按标识符无法区分两者，只能按归属放行。
+const END_REQUEST_OWNERS: &[&str] = &["resolve_end", "plan_relocations"];
+
+/// 函数体里是否存在"占用末端 >/>= last_usable"的比较。选中分区末端与请求/计划末端
+/// 对可用末端的比较属于各自独立的判据，不计在内。
+fn body_flags_past_usable(name: &str, body: &str) -> bool {
+    for line in body.lines() {
+        let Some(rel) = line.find("last_usable") else {
+            continue;
+        };
+        let before = &line[..rel];
+        let Some(op_pos) = before.rfind(['>', '<']) else {
+            continue;
+        };
+        let op = before[op_pos..].trim_start_matches('=').trim();
+        if !matches!(op, ">" | ">=") {
+            continue;
+        }
+        let operand = before[..op_pos]
+            .trim()
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        let allowed = match operand {
+            // 选中分区末端与搬迁后的起点：不可能是"表里占用末端"，无处歧义。
+            "old_end" | "new_start" => true,
+            // 请求末端与搬迁计划末端：只有拥有该判据的函数才允许比较。
+            "end" | "new_end" => END_REQUEST_OWNERS.contains(&name),
+            _ => false,
+        };
+        if !allowed {
+            return true;
+        }
+    }
+    false
+}
+
 /// 切出生产源码里每个函数的函数体：返回 `(函数名, 函数体)`。
 ///
 /// 按 `fn ` 关键字定位签名，花括号配深取函数体；无函数体的 trait 声明直接跳过。
