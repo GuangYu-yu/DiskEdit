@@ -112,6 +112,16 @@ impl Fingerprint {
             && self.declared == other.declared
             && self.bytes == other.bytes
     }
+
+    /// 计划身份是否接受这次观测；`None` 表示设备现场给不出可比对的身份。
+    ///
+    /// 观测能自证就比事实；观测自证不了（或压根给不出），只有受控声明身份才接受。
+    pub fn accepts(self, observed: Option<Fingerprint>) -> bool {
+        match observed {
+            Some(observed) if observed.strength() == Strength::Strong => self.matches(observed),
+            _ => self.is_declared(),
+        }
+    }
 }
 
 /// 可用于写计划的强身份：可比较等级且不是用户声明的名字。
@@ -212,5 +222,67 @@ mod tests {
         assert!(!device.is_declared());
         assert!(!named.matches(device));
         assert!(named.matches(Fingerprint::declared("export-a")));
+    }
+
+    #[test]
+    fn attested_accepts_the_same_attested_fact() {
+        let planned = Fingerprint::strong([0x42; 32]);
+        let observed = Fingerprint::strong([0x42; 32]);
+        assert!(planned.accepts(Some(observed)));
+    }
+
+    #[test]
+    fn attested_rejects_another_attested_fact() {
+        let planned = Fingerprint::strong([0x42; 32]);
+        let observed = Fingerprint::strong([0x43; 32]);
+        assert!(!planned.accepts(Some(observed)));
+    }
+
+    #[test]
+    fn attested_rejects_an_unusable_observation() {
+        let planned = Fingerprint::strong([0x42; 32]);
+        let observed = Fingerprint::unusable([0x44; 32]);
+        assert!(!planned.accepts(Some(observed)));
+    }
+
+    #[test]
+    fn attested_rejects_a_missing_observation() {
+        let planned = Fingerprint::strong([0x42; 32]);
+        assert!(!planned.accepts(None));
+    }
+
+    #[test]
+    fn declared_accepts_an_unusable_observation() {
+        let planned = Fingerprint::declared("export-a");
+        let observed = Fingerprint::unusable([0x44; 32]);
+        assert!(planned.accepts(Some(observed)));
+    }
+
+    #[test]
+    fn declared_accepts_a_missing_observation() {
+        let planned = Fingerprint::declared("export-a");
+        assert!(planned.accepts(None));
+    }
+
+    #[test]
+    fn declared_accepts_the_same_declared_name() {
+        let planned = Fingerprint::declared("export-a");
+        let observed = Fingerprint::declared("export-a");
+        assert!(planned.accepts(Some(observed)));
+    }
+
+    #[test]
+    fn declared_rejects_a_different_declared_name() {
+        let planned = Fingerprint::declared("export-a");
+        let observed = Fingerprint::declared("export-b");
+        assert!(!planned.accepts(Some(observed)));
+    }
+
+    #[test]
+    fn declared_rejects_an_attested_fact() {
+        let planned = Fingerprint::declared("export-a");
+        // 观测中途开始自证设备事实：来源不同，按目标已变拒绝。
+        let observed = Fingerprint::from_persisted(planned.bytes(), 0);
+        assert!(!planned.accepts(Some(observed)));
     }
 }

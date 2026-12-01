@@ -117,7 +117,6 @@ fn reports_problem(output: &str) -> bool {
     const PROBLEM_MARKERS: &[&str] = &[
         "corrupt",
         "corruption",
-        "damaged",
         "damage",
         "bad block",
         "bad inode",

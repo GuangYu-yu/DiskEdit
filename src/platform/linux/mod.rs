@@ -843,7 +843,7 @@ fn resize_partition_live(
     } else {
         file_fingerprint(&metadata)
     };
-    if !fingerprint.matches(expected) {
+    if !expected.accepts(Some(fingerprint)) {
         return Err(PlatformError::not_applicable(
             "the opened disk is not the target the plan was made for",
         ));

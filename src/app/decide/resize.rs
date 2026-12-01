@@ -123,10 +123,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let free = match free_right(&table.used_ranges(), old_end, last_usable) {
-        Ok(free) => free,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let free = free_right(&table.used_ranges(), old_end, last_usable);
 
     // `--allow-move` 只在 GPT 上成立（MBR 已在上面拒绝）：让 `grow` 能吃掉右侧被
     // 邻接分区占住的空间，并把这些分区整体右移。
@@ -903,33 +900,19 @@ fn filesystem_step(
 /// 右侧连续空闲的 LBA：选中分区末端到右侧第一个占用分区起点之间的空隙；右侧无占用
 /// 时空隙到 last usable。
 ///
-/// 占用末端越过 last usable 说明表解析自相矛盾，按表损坏拒绝；越界不能折成 0，
-/// 否则扩缩判定会把被占空间当成空闲。算出的空隙起点早于选中末端（空隙为负）时同样
-/// 按表损坏拒绝，不做减法回绕。
-fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> Result<u64, Refusal> {
+/// 空隙取下列距离的最小者：到 last usable 的距离，以及每个起点位于选中末端右侧的
+/// 占用分区到其起点前一 LBA 的距离。
+fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
     if old_end >= last_usable {
-        return Ok(0);
+        return 0;
     }
-    for &(_, end) in used {
-        if end > last_usable {
-            return Err(Refusal::TableDamaged {
-                why: format!(
-                    "a blocking partition ends at LBA {end}, past the last usable LBA {last_usable}"
-                ),
-            });
-        }
-    }
-    let mut next = last_usable;
+    let mut free = last_usable - old_end;
     for &(start, _end) in used {
-        if start > old_end && start - 1 < next {
-            next = start - 1;
+        if start > old_end {
+            free = free.min(start - old_end - 1);
         }
     }
-    next.checked_sub(old_end)
-        .ok_or_else(|| Refusal::TableDamaged {
-            why: "a partition on the right starts at or before the selected partition end"
-                .to_owned(),
-        })
+    free
 }
 
 /// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
@@ -1304,10 +1287,7 @@ fn pv_online_decide(
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let free = match free_right(&table.used_ranges(), old_end, last_usable) {
-        Ok(free) => free,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let free = free_right(&table.used_ranges(), old_end, last_usable);
     let new_end = match resolve_end(
         resize,
         EndContext {
@@ -1491,10 +1471,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let free = match free_right(&table.used_ranges(), old_end, last_usable) {
-        Ok(free) => free,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let free = free_right(&table.used_ranges(), old_end, last_usable);
     let new_end = match resolve_end(
         resize,
         EndContext {
@@ -2219,8 +2196,7 @@ mod tests {
 
     #[test]
     fn a_blocking_partition_past_last_usable_is_refused_not_folded_to_zero() {
-        // 占用末端 4096 越过 last usable 3000：旧写法把越界折成 0 继续算天花板，
-        // 这里必须按表损坏拒绝。
+        // 占用末端 4096 越过 last usable 3000：占用末端越界按表损坏拒绝。
         let used = [(2048u64, 4096u64)];
         assert!(matches!(
             relocation_tail(&used, 1024, 3000),
@@ -2235,17 +2211,11 @@ mod tests {
     #[test]
     fn free_right_gap_covers_adjacent_boundary_empty_table_and_reversed_end() {
         // 右侧分区起点紧接选中末端：空隙为 0。
-        assert_eq!(
-            free_right(&[(1025u64, 2048u64)], 1024, 5000).expect("邻接边界可表达"),
-            0
-        );
+        assert_eq!(free_right(&[(1025u64, 2048u64)], 1024, 5000), 0);
         // 选中末端不早于 last usable：右侧没有可表达的空隙，返回 0。
-        assert_eq!(
-            free_right(&[], 5000, 3000).expect("末端不早于 last usable"),
-            0
-        );
+        assert_eq!(free_right(&[], 5000, 3000), 0);
         // 右侧无占用：空隙即 last usable 与选中末端之差。
-        assert_eq!(free_right(&[], 1024, 5000).expect("右侧空闲"), 3976);
+        assert_eq!(free_right(&[], 1024, 5000), 3976);
     }
 
     fn lvm_facts(allocated_end: Result<u64, LvmError>) -> LvmFacts {

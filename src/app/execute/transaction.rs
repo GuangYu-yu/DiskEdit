@@ -299,12 +299,12 @@ impl<'a> RecordSession<'a> {
         Ok(Recorded::mint(&self.mint, self.session, step, regions))
     }
 
-    /// 本会话的标识。
     /// 本会话绑定的目标身份；写通道据此与闸凭据对账。
     pub(crate) fn bound_identity(&self) -> Fingerprint {
         self.bound
     }
 
+    /// 本会话的标识。
     pub const fn id(&self) -> SessionId {
         self.session
     }

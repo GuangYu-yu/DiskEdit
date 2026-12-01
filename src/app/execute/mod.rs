@@ -29,18 +29,14 @@ use crate::platform::PlatformError;
 
 /// 持锁后重探身份，判断计划指向的是否仍是当前目标。
 ///
-/// 设备事实身份必须能读出 Strong 且与计划身份相符；声明名身份的目标自身出不了事实，
-/// 重探读不出可比较身份时仍按同一目标对待。其余读不出可比较身份的情况按已变拒绝。
+/// 观测能自证设备事实时按事实比对；观测自证不了（或压根给不出）时，只有受控声明
+/// 身份接受，其余按已变拒绝。
 pub(crate) fn identity_still_matches(
     platform: &dyn crate::platform::Platform,
     target: &std::path::Path,
     planned: diskedit_core::fingerprint::Fingerprint,
 ) -> bool {
-    use diskedit_core::fingerprint::Strength;
-    match platform.identity(target) {
-        Ok(observed) if observed.strength() == Strength::Strong => observed.matches(planned),
-        _ => planned.is_declared(),
-    }
+    planned.accepts(platform.identity(target).ok())
 }
 
 /// 执行期错误；报告层按变体给出退出码。

@@ -656,9 +656,18 @@ pub(super) fn execute_plan(
                 let token = session
                     .token(step_number, &declared)
                     .map_err(|error| (error, true))?;
+                let pass = pass.as_ref().ok_or_else(|| {
+                    (
+                        ExecError::InvalidPlan(
+                            "the gate pass has not been minted for the first target-write step"
+                                .to_owned(),
+                        ),
+                        false,
+                    )
+                })?;
                 let mut channel = WriteChannel::new(
                     handle.as_mut(),
-                    pass.as_ref().expect("mkfs 是首个写目标步骤，闸凭据已铸造"),
+                    pass,
                     session.id(),
                     session.bound_identity(),
                     token,

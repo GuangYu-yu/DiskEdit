@@ -53,6 +53,82 @@ fn identity_types_do_not_derive_equality_and_are_not_compared_by_operator() {
     assert!(errors.is_empty(), "身份比较回潮：\n{}", errors.join("\n"));
 }
 
+/// 身份接受判定只允许一份实现：[`Fingerprint::accepts`]。
+///
+/// 计划身份与这次观测是否互认，规则只能收在 core 的 `accepts` 里；任何在应用或平台
+/// 层把 `.matches(` 与 `.is_declared()` 重新拼一遍的函数，都会与这份规则分叉。两层
+/// 口径相反时，受控声明身份的目标会被误判成已变，因此同一函数体里两者同现即红，
+/// 除 `accepts` 外不留例外。
+#[test]
+fn identity_acceptance_lives_in_one_predicate() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = support::root_src_and_crates(base);
+    let sources = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    for (path, source) in &sources {
+        audit_acceptance_split(path, source, &mut errors);
+    }
+    assert!(
+        errors.is_empty(),
+        "身份接受规则分叉：\n{}",
+        errors.join("\n")
+    );
+}
+
+fn audit_acceptance_split(path: &Path, source: &str, errors: &mut Vec<String>) {
+    let code = support::code_only(&non_test_code(source));
+    let relative = path
+        .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    for (name, body) in function_bodies(&code) {
+        if body.contains(".matches(") && body.contains(".is_declared()") {
+            let allowed = relative == "crates/core/src/fingerprint.rs" && name == "accepts";
+            if !allowed {
+                errors.push(format!(
+                    "{relative}::{name} 在同一函数体内重新组合 `matches()` 与 `is_declared()`；身份接受判定必须走 `Fingerprint::accepts()`"
+                ));
+            }
+        }
+    }
+}
+
+/// 切出生产源码里每个函数的函数体：返回 `(函数名, 函数体)`。
+///
+/// 按 `fn ` 关键字定位签名，花括号配深取函数体；无函数体的 trait 声明直接跳过。
+fn function_bodies(code: &str) -> Vec<(&str, &str)> {
+    let mut bodies = Vec::new();
+    let mut rest = code;
+    while let Some(fn_at) = rest.find("fn ") {
+        let after = &rest[fn_at + 3..];
+        let Some(paren) = after.find('(') else { break };
+        let name = after[..paren].trim().split('<').next().unwrap_or("").trim();
+        let Some(brace_rel) = after[paren..].find('{') else {
+            rest = after;
+            continue;
+        };
+        let at = paren + brace_rel;
+        let body = support::block_body(&after[at..]);
+        bodies.push((name, body));
+        rest = &after[at + body.len() + 2..];
+    }
+    bodies
+}
+
+/// 裁掉 `#[cfg(test)] mod tests` 之后的测试夹具代码。
+fn non_test_code(source: &str) -> String {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        if line.trim_start().starts_with("mod tests") {
+            break;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 fn audit(path: &Path, source: &str, errors: &mut Vec<String>) {
     let code = support::code_only(source);
     let relative = path

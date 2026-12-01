@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use diskedit_core::evidence::{Generation, Observation, Source};
-use diskedit_core::fingerprint::{Fingerprint, Strength};
+use diskedit_core::fingerprint::Fingerprint;
 
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
@@ -86,18 +86,19 @@ pub(super) fn first_target_write(steps: &[Step]) -> Option<usize> {
 
 /// 句柄自证身份必须与计划身份相符。
 ///
-/// 设备事实身份由句柄重读并比对；声明名身份来自受控入口（自身证明不了身份的块设备
-/// 加 `--alias`），设备自身出不了可比对的事实，因此不再回句柄重验事实。句柄给不出
-/// 可比较的设备事实身份时按目标已变拒绝。
+/// 观测能自证设备事实时按事实比对；观测自证不了（或平台给不出句柄身份）时，只有
+/// 受控声明身份接受，其余按目标已变拒绝。
 fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<(), ExecError> {
     let planned = plan.identity();
-    if planned.is_declared() {
-        return Ok(());
-    }
     let observed = match handle.identity() {
         Ok(observed) => observed,
-        // 平台拿不到句柄身份时显式报不支持，不折成目标拒绝、也不静默放行。
-        Err(PlatformError::NotSupported(why)) => return Err(ExecError::Unsupported(why)),
+        // 平台拿不到句柄身份时显式报不支持；计划是受控声明身份时按同一目标放行。
+        Err(PlatformError::NotSupported(why)) => {
+            if planned.accepts(None) {
+                return Ok(());
+            }
+            return Err(ExecError::Unsupported(why));
+        }
         Err(error) => {
             return Err(ExecError::IdentityChanged(format!(
                 "the open handle cannot attest the target identity: {error}"
@@ -120,7 +121,7 @@ fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<()
             "the handle identity predates the observation the plan was made on".to_owned(),
         ));
     };
-    if observed.strength() == Strength::Strong && observed.matches(planned) {
+    if planned.accepts(Some(observed)) {
         return Ok(());
     }
     Err(ExecError::IdentityChanged(
