@@ -21,7 +21,7 @@ use super::table::{self, PartitionView, TableView};
 use super::{Command, PartitionSelector, Request, ResizeRequest, SizeSpec};
 
 /// `resize` 消费的现场。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ResizeSnapshot {
     pub target: TargetFacts,
     pub occupancy: Occupancy,
@@ -45,9 +45,9 @@ pub struct ResizeSnapshot {
     pub online: Option<OnlineFacts>,
     /// 设备形态下所选分区的使用事实（挂载、活动 swap、分区设备占用）；镜像形态为 `None`。
     pub partition_usage: Option<PartitionUsageFacts>,
-    /// 收缩 ext 时的最小字节估算（只读探针报的最小块数 × 超级块报的块大小）。
-    /// 非 ext、非收缩、`--no-fs`、在线形态或工具缺失时为 `None`；探针本身失败为
-    /// `Some(Err)`，由判定层折成 `MinimumSizeUnknown` 拒绝。
+    /// 收缩时的最小字节估算（ext 为最小块数 × 超级块块大小；ntfs 为 info 探针报的
+    /// 可收缩字节数）。其余族、非收缩、`--no-fs`、在线形态或工具缺失时为 `None`；
+    /// 探针本身失败为 `Some(Err)`，由判定层折成 `MinimumSizeUnknown` 拒绝。
     pub min_bytes: Option<Result<u64, String>>,
 }
 
@@ -405,10 +405,11 @@ fn capture_lvm(
     }
 }
 
-/// 收缩 ext 前的最小尺寸探针：只对"离线 + 未 `--no-fs` + ext + 收缩请求"采集。
+/// 收缩前的最小尺寸探针：只对"离线 + 未 `--no-fs` + 可收缩族 + 收缩请求"采集。
 ///
 /// 其余情形返回 `None`，由文件系统步骤按工具是否缺失自行拒绝；在线形态不在此处
-/// 采（在线收缩只允许 btrfs）。
+/// 采（在线收缩只允许 btrfs）。探针本身失败为 `Some(Err)`，由判定层折成
+/// `MinimumSizeUnknown` 拒绝，不折成"可收缩"。
 fn offline_min_bytes(
     platform: &dyn Platform,
     target: &TargetFacts,
@@ -421,17 +422,30 @@ fn offline_min_bytes(
         return None;
     }
     let partition = selected?;
-    if partition.content != ContentKind::Filesystem(FsKind::Ext) {
-        return None;
-    }
     if !is_shrink_request(resize, partition) {
         return None;
     }
     let available = |program: Program| tools.iter().any(|(known, ok)| *known == program && *ok);
-    if !available(Program::Resize2fs) || !available(Program::Dumpe2fs) {
-        return None;
+    match partition.content {
+        ContentKind::Filesystem(FsKind::Ext) => {
+            if !available(Program::Resize2fs) || !available(Program::Dumpe2fs) {
+                return None;
+            }
+            Some(probe_min_bytes(platform, target, partition))
+        }
+        ContentKind::Filesystem(FsKind::Ntfs) => {
+            if !available(Program::Ntfsresize) {
+                return None;
+            }
+            Some(probe_ntfs_min_bytes(platform, target, partition))
+        }
+        ContentKind::Filesystem(_)
+        | ContentKind::Swap
+        | ContentKind::Lvm2Pv
+        | ContentKind::Luks
+        | ContentKind::BitLocker
+        | ContentKind::Unknown => None,
     }
-    Some(probe_min_bytes(platform, target, partition))
 }
 
 /// 请求方向是否为收缩：显式 `--end` 小于当前末端，或尺寸规格指向更小。
@@ -448,12 +462,12 @@ fn is_shrink_request(resize: &ResizeRequest, partition: &PartitionView) -> bool 
     }
 }
 
-/// 只读探针：最小块数 × 超级块块大小。
-fn probe_min_bytes(
+/// 探针定位到的分区设备节点；镜像先绑定临时块设备视图。
+fn probe_device(
     platform: &dyn Platform,
     target: &TargetFacts,
     partition: &PartitionView,
-) -> Result<u64, String> {
+) -> Result<String, String> {
     let start = partition.first_lba.saturating_mul(target.sector_size);
     let bytes = partition.bytes;
     let path = match target.kind {
@@ -468,10 +482,18 @@ fn probe_min_bytes(
             return Err("the target is neither an image nor a block device".to_owned());
         }
     };
-    let device = path
-        .to_str()
-        .ok_or_else(|| "the partition device path is not valid UTF-8".to_owned())?
-        .to_owned();
+    path.to_str()
+        .ok_or_else(|| "the partition device path is not valid UTF-8".to_owned())
+        .map(str::to_owned)
+}
+
+/// ext 只读探针：最小块数 × 超级块块大小。
+fn probe_min_bytes(
+    platform: &dyn Platform,
+    target: &TargetFacts,
+    partition: &PartitionView,
+) -> Result<u64, String> {
+    let device = probe_device(platform, target, partition)?;
     let run = platform
         .run(Program::Resize2fs, &["-P".to_owned(), device.clone()])
         .map_err(|error| error.to_string())?;
@@ -504,6 +526,37 @@ fn probe_min_bytes(
         .ok_or_else(|| "the superblock probe (-h) did not report \"Block size\"".to_owned())?;
     blocks.checked_mul(block_size).ok_or_else(|| {
         format!("minimum-size probe × block size overflows ({blocks} × {block_size})")
+    })
+}
+
+/// ntfs 只读探针：info 输出里的 "You might resize at … bytes"。
+///
+/// 退出码非零、无退出状态或输出里取不到该数字都按探针失败处理，不折成"可收缩"。
+fn probe_ntfs_min_bytes(
+    platform: &dyn Platform,
+    target: &TargetFacts,
+    partition: &PartitionView,
+) -> Result<u64, String> {
+    let device = probe_device(platform, target, partition)?;
+    let run = platform
+        .run(
+            Program::Ntfsresize,
+            &["--info".to_owned(), "--force".to_owned(), device],
+        )
+        .map_err(|error| error.to_string())?;
+    if run.code != Some(0) {
+        return Err(format!(
+            "the ntfs minimum-size probe (--info) exited {:?}: {}",
+            run.code,
+            run.stderr.trim()
+        ));
+    }
+    leading_number(
+        &format!("{}{}", run.stdout, run.stderr),
+        "You might resize at",
+    )
+    .ok_or_else(|| {
+        "the ntfs minimum-size probe (--info) did not report \"You might resize at\"".to_owned()
     })
 }
 

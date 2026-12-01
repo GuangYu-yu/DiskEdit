@@ -61,12 +61,13 @@ pub enum MountNeed {
     GrowAndShrink,
 }
 
-/// 收缩的设备范围。
+/// 收缩下限是否由只读探针采集。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShrinkScope {
-    Any,
-    /// 只有单设备才可收缩。
-    SingleDeviceOnly,
+pub enum ShrinkFloor {
+    /// 收缩前采集最小尺寸探针，写前核对下限。
+    Probed,
+    /// 收缩不由最小尺寸探针收口（在线收缩、换区重建或本就不支持收缩）。
+    Direct,
 }
 
 /// 在已有挂载上扩容文件系统的方式。
@@ -103,6 +104,53 @@ impl OnlineGrow {
     }
 }
 
+/// 回读输出里卷标的解析策略。
+///
+/// 策略只登记"从输出的哪里取卷标"；取值的裁剪、去引号与空标签归一见解释器，
+/// 解释器在 app 层唯一一处，纯核不解析外部工具输出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelParse {
+    /// 取带指定前缀的一行，前缀之后的文本为卷标。
+    Labelled { prefix: &'static str },
+    /// 输出首行非空文本即卷标。
+    RawLine,
+}
+
+/// 卷标写后的回读核对方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelReadback {
+    /// 写后用该程序按固定旗标加设备节点回读；输出按登记策略解析出卷标并与请求值比对。
+    Verified {
+        program: Program,
+        flags: &'static [&'static str],
+        parse: LabelParse,
+    },
+    /// 认得出来但本实现没有可核对的回读出口；写后无法证明标签落盘，理由随变体携带。
+    Unverified(&'static str),
+}
+
+impl LabelReadback {
+    /// 已登记回读出口的程序、固定旗标与解析策略；不可核对时为 `None`。
+    pub const fn verified(self) -> Option<(Program, &'static [&'static str], LabelParse)> {
+        match self {
+            Self::Verified {
+                program,
+                flags,
+                parse,
+            } => Some((program, flags, parse)),
+            Self::Unverified(_) => None,
+        }
+    }
+
+    /// 不可核对的固定理由；可核对时为 `None`。
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Verified { .. } => None,
+            Self::Unverified(why) => Some(why),
+        }
+    }
+}
+
 /// 一类内容的能力档案。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -112,7 +160,9 @@ pub struct Profile {
     pub check: Support,
     pub mkfs: Support,
     pub mount: MountNeed,
-    pub shrink_scope: ShrinkScope,
+    pub shrink_floor: ShrinkFloor,
+    /// 卷标写后的回读核对方式。
+    pub label_readback: LabelReadback,
 }
 
 impl Profile {
@@ -136,6 +186,45 @@ const XFS_GROW: &[Program] = &[Program::XfsGrowfs];
 const LVM_SHRINK: &[Program] = &[Program::Pvs, Program::Vgs, Program::Pvresize];
 const SWAP_REBUILD: &[Program] = &[Program::Mkswap];
 
+/// 各族卷标写后的回读出口：程序、固定旗标与输出解析策略。
+const EXT_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::Tune2fs,
+    flags: &["-l"],
+    parse: LabelParse::Labelled {
+        prefix: "Filesystem volume name:",
+    },
+};
+const XFS_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::XfsAdmin,
+    flags: &["-l"],
+    parse: LabelParse::Labelled { prefix: "label =" },
+};
+const BTRFS_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::Btrfs,
+    flags: &["filesystem", "show"],
+    parse: LabelParse::Labelled { prefix: "label:" },
+};
+const NTFS_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::Ntfslabel,
+    flags: &[],
+    parse: LabelParse::RawLine,
+};
+const VFAT_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::Fatlabel,
+    flags: &[],
+    parse: LabelParse::RawLine,
+};
+const EXFAT_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::Exfatlabel,
+    flags: &[],
+    parse: LabelParse::RawLine,
+};
+const SWAP_LABEL_READ: LabelReadback = LabelReadback::Verified {
+    program: Program::Swaplabel,
+    flags: &[],
+    parse: LabelParse::Labelled { prefix: "LABEL:" },
+};
+
 const READ_ONLY: &str = "read-only identification; this build does not modify this filesystem";
 const LUKS_GROW: &str = "LUKS container — open it, grow the inner filesystem on the mapped device, then grow the partition (cryptsetup)";
 const LUKS_SHRINK: &str = "LUKS container — shrink the inner filesystem on the mapped device and resize the LUKS header first (cryptsetup)";
@@ -158,7 +247,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(&[Program::E2fsck]),
             mkfs: Support::Tools(&[Program::Mke2fs]),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Probed,
+            label_readback: EXT_LABEL_READ,
         },
         ContentKind::Filesystem(FsKind::Xfs) => Profile {
             grow: Support::Tools(XFS_GROW),
@@ -169,7 +259,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(&[Program::XfsRepair]),
             mkfs: Support::Tools(&[Program::MkfsXfs]),
             mount: MountNeed::Grow,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: XFS_LABEL_READ,
         },
         ContentKind::Filesystem(FsKind::Btrfs) => Profile {
             grow: Support::Tools(BTRFS),
@@ -178,7 +269,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(BTRFS),
             mkfs: Support::Tools(&[Program::MkfsBtrfs]),
             mount: MountNeed::GrowAndShrink,
-            shrink_scope: ShrinkScope::SingleDeviceOnly,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: BTRFS_LABEL_READ,
         },
         ContentKind::Filesystem(FsKind::F2fs) => Profile {
             grow: Support::Tools(F2FS_GROW),
@@ -187,7 +279,10 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported("the f2fs checker has no read-only mode"),
             mkfs: Support::Tools(&[Program::MkfsF2fs]),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: LabelReadback::Unverified(
+                "f2fs labels are not wired to a read-back tool",
+            ),
         },
         ContentKind::Filesystem(FsKind::Ntfs) => Profile {
             grow: Support::Tools(NTFS_RESIZE),
@@ -196,7 +291,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(&[Program::Ntfsfix]),
             mkfs: Support::Tools(&[Program::MkfsNtfs]),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Probed,
+            label_readback: NTFS_LABEL_READ,
         },
         ContentKind::Filesystem(FsKind::Vfat) => Profile {
             grow: Support::Unsupported(
@@ -207,7 +303,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(&[Program::FsckVfat]),
             mkfs: Support::Tools(&[Program::MkfsVfat]),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: VFAT_LABEL_READ,
         },
         ContentKind::Filesystem(FsKind::Exfat) => Profile {
             grow: Support::Unsupported("exfat grow is not wired to a tool"),
@@ -216,7 +313,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(&[Program::FsckExfat]),
             mkfs: Support::Tools(&[Program::MkfsExfat]),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: EXFAT_LABEL_READ,
         },
         ContentKind::Filesystem(
             FsKind::Squashfs
@@ -234,7 +332,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported(READ_ONLY),
             mkfs: Support::Unsupported(READ_ONLY),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: LabelReadback::Unverified(READ_ONLY),
         },
         ContentKind::Swap => Profile {
             grow: Support::Tools(SWAP_REBUILD),
@@ -243,7 +342,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported("swap has no filesystem check"),
             mkfs: Support::Tools(SWAP_REBUILD),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: SWAP_LABEL_READ,
         },
         ContentKind::Lvm2Pv => Profile {
             grow: Support::NotApplicable,
@@ -252,7 +352,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported("LVM2 PV metadata is checked with pvck, not fsck"),
             mkfs: Support::Unsupported(LVM_MKFS),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: LabelReadback::Unverified(NO_ATTRS),
         },
         ContentKind::Luks => Profile {
             grow: Support::Unsupported(LUKS_GROW),
@@ -261,7 +362,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported(NO_CHECK),
             mkfs: Support::Unsupported(LUKS_MKFS),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: LabelReadback::Unverified(NO_ATTRS),
         },
         ContentKind::BitLocker => Profile {
             grow: Support::Unsupported(BITLOCKER),
@@ -270,7 +372,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported(NO_CHECK),
             mkfs: Support::Unsupported(BITLOCKER_MKFS),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: LabelReadback::Unverified(NO_ATTRS),
         },
         ContentKind::Unknown => Profile {
             grow: Support::Unsupported(UNRECOGNIZED),
@@ -279,7 +382,8 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Unsupported(UNRECOGNIZED),
             mkfs: Support::Unsupported(UNRECOGNIZED),
             mount: MountNeed::Never,
-            shrink_scope: ShrinkScope::Any,
+            shrink_floor: ShrinkFloor::Direct,
+            label_readback: LabelReadback::Unverified(UNRECOGNIZED),
         },
     }
 }
@@ -315,6 +419,20 @@ pub const fn online_grow(kind: ContentKind) -> OnlineGrow {
         ContentKind::Luks => OnlineGrow::Unsupported(LUKS_GROW),
         ContentKind::BitLocker => OnlineGrow::Unsupported(BITLOCKER),
         ContentKind::Unknown => OnlineGrow::Unsupported(UNRECOGNIZED),
+    }
+}
+
+/// 一类内容的在线收缩程序；`None` 表示该内容不能在已挂载状态收缩。
+/// 匹配穷尽，新增 [`ContentKind`] 分量必须在此给出结论。
+pub const fn online_shrink(kind: ContentKind) -> Option<Program> {
+    match kind {
+        ContentKind::Filesystem(FsKind::Btrfs) => Some(Program::Btrfs),
+        ContentKind::Filesystem(_)
+        | ContentKind::Swap
+        | ContentKind::Lvm2Pv
+        | ContentKind::Luks
+        | ContentKind::BitLocker
+        | ContentKind::Unknown => None,
     }
 }
 
@@ -361,10 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn btrfs_shrinks_only_single_device_and_mounts_both_ways() {
+    fn btrfs_shrinks_and_mounts_both_ways() {
         let row = profile(ContentKind::Filesystem(FsKind::Btrfs));
         assert_eq!(row.mount, MountNeed::GrowAndShrink);
-        assert_eq!(row.shrink_scope, ShrinkScope::SingleDeviceOnly);
         assert_eq!(row.shrink, Support::Tools(BTRFS));
     }
 
@@ -477,6 +594,70 @@ mod tests {
                     }
                 }
             }
+            if let Some((program, _, _)) = row.label_readback.verified() {
+                assert!(
+                    Program::ALL.contains(&program),
+                    "{program:?} label read-back by {kind:?} is not registered"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn every_label_write_family_has_a_verified_readback() {
+        for kind in ContentKind::ALL {
+            let row = profile(kind);
+            if row.support(Verb::Attrs).tools().is_some() {
+                let Some((program, flags, parse)) = row.label_readback.verified() else {
+                    panic!("{kind:?} writes a label but registers no read-back");
+                };
+                // 回读程序与写标签程序同族同身份；旗标与解析策略随档案登记。
+                assert!(flags.is_empty() || !flags[0].is_empty());
+                assert!(matches!(
+                    parse,
+                    LabelParse::Labelled { .. } | LabelParse::RawLine
+                ));
+                assert!(Program::ALL.contains(&program));
+            } else {
+                assert!(
+                    row.label_readback.verified().is_none(),
+                    "{kind:?} 不写标签却登记了回读出口"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn label_readback_descriptors_match_the_family_contract() {
+        let ext = profile(ContentKind::Filesystem(FsKind::Ext)).label_readback;
+        assert_eq!(
+            ext,
+            LabelReadback::Verified {
+                program: Program::Tune2fs,
+                flags: &["-l"],
+                parse: LabelParse::Labelled {
+                    prefix: "Filesystem volume name:"
+                },
+            }
+        );
+        let swap = profile(ContentKind::Swap).label_readback;
+        assert_eq!(
+            swap,
+            LabelReadback::Verified {
+                program: Program::Swaplabel,
+                flags: &[],
+                parse: LabelParse::Labelled { prefix: "LABEL:" },
+            }
+        );
+        let vfat = profile(ContentKind::Filesystem(FsKind::Vfat)).label_readback;
+        assert_eq!(
+            vfat,
+            LabelReadback::Verified {
+                program: Program::Fatlabel,
+                flags: &[],
+                parse: LabelParse::RawLine,
+            }
+        );
+        assert!(profile(ContentKind::Luks).label_readback.reason().is_some());
     }
 }

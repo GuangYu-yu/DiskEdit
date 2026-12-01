@@ -31,6 +31,7 @@ pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
     }
 }
 
+// accepted-residual: D-ONLINE — 在线扩缩走外部工具，工具启动即改字节，记录只记意图、不登记原像；撤回条件是出现可在工具动作前冻结的在线快照机制。
 fn execute_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
@@ -59,7 +60,7 @@ fn execute_online(
         .open_target_read_only(&disk)
         .map_err(|error| (ExecError::from(error), false))?;
     // 收缩路径会先动文件系统字节；首个写步骤之前先过同一道写前重验闸。
-    super::preflight::gate(platform, &disk, plan, probe.as_ref(), sector_size_of(plan))
+    let _pass = super::preflight::gate(platform, &disk, plan, probe.as_ref(), sector_size_of(plan))
         .map_err(|error| (error, false))?;
     let shrink = plan
         .steps()
@@ -235,8 +236,9 @@ fn execute(
     let probe = platform
         .open_target_read_only(target)
         .map_err(|error| (ExecError::from(error), false))?;
-    super::preflight::gate(platform, target, plan, probe.as_ref(), sector_size_of(plan))
-        .map_err(|error| (error, false))?;
+    let _pass =
+        super::preflight::gate(platform, target, plan, probe.as_ref(), sector_size_of(plan))
+            .map_err(|error| (error, false))?;
     let mut touched = false;
     if shrink {
         // 收缩：PV / 文件系统先缩，成功后才改表。前一段成功即已在盘上留下不可逆

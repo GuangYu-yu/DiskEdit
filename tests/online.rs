@@ -165,6 +165,9 @@ impl Platform for Fake {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/tmp"))
@@ -186,6 +189,10 @@ impl Platform for Fake {
         Ok(())
     }
 
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
+    }
     fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
         Ok(Box::new(Lock))
     }
@@ -234,7 +241,8 @@ fn plan_for(filesystem: FsKind) -> diskedit::app::decide::ConfirmedPlan {
         },
         vec![Region::sized(0, 64 << 20).expect("在线区间可构造")],
     );
-    let plan = Plan::external(vec![step], IDENTITY).expect("在线计划可构造");
+    let plan =
+        Plan::external(vec![step], IDENTITY.try_strong().expect("强身份")).expect("在线计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -257,11 +265,11 @@ fn an_online_filesystem_step_without_declared_regions_is_refused() {
         Vec::new(),
     );
     assert!(matches!(
-        Plan::external(vec![step.clone()], IDENTITY),
+        Plan::external(vec![step.clone()], IDENTITY.try_strong().expect("强身份")),
         Err(Refusal::PlanDigestMismatch)
     ));
     assert!(matches!(
-        Plan::write(vec![step], IDENTITY),
+        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")),
         Err(Refusal::PlanDigestMismatch)
     ));
 }
@@ -655,6 +663,25 @@ fn offline_ext_shrink_above_the_probed_minimum_plans_the_shrink() {
 }
 
 #[test]
+fn offline_btrfs_shrink_is_refused_until_mounted() {
+    let mut snapshot = btrfs_snapshot(2048, 1024);
+    snapshot.online = None;
+    snapshot.partition_usage = None;
+    snapshot.min_bytes = None;
+    let request = resize_request(None, Some(2500));
+    let diskedit::app::decide::Decision::Refuse(refusal) =
+        diskedit::app::decide::resize::decide(&snapshot, &request)
+    else {
+        panic!("离线 btrfs 收缩必须先要求挂载");
+    };
+    assert!(matches!(
+        refusal,
+        diskedit::app::decide::Refusal::MountRequired
+    ));
+    assert_eq!(exit::exit_of_refusal(&refusal), exit::REFUSED);
+}
+
+#[test]
 fn online_btrfs_shrink_plans_filesystem_then_table_then_kernel_view() {
     let snapshot = btrfs_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
@@ -757,6 +784,10 @@ impl TargetHandle for MemHandle {
     }
     fn sector_size(&self) -> Option<u64> {
         Some(512)
+    }
+    fn raw_fd(&self) -> Option<i32> {
+        // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+        None
     }
     fn identity(&self) -> PlatformResult<Fingerprint> {
         Ok(IDENTITY)
@@ -928,6 +959,9 @@ impl Platform for LivePlatform {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/tmp"))
     }
@@ -956,6 +990,10 @@ impl Platform for LivePlatform {
         if let Some(bytes) = files.remove(from) {
             files.insert(to.to_path_buf(), bytes);
         }
+        Ok(())
+    }
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
         Ok(())
     }
     fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
@@ -1040,7 +1078,11 @@ fn online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
         },
         vec![Region::sized(2048 * 512, 6144 * 512).expect("在线区间可构造")],
     );
-    let plan = Plan::write(vec![table, refresh, grow], IDENTITY).expect("在线计划可构造");
+    let plan = Plan::write(
+        vec![table, refresh, grow],
+        IDENTITY.try_strong().expect("强身份"),
+    )
+    .expect("在线计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -1118,7 +1160,11 @@ fn online_shrink_execution_plan(bytes: &[u8]) -> diskedit::app::decide::Confirme
         },
         Vec::new(),
     );
-    let plan = Plan::write(vec![shrink, table, refresh], IDENTITY).expect("在线计划可构造");
+    let plan = Plan::write(
+        vec![shrink, table, refresh],
+        IDENTITY.try_strong().expect("强身份"),
+    )
+    .expect("在线计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -1240,7 +1286,8 @@ fn swap_rebuild_plan() -> diskedit::app::decide::ConfirmedPlan {
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY).expect("swap 计划可构造");
+    let plan =
+        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("swap 计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -1319,7 +1366,8 @@ fn swap_resize_plan(bytes: &[u8], start_bytes: u64) -> diskedit::app::decide::Co
         },
         vec![swap_region],
     );
-    let plan = Plan::write(vec![table, swap], IDENTITY).expect("换区计划可构造");
+    let plan = Plan::write(vec![table, swap], IDENTITY.try_strong().expect("强身份"))
+        .expect("换区计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -1488,7 +1536,11 @@ fn pv_online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPla
         },
         vec![lvm_region],
     );
-    let plan = Plan::write(vec![table, refresh, lvm], IDENTITY).expect("在线 PV 计划可构造");
+    let plan = Plan::write(
+        vec![table, refresh, lvm],
+        IDENTITY.try_strong().expect("强身份"),
+    )
+    .expect("在线 PV 计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }

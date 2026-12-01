@@ -433,19 +433,14 @@ fn an_out_of_range_partition_region_is_refused_instead_of_panicking() {
 }
 
 #[test]
-fn an_unusable_identity_cannot_plan_a_write() {
-    use diskedit::app::decide::{Plan, Refusal};
-    use diskedit::app::report::exit::{UNSUPPORTED, exit_of_refusal};
+fn an_unusable_identity_cannot_narrow_to_a_write_identity() {
     use diskedit_core::fingerprint::Fingerprint;
 
-    // 只有 Strong 等级能驱动写计划；dm/md、仅读数不一致等不可用身份落 6。
-    let error = Plan::write(Vec::new(), Fingerprint::unusable([0x11; 32]))
-        .expect_err("不可用身份不得构造写计划");
-    assert!(
-        matches!(error, Refusal::IdentityUnprovable { .. }),
-        "实际拒绝：{error:?}"
-    );
-    assert_eq!(exit_of_refusal(&error), UNSUPPORTED);
+    // 设备事实 Strong 收窄成 Attested；不可用等级收窄不出任何写身份。声明名走受控
+    // Declared 入口，不收窄成 Attested。
+    assert!(Fingerprint::unusable([0x11; 32]).try_strong().is_none());
+    assert!(Fingerprint::declared("alias").try_strong().is_none());
+    assert!(Fingerprint::strong([0x22; 32]).try_strong().is_some());
 }
 
 #[test]

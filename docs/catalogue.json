@@ -60,9 +60,10 @@
         { "en": "## Record format", "zh": "## 记录格式", "paragraphs": 1 },
         { "en": "## Placement of the recovery record", "zh": "## 恢复记录的位置", "paragraphs": 1 },
         { "en": "## Behaviour changes in this release", "zh": "## 本版行为变更", "paragraphs": 2 },
+        { "en": "## Accepted residuals", "zh": "## 未承诺的残留行为", "paragraphs": 2 },
         { "en": "## Resume boundary", "zh": "## 续跑边界", "paragraphs": 1 },
         { "en": "## External tools", "zh": "## 外部工具", "paragraphs": 3 },
-        { "en": "## Tool behaviour and criteria", "zh": "## 工具行为与判据", "paragraphs": 4 },
+        { "en": "## Tool behaviour and criteria", "zh": "## 工具行为与判据", "paragraphs": 5 },
         { "en": "## OpenWrt combined layout", "zh": "## OpenWrt 组合布局", "paragraphs": 1 },
         { "en": "## Verification scope", "zh": "## 验证范围", "paragraphs": 2 },
         { "en": "## Options", "zh": "## 选项", "paragraphs": 2 }

@@ -40,17 +40,13 @@ pub fn exit_of(outcome: &Outcome) -> u8 {
 /// 一次拒绝对应的退出码。
 pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
     match refusal {
-        Refusal::ConfirmationRequired
-        | Refusal::OverwriteNotConfirmed
-        | Refusal::ArgumentOutOfRange { .. } => USAGE,
+        Refusal::ConfirmationRequired | Refusal::ArgumentOutOfRange { .. } => USAGE,
         Refusal::PlanDigestMismatch => INTERNAL,
         Refusal::IdentityUnprovable { .. }
         | Refusal::GeometryUnknown { .. }
         | Refusal::ContentUnsupported { .. }
         | Refusal::ToolMissing { .. }
-        | Refusal::PlatformCannotRunTools { .. }
-        | Refusal::MountNotBlockDevice { .. }
-        | Refusal::MountUnmapped { .. } => UNSUPPORTED,
+        | Refusal::PlatformCannotRunTools { .. } => UNSUPPORTED,
         Refusal::LvmFailed { .. } => ENVIRONMENT,
         Refusal::IdentityChanged
         | Refusal::OccupancyUnknown { .. }
@@ -62,10 +58,8 @@ pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
         | Refusal::RecordNotFound { .. }
         | Refusal::RecordStoreMissing { .. }
         | Refusal::RecordDirectoryUnresolved { .. }
-        | Refusal::MountNotMounted { .. }
-        | Refusal::MountAmbiguous { .. }
-        | Refusal::MountNotPartition { .. }
         | Refusal::OnlineShrink { .. }
+        | Refusal::MountRequired
         | Refusal::PartitionMissing { .. }
         | Refusal::PartitionOverlap { .. }
         | Refusal::CapacityInsufficient { .. }
@@ -74,7 +68,6 @@ pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
         | Refusal::PropertyRefused { .. }
         | Refusal::MinimumSizeUnknown { .. }
         | Refusal::BelowMinimumSize { .. }
-        | Refusal::FlagUnknown { .. }
         | Refusal::PartitionNodeTarget { .. }
         | Refusal::TargetTooSmall { .. }
         | Refusal::TableOccupied { .. }
@@ -117,6 +110,13 @@ mod tests {
             let outcome = Outcome::new(state, None, None);
             assert_eq!(exit_of(&outcome), expected, "{state:?}");
         }
+    }
+
+    #[test]
+    fn an_armed_state_is_partial_not_success() {
+        let outcome = Outcome::new(ExecutionState::Armed, None, None);
+        assert_eq!(exit_of(&outcome), PARTIAL, "持锁待执行不得报成功");
+        assert_ne!(exit_of(&outcome), SUCCESS);
     }
 
     #[test]

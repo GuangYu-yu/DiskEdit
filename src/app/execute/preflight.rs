@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use diskedit_core::evidence::{Generation, Observation, Source};
-use diskedit_core::fingerprint::Strength;
+use diskedit_core::fingerprint::{Fingerprint, Strength};
 
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
@@ -23,6 +23,38 @@ use crate::app::observe::Probe;
 use crate::app::observe::new::stamp_of;
 use crate::app::observe::table;
 use crate::platform::{Occupancy, Platform, PlatformError, TargetHandle};
+
+/// 写前重验通过后铸造的凭据。
+///
+/// 只有 [`gate`] 能铸造；字段私有，类型不实现 `Clone` 与 `Copy`。写通道开启必须
+/// 收下它，证明这次写入走过持锁后的身份、占用、摘要与几何复核。身份与计划摘要
+/// 由闸从已确认计划取出，通道不另外接受调用方传入的同名参数。
+pub struct GatePass {
+    identity: Fingerprint,
+}
+
+impl GatePass {
+    fn issue(plan: &ConfirmedPlan) -> Self {
+        Self {
+            identity: plan.identity(),
+        }
+    }
+
+    /// 闸复核过的目标身份。
+    pub(crate) fn identity(&self) -> Fingerprint {
+        self.identity
+    }
+}
+
+#[cfg(test)]
+impl GatePass {
+    /// 测试用凭据：只供通道边界单测构造，生产路径一律走 [`gate`] 铸造。
+    pub(crate) fn for_test() -> Self {
+        Self {
+            identity: Fingerprint::strong([0x42; 32]),
+        }
+    }
+}
 
 /// 写前重验的统一入口。
 ///
@@ -34,12 +66,12 @@ pub(super) fn gate(
     plan: &ConfirmedPlan,
     handle: &dyn TargetHandle,
     sector_size: Option<u64>,
-) -> Result<(), ExecError> {
+) -> Result<GatePass, ExecError> {
     verify_identity(plan, handle)?;
     verify_occupancy(platform, target, plan)?;
     verify_stamp(plan, handle, sector_size)?;
     verify_geometry(plan, handle, sector_size)?;
-    Ok(())
+    Ok(GatePass::issue(plan))
 }
 
 /// 计划里首个写目标字节的步骤号。
@@ -54,7 +86,9 @@ pub(super) fn first_target_write(steps: &[Step]) -> Option<usize> {
 
 /// 句柄自证身份必须与计划身份相符。
 ///
-/// 用户声明的名字不是设备事实：句柄无法自证，只保留确认阶段已做的判定。
+/// 设备事实身份由句柄重读并比对；声明名身份来自受控入口（自身证明不了身份的块设备
+/// 加 `--alias`），设备自身出不了可比对的事实，因此不再回句柄重验事实。句柄给不出
+/// 可比较的设备事实身份时按目标已变拒绝。
 fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<(), ExecError> {
     let planned = plan.identity();
     if planned.is_declared() {

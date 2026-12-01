@@ -26,7 +26,7 @@ pub struct PartitionFacts {
 }
 
 /// 文件系统命令消费的现场。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct FilesystemSnapshot {
     pub target: TargetFacts,
     pub view: TableView,

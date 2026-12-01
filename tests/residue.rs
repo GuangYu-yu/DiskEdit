@@ -1,6 +1,24 @@
 //! 残留检索：不得留在源码树里的旧路径、临时标记与备份文件。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+mod support;
+
+/// 只收集 `.rs` 源码路径，不读内容。
+const RS_PATHS: support::WalkOptions = support::WalkOptions {
+    extension: Some("rs"),
+    read_text: false,
+    collect_errors: false,
+    exclude_dirs: &[],
+};
+
+/// 全仓遍历：跳过构建产物与 VCS 内部目录，收集其余全部文件路径。
+const ALL_FILES: support::WalkOptions = support::WalkOptions {
+    extension: None,
+    read_text: false,
+    collect_errors: false,
+    exclude_dirs: &["target", ".git"],
+};
 
 /// 不得以同名文件重新出现的旧路径。
 const RETIRED: &[&str] = &[
@@ -66,10 +84,8 @@ fn retired_paths_are_absent() {
 #[test]
 fn production_sources_have_no_temporary_markers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    for relative in ["src", "crates/core/src"] {
-        collect(&root.join(relative), &mut files, "rs");
-    }
+    let roots = [root.join("src"), root.join("crates/core/src")];
+    let files = support::collect_paths(&roots, &RS_PATHS).expect("源码遍历失败");
     assert!(!files.is_empty());
     for file in files {
         let text = std::fs::read_to_string(&file)
@@ -87,8 +103,7 @@ fn production_sources_have_no_temporary_markers() {
 #[test]
 fn no_backup_or_patch_files_are_left_behind() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    collect_all(root, &mut files);
+    let files = support::collect_paths(&[root.to_owned()], &ALL_FILES).expect("全仓遍历失败");
     for file in files {
         let name = file
             .file_name()
@@ -105,8 +120,7 @@ fn no_backup_or_patch_files_are_left_behind() {
 #[test]
 fn cli_sources_have_no_retired_face_tokens() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    collect(&root.join("src"), &mut files, "rs");
+    let files = support::collect_paths(&support::root_src(root), &RS_PATHS).expect("源码遍历失败");
     assert!(!files.is_empty());
     for file in files {
         let text = std::fs::read_to_string(&file)
@@ -124,10 +138,8 @@ fn cli_sources_have_no_retired_face_tokens() {
 #[test]
 fn retired_identifiers_are_absent() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    for relative in ["src", "crates/core/src", "tests"] {
-        collect(&root.join(relative), &mut files, "rs");
-    }
+    let files = support::collect_paths(&support::root_src_core_and_tests(root), &RS_PATHS)
+        .expect("源码遍历失败");
     assert!(!files.is_empty());
     for file in files {
         // 本文件承载禁词清单本身。
@@ -169,38 +181,5 @@ fn readmes_name_the_binary_the_manifest_builds() {
             text.contains(&expected),
             "{readme} 必须写明产物 `{expected}`，与 [[bin]] 的 name 一致"
         );
-    }
-}
-
-fn collect(dir: &Path, found: &mut Vec<PathBuf>, extension: &str) {
-    let entries = std::fs::read_dir(dir)
-        .unwrap_or_else(|error| panic!("读目录 {} 失败: {error}", dir.display()));
-    for entry in entries {
-        let entry = entry.expect("目录项可读");
-        let path = entry.path();
-        if path.is_dir() {
-            collect(&path, found, extension);
-        } else if path.extension().is_some_and(|ext| ext == extension) {
-            found.push(path);
-        }
-    }
-}
-
-fn collect_all(dir: &Path, found: &mut Vec<PathBuf>) {
-    let entries = std::fs::read_dir(dir)
-        .unwrap_or_else(|error| panic!("读目录 {} 失败: {error}", dir.display()));
-    for entry in entries {
-        let entry = entry.expect("目录项可读");
-        let path = entry.path();
-        if path.is_dir() {
-            // 只查本仓库的编辑残留：构建产物与 git 内部目录不属于本项目的编辑面。
-            match path.file_name().and_then(|name| name.to_str()) {
-                Some("target") | Some(".git") => continue,
-                _ => {}
-            }
-            collect_all(&path, found);
-        } else {
-            found.push(path);
-        }
     }
 }

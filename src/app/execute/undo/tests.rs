@@ -86,6 +86,10 @@ impl TargetHandle for MemoryTarget {
     fn sector_size(&self) -> Option<u64> {
         Some(SECTOR as u64)
     }
+    fn raw_fd(&self) -> Option<i32> {
+        // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+        None
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let bytes = self.bytes.lock().unwrap();
         let start = offset as usize;
@@ -191,8 +195,15 @@ impl Platform for Memory {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no temp"))
+    }
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
     }
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         self.put(path, bytes.to_vec());
@@ -274,7 +285,8 @@ fn intent_frame() -> Frame {
 
 fn confirmed(mode: RecoverMode, regions: Vec<Region>) -> ConfirmedPlan {
     let step = Step::new(StepKind::RecoverRecords { mode }, regions);
-    let plan = Plan::write(vec![step], IDENTITY).expect("写计划需要强身份");
+    let plan =
+        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("写计划需要强身份");
     let current = diskedit_core::evidence::Observation::known(
         IDENTITY,
         diskedit_core::evidence::Source::new("test"),

@@ -1,15 +1,16 @@
 //! 目标指纹与其可比较等级。
 //!
-//! 指纹只回答"这两次观测是不是同一个目标"。只有 [`Strength::Strong`] 的指纹
-//! 才能用于写入与记录身份；不可用等级不构成身份，比较一律不成立。身份来源
-//! （设备事实还是用户声明）也是身份的一部分：来源不同就不能互相认定。
+//! 指纹只回答"这两次观测是不是同一个目标"。设备事实收窄出的强身份是
+//! [`StrongFingerprint`]；用户声明的名字只在受控入口下作为这类目标的身份，用于
+//! 相互比较与记录命名空间；不可用等级不构成身份，比较一律不成立。身份来源（设备
+//! 事实还是用户声明）也是身份的一部分：来源不同就不能互相认定。
 
 /// 指纹的可比较等级。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strength {
-    /// 可稳定识别同一目标。
+    /// 达到可比较等级（来自设备事实或用户声明）。
     Strong,
-    /// 不足以识别目标。
+    /// 不足以识别目标，比较不成立。
     Unusable,
 }
 
@@ -19,7 +20,10 @@ const FLAG_UNUSABLE: u8 = 0b01;
 const FLAG_DECLARED: u8 = 0b10;
 
 /// 目标的稳定指纹：等级 + 32 字节。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// 不实现 `PartialEq`/`Eq`：两个不可用等级指纹按派生相等会被判成同一目标，而身份
+/// 认定只由 [`matches`](Self::matches) 给出。
+#[derive(Clone, Copy, Debug)]
 pub struct Fingerprint {
     strength: Strength,
     bytes: [u8; 32],
@@ -101,12 +105,48 @@ impl Fingerprint {
         self.bytes
     }
 
-    /// 两个指纹是否指向同一目标；任一方不可比较，或来源等级不同，结论为否。
+    /// 两个指纹是否指向同一目标；任一方不可比较，或一方是声明名字而另一方不是，结论为否。
     pub fn matches(self, other: Self) -> bool {
         self.strength == Strength::Strong
             && other.strength == Strength::Strong
             && self.declared == other.declared
             && self.bytes == other.bytes
+    }
+}
+
+/// 可用于写计划的强身份：可比较等级且不是用户声明的名字。
+///
+/// 只能由 [`Fingerprint::try_strong`] 从设备事实指纹收窄得到；`unusable` 与
+/// `declared` 都拿不到这个类型，构造写计划的入口因此在类型上拒绝身份不足的观测。
+#[derive(Clone, Copy, Debug)]
+pub struct StrongFingerprint(Fingerprint);
+
+impl StrongFingerprint {
+    /// 取出背后的指纹；记录与会话绑定仍按指纹本身走。
+    pub const fn inner(self) -> Fingerprint {
+        self.0
+    }
+
+    pub const fn bytes(self) -> [u8; 32] {
+        self.0.bytes()
+    }
+
+    /// 与另一枚指纹是否指向同一目标。
+    pub fn matches(self, other: Fingerprint) -> bool {
+        self.0.matches(other)
+    }
+}
+
+impl From<StrongFingerprint> for Fingerprint {
+    fn from(value: StrongFingerprint) -> Self {
+        value.0
+    }
+}
+
+impl Fingerprint {
+    /// 收窄成可写计划的强身份；不可用等级或用户声明名字返回 `None`。
+    pub fn try_strong(self) -> Option<StrongFingerprint> {
+        (self.strength == Strength::Strong && !self.declared).then_some(StrongFingerprint(self))
     }
 }
 
@@ -140,7 +180,6 @@ mod tests {
     fn declared_names_are_stable_and_distinct() {
         let first = Fingerprint::declared("export-a");
         let again = Fingerprint::declared("export-a");
-        assert_eq!(first, again);
         assert!(first.matches(again));
         assert!(!first.matches(Fingerprint::declared("export-b")));
         assert_ne!(first.bytes(), [0u8; 32], "展开结果不能退化成全零");
@@ -159,7 +198,7 @@ mod tests {
         ] {
             let decoded =
                 Fingerprint::from_persisted(fingerprint.bytes(), fingerprint.source_flags());
-            assert_eq!(decoded, fingerprint);
+            assert_eq!(decoded.bytes(), fingerprint.bytes());
             assert_eq!(decoded.strength(), fingerprint.strength());
             assert_eq!(decoded.is_declared(), fingerprint.is_declared());
         }

@@ -76,7 +76,7 @@ impl std::fmt::Display for ManualReason {
 ///
 /// 两项都必须在场：只凭身份无法证明记录里的字节偏移仍落在目标内，因此不提供
 /// 只有身份的构造入口。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct RecoveryExpectation {
     identity: Fingerprint,
     /// 目标总字节数。
@@ -172,6 +172,8 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
                 frames.push(frame);
                 offset += used;
             }
+            // 尾部截断与末帧 CRC 损坏才在最后一个完整帧处停下；其余结构、几何或
+            // 摘要缺陷都是记录损坏，不能静默丢帧后照常回放。
             Err(FrameError::Incomplete) => break,
             Err(FrameError::CrcMismatch { .. }) => break,
             Err(FrameError::UnknownKind(byte)) => {
@@ -180,11 +182,7 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
             Err(FrameError::ReservedFlags(flags)) => {
                 return Err(format!("frame flags {flags:#04x} set reserved bits"));
             }
-            Err(FrameError::TooManyRegions)
-            | Err(FrameError::IntentTooLong)
-            | Err(FrameError::PreimageLengthMismatch)
-            | Err(FrameError::PostimageLengthMismatch)
-            | Err(FrameError::PreimageTooLarge) => break,
+            Err(other) => return Err(other.to_string()),
         }
     }
     Ok(frames)
@@ -199,6 +197,7 @@ mod tests {
     use super::*;
     use crate::record::RecordBody;
     use crate::record::frame::Preimage;
+    use crate::record::seal;
     use crate::record::{encode, frame, length_generation};
 
     const TARGET: Fingerprint = Fingerprint::strong([0x42; 32]);
@@ -234,7 +233,7 @@ mod tests {
             regions: vec![Preimage {
                 offset: 2048,
                 len: 1024,
-                digest: [0x55; 16],
+                digest: seal::content_digest16(&[]),
                 data: Vec::new(),
                 after: Vec::new(),
             }],
@@ -285,10 +284,11 @@ mod tests {
             recover(&bytes, expectation(TARGET)),
             RecoveryPlan::Committed
         );
-        assert!(matches!(
-            crate::record::decode(&bytes),
-            Ok(decoded) if decoded.body == body()
-        ));
+        let decoded = crate::record::decode(&bytes).expect("记录可解码");
+        let expected = body();
+        assert!(decoded.body.target.matches(expected.target));
+        assert_eq!(decoded.body.length_generation, expected.length_generation);
+        assert_eq!(decoded.body.plan_digest, expected.plan_digest);
     }
 
     #[test]
@@ -450,6 +450,56 @@ mod tests {
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
             RecoveryPlan::NeedsManual { .. }
+        ));
+    }
+
+    #[test]
+    fn a_declared_record_is_accepted_under_the_same_declared_name() {
+        // 同一声明名下的记录可以恢复：声明身份不是设备事实，但同名匹配是文档承诺的
+        // `--alias` 能力，不能整类拒掉。
+        let mut body = body();
+        body.target = Fingerprint::declared("export-a");
+        let expectation = RecoveryExpectation::new(Fingerprint::declared("export-a"), TOTAL);
+        let bytes = encode(&body, &all_frames()).expect("编码应成立");
+        assert!(matches!(
+            recover(&bytes, expectation),
+            RecoveryPlan::Committed
+        ));
+    }
+
+    #[test]
+    fn attested_and_declared_domains_do_not_match() {
+        let declared = Fingerprint::declared("export-a");
+        // 记录是设备事实，期望是声明名：域不同，拒绝。
+        let bytes = encode(&body(), &all_frames()).expect("编码应成立");
+        assert!(matches!(
+            recover(&bytes, expectation(declared)),
+            RecoveryPlan::NeedsManual {
+                why: ManualReason::DifferentTarget
+            }
+        ));
+        // 记录是声明名，期望是设备事实：同样拒绝。
+        let mut body = body();
+        body.target = declared;
+        let bytes = encode(&body, &all_frames()).expect("编码应成立");
+        assert!(matches!(
+            recover(&bytes, expectation(TARGET)),
+            RecoveryPlan::NeedsManual {
+                why: ManualReason::DifferentTarget
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unusable_fingerprint_is_not_a_carrier_match() {
+        let mut body = body();
+        body.target = Fingerprint::unusable([0x77; 32]);
+        let bytes = encode(&body, &all_frames()).expect("编码应成立");
+        assert!(matches!(
+            recover(&bytes, expectation(TARGET)),
+            RecoveryPlan::NeedsManual {
+                why: ManualReason::DifferentTarget
+            }
         ));
     }
 }

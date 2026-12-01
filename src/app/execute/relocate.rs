@@ -127,7 +127,7 @@ fn execute(
     let (mut session, recorded) =
         RelocateSession::prepare(platform, plan.identity(), plan.digest(), &spec)?;
     // 数据步与表步都会写目标字节：搬第一块之前过同一道写前重验闸。
-    super::preflight::gate(platform, target, plan, handle.as_ref(), Some(sector_size))
+    let pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(sector_size))
         .map_err(|error| (error, false))?;
 
     let layout =
@@ -209,7 +209,9 @@ fn execute(
             .map_err(|(error, _)| (error, wrote))?;
         let mut channel = WriteChannel::new(
             handle.as_mut(),
+            &pass,
             session.id(),
+            session.bound_identity(),
             token,
             data_number,
             &data.regions,
@@ -265,7 +267,9 @@ fn execute(
         .map_err(|(error, _)| (error, wrote))?;
     let mut channel = WriteChannel::new(
         handle.as_mut(),
+        &pass,
         session.id(),
+        session.bound_identity(),
         token,
         table_number,
         &table.regions,

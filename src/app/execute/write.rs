@@ -4,10 +4,12 @@
 //! 与区间一致；通道同时记住"写了哪段、写下去的摘要是什么"，后置核对据此回读
 //! 比对。原始写原语只在通道内部被调用。
 
+use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::{Region, RegionSet};
 
 use super::ExecError;
 use super::digest::{Digest, Hasher};
+use super::preflight::GatePass;
 use super::token::{Recorded, RegionDigest, SessionId};
 use crate::platform::TargetHandle;
 
@@ -20,6 +22,8 @@ pub struct WriteChannel<'a> {
     declared: RegionSet,
     /// 构造时按值收下的令牌；通道持有它，调用方无法再用同一枚令牌开第二个通道。
     _token: Option<Recorded>,
+    /// 写前闸铸造的凭据；通道只认闸里取出的身份与摘要，不另信调用方参数。
+    _pass: Option<&'a GatePass>,
     written: Vec<(Region, Digest)>,
     writes_done: usize,
     fail_after: Option<usize>,
@@ -32,11 +36,18 @@ impl<'a> WriteChannel<'a> {
     /// 任何一项不符都说明令牌不属于这一步，通道不会建立。
     pub fn new(
         target: &'a mut dyn TargetHandle,
+        pass: &'a GatePass,
         session: SessionId,
+        bound: Fingerprint,
         token: Recorded,
         step: u64,
         declared: &[Region],
     ) -> Result<Self, ExecError> {
+        if !pass.identity().matches(bound) {
+            return Err(ExecError::InvalidPlan(
+                "the gate pass does not match the record session's bound identity".to_owned(),
+            ));
+        }
         if token.session() != session {
             return Err(ExecError::InvalidPlan(
                 "the write token was minted by a different record session".to_owned(),
@@ -57,6 +68,8 @@ impl<'a> WriteChannel<'a> {
             target,
             declared: RegionSet::from_regions(declared.iter().copied()),
             _token: Some(token),
+            _pass: Some(pass),
+
             written: Vec::new(),
             writes_done: 0,
             fail_after: None,
@@ -74,6 +87,7 @@ impl<'a> WriteChannel<'a> {
             target,
             declared: RegionSet::from_regions(declared.iter().copied()),
             _token: None,
+            _pass: None,
             written: Vec::new(),
             writes_done: 0,
             fail_after: None,
@@ -250,6 +264,11 @@ mod tests {
             Some(512)
         }
 
+        fn raw_fd(&self) -> Option<i32> {
+            // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+            None
+        }
+
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
             let start = offset as usize;
             let visible = (self.len() as usize).min(self.bytes.len());
@@ -304,6 +323,11 @@ mod tests {
             Some(512)
         }
 
+        fn raw_fd(&self) -> Option<i32> {
+            // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+            None
+        }
+
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
             let start = offset as usize;
             let end = (start + buf.len()).min(self.bytes.len());
@@ -335,13 +359,16 @@ mod tests {
 
     fn channel<'a>(
         target: &'a mut MemoryTarget,
+        pass: &'a GatePass,
         session: SessionId,
         step: u64,
         declared: &[Region],
     ) -> Result<WriteChannel<'a>, ExecError> {
         WriteChannel::new(
             target,
+            pass,
             session,
+            Fingerprint::strong([0x42; 32]),
             token(session, step, declared),
             step,
             declared,
@@ -354,7 +381,9 @@ mod tests {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 512).expect("区间")];
-        let mut channel = channel(&mut target, SessionId::next(), 0, &declared).expect("通道");
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
         let region = Region::sized(512, 512).expect("区间");
         let error = channel
             .write(region, &[0u8; 512])
@@ -371,7 +400,9 @@ mod tests {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 8192).expect("区间")];
-        let mut channel = channel(&mut target, SessionId::next(), 0, &declared).expect("通道");
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
         let region = Region::sized(4096, 512).expect("区间");
         let error = channel
             .write(region, &[0u8; 512])
@@ -388,12 +419,36 @@ mod tests {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 1024).expect("区间")];
-        let mut channel = channel(&mut target, SessionId::next(), 0, &declared).expect("通道");
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
         let region = Region::sized(0, 512).expect("区间");
         channel
             .write(region, &[0x5au8; 512])
             .expect("区间内的写入应成功");
         channel.verify_written().expect("回读摘要应一致");
+    }
+
+    #[test]
+    fn a_pass_for_a_different_identity_is_rejected() {
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let declared = [Region::sized(0, 512).expect("区间")];
+        let session = SessionId::next();
+        let other = Fingerprint::strong([0x55; 32]);
+        let error = WriteChannel::new(
+            &mut target,
+            &GatePass::for_test(),
+            session,
+            other,
+            token(session, 0, &declared),
+            0,
+            &declared,
+        )
+        .err()
+        .expect("身份不符的闸凭据必须被拒绝");
+        assert!(error.to_string().contains("gate pass"), "实际错误：{error}");
     }
 
     #[test]
@@ -403,9 +458,17 @@ mod tests {
         };
         let declared = [Region::sized(0, 512).expect("区间")];
         let foreign = token(SessionId::next(), 0, &declared);
-        let error = WriteChannel::new(&mut target, SessionId::next(), foreign, 0, &declared)
-            .err()
-            .expect("别的会话的令牌必须被拒绝");
+        let error = WriteChannel::new(
+            &mut target,
+            &GatePass::for_test(),
+            SessionId::next(),
+            Fingerprint::strong([0x42; 32]),
+            foreign,
+            0,
+            &declared,
+        )
+        .err()
+        .expect("别的会话的令牌必须被拒绝");
         assert!(
             error.to_string().contains("different record session"),
             "实际错误：{error}"
@@ -421,7 +484,9 @@ mod tests {
         let session = SessionId::next();
         let error = WriteChannel::new(
             &mut target,
+            &GatePass::for_test(),
             session,
+            Fingerprint::strong([0x42; 32]),
             token(session, 2, &declared),
             3,
             &declared,
@@ -444,7 +509,9 @@ mod tests {
         let session = SessionId::next();
         let error = WriteChannel::new(
             &mut target,
+            &GatePass::for_test(),
             session,
+            Fingerprint::strong([0x42; 32]),
             token(session, 0, &other),
             0,
             &declared,
@@ -466,9 +533,12 @@ mod tests {
         };
         let declared = [Region::sized(0, 2048).expect("区间")];
         let session = SessionId::next();
+        let pass = GatePass::for_test();
         let mut channel = WriteChannel::new(
             &mut target,
+            &pass,
             session,
+            Fingerprint::strong([0x42; 32]),
             token(session, 0, &declared),
             0,
             &declared,
@@ -496,7 +566,9 @@ mod tests {
         let declared = [Region::sized(0, 512).expect("区间")];
         let region = Region::sized(0, 512).expect("区间");
         {
-            let mut channel = channel(&mut target, SessionId::next(), 0, &declared).expect("通道");
+            let pass = GatePass::for_test();
+            let mut channel =
+                channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
             channel.write(region, &[0x5au8; 512]).expect("写入");
         }
         // 期望摘要取另一段字节：读回来的内容与之不符，必须报错。
@@ -517,9 +589,12 @@ mod tests {
         let declared = [Region::sized(0, 2048).expect("区间")];
         let region = Region::sized(0, 2048).expect("区间");
         let session = SessionId::next();
+        let pass = GatePass::for_test();
         let mut channel = WriteChannel::new(
             &mut target,
+            &pass,
             session,
+            Fingerprint::strong([0x42; 32]),
             token(session, 0, &declared),
             0,
             &declared,
@@ -533,6 +608,74 @@ mod tests {
             .expect_err("回读不到声明长度必须失败");
         assert!(
             error.to_string().contains("ended early"),
+            "实际错误：{error}"
+        );
+    }
+
+    /// 原始写语每次返回 0 字节；用来钉住零进展分支，不允许循环空转。
+    struct ZeroProgressTarget;
+
+    impl TargetHandle for ZeroProgressTarget {
+        fn path(&self) -> &Path {
+            Path::new("zero-progress")
+        }
+
+        fn len(&self) -> u64 {
+            4096
+        }
+
+        fn kind(&self) -> TargetKind {
+            TargetKind::File
+        }
+
+        fn sector_size(&self) -> Option<u64> {
+            Some(512)
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+            None
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {
+            Ok(0)
+        }
+
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+            Ok(0)
+        }
+
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_makes_no_progress_is_rejected_without_looping() {
+        let mut target = ZeroProgressTarget;
+        let declared = [Region::sized(0, 512).expect("区间")];
+        let region = Region::sized(0, 512).expect("区间");
+        let session = SessionId::next();
+        let pass = GatePass::for_test();
+        let mut channel = WriteChannel::new(
+            &mut target,
+            &pass,
+            session,
+            Fingerprint::strong([0x42; 32]),
+            token(session, 0, &declared),
+            0,
+            &declared,
+        )
+        .expect("通道");
+        let error = channel
+            .write(region, &[0u8; 512])
+            .expect_err("零进展必须报错，不得循环空转");
+        assert!(
+            error.to_string().contains("zero progress"),
             "实际错误：{error}"
         );
     }

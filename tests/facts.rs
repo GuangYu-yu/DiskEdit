@@ -313,46 +313,13 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn entries(directory: &Path) -> Vec<std::fs::DirEntry> {
-    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(directory)
-        .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", directory.display()))
-        .map(|entry| entry.expect("目录项可读"))
-        .collect();
-    entries.sort_by_key(|entry| entry.file_name());
-    entries
-}
-
 fn core_areas(base: &Path) -> BTreeSet<String> {
-    let directory = base.join("crates/core/src");
-    let mut names = BTreeSet::new();
-    for entry in entries(&directory) {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() || path.extension().and_then(|extension| extension.to_str()) == Some("rs")
-        {
-            names.insert(name);
-        }
-    }
-    names
+    support::dir_entry_names(&base.join("crates/core/src"))
 }
 
 fn docs(base: &Path) -> BTreeSet<String> {
     let directory = base.join("docs");
-    let mut paths = BTreeSet::new();
-    collect_docs(&directory, &directory, &mut paths);
-    paths
-}
-
-fn collect_docs(directory: &Path, base: &Path, paths: &mut BTreeSet<String>) {
-    for entry in entries(directory) {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_docs(&path, base, paths);
-        } else {
-            let relative = path.strip_prefix(base).expect("路径位于 docs 之下");
-            paths.insert(relative.to_string_lossy().replace('\\', "/"));
-        }
-    }
+    support::collect_relative(std::slice::from_ref(&directory), &directory, None)
 }
 
 /// 从源码文本里取 `pub const <大写名>: u8 = ...` 的常量名。
@@ -696,26 +663,21 @@ fn positive_controls_reject_each_defect() {
 #[test]
 fn exit_codes_are_declared_only_in_exit_rs() {
     let base = root();
+    let sources = support::collect_text(
+        &support::root_src(&base),
+        &support::WalkOptions::rust_text(),
+    )
+    .expect("源码读取失败");
     let mut located: Vec<(String, Vec<String>)> = Vec::new();
-    let mut stack = vec![base.join("src")];
-    while let Some(directory) = stack.pop() {
-        for entry in entries(&directory) {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-                let text = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()));
-                let names = exit_codes(&text);
-                if !names.is_empty() {
-                    let relative = path
-                        .strip_prefix(&base)
-                        .expect("路径位于仓库根之下")
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    located.push((relative, names));
-                }
-            }
+    for (path, text) in sources {
+        let names = exit_codes(&text);
+        if !names.is_empty() {
+            let relative = path
+                .strip_prefix(&base)
+                .expect("路径位于仓库根之下")
+                .to_string_lossy()
+                .replace('\\', "/");
+            located.push((relative, names));
         }
     }
 

@@ -120,7 +120,11 @@ fn external_release(
     mode: RecoverMode,
 ) -> Decision {
     let step = Step::new(StepKind::RecoverRecords { mode }, Vec::new());
-    match Plan::external(vec![step], identity) {
+    let strong = match super::write_identity(identity) {
+        Ok(strong) => strong,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    match Plan::external(vec![step], strong) {
         Ok(plan) => Decision::Execute {
             plan,
             note: "released the recovery record without touching the target".to_owned(),
@@ -202,7 +206,7 @@ mod tests {
                 vec![Preimage {
                     offset: 512,
                     len: data.len() as u64,
-                    digest: [0x33; 16],
+                    digest: diskedit_core::record::seal::content_digest16(data),
                     data: data.to_vec(),
                     after: Vec::new(),
                 }]

@@ -77,6 +77,10 @@ impl TargetHandle for FaultTarget {
     fn sector_size(&self) -> Option<u64> {
         self.sector
     }
+    fn raw_fd(&self) -> Option<i32> {
+        // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+        None
+    }
     fn identity(&self) -> PlatformResult<Fingerprint> {
         Ok(self.identity)
     }
@@ -313,6 +317,9 @@ impl Platform for Memory {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no temp"))
     }
@@ -353,6 +360,10 @@ impl Platform for Memory {
         if let Some(bytes) = files.remove(from) {
             files.insert(to.to_path_buf(), bytes);
         }
+        Ok(())
+    }
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
         Ok(())
     }
     fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
@@ -402,7 +413,8 @@ fn move_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
         vec![table_region],
     );
 
-    let plan = Plan::write(vec![data, table], IDENTITY).expect("写计划需要强身份");
+    let plan = Plan::write(vec![data, table], IDENTITY.try_strong().expect("强身份"))
+        .expect("写计划需要强身份");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("确认应成立")
 }
@@ -694,7 +706,7 @@ fn table_plan(bytes: &[u8]) -> Plan {
         },
         vec![region],
     );
-    Plan::write(vec![step], IDENTITY).expect("表计划可构造")
+    Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("表计划可构造")
 }
 
 /// 只含一次表写的已确认计划；表区就是 LBA0。
@@ -850,7 +862,8 @@ fn a_target_smaller_than_one_sector_is_refused_before_writing() {
 #[test]
 fn a_plan_without_a_table_write_step_never_touches_the_target() {
     let step = Step::new(StepKind::Inspect, Vec::new());
-    let plan = Plan::write(vec![step], IDENTITY).expect("只读步骤也可装入写计划");
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"))
+        .expect("只读步骤也可装入写计划");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     let plan = confirm(plan, true, &current).expect("计划可确认");
     let memory = Memory::new(initial_bytes(), Faults::default());
@@ -901,7 +914,7 @@ fn a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid() {
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY).expect("计划可构造");
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     let plan = confirm(plan, true, &current).expect("计划可确认");
     let outcome = diskedit::app::execute::lvm::run(

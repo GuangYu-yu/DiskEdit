@@ -4,14 +4,14 @@
 //! 句柄在会话期间不再写目标。逻辑扇区尺寸只接受 512 或 4096，其他几何在启动前
 //! 拒绝，避免来宾看到与宿主不同的块尺寸。
 
-use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use crate::platform::{PlatformError, PlatformResult};
+use crate::platform::{PlatformError, PlatformResult, execution};
 
 use super::protocol;
 
@@ -26,16 +26,15 @@ pub struct Guest {
     child: Child,
     stdin: Option<std::process::ChildStdin>,
     stdout: Option<std::io::BufReader<std::process::ChildStdout>>,
-    /// 目标描述符必须保持存活；QEMU 经继承的副本访问同一文件。
-    _target: File,
 }
 
 impl Guest {
-    /// 启动来宾。`target` 是宿主上的整盘文件或块设备。
+    /// 启动来宾。`fd` 是宿主已打开整盘的描述符；QEMU 经继承的副本访问同一对象，
+    /// 不在来宾启动时按路径另开一份。
     pub fn start(
         kernel: &Path,
         initramfs: &Path,
-        target: &Path,
+        fd: i32,
         sector_size: u64,
         token: &str,
     ) -> PlatformResult<Self> {
@@ -47,12 +46,6 @@ impl Guest {
             ))
         })?;
         let executable = locate(program)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(target)
-            .map_err(|error| PlatformError::io(target, error))?;
-        let fd = file.as_raw_fd();
         let (accel, cpu) = acceleration();
         let args = arguments(
             kernel,
@@ -67,8 +60,9 @@ impl Guest {
             cpu,
         );
         let mut command = Command::new(&executable);
+        command.args(&args);
+        execution::lock_environment(&mut command);
         command
-            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -98,7 +92,6 @@ impl Guest {
             child,
             stdin,
             stdout,
-            _target: file,
         })
     }
 
@@ -172,14 +165,26 @@ fn emulator(arch: &str) -> Option<(&'static str, &'static str, &'static str)> {
     }
 }
 
-/// 在 `PATH` 中查找 QEMU。
+/// 在受信目录中查找 QEMU：目录受信、非符号链接、带可执行位。
 fn locate(name: &str) -> PlatformResult<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
+        if !execution::is_trusted_tool_dir(&directory) {
+            continue;
         }
+        let candidate = directory.join(name);
+        let metadata = match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        if metadata.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        return Ok(candidate);
     }
     Err(PlatformError::not_supported(format!(
         "cannot find {name} in PATH; install QEMU or point DISKEDIT_VM_BUNDLE at a usable carrier"

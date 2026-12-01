@@ -1,3 +1,7 @@
+// 本仓库唯一允许 `unsafe` 的边界：平台层直接对接 FFI（libc / Windows API）。
+// 其余层（`app`、纯核）一律由根 crate 的 `#![deny(unsafe_code)]` 禁掉裸 unsafe。
+#![allow(unsafe_code)]
+
 //! 宿主端口：上层只通过本模块的中立接口触碰操作系统。
 //!
 //! 平台选择与具体系统调用只出现在本层；`app` 与纯核不引用任何平台名。
@@ -7,6 +11,7 @@
 //! 虚拟文件系统路径与具体可执行名只出现在对应子树内。新增宿主只加子树并把
 //! 它接进 [`host`]，不改上层。
 
+pub mod execution;
 pub mod probe;
 
 use std::fmt;
@@ -240,6 +245,16 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            fn remove_directory_tree(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no directory-tree backend in this build"
+                )))
+            }
+
             fn temporary_directory(
                 &self,
                 _tag: &str,
@@ -247,6 +262,16 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no temporary-directory backend in this build"
+                )))
+            }
+
+            fn restrict_directory(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no directory-permission backend in this build"
                 )))
             }
 
@@ -560,6 +585,14 @@ pub trait TargetHandle {
         ))
     }
 
+    /// 底层描述符；只有把已打开对象直接交给子进程的平台提供。
+    ///
+    /// 能力口，不提供默认实现：句柄必须显式表态——持有宿主描述符的返回描述符，
+    /// 不持有的返回 `None`。静默 `None` 会让"可被载体按继承方式转交"这一能力
+    /// 无声消失；调用方取不到描述符时据此拒绝，而不是按路径重开。
+    /// 描述符归属句柄自身，调用方不关闭、不另存。
+    fn raw_fd(&self) -> Option<i32>;
+
     /// 块设备的逻辑扇区字节数；普通文件没有这一事实。
     fn sector_size(&self) -> Option<u64>;
 
@@ -750,11 +783,41 @@ pub trait Platform: Send + Sync {
     /// 删除一个空目录；不存在时视为成功。
     fn remove_directory(&self, path: &Path) -> PlatformResult<()>;
 
+    /// 递归删除一棵目录树；不存在时视为成功。整棵自有临时根的清理走本口，空临时目录
+    /// 走 [`Self::remove_directory`]。没有递归删除后端的宿主显式报不支持，不静默降级。
+    fn remove_directory_tree(&self, path: &Path) -> PlatformResult<()>;
+
     /// 建立一个宿主临时目录，名字带 `tag` 且不与其他调用冲突。
     fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf>;
 
+    /// 把目录收敛到只对属主可访问。
+    ///
+    /// 能力口，不提供默认实现：每个宿主必须显式表态——有属主/组/其他位语义的
+    /// 平台收敛到位权；没有同一套语义的平台写明保持平台默认 ACL。静默默认成功会
+    /// 让临时目录的属主隔离承诺在新平台上无声退化。
+    fn restrict_directory(&self, path: &Path) -> PlatformResult<()>;
+
     /// 对状态文件取独占锁；离开作用域即释放。
     fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>>;
+}
+
+// 尽力删除遗留临时目录的两个入口，共享同一约定：
+// ① 清理失败不改变本次操作的结果：调用方已经判定主操作成功或失败，目录残留既不回滚
+//    也不提升为错误。
+// ② 它们处理的是"目录残留"，不是"仍挂载"：目录必须在卸载成功之后才交给这里删除；
+//    仍挂载时由调用方保留目录，入口不负责解挂，也不在挂载状态下删挂载点。
+// ③ 清理失败不上报；"清理失败可以忽略"这个决定只在这两个入口做一次。需要知道删除
+//    结果的调用点仍直接走端口方法。
+
+/// 尽力删除一个空临时目录；经端口 [`Platform::remove_directory`] 删除。
+pub fn remove_empty_directory_best_effort(platform: &dyn Platform, path: &Path) {
+    drop(platform.remove_directory(path));
+}
+
+/// 尽力删除一棵临时目录树；经端口 [`Platform::remove_directory_tree`] 删除，用于整棵
+/// 自有临时根的清理。
+pub fn remove_tree_best_effort(platform: &dyn Platform, path: &Path) {
+    drop(platform.remove_directory_tree(path));
 }
 
 #[cfg(test)]
@@ -782,6 +845,11 @@ mod tests {
 
         fn sector_size(&self) -> Option<u64> {
             self.sector
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            // 测试探针不持有宿主描述符，不能被载体按继承方式转交。
+            None
         }
 
         fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {

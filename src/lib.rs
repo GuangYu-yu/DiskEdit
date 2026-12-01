@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! DiskEdit 库入口。
 //!
 //! 依赖方向固定为 `app → platform → core`。本文件只声明这两层子系统的入口；

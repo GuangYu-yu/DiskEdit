@@ -1,5 +1,7 @@
 # Fallbacks and refusals
 
+<!-- Attribution: registered monolingual (tests/generated_docs.rs) — maintenance policy rationale, not a bilingual user guide. -->
+
 A fallback is not a way to make a command succeed. It is a decision about whether to continue when a fact is missing. This tool is responsible for the records it creates, the changes it starts, and the recovery of its own interrupted work. It is not responsible for repairing disks, reconstructing foreign metadata, or rescuing data. When the facts are not available, the safe default is to refuse.
 
 Recovery in this document means only resuming or rolling back an operation this tool started. It does not mean handling arbitrary disk, filesystem, platform, or third-party failures. An external tool invoked by this tool is part of the operation it started, not a failure outside that boundary. Everything outside the boundary is refused.

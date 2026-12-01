@@ -6,7 +6,9 @@
 //! `set label` 与 `set uuid` 改的是分区内部的内容属性，判定层只做能力与参数校验，
 //! 落成一条内容属性步骤交给文件系统执行路径；任何越界或形态不符都在写盘之前拒绝。
 
-use diskedit_core::fs::{ContentKind, FsKind, Support, catalog, label_problem, uuid_support};
+use diskedit_core::fs::{
+    ContentKind, FsKind, LabelReadback, Support, catalog, label_problem, uuid_support,
+};
 use diskedit_core::table::Guid;
 use diskedit_core::table::create::Segment;
 use diskedit_core::table::edit::{
@@ -41,10 +43,14 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     if let Some(refusal) = precheck(snapshot, "move") {
         return Decision::Refuse(refusal);
     }
-    let Some(identity) = snapshot.target.identity else {
+    let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let Some(TableFacts::Gpt {
         header,
@@ -162,10 +168,14 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     if let Some(refusal) = precheck(snapshot, "copy") {
         return Decision::Refuse(refusal);
     }
-    let Some(identity) = snapshot.target.identity else {
+    let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let Some(TableFacts::Gpt {
         header,
@@ -236,7 +246,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     clone.starting_lba = new_start;
     clone.ending_lba = new_end;
     if !copied.keep_partuuid {
-        clone.unique_partition_guid = derive_unique(identity, new_start, new_end);
+        clone.unique_partition_guid = derive_unique(fingerprint, new_start, new_end);
     }
     let slot = match table.add_slot(None, new_start, new_end) {
         Ok(slot) => slot,
@@ -1243,6 +1253,9 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
                     });
                 }
             }
+            if let Err(why) = label_readback_gate(content) {
+                return Decision::Refuse(why);
+            }
         }
         ContentProperty::Uuid => {
             let support = uuid_support(content);
@@ -1308,12 +1321,14 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         },
         vec![region],
     );
+    let fingerprint = snapshot.target.identity.expect("身份在 set 入口已核对");
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     finish(
         snapshot,
-        Plan::write(
-            vec![step],
-            snapshot.target.identity.expect("身份在 set 入口已核对"),
-        ),
+        Plan::write(vec![step], identity),
         format!(
             "set {} on partition #{number} ({})",
             set.key.as_str(),
@@ -1347,6 +1362,20 @@ fn unusable(view: &TableView) -> Refusal {
         TableView::Gpt(_) | TableView::Mbr(_) => Refusal::TableEdit {
             why: "the table bytes could not be read back for editing".to_owned(),
         },
+    }
+}
+
+/// 卷标写入必须能在写后回读核对；档案里没有回读出口的内容在动目标字节之前拒绝。
+///
+/// 判定只读档案列，不碰平台与句柄，可独立测；回读程序、旗标与解析策略全部来自
+/// [`diskedit_core::fs::catalog`]，本层不按族名判断能力。
+fn label_readback_gate(content: ContentKind) -> Result<(), Refusal> {
+    match catalog::profile(content).label_readback {
+        LabelReadback::Verified { .. } => Ok(()),
+        LabelReadback::Unverified(why) => Err(Refusal::ContentUnsupported {
+            what: "set label".to_owned(),
+            why: why.to_owned(),
+        }),
     }
 }
 
@@ -1470,13 +1499,46 @@ fn table_plan(
         },
         regions,
     );
-    Plan::write(vec![step], identity)
+    Plan::write(vec![step], super::write_identity(identity)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::is_uuid;
+    use super::label_readback_gate;
     use super::{Alignment, Refusal, StartSpec, place, placement_last, sectors_ceil, span_sectors};
+
+    #[test]
+    fn label_write_families_publish_a_verified_readback() {
+        use diskedit_core::fs::{ContentKind, FsKind};
+        let verified = [
+            ContentKind::Filesystem(FsKind::Ext),
+            ContentKind::Filesystem(FsKind::Xfs),
+            ContentKind::Filesystem(FsKind::Btrfs),
+            ContentKind::Filesystem(FsKind::Ntfs),
+            ContentKind::Filesystem(FsKind::Vfat),
+            ContentKind::Filesystem(FsKind::Exfat),
+            ContentKind::Swap,
+        ];
+        for kind in verified {
+            assert!(label_readback_gate(kind).is_ok(), "{kind:?}");
+        }
+        for kind in [
+            ContentKind::Filesystem(FsKind::F2fs),
+            ContentKind::Lvm2Pv,
+            ContentKind::Luks,
+            ContentKind::BitLocker,
+            ContentKind::Unknown,
+        ] {
+            assert!(
+                matches!(
+                    label_readback_gate(kind),
+                    Err(Refusal::ContentUnsupported { .. })
+                ),
+                "{kind:?}"
+            );
+        }
+    }
 
     #[test]
     fn uuid_text_accepts_both_canonical_forms() {

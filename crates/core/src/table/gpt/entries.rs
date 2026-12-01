@@ -177,6 +177,15 @@ pub fn is_used(entry: &PartitionEntry) -> bool {
     !entry.partition_type_guid.is_zero()
 }
 
+/// 条目在表上声明的 LBA 区间：已定义分区，或类型为零但残留非零 LBA 的槽位；
+/// 完全未定义（零类型且起止 LBA 均为零）返回 `None`。
+///
+/// 这是"哪些条目携带一段必须参与区间复查的 LBA"的唯一口径；解析校验与 policy
+/// 上界过滤都从这里取区间，不另写一份类型判断。
+pub fn occupies_range(entry: &PartitionEntry) -> Option<(u64, u64)> {
+    (is_used(entry) || has_residual_range(entry)).then_some((entry.starting_lba, entry.ending_lba))
+}
+
 /// 槽位是否留下了区间痕迹：类型为零但 LBA 非零的条目。
 fn has_residual_range(entry: &PartitionEntry) -> bool {
     entry.starting_lba != 0 || entry.ending_lba != 0
@@ -194,26 +203,26 @@ pub fn validate_entries(
     // (1 起的条目号, 起, 止)：已定义分区与残留区间都收进来。
     let mut ranges = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        if !is_used(entry) && !has_residual_range(entry) {
+        let Some((start, end)) = occupies_range(entry) else {
             continue;
-        }
-        if entry.starting_lba > entry.ending_lba {
+        };
+        if start > end {
             return Err(TableError::InvalidEntry {
                 index: index + 1,
-                start: entry.starting_lba,
-                end: entry.ending_lba,
+                start,
+                end,
             });
         }
-        if entry.starting_lba < first_usable || entry.ending_lba > last_usable {
+        if start < first_usable || end > last_usable {
             return Err(TableError::BeyondUsable {
                 index: index + 1,
-                start: entry.starting_lba,
-                end: entry.ending_lba,
+                start,
+                end,
                 first: first_usable,
                 last: last_usable,
             });
         }
-        ranges.push((index + 1, entry.starting_lba, entry.ending_lba));
+        ranges.push((index + 1, start, end));
     }
     // 按起点排序后只需与当前延伸最远的区间比较，闭区间相接也算重叠。
     ranges.sort_unstable_by_key(|&(_, start, end)| (start, end));
@@ -335,6 +344,18 @@ mod tests {
     }
 
     #[test]
+    fn occupies_range_reports_the_range_of_defined_and_residual_entries() {
+        assert_eq!(occupies_range(&used(34, 100)), Some((34, 100)));
+        assert_eq!(occupies_range(&unused()), None);
+        let leftover = PartitionEntry {
+            starting_lba: 50,
+            ending_lba: 60,
+            ..unused()
+        };
+        assert_eq!(occupies_range(&leftover), Some((50, 60)));
+    }
+
+    #[test]
     fn zero_type_guid_marks_unused_even_with_leftover_lba() {
         let leftover = PartitionEntry {
             starting_lba: 50,
@@ -414,5 +435,17 @@ mod tests {
         assert_eq!(parsed[0].starting_lba, 34);
         assert_eq!(parsed[1].starting_lba, 50);
         assert_eq!(parsed[1].ending_lba, 60);
+    }
+
+    #[test]
+    fn an_empty_slot_serializes_to_all_zero_bytes() {
+        let raw =
+            serialize_entries(&[PartitionEntry::EMPTY], 1, 128, 512).expect("空槽序列化应成功");
+        assert!(
+            raw[..128].iter().all(|&byte| byte == 0),
+            "空槽 128 字节必须全零"
+        );
+        assert!(!is_used(&PartitionEntry::EMPTY), "全零类型 GUID 不算分区");
+        assert_eq!(parse_entries(&raw, 1, 128), Ok(vec![PartitionEntry::EMPTY]));
     }
 }

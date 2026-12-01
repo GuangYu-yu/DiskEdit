@@ -7,6 +7,7 @@ use std::fmt;
 
 use crate::region::{Region, RegionSet};
 use crate::table::create::PmbrSize;
+use crate::table::gpt::entries::occupies_range;
 use crate::table::gpt::parse::{GptState, HeaderIssue, entry_array_span};
 use crate::table::{GptHeader, Guid, PRIMARY_HEADER_LBA, PartitionEntry, TableError};
 
@@ -256,8 +257,8 @@ pub fn repair_action(
     if bounds_from_container {
         let max_end = entries
             .iter()
-            .filter(|entry| !entry.partition_type_guid.is_zero())
-            .map(|entry| entry.ending_lba)
+            .filter_map(occupies_range)
+            .map(|(_, end)| end)
             .max()
             .unwrap_or(0);
         if max_end > new_last_usable {
@@ -526,6 +527,26 @@ mod tests {
             ),
             Err(RepairError::ProtectiveMbrInconsistent)
         );
+    }
+
+    /// 零类型但残留 LBA 的槽位同样进入上界复查：不能借"空槽"躲过新可用区上界。
+    #[test]
+    fn a_zero_type_residual_slot_beyond_the_new_usable_bound_is_refused() {
+        let mut residual = entry(1, 0x00);
+        residual.partition_type_guid = Guid::ZERO;
+        residual.starting_lba = 34;
+        residual.ending_lba = 1990;
+        assert!(matches!(
+            repair_action(
+                &header(),
+                &[residual],
+                stale_backup(),
+                PmbrSize::Normal,
+                2000,
+                512
+            ),
+            Err(RepairError::PartitionsBeyondNewUsable { .. })
+        ));
     }
 
     #[test]

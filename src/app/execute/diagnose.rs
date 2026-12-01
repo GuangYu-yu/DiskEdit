@@ -60,23 +60,15 @@ pub fn run(platform: &dyn Platform, query: &CheckQuery) -> DiagnoseResult {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    match run.code {
-        Some(0) => DiagnoseResult::Clean {
+    match classify(run.code, &output) {
+        Verdict::Clean => DiagnoseResult::Clean {
             message: format!(
                 "check done on partition #{} ({})",
                 query.partition,
                 query.content.as_str()
             ),
         },
-        Some(_) if is_pre_run_refusal(&output) => DiagnoseResult::Refused {
-            message: format!(
-                "check refused on partition #{} ({}) before examining the filesystem: {}",
-                query.partition,
-                query.content.as_str(),
-                output.trim()
-            ),
-        },
-        Some(_) => DiagnoseResult::Problems {
+        Verdict::Problems => DiagnoseResult::Problems {
             message: format!(
                 "check reported problems on partition #{} ({}){}",
                 query.partition,
@@ -84,13 +76,60 @@ pub fn run(platform: &dyn Platform, query: &CheckQuery) -> DiagnoseResult {
                 suffix(&output)
             ),
         },
-        None => DiagnoseResult::Environment {
+        Verdict::Refused => DiagnoseResult::Refused {
+            message: format!(
+                "check refused on partition #{} ({}) before examining the filesystem: {}",
+                query.partition,
+                query.content.as_str(),
+                output.trim()
+            ),
+        },
+        Verdict::Environment => DiagnoseResult::Environment {
             message: format!(
                 "check failed: the tool terminated without an exit status{}",
                 suffix(&output)
             ),
         },
     }
+}
+
+/// 检查结论的纯判定；消息拼装留在 [`run`]。
+enum Verdict {
+    Clean,
+    Problems,
+    Refused,
+    Environment,
+}
+
+fn classify(code: Option<i32>, output: &str) -> Verdict {
+    match code {
+        Some(0) if reports_problem(output) => Verdict::Problems,
+        Some(0) => Verdict::Clean,
+        Some(_) if is_pre_run_refusal(output) => Verdict::Refused,
+        Some(_) => Verdict::Problems,
+        None => Verdict::Environment,
+    }
+}
+
+/// 退出码 0 时也要扫的问题措辞：个别检查工具发现问题仍以 0 退出，命中这些标记按
+/// 有问题处理。工具自身的退出码与措辞语义仍属 bounded-unknown，这里不声称已证实。
+fn reports_problem(output: &str) -> bool {
+    const PROBLEM_MARKERS: &[&str] = &[
+        "corrupt",
+        "corruption",
+        "damaged",
+        "damage",
+        "bad block",
+        "bad inode",
+        "orphan",
+        "errors detected",
+        "error:",
+        "errors:",
+        "checksum",
+        "wrong fs",
+    ];
+    let lower = output.to_ascii_lowercase();
+    PROBLEM_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// 非零退出里区分"运行前拒绝"与"检查发现问题"。
@@ -159,7 +198,7 @@ fn suffix(output: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_pre_run_refusal;
+    use super::{Verdict, classify, is_pre_run_refusal, reports_problem};
 
     #[test]
     fn refusal_markers_split_from_reported_problems() {
@@ -176,5 +215,34 @@ mod tests {
             !is_pre_run_refusal("Pass 1: Checking inodes, blocks, and sizes\nInode 12: ..."),
             "真正的检查诊断属于问题"
         );
+    }
+
+    #[test]
+    fn zero_exit_with_a_problem_marker_is_still_problems() {
+        assert!(reports_problem("Pass 1: corrupt filesystem found"));
+        assert!(reports_problem("ERROR: checksum mismatch on volume"));
+        assert!(matches!(
+            classify(Some(0), "check: corrupt volume found"),
+            Verdict::Problems
+        ));
+    }
+
+    #[test]
+    fn clean_zero_exit_output_is_clean() {
+        assert!(!reports_problem(
+            "Pass 1: Checking inodes, blocks, and sizes\nClean"
+        ));
+        assert!(matches!(
+            classify(Some(0), "Pass 1: Checking inodes, blocks, and sizes"),
+            Verdict::Clean
+        ));
+    }
+
+    #[test]
+    fn benign_words_in_a_clean_report_do_not_become_problems() {
+        // 干净输出里出现 `missing`/`failed` 这类宽泛词不能判成 Problems。
+        let clean = "Pass 1: 0 missing blocks; an optional attribute check failed to report";
+        assert!(!reports_problem(clean));
+        assert!(matches!(classify(Some(0), clean), Verdict::Clean));
     }
 }

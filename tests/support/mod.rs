@@ -1,6 +1,10 @@
-//! 文本类守卫共用的源码预处理。
+//! 文本类守卫共用的源码预处理与目录遍历。
 //!
 //! 只留下代码：注释里的示例、字面量里的单词都不应算作定义或引用。
+#![allow(dead_code)] // 不同测试二进制只消费其中一部分辅助入口。
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// 把注释、字符串与字符字面量替换成空格，换行保持不变。
 pub fn code_only(source: &str) -> String {
@@ -124,4 +128,358 @@ fn char_literal(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn hashes_at(bytes: &[u8], at: usize, count: usize) -> bool {
     bytes.len() >= at + count && bytes[at..at + count].iter().all(|byte| *byte == b'#')
+}
+
+/// 递归遍历一个或多个根目录的选项。
+#[derive(Clone, Copy, Debug)]
+pub struct WalkOptions {
+    /// 只收集该扩展名（不含点）；`None` 收集全部文件。
+    pub extension: Option<&'static str>,
+    /// 是否读取文件内容；`false` 只收集路径。
+    pub read_text: bool,
+    /// 读目录/文件失败时收集进错误表；`false` 则就地 panic。
+    pub collect_errors: bool,
+    /// 遍历时跳过的目录名（构建产物与 VCS 内部目录不属于项目编辑面）。
+    pub exclude_dirs: &'static [&'static str],
+}
+
+impl WalkOptions {
+    /// 收集 `.rs` 源码文本；读失败就地 panic。
+    pub const fn rust_text() -> Self {
+        Self {
+            extension: Some("rs"),
+            read_text: true,
+            collect_errors: false,
+            exclude_dirs: &[],
+        }
+    }
+
+    /// 收集 `.rs` 源码路径，不读内容。
+    pub const fn rust_paths() -> Self {
+        Self {
+            extension: Some("rs"),
+            read_text: false,
+            collect_errors: false,
+            exclude_dirs: &[],
+        }
+    }
+
+    /// 收集 `.rs` 源码文本；读失败记进错误表，不当作空目录。
+    pub const fn rust_text_track_errors() -> Self {
+        Self {
+            extension: Some("rs"),
+            read_text: true,
+            collect_errors: true,
+            exclude_dirs: &[],
+        }
+    }
+}
+
+/// 一次目录遍历收集到的文件：路径与读取到的文本（未读内容时为 `None`）。
+pub struct Collected {
+    pub path: PathBuf,
+    pub text: Option<String>,
+}
+
+/// 递归遍历 `roots`，按选项收集文件。
+///
+/// `collect_errors` 为 `true` 时，任何读目录/读文件失败都记入错误表并在结束时整体返回；
+/// 为 `false` 时失败就地 panic。
+pub fn walk(roots: &[PathBuf], options: &WalkOptions) -> Result<Vec<Collected>, Vec<String>> {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for root in roots {
+        walk_dir(root, options, &mut files, &mut errors);
+    }
+    if options.collect_errors && !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(files)
+}
+
+fn walk_dir(
+    dir: &Path,
+    options: &WalkOptions,
+    files: &mut Vec<Collected>,
+    errors: &mut Vec<String>,
+) {
+    if dir.is_file() {
+        if options
+            .extension
+            .is_none_or(|extension| dir.extension().and_then(|ext| ext.to_str()) == Some(extension))
+        {
+            let text = if options.read_text {
+                match std::fs::read_to_string(dir) {
+                    Ok(text) => Some(text),
+                    Err(error) => {
+                        if options.collect_errors {
+                            errors.push(format!("读取 {} 失败：{error}", dir.display()));
+                            None
+                        } else {
+                            panic!("读取 {} 失败: {error}", dir.display());
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            files.push(Collected {
+                path: dir.to_owned(),
+                text,
+            });
+        }
+        return;
+    }
+    if !dir.is_dir() {
+        // 路径在磁盘上不存在：按空目录处理，不记入错误。
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if options.collect_errors {
+                errors.push(format!("读取 {} 失败：{error}", dir.display()));
+            } else {
+                panic!("读取目录 {} 失败: {error}", dir.display());
+            }
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let skipped = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| options.exclude_dirs.contains(&name));
+            if !skipped {
+                walk_dir(&path, options, files, errors);
+            }
+        } else if options.extension.is_none_or(|extension| {
+            path.extension().and_then(|ext| ext.to_str()) == Some(extension)
+        }) {
+            if options.read_text {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => files.push(Collected {
+                        path,
+                        text: Some(text),
+                    }),
+                    Err(error) => {
+                        if options.collect_errors {
+                            errors.push(format!("读取 {} 失败：{error}", path.display()));
+                        } else {
+                            panic!("读取 {} 失败: {error}", path.display());
+                        }
+                    }
+                }
+            } else {
+                files.push(Collected { path, text: None });
+            }
+        }
+    }
+}
+
+/// 递归收集 `roots` 下 `.rs` 源码的路径与文本。
+pub fn collect_text(
+    roots: &[PathBuf],
+    options: &WalkOptions,
+) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
+    Ok(walk(roots, options)?
+        .into_iter()
+        .map(|file| (file.path, file.text.expect("选项要求读取文本")))
+        .collect())
+}
+
+/// 递归收集 `roots` 下符合扩展名的文件路径。
+pub fn collect_paths(
+    roots: &[PathBuf],
+    options: &WalkOptions,
+) -> Result<Vec<PathBuf>, Vec<String>> {
+    Ok(walk(roots, options)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
+/// 递归收集 `roots` 下文件相对 `base` 的 POSIX 相对路径集合。
+pub fn collect_relative(
+    roots: &[PathBuf],
+    base: &Path,
+    extension: Option<&'static str>,
+) -> BTreeSet<String> {
+    let options = WalkOptions {
+        extension,
+        read_text: false,
+        collect_errors: false,
+        exclude_dirs: &[],
+    };
+    walk(roots, &options)
+        .expect("遍历文档目录失败")
+        .into_iter()
+        .map(|file| {
+            file.path
+                .strip_prefix(base)
+                .expect("路径位于基点之下")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect()
+}
+
+/// 目录顶层全部直接子项路径，按路径排序；读不到目录时 panic。
+pub fn top_level_entries(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", dir.display()));
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    paths
+}
+
+/// 列出目录顶层条目名：子目录与 `.rs` 文件都计入，按文件名排序。
+pub fn dir_entry_names(dir: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for path in top_level_entries(dir) {
+        let is_rust = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "rs");
+        if (path.is_dir() || is_rust)
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+/// 生产源码根：`src/`。
+pub fn root_src(base: &Path) -> Vec<PathBuf> {
+    vec![base.join("src")]
+}
+
+/// `src/` 与整个 `crates/`（递归按扩展名过滤）。
+pub fn root_src_and_crates(base: &Path) -> Vec<PathBuf> {
+    vec![base.join("src"), base.join("crates")]
+}
+
+/// 各 crate 的 `src/` 子目录；读不到 `crates/` 时把失败记进 `errors`。
+pub fn crate_src_roots(base: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    match std::fs::read_dir(base.join("crates")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let src = entry.path().join("src");
+                if src.is_dir() {
+                    roots.push(src);
+                }
+            }
+        }
+        Err(error) => errors.push(format!(
+            "读取 {} 失败：{error}",
+            base.join("crates").display()
+        )),
+    }
+    roots
+}
+
+/// `src/` 与各 crate 的 `src/`。
+pub fn root_src_and_crate_srcs(base: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut roots = root_src(base);
+    roots.extend(crate_src_roots(base, errors));
+    roots
+}
+
+/// `src/`、`tests/` 与各 crate 的 `src/`。
+pub fn root_src_tests_and_crate_srcs(base: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut roots = root_src(base);
+    roots.push(base.join("tests"));
+    roots.extend(crate_src_roots(base, errors));
+    roots
+}
+
+/// `src/`、纯核 `crates/core/src` 与 `tests/`。
+pub fn root_src_core_and_tests(base: &Path) -> Vec<PathBuf> {
+    vec![
+        base.join("src"),
+        base.join("crates/core/src"),
+        base.join("tests"),
+    ]
+}
+
+/// 从一行记号文本抽取 `accepted-residual: D-XXX` 的编号。
+///
+/// 源码里的 `// accepted-residual: D-XXX` 与文档里的
+/// `<!-- accepted-residual: D-XXX -->` 共用同一种记号写法。
+fn residual_id(line: &str) -> Option<String> {
+    let rest = line.split("accepted-residual:").nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    let id = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    id.strip_prefix("D-").map(|_| id.to_owned())
+}
+
+/// 一段文本里所有 `accepted-residual: D-XXX` 记号的编号集合（单一抽取实现）。
+pub fn residual_ids_in_text(text: &str) -> BTreeSet<String> {
+    text.lines().filter_map(residual_id).collect()
+}
+
+/// 源码注释记号 `accepted-residual: D-XXX` 里的编号集合。
+pub fn marked_residual_ids(sources: &[(PathBuf, String)]) -> BTreeSet<String> {
+    sources
+        .iter()
+        .flat_map(|(_, text)| residual_ids_in_text(text))
+        .collect()
+}
+
+/// 从一份 internals 文档文本里抽 HTML 注释 `<!-- accepted-residual: D-XXX -->` 的编号集合。
+pub fn documented_residual_ids(text: &str) -> BTreeSet<String> {
+    residual_ids_in_text(text)
+}
+
+/// 从净化器后的源码文本里取 `pub enum <name>` 块内的变体名。
+pub fn enum_variants(code: &str, enum_name: &str) -> BTreeSet<String> {
+    let Some(start) = code.find(&format!("pub enum {enum_name}")) else {
+        panic!("{enum_name} 中找不到 `pub enum {enum_name}`");
+    };
+    let body = block_body(&code[start + "pub enum ".len() + enum_name.len()..]);
+    body.lines()
+        .filter_map(|line| {
+            let line = line.trim().trim_end_matches(',');
+            if line.is_empty() {
+                return None;
+            }
+            let name = line
+                .split('{')
+                .next()
+                .and_then(|head| head.split('(').next())
+                .unwrap_or(line)
+                .trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return None;
+            }
+            Some(name.to_owned())
+        })
+        .collect()
+}
+
+/// 取结构体/枚举块内容：按花括号配深，跳过字段或变体里的 `{}`。
+pub fn block_body(text: &str) -> &str {
+    let open = text.find('{').expect("块缺少左大括号");
+    let mut depth = 0i32;
+    for (index, byte) in text[open..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open + 1..open + index];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("块缺少右大括号");
 }

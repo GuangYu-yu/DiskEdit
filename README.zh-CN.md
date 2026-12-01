@@ -131,6 +131,7 @@ DiskEdit undo /dev/sdb --yes
 - [docs/zh/internals.md](docs/zh/internals.md) — 行为边界：能力门、占用与并发、目标身份、恢复记录、续跑语义、外部工具、验证范围。
 - [docs/zh/interop.md](docs/zh/interop.md) — 在工具之外处理 qcow2/vmdk/vdi、远程目标与稀疏镜像：命令、接缝，以及哪些未经实测。
 - [docs/policy.md](docs/policy.md) — 兜底与拒绝政策（英文）：何时继续是安全的、何时必须拒绝，以及哪些状态属于本工具的职责。
+- [docs/zh/internals.md](docs/zh/internals.md#未承诺的残留行为) — 今日刻意不承诺的行为：正文陈述每条残留的事实与可观察行为；实现处与本节各留一处 `accepted-residual` 记号，由 `tests/declarations.rs` 核对一一对应。
 
 ## License
 

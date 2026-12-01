@@ -240,7 +240,7 @@ mod tests {
         prepare(&root);
         let result = with_bundle(&root, || Bundle::resolve().map(|bundle| bundle.is_some()));
         assert!(matches!(result, Ok(true)));
-        fs::remove_dir_all(&root).ok();
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
     }
 
     #[test]
@@ -254,7 +254,7 @@ mod tests {
         )
         .unwrap();
         assert!(with_bundle(&root, Bundle::resolve).is_err());
-        fs::remove_dir_all(&root).ok();
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod tests {
         )
         .unwrap();
         assert!(with_bundle(&root, Bundle::resolve).is_err());
-        fs::remove_dir_all(&root).ok();
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
     }
 
     #[test]
@@ -292,6 +292,6 @@ mod tests {
         )
         .unwrap();
         assert!(with_bundle(&root, Bundle::resolve).is_err());
-        fs::remove_dir_all(&root).ok();
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
     }
 }

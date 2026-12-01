@@ -1,58 +1,132 @@
-//! 铸造点登记：每个不变量关键类型只在它声明的文件里定义一次。
+//! 铸造点与单一判据登记：每个关键类型、自由谓词与令牌铸造点只在它声明的文件里
+//! 出现一次。
 //!
-//! 扫描范围是 `src` 与各 crate 的 `src`；登记表只写类型名与它应当出现的文件。
+//! 扫描范围是 `src` 与各 crate 的 `src`；登记表写名称、应当出现的文件与类别。
+//!
+//! 类型归属可以靠模块可见性表达，但"同一个谓词只实现一份"不能：Rust 不禁止把
+//! 一段区间判断、一次来源比较原样抄成另一个自由函数，编译器不会把第二份判据判成
+//! 错误。因此自由函数与铸造点在这里按源码登记，复制出第二份定义即由本闸报红。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 mod support;
 
-/// 一个类型的定义位置。
-struct MintPoint {
-    name: &'static str,
-    path: &'static str,
+/// 登记条目的类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// 结构体定义：`struct Name`。
+    Struct,
+    /// 枚举定义：`enum Name`。
+    Enum,
+    /// 自由函数判据：全仓只能有一份 `fn Name(` 定义。
+    FreeFunction,
+    /// 令牌/凭据铸造点：全仓只能有一份 `fn Name(` 构造定义。
+    MintPoint,
 }
 
-const MINT_POINTS: &[MintPoint] = &[
-    MintPoint {
+/// 一个登记条目。
+struct Registration {
+    name: &'static str,
+    path: &'static str,
+    kind: Kind,
+}
+
+const MINT_POINTS: &[Registration] = &[
+    Registration {
         name: "Request",
         path: "src/app/observe/mod.rs",
+        kind: Kind::Struct,
     },
-    MintPoint {
+    Registration {
         name: "Observation",
         path: "crates/core/src/evidence.rs",
+        kind: Kind::Enum,
     },
-    MintPoint {
+    Registration {
         name: "Decision",
         path: "src/app/decide/mod.rs",
+        kind: Kind::Enum,
     },
-    MintPoint {
+    Registration {
         name: "Plan",
         path: "src/app/decide/plan.rs",
+        kind: Kind::Struct,
     },
-    MintPoint {
+    Registration {
         name: "Refusal",
         path: "src/app/decide/refusal.rs",
+        kind: Kind::Enum,
     },
-    MintPoint {
+    Registration {
         name: "ConfirmedPlan",
         path: "src/app/decide/confirmed.rs",
+        kind: Kind::Struct,
     },
-    MintPoint {
+    Registration {
         name: "Recorded",
         path: "src/app/execute/token.rs",
+        kind: Kind::Struct,
     },
-    MintPoint {
+    Registration {
         name: "WriteChannel",
         path: "src/app/execute/write.rs",
+        kind: Kind::Struct,
     },
-    MintPoint {
+    Registration {
         name: "ExecutionState",
         path: "src/app/execute/state.rs",
+        kind: Kind::Enum,
     },
-    MintPoint {
+    Registration {
         name: "Outcome",
         path: "src/app/execute/mod.rs",
+        kind: Kind::Struct,
+    },
+    Registration {
+        name: "StrongFingerprint",
+        path: "crates/core/src/fingerprint.rs",
+        kind: Kind::Struct,
+    },
+    Registration {
+        name: "GatePass",
+        path: "src/app/execute/preflight.rs",
+        kind: Kind::Struct,
+    },
+    Registration {
+        name: "DeclaredIdentity",
+        path: "src/app/decide/identity.rs",
+        kind: Kind::Struct,
+    },
+    Registration {
+        name: "WriteIdentity",
+        path: "src/app/decide/identity.rs",
+        kind: Kind::Enum,
+    },
+    Registration {
+        name: "occupies_range",
+        path: "crates/core/src/table/gpt/entries.rs",
+        kind: Kind::FreeFunction,
+    },
+    Registration {
+        name: "mount_source_eq",
+        path: "src/platform/linux/mod.rs",
+        kind: Kind::FreeFunction,
+    },
+    Registration {
+        name: "mint",
+        path: "src/app/execute/token.rs",
+        kind: Kind::MintPoint,
+    },
+    Registration {
+        name: "try_strong",
+        path: "crates/core/src/fingerprint.rs",
+        kind: Kind::MintPoint,
+    },
+    Registration {
+        name: "from_declared",
+        path: "src/app/decide/identity.rs",
+        kind: Kind::MintPoint,
     },
 ];
 
@@ -69,7 +143,7 @@ fn registered_names_are_unique() {
 }
 
 #[test]
-fn each_type_is_minted_at_its_registered_file() {
+fn each_name_is_registered_at_its_owning_file() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sources = rust_sources(base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     audit(MINT_POINTS, &sources, base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
@@ -77,9 +151,10 @@ fn each_type_is_minted_at_its_registered_file() {
 
 #[test]
 fn a_second_mint_site_is_reported() {
-    let points = [MintPoint {
+    let points = [Registration {
         name: "Plan",
         path: "a.rs",
+        kind: Kind::Struct,
     }];
     let sources = [
         (PathBuf::from("a.rs"), "pub struct Plan;".to_owned()),
@@ -93,10 +168,35 @@ fn a_second_mint_site_is_reported() {
 }
 
 #[test]
+fn a_second_copy_of_a_predicate_is_reported() {
+    let points = [Registration {
+        name: "occupies_range",
+        path: "a.rs",
+        kind: Kind::FreeFunction,
+    }];
+    let sources = [
+        (
+            PathBuf::from("a.rs"),
+            "pub fn occupies_range(entry: &u64) -> Option<u64> { None }".to_owned(),
+        ),
+        (
+            PathBuf::from("b.rs"),
+            "fn occupies_range(_entry: &u64) -> Option<u64> { None }".to_owned(),
+        ),
+    ];
+    let errors = audit(&points, &sources, Path::new("")).expect_err("第二份判据必须报出");
+    assert!(
+        errors.iter().any(|error| error.contains("b.rs")),
+        "应指出第二份判据的文件：{errors:?}"
+    );
+}
+
+#[test]
 fn a_commented_or_quoted_definition_is_not_a_second_mint_site() {
-    let points = [MintPoint {
+    let points = [Registration {
         name: "Plan",
         path: "a.rs",
+        kind: Kind::Struct,
     }];
     let sources = [
         (PathBuf::from("a.rs"), "pub struct Plan;".to_owned()),
@@ -109,9 +209,9 @@ fn a_commented_or_quoted_definition_is_not_a_second_mint_site() {
     audit(&points, &sources, Path::new("")).expect("注释与字面量里的同形文本不应算作定义");
 }
 
-/// 每个登记类型恰好定义一次，且定义文件就是登记的文件。
+/// 每个登记条目恰好定义一次，且定义文件就是登记的文件。
 fn audit(
-    points: &[MintPoint],
+    points: &[Registration],
     sources: &[(PathBuf, String)],
     base: &Path,
 ) -> Result<(), Vec<String>> {
@@ -120,9 +220,7 @@ fn audit(
         let expected = base.join(point.path);
         let found: Vec<&PathBuf> = sources
             .iter()
-            .filter(|(_, text)| {
-                defines(text, "struct", point.name) + defines(text, "enum", point.name) > 0
-            })
+            .filter(|(_, text)| defines(text, point.kind, point.name) > 0)
             .map(|(path, _)| path)
             .collect();
         if found != vec![&expected] {
@@ -141,58 +239,25 @@ fn audit(
 
 /// 生产源码：`src` 与各 crate 的 `src`；读不到任何一处都是错误，不当作空。
 fn rust_sources(base: &Path) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
-    let mut roots = vec![base.join("src")];
     let mut errors = Vec::new();
-    match std::fs::read_dir(base.join("crates")) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let src = entry.path().join("src");
-                if src.is_dir() {
-                    roots.push(src);
-                }
-            }
-        }
-        Err(error) => errors.push(format!(
-            "读取 {} 失败：{error}",
-            base.join("crates").display()
-        )),
-    }
-    let mut files = Vec::new();
-    for root in roots {
-        collect(&root, &mut files, &mut errors);
-    }
+    let roots = support::root_src_and_crate_srcs(base, &mut errors);
+    let mut files = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
-    if errors.is_empty() {
-        Ok(files)
-    } else {
-        Err(errors)
-    }
+    Ok(files)
 }
 
-fn collect(directory: &Path, files: &mut Vec<(PathBuf, String)>, errors: &mut Vec<String>) {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) => {
-            errors.push(format!("读取 {} 失败：{error}", directory.display()));
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect(&path, files, errors);
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => files.push((path, text)),
-                Err(error) => errors.push(format!("读取 {} 失败：{error}", path.display())),
-            }
-        }
-    }
-}
-
-/// 统计 `pub <keyword> <name>` 的出现次数，要求名字后面是边界字符（不是标识符）。
-fn defines(source: &str, keyword: &str, name: &str) -> usize {
+/// 按类别统计登记名的定义次数。
+fn defines(source: &str, kind: Kind, name: &str) -> usize {
     let code = support::code_only(source);
+    match kind {
+        Kind::Struct => defines_keyword(&code, "struct", name),
+        Kind::Enum => defines_keyword(&code, "enum", name),
+        Kind::FreeFunction | Kind::MintPoint => defines_fn(&code, name),
+    }
+}
+
+/// 统计 `pub <keyword> <name>` 的出现次数，要求名字后面是边界字符。
+fn defines_keyword(code: &str, keyword: &str, name: &str) -> usize {
     let marker = format!("pub {keyword} {name}");
     code.match_indices(&marker)
         .filter(|(index, _)| {
@@ -202,4 +267,22 @@ fn defines(source: &str, keyword: &str, name: &str) -> usize {
                 .is_none_or(|next| !next.is_alphanumeric() && next != '_')
         })
         .count()
+}
+
+/// 统计 `fn name(` 的出现次数，要求名字前是标识符边界、名字后紧跟 `(`。
+fn defines_fn(code: &str, name: &str) -> usize {
+    let marker = format!("fn {name}");
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(at) = code[from..].find(&marker) {
+        let absolute = from + at;
+        let before = code[..absolute].chars().next_back();
+        let leading = before.is_none_or(|prev| !prev.is_alphanumeric() && prev != '_');
+        let after = code[absolute + marker.len()..].chars().next();
+        if leading && after == Some('(') {
+            count += 1;
+        }
+        from = absolute + marker.len();
+    }
+    count
 }

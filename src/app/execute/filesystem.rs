@@ -6,14 +6,18 @@
 
 use std::path::{Path, PathBuf};
 
-use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, OnlineGrow, Program, online_grow, profile};
+use diskedit_core::fs::{
+    ContentKind, FsKind, LabelParse, MkfsKind, OnlineGrow, Program, online_grow, profile,
+};
 use diskedit_core::region::Region;
 
 use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::{ConfirmedPlan, PropertyValue, Step, StepKind};
 use crate::app::observe::ContentProperty;
-use crate::platform::{LoopBinding, Occupancy, Platform, TargetKind, ToolRun};
+use crate::platform::{
+    LoopBinding, Occupancy, Platform, TargetKind, ToolRun, remove_empty_directory_best_effort,
+};
 
 /// 意图记录里的固定标签：一次文件系统改写。
 const FS_INTENT: &[u8] = b"filesystem";
@@ -72,7 +76,7 @@ fn execute_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Result<(), (
     let probe = platform
         .open_target_read_only(online.disk)
         .map_err(|error| (ExecError::from(error), false))?;
-    super::preflight::gate(platform, online.disk, plan, probe.as_ref(), None)
+    let _pass = super::preflight::gate(platform, online.disk, plan, probe.as_ref(), None)
         .map_err(|error| (error, false))?;
     execute_online_step(platform, plan, step)
 }
@@ -588,10 +592,14 @@ pub(super) fn execute_plan(
         .map_err(|error| (error, false))?;
     // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
     // 后续步骤看到的不再是计划前的表。
-    if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
-        super::preflight::gate(platform, target, plan, probe.as_ref(), None)
-            .map_err(|error| (error, false))?;
-    }
+    let pass = if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
+        Some(
+            super::preflight::gate(platform, target, plan, probe.as_ref(), None)
+                .map_err(|error| (error, false))?,
+        )
+    } else {
+        None
+    };
 
     let device = resolve_device(
         platform,
@@ -648,9 +656,16 @@ pub(super) fn execute_plan(
                 let token = session
                     .token(step_number, &declared)
                     .map_err(|error| (error, true))?;
-                let mut channel =
-                    WriteChannel::new(handle.as_mut(), session.id(), token, step_number, &declared)
-                        .map_err(|error| (error, true))?;
+                let mut channel = WriteChannel::new(
+                    handle.as_mut(),
+                    pass.as_ref().expect("mkfs 是首个写目标步骤，闸凭据已铸造"),
+                    session.id(),
+                    session.bound_identity(),
+                    token,
+                    step_number,
+                    &declared,
+                )
+                .map_err(|error| (error, true))?;
                 wipe(&mut channel, &ranges).map_err(|error| (error, true))?;
                 channel.barrier().map_err(|error| (error, true))?;
             }
@@ -1227,6 +1242,7 @@ fn run_sequence(
 ///
 /// `verify` 给出家族、目标字节数与方向：挂载期间的核对（XFS 的 `-n` 读挂载点）
 /// 必须在卸载之前完成；失败按"已写、待恢复"报告，但仍然先卸载。
+/// 临时目录的属主收敛由平台端口完成。
 fn grow_mounted(
     platform: &dyn Platform,
     device: &Path,
@@ -1235,6 +1251,9 @@ fn grow_mounted(
 ) -> Result<(), (ExecError, bool)> {
     let mount_point = platform
         .temporary_directory("mount")
+        .map_err(|error| (ExecError::from(error), false))?;
+    platform
+        .restrict_directory(&mount_point)
         .map_err(|error| (ExecError::from(error), false))?;
     let mount_args = [
         device.display().to_string(),
@@ -1251,7 +1270,7 @@ fn grow_mounted(
         Err(error) => Some(ExecError::from(error)),
     };
     if let Some(error) = mount_error {
-        platform.remove_directory(&mount_point).ok();
+        remove_empty_directory_best_effort(platform, &mount_point);
         return Err((error, false));
     }
 
@@ -1295,7 +1314,7 @@ fn grow_mounted(
         Err(error) => Some(ExecError::from(error)),
     };
     if unmount_error.is_none() {
-        platform.remove_directory(&mount_point).ok();
+        remove_empty_directory_best_effort(platform, &mount_point);
     }
     if let Some(error) = failure {
         return Err((error, touched));
@@ -1585,11 +1604,11 @@ fn ceil_to_unit(value: u64, unit: u64) -> u64 {
     value.div_ceil(unit).saturating_mul(unit)
 }
 
-/// 写一次内容属性：按内容与请求形态选工具，写入后按可用的回读出口核对。
+/// 写一次内容属性：按内容与请求形态选工具，写入后按档案登记的回读出口核对。
 ///
-/// 工具退 0 不等于写了盘：ext 读回卷首 UUID 字段、xfs 读回超级块 UUID、btrfs 读回
-/// 超级块、swap 读回首部；显式值要求相等，生成值要求与写前不同。ntfs 的 serial
-/// 没有回读出口，那条路径不做核对。
+/// 工具退 0 不等于写了盘：卷标写后用同族读回命令读出目标上的实际标签并与请求值比对；
+/// UUID 同样读回比对（显式值相等，生成值与写前不同）。回读程序、旗标与解析策略全部来自
+/// 档案；回读失败、输出解析不出或比对不一致，都按事后条件不成立交回，不宣布成功。
 fn set_property(
     platform: &dyn Platform,
     device: &Path,
@@ -1609,7 +1628,8 @@ fn set_property(
     run_checked(platform, program, &args)
         .map(|_| ())
         .map_err(|(error, _)| (error, true))?;
-    if property != ContentProperty::Uuid {
+    if property == ContentProperty::Label {
+        verify_label(platform, device, content, value)?;
         return Ok(());
     }
     let Some((read_program, read_args)) = uuid_read_invocation(content, device) else {
@@ -1646,6 +1666,116 @@ fn set_property(
             true,
         )
     })
+}
+
+/// 卷标写后核对：走档案登记的同族读回命令，读出目标上的实际标签并与请求值比对。
+fn verify_label(
+    platform: &dyn Platform,
+    device: &Path,
+    content: ContentKind,
+    value: &PropertyValue,
+) -> Result<(), (ExecError, bool)> {
+    let PropertyValue::Text(want) = value else {
+        return Err((
+            ExecError::InvalidPlan("a label cannot be generated".to_owned()),
+            true,
+        ));
+    };
+    let Some((read_program, read_args, parse)) = label_read_invocation(content, device) else {
+        return Err((
+            ExecError::InvalidPlan(
+                "this content kind has no label read-back registered".to_owned(),
+            ),
+            true,
+        ));
+    };
+    let run = platform
+        .run(read_program, &read_args)
+        .map_err(|error| (ExecError::from(error), true))?;
+    match run.code {
+        Some(0) => {}
+        _ => {
+            return Err((
+                ExecError::Postcondition(format!(
+                    "{} exited {} while reading the label back: {}",
+                    platform.tool_name(read_program),
+                    code_text(run.code),
+                    run.stderr.trim()
+                )),
+                true,
+            ));
+        }
+    }
+    let Some(after) = label_from_output(parse, &run.stdout) else {
+        return Err((
+            ExecError::Postcondition(format!(
+                "{} printed no parseable label; the written value cannot be confirmed",
+                platform.tool_name(read_program)
+            )),
+            true,
+        ));
+    };
+    if after.trim() != want.trim() {
+        return Err((
+            ExecError::Postcondition(format!(
+                "label read back {after:?}, expected {want:?}; the write was not confirmed"
+            )),
+            true,
+        ));
+    }
+    Ok(())
+}
+
+/// 卷标回读命令：程序、固定旗标与解析策略取自档案，设备节点追加在末尾。
+fn label_read_invocation(
+    content: ContentKind,
+    device: &Path,
+) -> Option<(Program, Vec<String>, LabelParse)> {
+    let (program, flags, parse) = profile(content).label_readback.verified()?;
+    let mut args: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+    args.push(device.display().to_string());
+    Some((program, args, parse))
+}
+
+/// 回读输出的唯一解释处：按登记的解析策略取卷标；取不回为 `None`。
+fn label_from_output(parse: LabelParse, text: &str) -> Option<String> {
+    match parse {
+        LabelParse::Labelled { prefix } => {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let line = text
+                .lines()
+                .find(|line| line.trim().to_ascii_lowercase().starts_with(&prefix_lower))?;
+            let rest = line.trim().get(prefix.len()..).unwrap_or("").trim();
+            Some(label_text(rest))
+        }
+        LabelParse::RawLine => {
+            let first = text.lines().find_map(|line| {
+                let trimmed = line.trim();
+                (!trimmed.is_empty()).then(|| label_text(trimmed))
+            });
+            // 原始行工具空标签就是空白输出；找不到非空行按空标签交回，比对阶段再判一致与否。
+            Some(first.unwrap_or_default())
+        }
+    }
+}
+
+/// 裁掉工具输出里的引号与空白；引号闭合后多出的字段（如同行的 uuid）不属于卷标；
+/// `<none>`/`none` 归一为空标签。
+fn label_text(value: &str) -> String {
+    let value = value.trim();
+    let stripped = if let Some(inner) = value.strip_prefix('"') {
+        inner.split_once('"').map_or(inner, |(label, _)| label)
+    } else if let Some(inner) = value.strip_prefix('\'') {
+        inner.split_once('\'').map_or(inner, |(label, _)| label)
+    } else {
+        value
+    };
+    let stripped = stripped.trim();
+    if stripped == "<none>" || stripped.eq_ignore_ascii_case("none") {
+        String::new()
+    } else {
+        stripped.to_owned()
+    }
 }
 
 /// 属性写入的完整命令行（含设备）。卷标与 UUID 的写法在各工具里不同。
@@ -1962,8 +2092,15 @@ mod tests {
         fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())
         }
+        fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
         fn temporary_directory(&self, _tag: &str) -> PlatformResult<std::path::PathBuf> {
             Err(PlatformError::not_supported("no temp in this test"))
+        }
+        fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+            // 测试替身不落盘，没有目录位可收敛。
+            Ok(())
         }
         fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
             Err(PlatformError::not_supported("no lock in this test"))
@@ -2559,6 +2696,186 @@ mod tests {
     }
 
     #[test]
+    fn label_readback_invocation_follows_the_archive() {
+        let device = Path::new("fake1");
+        for (kind, program, args) in [
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                Program::Tune2fs,
+                vec!["-l", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Xfs),
+                Program::XfsAdmin,
+                vec!["-l", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Btrfs),
+                Program::Btrfs,
+                vec!["filesystem", "show", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Ntfs),
+                Program::Ntfslabel,
+                vec!["fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Vfat),
+                Program::Fatlabel,
+                vec!["fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Exfat),
+                Program::Exfatlabel,
+                vec!["fake1"],
+            ),
+            (ContentKind::Swap, Program::Swaplabel, vec!["fake1"]),
+        ] {
+            let (got_program, got_args, _) =
+                label_read_invocation(kind, device).expect("档案登记了回读出口");
+            assert_eq!(got_program, program, "{kind:?}");
+            assert_eq!(got_args, args, "{kind:?}");
+        }
+        assert!(label_read_invocation(ContentKind::Unknown, device).is_none());
+    }
+
+    #[test]
+    fn label_output_is_parsed_per_the_registered_strategy() {
+        let device = Path::new("fake1");
+        let cases = [
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                "Filesystem volume name:   DATA\n",
+                "DATA",
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Xfs),
+                "label = \"DATA\"\n",
+                "DATA",
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Btrfs),
+                "Label: \"DATA\"  uuid: 12345678-0000-4000-8000-000000000000\n",
+                "DATA",
+            ),
+            (ContentKind::Filesystem(FsKind::Ntfs), "DATA\n", "DATA"),
+            (ContentKind::Filesystem(FsKind::Vfat), "DATA\n", "DATA"),
+            (ContentKind::Filesystem(FsKind::Exfat), "DATA\n", "DATA"),
+            (ContentKind::Swap, "LABEL: SWAP\n", "SWAP"),
+        ];
+        for (kind, stdout, expected) in cases {
+            let (_, _, parse) = label_read_invocation(kind, device).expect("档案登记了回读出口");
+            assert_eq!(
+                label_from_output(parse, stdout),
+                Some(expected.to_owned()),
+                "{kind:?}"
+            );
+        }
+        // 原始行工具的空标签就是空白输出；空串归一为空标签。
+        let (_, _, ntfs_parse) =
+            label_read_invocation(ContentKind::Filesystem(FsKind::Ntfs), device).expect("");
+        assert_eq!(label_from_output(ntfs_parse, ""), Some(String::new()));
+        // 空标签工具回 `<none>`，归一为空串；输出里找不到登记的前缀则解析不出。
+        let (_, _, ext_parse) =
+            label_read_invocation(ContentKind::Filesystem(FsKind::Ext), device).expect("");
+        assert_eq!(
+            label_from_output(ext_parse, "Filesystem volume name:   <none>\n"),
+            Some(String::new())
+        );
+        assert_eq!(label_from_output(ext_parse, "noise\n"), None);
+    }
+
+    fn label_probe(replies: Vec<ToolRun>) -> Probe {
+        Probe {
+            replies: Mutex::new(VecDeque::from(replies)),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn tool_run(code: Option<i32>, stdout: &str) -> ToolRun {
+        ToolRun {
+            code,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn set_label_is_confirmed_by_a_read_back_matching_value() {
+        let probe = label_probe(vec![
+            tool_run(Some(0), ""),
+            tool_run(Some(0), "Filesystem volume name:   DATA\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let calls = probe.calls();
+        assert_eq!(calls.len(), 2, "写后必须再回读一次");
+        assert_eq!(calls[0].0, Program::Tune2fs);
+        assert_eq!(calls[0].1, vec!["-L", "DATA", "fake1"]);
+        assert_eq!(calls[1].0, Program::Tune2fs);
+        assert_eq!(calls[1].1, vec!["-l", "fake1"]);
+    }
+
+    #[test]
+    fn a_label_write_whose_read_back_disagrees_is_refused() {
+        let probe = label_probe(vec![
+            tool_run(Some(0), ""),
+            tool_run(Some(0), "Filesystem volume name:   OLD\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+        assert_eq!(probe.calls().len(), 2, "不一致也要走写完回读");
+    }
+
+    #[test]
+    fn an_unparseable_label_read_back_is_not_a_success() {
+        let probe = label_probe(vec![
+            tool_run(Some(0), ""),
+            tool_run(Some(0), "completely unrecognized output\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+    }
+
+    #[test]
+    fn a_label_read_back_with_a_failed_exit_is_refused() {
+        let probe = label_probe(vec![
+            tool_run(Some(0), ""),
+            tool_run(Some(2), "still old label\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+    }
+
+    #[test]
     fn uuid_commands_follow_each_request_form() {
         let device = Path::new("fake1");
         let uuid = PropertyValue::Text("00010203-0405-0607-0809-0a0b0c0d0e0f".to_owned());
@@ -2644,6 +2961,156 @@ mod tests {
             Some("4d4f4e4b000040008000000000000000")
         );
         assert!(uuid_from_output(ContentKind::Filesystem(FsKind::Ntfs), "").is_none());
+    }
+
+    /// 挂载临时目录替身：记录临时目录是否被清理，按队列回答 mount/umount。
+    struct MountDir {
+        inner: Probe,
+        replies: Mutex<VecDeque<ToolRun>>,
+        removed: Mutex<Vec<PathBuf>>,
+        temp: PathBuf,
+    }
+
+    impl MountDir {
+        fn new(temp: PathBuf, replies: Vec<ToolRun>) -> Self {
+            Self {
+                inner: Probe::default(),
+                replies: Mutex::new(VecDeque::from(replies)),
+                removed: Mutex::new(Vec::new()),
+                temp,
+            }
+        }
+
+        fn removed(&self) -> Vec<PathBuf> {
+            self.removed.lock().unwrap().clone()
+        }
+    }
+
+    impl Platform for MountDir {
+        fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+            self.inner.open_target(path)
+        }
+        fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+            self.inner.open_target_read_only(path)
+        }
+        fn path_kind(&self, path: &Path) -> TargetKind {
+            self.inner.path_kind(path)
+        }
+        fn is_partition_node(&self, _path: &Path) -> bool {
+            false
+        }
+        fn identity(&self, path: &Path) -> PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+            self.inner.identity(path)
+        }
+        fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
+            self.inner.occupancy(path)
+        }
+        fn state_root(&self) -> Option<PathBuf> {
+            self.inner.state_root()
+        }
+        fn is_directory(&self, _path: &Path) -> bool {
+            false
+        }
+        fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+            self.inner.list_record_entries(root, name)
+        }
+        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+            self.inner.read_record(path)
+        }
+        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            self.inner.write_record(path, bytes)
+        }
+        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            self.inner.append_record(path, bytes)
+        }
+        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+            self.inner.remove_record(path)
+        }
+        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+            self.inner.rename_record(from, to)
+        }
+        fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun> {
+            self.inner
+                .calls
+                .lock()
+                .unwrap()
+                .push((program, args.to_vec()));
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| PlatformError::parse("unexpected mount/umount probe"))
+        }
+        fn tool_available(&self, _program: Program) -> bool {
+            true
+        }
+        fn tool_name(&self, program: Program) -> &'static str {
+            self.inner.tool_name(program)
+        }
+        fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
+            self.inner.bind_loop(path, offset, len)
+        }
+        fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+            self.inner.partition_device(disk, number)
+        }
+        fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+            self.inner.entropy(len)
+        }
+        fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
+            self.inner.create_directory_all(path)
+        }
+        fn remove_directory(&self, path: &Path) -> PlatformResult<()> {
+            self.removed.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+        fn remove_directory_tree(&self, path: &Path) -> PlatformResult<()> {
+            self.removed.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+        fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
+            Ok(self.temp.clone())
+        }
+        fn restrict_directory(&self, path: &Path) -> PlatformResult<()> {
+            self.inner.restrict_directory(path)
+        }
+        fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+            self.inner.lock_state(path)
+        }
+    }
+
+    fn ok_run() -> ToolRun {
+        ToolRun {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    fn fail_run() -> ToolRun {
+        ToolRun {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "device busy".to_owned(),
+        }
+    }
+
+    #[test]
+    fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
+        let temp = PathBuf::from("target/fixtures/r14-mount-fail");
+        let fake = MountDir::new(temp, vec![ok_run(), fail_run()]);
+        assert!(grow_mounted(&fake, Path::new("fixture-disk"), &[], None).is_err());
+        assert!(
+            fake.removed().is_empty(),
+            "卸载失败时临时目录必须保留，不得删除"
+        );
+    }
+
+    #[test]
+    fn unmount_success_removes_the_mount_temp_dir() {
+        let temp = PathBuf::from("target/fixtures/r14-mount-ok");
+        let fake = MountDir::new(temp.clone(), vec![ok_run(), ok_run()]);
+        assert!(grow_mounted(&fake, Path::new("fixture-disk"), &[], None).is_ok());
+        assert_eq!(fake.removed(), vec![temp]);
     }
 
     #[test]

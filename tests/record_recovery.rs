@@ -57,6 +57,11 @@ impl TargetHandle for Target {
         Some(SECTOR)
     }
 
+    fn raw_fd(&self) -> Option<i32> {
+        // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+        None
+    }
+
     fn identity(&self) -> PlatformResult<Fingerprint> {
         Ok(IDENTITY)
     }
@@ -240,9 +245,17 @@ impl Platform for Memory {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no temp"))
+    }
+
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
     }
 
     fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
@@ -295,7 +308,8 @@ fn move_plan(
         vec![table_region],
     );
 
-    let plan = Plan::write(vec![data, table], IDENTITY).expect("写计划需要强身份");
+    let plan = Plan::write(vec![data, table], IDENTITY.try_strong().expect("强身份"))
+        .expect("写计划需要强身份");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("确认应成立")
 }

@@ -8,6 +8,7 @@ pub mod confirmed;
 pub mod digest;
 pub mod edit;
 pub mod filesystem;
+pub mod identity;
 pub mod layout;
 pub mod mkfs;
 pub mod new;
@@ -23,11 +24,13 @@ pub mod step;
 pub mod undo;
 
 pub use confirmed::{ConfirmedPlan, confirm};
+pub use identity::{DeclaredIdentity, WriteIdentity};
 pub use plan::Plan;
 pub use refusal::Refusal;
 pub use report::Report;
 pub use step::{Access, PropertyValue, Step, StepKind};
 
+use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::{Region, RegionError};
 
 use crate::app::observe::{PartitionUsageFacts, Probe};
@@ -53,6 +56,23 @@ pub(crate) fn region_of_span(start: u64, len: u64) -> Result<Region, Refusal> {
 
 /// 未给出 `--chunk` 时搬移/复制内容的块大小。
 pub(crate) const DEFAULT_CHUNK: u64 = 4 << 20;
+
+/// 把观测指纹收窄成可构造写计划的身份。
+///
+/// 设备事实指纹收窄成 [`WriteIdentity::Attested`]；观测路径已核对为"块设备且无事实
+/// 身份、给了别名"的声明名包装成 [`WriteIdentity::Declared`]；不可用等级与读不出的
+/// 身份在这里拒绝，类型上构造不出写计划。
+pub(crate) fn write_identity(identity: Fingerprint) -> Result<WriteIdentity, Refusal> {
+    if let Some(attested) = identity.try_strong() {
+        return Ok(WriteIdentity::Attested(attested));
+    }
+    if let Some(declared) = DeclaredIdentity::from_declared(identity) {
+        return Ok(WriteIdentity::Declared(declared));
+    }
+    Err(Refusal::IdentityUnprovable {
+        why: "target identity is insufficient for the plan".to_owned(),
+    })
+}
 
 /// 计划期读到的一次占用现场。
 ///
@@ -188,7 +208,7 @@ pub(crate) fn admit_partition_occupancy(
 }
 
 /// 一次判定的结果。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Decision {
     /// 只读命令的报告与审计计划。
     Report { plan: Plan, report: Report },

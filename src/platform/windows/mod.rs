@@ -163,6 +163,12 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "this host has no directory-tree removal backend",
+        ))
+    }
+
     fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf> {
         let suffix = self.entropy(8)?;
         let mut name = String::from("diskedit.");
@@ -174,6 +180,11 @@ impl Platform for WindowsPlatform {
         let path = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&path).map_err(|error| PlatformError::io(&path, error))?;
         Ok(path)
+    }
+
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // Windows 没有同一套属主/组/其他位语义；默认 ACL 即当前行为，不做位收敛。
+        Ok(())
     }
 
     fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
@@ -282,6 +293,12 @@ impl TargetHandle for WindowsHandle {
         None
     }
 
+    fn raw_fd(&self) -> Option<i32> {
+        // Windows 句柄不向载体暴露 POSIX 描述符，不能按继承方式转交；本宿主也没有
+        // 载体后端，调用方取不到描述符时按不支持拒绝。
+        None
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         use std::os::windows::fs::FileExt;
         FileExt::seek_read(&self.file, buf, offset)
@@ -352,18 +369,16 @@ mod tests {
         let second = temporary_file("identity");
         let left = WindowsPlatform.identity(&first).expect("身份可读");
         let right = WindowsPlatform.identity(&second).expect("身份可读");
-        assert_eq!(
-            left,
-            WindowsPlatform.identity(&first).expect("身份可读"),
+        assert!(
+            left.matches(WindowsPlatform.identity(&first).expect("身份可读")),
             "同一文件两次取身份必须一致"
         );
-        assert_ne!(left, right, "两个文件不得共用身份");
+        assert!(!left.matches(right), "两个文件不得共用身份");
 
         // 长度参与身份：同一路径重建为不同长度即另一个目标。
         std::fs::write(&first, vec![0u8; 8192]).expect("重建临时镜像");
-        assert_ne!(
-            left,
-            WindowsPlatform.identity(&first).expect("身份可读"),
+        assert!(
+            !left.matches(WindowsPlatform.identity(&first).expect("身份可读")),
             "长度变化必须改变身份"
         );
         drop(std::fs::remove_file(&first));

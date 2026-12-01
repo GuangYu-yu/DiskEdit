@@ -7,7 +7,7 @@
 //! `replay` 复用这里的回滚通路（形态只放宽数据区步骤的拒绝），`release`
 //! 复用这里的闸门。
 
-use diskedit_core::fingerprint::{Fingerprint, Strength};
+use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover, seal};
 use diskedit_core::region::Region;
 
@@ -36,14 +36,12 @@ pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerp
             target: snapshot.target.display.clone(),
         });
     }
-    let identity = match snapshot.target.identity {
-        Some(identity) if identity.strength() == Strength::Strong => identity,
-        _ => {
-            return Err(Refusal::IdentityUnprovable {
-                why: "the target gives no comparable identity".to_owned(),
-            });
-        }
+    let Some(identity) = snapshot.target.identity else {
+        return Err(Refusal::IdentityUnprovable {
+            why: "the target gives no comparable identity".to_owned(),
+        });
     };
+    let identity = super::write_identity(identity)?.inner();
     // 回滚、表区回放与放弃都不豁免占用闸。
     match &snapshot.occupancy {
         Occupancy::Idle => {}
@@ -162,7 +160,11 @@ fn rollback(
                 }
             }
             let step = Step::new(StepKind::RecoverRecords { mode }, regions);
-            match Plan::write(vec![step], identity) {
+            let strong = match super::write_identity(identity) {
+                Ok(strong) => strong,
+                Err(refusal) => return Decision::Refuse(refusal),
+            };
+            match Plan::write(vec![step], strong) {
                 Ok(plan) => Decision::Execute {
                     plan,
                     note: "rolled back the recorded write and removed the recovery record"
@@ -176,7 +178,11 @@ fn rollback(
 
 fn external_cleanup(mode: RecoverMode, identity: Fingerprint, note: &str) -> Decision {
     let step = Step::new(StepKind::RecoverRecords { mode }, Vec::new());
-    match Plan::external(vec![step], identity) {
+    let strong = match super::write_identity(identity) {
+        Ok(strong) => strong,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    match Plan::external(vec![step], strong) {
         Ok(plan) => Decision::Execute {
             plan,
             note: note.to_owned(),
@@ -411,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_preimage_whose_digest_disagrees_with_its_bytes_is_refused() {
-        // 决策层必须在产出回写计划之前核对原像摘要；被改过的原像不能进入执行层。
+        // 解码端先核对原像摘要：摘要不符的记录按不可回放拒绝，坏原像不能进入执行层。
         let mut preimage = frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]);
         preimage.regions[0].digest = [0x00; 16];
         let frames = [frame(0, FrameKind::Intent, false, false, &[]), preimage];
@@ -420,14 +426,9 @@ mod tests {
             &snapshot(Some(bytes), Occupancy::Idle),
             &request(Command::Undo),
         );
-        match decision {
-            Decision::Refuse(Refusal::RecoveryRefused { why }) => {
-                assert!(why.contains("content and digest disagree"), "{why}");
-            }
-            other @ (Decision::Report { .. }
-            | Decision::Unchanged { .. }
-            | Decision::Execute { .. }
-            | Decision::Refuse(_)) => panic!("expected a digest refusal, got {other:?}"),
-        }
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = decision else {
+            panic!("expected a recovery refusal, got {decision:?}");
+        };
+        assert!(why.contains("digest does not match"), "{why}");
     }
 }

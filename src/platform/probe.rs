@@ -216,3 +216,61 @@ fn host_page() -> u64 {
         4096
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::TargetKind;
+    use std::path::Path;
+
+    /// 句柄读回 0 字节：用来钉住 EOF 按读故障上行，不折成"没有签名"。
+    struct ZeroRead;
+
+    impl TargetHandle for ZeroRead {
+        fn path(&self) -> &Path {
+            Path::new("zero-read")
+        }
+
+        fn len(&self) -> u64 {
+            4096
+        }
+
+        fn kind(&self) -> TargetKind {
+            TargetKind::File
+        }
+
+        fn sector_size(&self) -> Option<u64> {
+            Some(512)
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            // 测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+            None
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {
+            Ok(0)
+        }
+
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+            Ok(0)
+        }
+
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_zero_byte_read_is_an_io_error_not_an_unknown_content() {
+        let error = identify(&ZeroRead, 0, 4096).expect_err("读不到必须上行故障");
+        assert!(
+            matches!(error, PlatformError::Io { .. }),
+            "短读必须是 I/O 故障，不能折成 Unknown：{error}"
+        );
+    }
+}

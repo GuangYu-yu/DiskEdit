@@ -2,6 +2,8 @@
 
 use std::process::Command;
 
+mod support;
+
 fn metadata() -> serde_json::Value {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let output = Command::new(cargo)
@@ -91,8 +93,11 @@ fn app_and_core_do_not_leak_platform_assumptions() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for relative in ["src/app", "crates/core/src"] {
         let dir = root.join(relative);
-        let mut files = Vec::new();
-        collect_rust_files(&dir, &mut files);
+        let files = support::collect_paths(
+            std::slice::from_ref(&dir),
+            &support::WalkOptions::rust_paths(),
+        )
+        .expect("源码遍历失败");
         assert!(!files.is_empty(), "{} 下应存在源文件", dir.display());
         for file in files {
             let text = std::fs::read_to_string(&file)
@@ -115,8 +120,11 @@ fn app_and_core_do_not_leak_platform_assumptions() {
 #[test]
 fn platform_selection_lives_in_the_platform_module_only() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    collect_rust_files(&root.join("src"), &mut files);
+    let files = support::collect_paths(
+        &support::root_src(root),
+        &support::WalkOptions::rust_paths(),
+    )
+    .expect("源码遍历失败");
     let platform_root = root.join("src/platform");
     for file in files {
         if file.starts_with(&platform_root) {
@@ -170,18 +178,4 @@ fn mentions(text: &str, needle: &str) -> bool {
 
 fn is_ident(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn collect_rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
-    let entries = std::fs::read_dir(dir)
-        .unwrap_or_else(|error| panic!("读目录 {} 失败: {error}", dir.display()));
-    for entry in entries {
-        let entry = entry.expect("目录项可读");
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rust_files(&path, found);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            found.push(path);
-        }
-    }
 }

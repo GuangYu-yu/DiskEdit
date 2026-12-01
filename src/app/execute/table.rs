@@ -66,7 +66,7 @@ pub(super) fn execute_plan(
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
     // 持锁后的唯一重验：身份取自句柄，摘要与占用取自已打开的目标。
-    super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
+    let pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
         .map_err(|error| (error, false))?;
 
     let mut registered = Vec::with_capacity(segments.len());
@@ -85,7 +85,9 @@ pub(super) fn execute_plan(
         .map_err(|error| (error, false))?;
     let mut channel = WriteChannel::new(
         handle.as_mut(),
+        &pass,
         session.id(),
+        session.bound_identity(),
         token,
         step_number,
         &step.regions,
@@ -141,7 +143,7 @@ fn execute_via_carrier(
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
     // 载体写的是同一块盘的字节：交出去之前同样过写前重验闸。
-    super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
+    let _pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
         .map_err(|error| (error, false))?;
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {

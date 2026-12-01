@@ -7,7 +7,8 @@ pub mod program;
 
 pub use attrs::{UuidSupport, label_problem, label_program, uuid_program, uuid_support};
 pub use catalog::{
-    MountNeed, OnlineGrow, Profile, ShrinkScope, Support, Verb, online_grow, profile,
+    LabelParse, LabelReadback, MountNeed, OnlineGrow, Profile, ShrinkFloor, Support, Verb,
+    online_grow, online_shrink, profile,
 };
 pub use profile::{ContentKind, FsKind, MkfsKind};
 pub use program::{Access, Determinism, Program};

@@ -4,7 +4,7 @@
 //! 拒绝，而不是顺着链接作用到别处。记录字节只经记录端口进出；通用状态文件入口
 //! 已经删除，这里用扫描防止它被重新引入。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 mod support;
 
@@ -12,20 +12,6 @@ use support::code_only;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
-    if !directory.is_dir() {
-        return;
-    }
-    for entry in std::fs::read_dir(directory).expect("目录可读") {
-        let path = entry.expect("目录项可读").path();
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
 }
 
 #[test]
@@ -38,8 +24,11 @@ fn records_never_go_through_generic_state_file_io() {
         "sync_directory(",
         "list_files(",
     ];
-    let mut files = Vec::new();
-    rust_files(&repo_root().join("src/app"), &mut files);
+    let files = support::collect_paths(
+        &[repo_root().join("src/app")],
+        &support::WalkOptions::rust_paths(),
+    )
+    .expect("源码遍历失败");
     let mut found = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).expect("源文件可读");
@@ -300,10 +289,12 @@ mod linux {
             platform.read_record(&second).expect("读记录"),
             RecordEntry::Absent
         );
-        let leftovers: Vec<String> = std::fs::read_dir(&directory)
-            .expect("列目录")
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        let leftovers: Vec<String> = crate::support::top_level_entries(&directory)
+            .iter()
+            .filter_map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .collect();
         assert!(leftovers.is_empty(), "不应留下临时文件：{leftovers:?}");
     }

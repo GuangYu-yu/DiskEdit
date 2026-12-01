@@ -149,6 +149,11 @@ mod tests {
             Some(512)
         }
 
+        fn raw_fd(&self) -> Option<i32> {
+            // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
+            None
+        }
+
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
             let start = offset as usize;
             if start >= self.bytes.len() {

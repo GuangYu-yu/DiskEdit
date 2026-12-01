@@ -10,8 +10,6 @@ use diskedit_core::fs::Program;
 pub enum Refusal {
     /// 写命令缺少确认旗标。
     ConfirmationRequired,
-    /// 目标已有可识别的分区表或内容，覆盖需要显式旗标。
-    OverwriteNotConfirmed,
     /// 目标身份读不到或等级不足。
     IdentityUnprovable { why: String },
     /// 目标与计划所指不是同一个对象。
@@ -28,18 +26,10 @@ pub enum Refusal {
     GeometryUnknown { why: String },
     /// 目标上没有可用分区表。
     TableMissing,
-    /// 挂载点形态的目录不是挂载点。
-    MountNotMounted { path: String },
-    /// 同一路径有多条挂载记录，无法确定生效层。
-    MountAmbiguous { path: String },
-    /// 挂载设备存在，但不是分区。
-    MountNotPartition { device: String },
-    /// 挂载源不是块设备（多设备或 bind 挂载）。
-    MountNotBlockDevice { source: String },
-    /// 无法把挂载映射到单一块设备。
-    MountUnmapped { reason: String },
     /// 在线形态只扩容，不收窄文件系统。
     OnlineShrink { why: String },
+    /// 该方向需要文件系统处于已挂载状态。
+    MountRequired,
     /// 分区表损坏。
     TableDamaged { why: String },
     /// 该形态需要 GPT 分区表。
@@ -78,8 +68,6 @@ pub enum Refusal {
     PlatformCannotRunTools { why: String },
     /// 参数取值超出允许范围。
     ArgumentOutOfRange { what: String },
-    /// 旗标名或旗标适用形态不在支持集合内。
-    FlagUnknown { why: String },
     /// 目标是块设备上的分区节点，写命令只接受整盘或镜像。
     PartitionNodeTarget { command: String, target: String },
     /// 目标容量装不下要新建的表。
@@ -109,9 +97,6 @@ impl Refusal {
     pub fn next_step(&self) -> &'static str {
         match self {
             Self::ConfirmationRequired => "rerun with --yes after confirmation",
-            Self::OverwriteNotConfirmed => {
-                "target is not blank; rerun with the overwrite flag after confirming overwrite"
-            }
             Self::IdentityUnprovable { .. } => {
                 "confirm the target is a whole block device, a partition, or an image file, then retry"
             }
@@ -132,21 +117,10 @@ impl Refusal {
             Self::TableMissing => {
                 "create a partition table first, or point the command at a target that already has one"
             }
-            Self::MountNotMounted { .. } => {
-                "pass the mount point of a mounted partition, or use the :N partition form"
-            }
-            Self::MountAmbiguous { .. } => {
-                "unmount the stacked layers so the mount point has a single filesystem, then retry"
-            }
-            Self::MountNotPartition { .. } => {
-                "use the :N form for a whole-disk or logical-volume target"
-            }
-            Self::MountNotBlockDevice { .. } | Self::MountUnmapped { .. } => {
-                "use a single-device filesystem, or use the :N partition form"
-            }
             Self::OnlineShrink { .. } => {
                 "use resize to shrink the partition and filesystem together"
             }
+            Self::MountRequired => "mount the filesystem, then rerun the resize",
             Self::TableDamaged { .. } => {
                 "inspect the evidence with read-only commands first, and recover from a backup copy if necessary"
             }
@@ -194,7 +168,6 @@ impl Refusal {
             Self::ArgumentOutOfRange { .. } => {
                 "fix the argument according to the valid range in the help"
             }
-            Self::FlagUnknown { .. } => "use one of the accepted flag names for this table",
             Self::PartitionNodeTarget { .. } => {
                 "point the command at the whole disk or the image, not at a partition node"
             }
@@ -230,9 +203,6 @@ impl Refusal {
     pub fn describe(&self) -> String {
         match self {
             Self::ConfirmationRequired => "this command writes and needs --yes".to_owned(),
-            Self::OverwriteNotConfirmed => {
-                "the target already holds data; overwriting needs the explicit flag".to_owned()
-            }
             Self::IdentityUnprovable { why } => format!("target identity is unprovable: {why}"),
             Self::IdentityChanged => {
                 "the target is not the object the plan was made for".to_owned()
@@ -247,14 +217,8 @@ impl Refusal {
             Self::FactUnknown { what } => format!("a required fact is unknown: {what}"),
             Self::GeometryUnknown { why } => format!("target geometry is unknown: {why}"),
             Self::TableMissing => "there is no usable partition table".to_owned(),
-            Self::MountNotMounted { path } => format!("{path} is not a mount point"),
-            Self::MountAmbiguous { path } => format!("{path} has more than one mount record"),
-            Self::MountNotPartition { device } => format!("{device} is not a partition"),
-            Self::MountNotBlockDevice { source } => {
-                format!("{source} is not a single block device")
-            }
-            Self::MountUnmapped { reason } => format!("cannot map the mount to a device: {reason}"),
             Self::OnlineShrink { why } => format!("this form cannot shrink the filesystem: {why}"),
+            Self::MountRequired => "this operation needs the filesystem to be mounted".to_owned(),
             Self::TableDamaged { why } => format!("the partition table is damaged: {why}"),
             Self::GptRequired { what } => what.clone(),
             Self::RecordNotFound { token } => format!("no recovery record has id {token}"),
@@ -294,7 +258,6 @@ impl Refusal {
                 format!("this platform cannot run external tools: {why}")
             }
             Self::ArgumentOutOfRange { what } => format!("argument out of range: {what}"),
-            Self::FlagUnknown { why } => format!("unsupported flag: {why}"),
             Self::PartitionNodeTarget { command, target } => {
                 format!("{command} does not write a partition node: {target}")
             }

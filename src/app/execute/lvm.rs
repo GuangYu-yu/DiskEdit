@@ -45,55 +45,66 @@ enum Action {
 }
 
 fn action(steps: &[Step]) -> Result<(Action, Region), ExecError> {
-    for step in steps {
-        let action = match &step.kind {
-            StepKind::LvmPvShrink {
-                partition, bytes, ..
-            } => Some(Action::Shrink {
-                partition: *partition,
-                bytes: *bytes,
-            }),
-            StepKind::LvmGrowChain {
-                partition,
-                old_bytes,
-                new_bytes,
-                grow_lv,
-                lv,
-                ..
-            } => Some(Action::Grow {
-                partition: *partition,
-                old_bytes: *old_bytes,
-                new_bytes: *new_bytes,
-                grow_lv: *grow_lv,
-                lv: lv.clone(),
-            }),
-            StepKind::Inspect
-            | StepKind::Check { .. }
-            | StepKind::ListRecords
-            | StepKind::VerifyRecord { .. }
-            | StepKind::ScanRecords
-            | StepKind::WriteTable { .. }
-            | StepKind::AddPartition { .. }
-            | StepKind::DeletePartition { .. }
-            | StepKind::ResizePartition { .. }
-            | StepKind::SetProperty { .. }
-            | StepKind::MakeFilesystem { .. }
-            | StepKind::GrowFilesystem { .. }
-            | StepKind::ShrinkFilesystem { .. }
-            | StepKind::RebuildSwap { .. }
-            | StepKind::GrowFilesystemOnline { .. }
-            | StepKind::ShrinkFilesystemOnline { .. }
-            | StepKind::CopyPartition { .. }
-            | StepKind::MovePartition { .. }
-            | StepKind::RefreshKernelView { .. }
-            | StepKind::RecoverRecords { .. } => None,
-        };
-        if let Some(action) = action {
-            let region = step.regions.first().copied().ok_or_else(|| {
+    // 锁内复核：计划成形处已拒绝多个 LVM 步骤，执行端再核一遍，不取首个静默忽略其余。
+    let lvm: Vec<&Step> = steps.iter().filter(|step| step.kind.is_lvm()).collect();
+    if lvm.len() > 1 {
+        return Err(ExecError::InvalidPlan(
+            "the plan carries more than one LVM step".to_owned(),
+        ));
+    }
+    let Some(first) = lvm.first().copied() else {
+        return Err(ExecError::InvalidPlan(
+            "the plan has no LVM step".to_owned(),
+        ));
+    };
+    let action = match &first.kind {
+        StepKind::LvmPvShrink {
+            partition, bytes, ..
+        } => Some(Action::Shrink {
+            partition: *partition,
+            bytes: *bytes,
+        }),
+        StepKind::LvmGrowChain {
+            partition,
+            old_bytes,
+            new_bytes,
+            grow_lv,
+            lv,
+            ..
+        } => Some(Action::Grow {
+            partition: *partition,
+            old_bytes: *old_bytes,
+            new_bytes: *new_bytes,
+            grow_lv: *grow_lv,
+            lv: lv.clone(),
+        }),
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::WriteTable { .. }
+        | StepKind::AddPartition { .. }
+        | StepKind::DeletePartition { .. }
+        | StepKind::ResizePartition { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::GrowFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::RebuildSwap { .. }
+        | StepKind::GrowFilesystemOnline { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::CopyPartition { .. }
+        | StepKind::MovePartition { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => None,
+    };
+    if let Some(action) = action {
+        let region =
+            first.regions.first().copied().ok_or_else(|| {
                 ExecError::InvalidPlan("the LVM step declares no region".to_owned())
             })?;
-            return Ok((action, region));
-        }
+        return Ok((action, region));
     }
     Err(ExecError::InvalidPlan(
         "the plan has no LVM step".to_owned(),
@@ -137,13 +148,17 @@ pub(super) fn execute_plan(
     }
     super::filesystem::ensure_block_capability(platform, target).map_err(|error| (error, false))?;
     super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
-    let total_bytes = platform
+    let probe = platform
         .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), false))?
-        .len();
+        .map_err(|error| (ExecError::from(error), false))?;
+    let total_bytes = probe.len();
     let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
         .map_err(|error| (error, false))?;
     super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
+    // 纯 LVM 链同样在首个写目标字节之前过持锁重验闸：身份、占用、表摘要与几何按
+    // 锁前判据在现场再核一遍，计划阶段的结论不能替代这一次重探。
+    let _pass = super::preflight::gate(platform, target, plan, probe.as_ref(), None)
+        .map_err(|error| (error, false))?;
 
     let partition = match &action {
         Action::Shrink { partition, .. } | Action::Grow { partition, .. } => *partition,
@@ -221,6 +236,34 @@ mod tests {
                 .to_string()
                 .contains("past the shrink target 1048576 bytes"),
             "实际错误：{error}"
+        );
+    }
+
+    #[test]
+    fn a_plan_with_two_lvm_steps_is_rejected_at_execution() {
+        let region = Region::sized(0, 512).expect("区间");
+        let shrink = Step::new(
+            StepKind::LvmPvShrink {
+                partition: 1,
+                start_bytes: 0,
+                bytes: 1024,
+            },
+            vec![region],
+        );
+        let grow = Step::new(
+            StepKind::LvmGrowChain {
+                partition: 1,
+                start_bytes: 0,
+                old_bytes: 512,
+                new_bytes: 1024,
+                grow_lv: false,
+                lv: None,
+            },
+            vec![region],
+        );
+        assert!(
+            action(&[shrink, grow]).is_err(),
+            "两个 LVM 步骤必须在执行端复核拒绝"
         );
     }
 

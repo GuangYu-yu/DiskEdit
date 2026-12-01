@@ -12,6 +12,7 @@ use super::step::{Step, StepKind};
 use super::{Decision, Plan, Refusal};
 
 /// 判定 `mkfs`。
+// accepted-residual: D-MKFS — 不探测目标分区内既有文件系统/数据，建卷直接覆盖；撤回条件是批准新增覆盖确认旗标或扩展 --yes 语义。
 pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     let Command::Mkfs {
         filesystem, label, ..
@@ -28,7 +29,11 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     if let Some(refusal) = admission(snapshot, "mkfs") {
         return Decision::Refuse(refusal);
     }
-    let identity = match identity(snapshot) {
+    let fingerprint = match identity(snapshot) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let identity = match super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };

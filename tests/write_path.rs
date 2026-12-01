@@ -31,25 +31,10 @@ fn is_exempt(relative: &str) -> bool {
     relative == CHANNEL || relative.starts_with("src/platform/")
 }
 
-fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
-    if !directory.is_dir() {
-        return;
-    }
-    for entry in std::fs::read_dir(directory).expect("源码目录可读") {
-        let path = entry.expect("目录项可读").path();
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
 fn scan(root: &Path) -> Scan {
-    let mut files = Vec::new();
-    for directory in ROOTS {
-        rust_files(&root.join(directory), &mut files);
-    }
+    let roots = ROOTS.map(|directory| root.join(directory));
+    let files =
+        support::collect_paths(&roots, &support::WalkOptions::rust_paths()).expect("源码遍历失败");
     let mut scan = Scan::default();
     for path in files {
         let relative = path

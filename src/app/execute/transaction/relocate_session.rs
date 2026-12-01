@@ -104,6 +104,19 @@ impl<'a> Session<'a> {
                     false,
                 ));
             }
+            // 长度代次绑定当前载体：记录写下后目标长度漂移，旧偏移不能续写到当前长度上。
+            let expected_generation = length_generation(total_bytes);
+            if decoded.body.length_generation == 0
+                || decoded.body.length_generation != expected_generation
+            {
+                return Err((
+                    ExecError::Record(
+                        "the record's length generation does not match the current target"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
             let Some(Frame {
                 kind: FrameKind::Intent,
                 intent,
@@ -212,6 +225,11 @@ impl<'a> Session<'a> {
 
     pub(crate) const fn id(&self) -> SessionId {
         self.session
+    }
+
+    /// 本会话绑定的目标身份；写通道据此与闸凭据对账。
+    pub(crate) fn bound_identity(&self) -> Fingerprint {
+        self.body.target
     }
 
     pub(crate) fn table_registered(&self) -> bool {

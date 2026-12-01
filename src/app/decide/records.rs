@@ -161,9 +161,10 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
                 }
             };
             // 记录里写着它属于哪个目标：能自行证明身份的目标必须与之相符，否则记录是
-            // 别的工作留下的证据，不能被当作本目标的现状。
+            // 别的工作留下的证据，不能被当作本目标的现状。身份认定走 `matches`：
+            // 任一方不可用等级、或来源域不同，都不成立。
             if let Some(identity) = snapshot.target.identity
-                && decoded.body.target != identity
+                && !decoded.body.target.matches(identity)
             {
                 return Decision::Refuse(Refusal::RecordForeign {
                     why: "identity: the record belongs to a different target — it must not be \
@@ -215,7 +216,8 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
         RecordError::HeaderCrcMismatch
         | RecordError::PayloadCrcMismatch
         | RecordError::BodyCrcMismatch
-        | RecordError::FrameCrcMismatch { .. } => {
+        | RecordError::FrameCrcMismatch { .. }
+        | RecordError::RegionDigestMismatch => {
             "structure: the record's CRC does not match — keep the file for manual inspection"
                 .to_owned()
         }
@@ -229,7 +231,8 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
         | RecordError::TooManyRegions
         | RecordError::PreimageLengthMismatch
         | RecordError::PostimageLengthMismatch
-        | RecordError::PreimageTooLarge => {
+        | RecordError::PreimageTooLarge
+        | RecordError::RegionGeometry { .. } => {
             "structure: the record's magic is not recognized or its payload does not match the \
              layout this build reads — keep the file; `diskedit release` archives it as \
              `record.<N>.abandoned` when the layout can be attributed to this build (pass \

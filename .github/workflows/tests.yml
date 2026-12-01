@@ -25,6 +25,11 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # 宿主 clippy 只覆盖宿主自己的 cfg 分支。本项目的判据几乎全在 Linux 行为上，
+      # 而 Linux 专属代码散在文件内部（只有 tests/lvm.rs 是整文件门控），宿主为
+      # Windows/macOS 时 clippy 结构上看不到这些条目——交叉一次才检得到。
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo clippy --workspace --target x86_64-unknown-linux-musl --all-targets --all-features -- -D warnings
       - run: cargo fmt --all --check
 
   cargo-test:

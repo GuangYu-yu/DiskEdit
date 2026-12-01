@@ -91,6 +91,7 @@ impl<'a> RecordSession<'a> {
             .map_err(ExecError::from)?;
         let file = directory.join(RECORD_FILE);
 
+        let expected_generation = length_generation(total_bytes);
         let mut pending = None;
         let mut sequence = 0;
         if let Some(bytes) =
@@ -104,6 +105,15 @@ impl<'a> RecordSession<'a> {
             if !decoded.body.target.matches(identity) {
                 return Err(ExecError::Record(
                     "the record targets a different device".to_owned(),
+                ));
+            }
+            // 长度代次同样绑定当前载体：目标在记录写下后变长/变短，旧偏移与原像不能
+            // 续写到当前长度上。
+            if decoded.body.length_generation == 0
+                || decoded.body.length_generation != expected_generation
+            {
+                return Err(ExecError::Record(
+                    "the record's length generation does not match the current target".to_owned(),
                 ));
             }
             let last_pending = decoded
@@ -125,7 +135,7 @@ impl<'a> RecordSession<'a> {
             session: SessionId::next(),
             minted: Vec::new(),
             bound: identity,
-            generation: length_generation(total_bytes),
+            generation: expected_generation,
             pending,
             sequence,
             registered: false,
@@ -290,6 +300,11 @@ impl<'a> RecordSession<'a> {
     }
 
     /// 本会话的标识。
+    /// 本会话绑定的目标身份；写通道据此与闸凭据对账。
+    pub(crate) fn bound_identity(&self) -> Fingerprint {
+        self.bound
+    }
+
     pub const fn id(&self) -> SessionId {
         self.session
     }
@@ -488,8 +503,15 @@ mod tests {
         fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())
         }
+        fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
         fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
             Err(PlatformError::not_supported("no temp"))
+        }
+        fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+            // 内存替身不落盘，没有目录位可收敛。
+            Ok(())
         }
         fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
             Ok(Box::new(Lock))
@@ -720,5 +742,57 @@ mod tests {
         assert_eq!(left.offset, 512);
         assert_eq!(left.len, 4);
         assert_eq!(left.after, vec![9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn a_pending_record_from_another_length_carrier_is_refused() {
+        // 未终结记录按另一总字节数展开代次：目标长度漂移后续跑必须拒绝，不能拿旧
+        // 偏移与原像写当前载体。
+        let memory = Memory::default();
+        let stale = RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(TOTAL_BYTES + 1),
+            plan_digest: [0x11; 32],
+        };
+        let intent = Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: b"write-table".to_vec(),
+            regions: Vec::new(),
+        };
+        let bytes = record::encode(&stale, &[intent]).expect("编码应成立");
+        memory
+            .write_record(&record_path(), &bytes)
+            .expect("写入应成立");
+        let result = RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES);
+        assert!(result.is_err(), "另一长度载体的未终结记录不得续跑");
+    }
+
+    #[test]
+    fn a_relocate_record_from_another_length_carrier_is_refused() {
+        let memory = Memory::default();
+        let plan = [0x66u8; 32];
+        let spec = b"diskedit-relocate-v1";
+        let stale = RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(TOTAL_BYTES + 1),
+            plan_digest: plan,
+        };
+        let intent = Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: spec.to_vec(),
+            regions: Vec::new(),
+        };
+        let bytes = record::encode(&stale, &[intent]).expect("编码应成立");
+        memory
+            .write_record(&record_path(), &bytes)
+            .expect("写入应成立");
+        let result = RelocateSession::prepare(&memory, IDENTITY, plan, spec);
+        assert!(result.is_err(), "另一长度载体的搬移记录不得续跑");
     }
 }

@@ -143,9 +143,17 @@ impl Platform for ReadOnlyHost {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Err(unwired())
     }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Err(unwired())
+    }
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Err(unwired())
+    }
+
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 测试替身不落盘，没有目录位可收敛。
+        Ok(())
     }
 
     fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {

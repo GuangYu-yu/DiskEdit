@@ -235,6 +235,11 @@ impl StepKind {
         }
     }
 
+    /// 是否属于 LVM 链步骤；一份计划至多一个 LVM 步骤。
+    pub const fn is_lvm(&self) -> bool {
+        matches!(self, Self::LvmPvShrink { .. } | Self::LvmGrowChain { .. })
+    }
+
     /// 该步骤的影响方式。
     pub const fn access(&self) -> Access {
         match self {

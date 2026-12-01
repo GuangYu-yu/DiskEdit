@@ -161,7 +161,7 @@ pub const BODY_LEN: usize = 32 + 1 + 8 + 32 + 4;
 pub const MAX_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 
 /// 记录载荷固定前缀：这份记录属于哪个目标、对应哪一份计划。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct RecordBody {
     /// 目标指纹；其中的等级与来源（`declared`）随载荷一起持久化。
     pub target: Fingerprint,

@@ -94,6 +94,14 @@ pub const fn label_program(kind: ContentKind) -> Option<Program> {
 /// ntfs 卷标字段 128 个 UTF-16 码元、VFAT 卷标字段 11 字节、exfat 11 个 UTF-16 码元、
 /// swap 的 `volume_name[16]`（xstrncpy 至多 15 字节）。
 pub fn label_problem(kind: ContentKind, label: &str) -> Option<String> {
+    // 卷标作为取值参数交给外部工具；前导 `-` 会被工具按选项解析，故在唯一入口拒绝。
+    // 空串不以前导 `-` 开头，既有空串规则不变。
+    if label.starts_with('-') {
+        return Some(format!(
+            "label {label:?} starts with `-` — it would be parsed as a tool option; \
+             choose a label without a leading dash"
+        ));
+    }
     match kind {
         // ext 超级块卷标字段 s_volume_name[16] 按字节存放，不要求结尾 NUL：填满 16 字节
         // 是合法值，超出即拒绝，不把判决留给工具的参数错误。
@@ -243,6 +251,28 @@ mod tests {
 
         // 没有卷标字段的内容不在这里拒绝：能力闸会先把它们拦下。
         assert!(label_problem(ContentKind::Lvm2Pv, "anything").is_none());
+    }
+
+    #[test]
+    fn labels_starting_with_a_dash_are_refused_for_every_writable_family() {
+        let writable = [
+            ContentKind::Filesystem(FsKind::Ext),
+            ContentKind::Filesystem(FsKind::Xfs),
+            ContentKind::Filesystem(FsKind::Btrfs),
+            ContentKind::Filesystem(FsKind::Ntfs),
+            ContentKind::Filesystem(FsKind::Vfat),
+            ContentKind::Filesystem(FsKind::Exfat),
+            ContentKind::Swap,
+        ];
+        for kind in writable {
+            assert!(label_program(kind).is_some(), "{kind:?} 应为可写卷标族");
+            assert!(
+                label_problem(kind, "-rf").is_some(),
+                "{kind:?} 必须拒绝前导 `-` 的卷标"
+            );
+        }
+        // 空串仍走既有容量规则，不被前导判断误伤。
+        assert!(label_problem(ContentKind::Filesystem(FsKind::Ext), "").is_none());
     }
 
     #[test]

@@ -29,9 +29,8 @@ use crate::platform::PlatformError;
 
 /// 持锁后重探身份，判断计划指向的是否仍是当前目标。
 ///
-/// 目标能读出 Strong 身份时，它必须与计划身份相符；计划身份若是用户声明的名字，
-/// 它本就没有设备事实可再核对，此时只要目标仍证明不了自身身份即成立——若目标
-/// 忽然给出 Strong 身份，说明载体已换，按变化拒绝。
+/// 设备事实身份必须能读出 Strong 且与计划身份相符；声明名身份的目标自身出不了事实，
+/// 重探读不出可比较身份时仍按同一目标对待。其余读不出可比较身份的情况按已变拒绝。
 pub(crate) fn identity_still_matches(
     platform: &dyn crate::platform::Platform,
     target: &std::path::Path,

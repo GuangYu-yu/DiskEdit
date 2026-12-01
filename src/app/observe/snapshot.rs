@@ -155,7 +155,7 @@ impl std::fmt::Display for CaptureError {
 }
 
 /// 目标的基本事实。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TargetFacts {
     /// 用户给出的路径原文。
     pub display: String,
@@ -169,7 +169,7 @@ pub struct TargetFacts {
 }
 
 /// 一次完整观察的结果：`layout` 与 `check` 消费。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub target: TargetFacts,
     pub table: TableView,
@@ -185,7 +185,7 @@ impl Snapshot {
 }
 
 /// `records show` 消费的现场：目标、记录与占用，不含分区表。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RecordSiteSnapshot {
     pub target: TargetFacts,
     pub record: RecordState,
@@ -193,14 +193,14 @@ pub struct RecordSiteSnapshot {
 }
 
 /// `records *` 消费的现场：目标与记录。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RecordSnapshot {
     pub target: TargetFacts,
     pub record: RecordState,
 }
 
 /// `undo`/`replay`/`release` 消费的现场：目标、记录、占用，以及目标是否为分区节点。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RecoverSnapshot {
     pub target: TargetFacts,
     pub record: RecordState,

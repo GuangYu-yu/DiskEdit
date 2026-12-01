@@ -1,8 +1,14 @@
 //! 生成物守卫：参考、能力矩阵、退出码与双语对照表必须与生成器逐字一致。
 //!
 //! 手改生成物，或改了命令声明/目录却没有重新生成，这里都会失败。
+//!
+//! 文档归属：`docs/` 根下的每个条目必须能归入三类之一——由 docsgen 生成、登记为
+//! en/zh 双语对、登记为允许单语并写明理由；靠"不在清单里"获得豁免的情况不允许存在。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+
+mod support;
 
 /// 生成物根目录：仓库根。
 fn root() -> PathBuf {
@@ -15,8 +21,8 @@ fn read(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()))
 }
 
-/// 双语对照覆盖的文档：英文（生成或手写）与中文译本。
-const BILINGUAL: &[(&str, &str)] = &[
+/// 登记为 en/zh 双语对的文档：英文侧与中文侧段落一一对应，任一增删段都会红。
+const BILINGUAL_PAIRS: &[(&str, &str)] = &[
     ("docs/en/reference.md", "docs/zh/reference.md"),
     (
         "docs/en/capability-matrix.md",
@@ -26,6 +32,12 @@ const BILINGUAL: &[(&str, &str)] = &[
     ("docs/en/internals.md", "docs/zh/internals.md"),
     ("docs/en/interop.md", "docs/zh/interop.md"),
 ];
+
+/// 登记为允许单语的根级文档及理由：它不是面向双语用户的指南，因此不要求译文。
+const MONOLINGUAL: &[(&str, &str)] = &[(
+    "docs/policy.md",
+    "策略说明：兜底与拒绝政策的论证，面向维护者，不是双语用户指南",
+)];
 
 #[test]
 fn generated_docs_match_their_sources() {
@@ -43,7 +55,7 @@ fn generated_docs_match_their_sources() {
     }
 
     // 双语逐段对照表：英文与中文一侧的任何增删段都会让这里失败。
-    let texts: Vec<(String, String, String, String)> = BILINGUAL
+    let texts: Vec<(String, String, String, String)> = BILINGUAL_PAIRS
         .iter()
         .map(|(en, zh)| (en.to_string(), read(en), zh.to_string(), read(zh)))
         .collect();
@@ -74,16 +86,87 @@ fn generated_docs_match_their_sources() {
     }
 }
 
+/// 文档归属闸：根级条目必须属于生成产物、登记双语对或登记单语三类之一。
+#[test]
+fn root_docs_belong_to_a_registered_class() {
+    let root = root();
+    let docs = root.join("docs");
+
+    let generated: BTreeSet<&str> = diskedit::docsgen::files()
+        .iter()
+        .map(|(path, _)| *path)
+        .chain(std::iter::once(diskedit::docsgen::I18N_CATALOGUE))
+        .collect();
+
+    let mut bilingual_en: BTreeSet<&str> = BTreeSet::new();
+    let mut bilingual_zh: BTreeSet<&str> = BTreeSet::new();
+    for (en, zh) in BILINGUAL_PAIRS {
+        bilingual_en.insert(*en);
+        bilingual_zh.insert(*zh);
+        assert!(root.join(en).is_file(), "双语对英文侧缺失: {en}");
+        assert!(root.join(zh).is_file(), "双语对中文侧缺失: {zh}");
+    }
+
+    for (path, reason) in MONOLINGUAL {
+        assert!(!reason.trim().is_empty(), "{path} 登记为单语必须写明理由");
+        assert!(root.join(path).is_file(), "登记的单语文档不存在: {path}");
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    for entry in support::top_level_entries(&docs) {
+        let relative = entry
+            .strip_prefix(&root)
+            .expect("条目位于 docs 之下")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if entry.is_dir() {
+            if relative != "docs/en" && relative != "docs/zh" {
+                errors.push(format!("未登记的 docs 子目录: {relative}"));
+            }
+            continue;
+        }
+        let registered = generated.contains(relative.as_str())
+            || bilingual_en.contains(relative.as_str())
+            || bilingual_zh.contains(relative.as_str())
+            || MONOLINGUAL.iter().any(|(path, _)| *path == relative);
+        if !registered {
+            errors.push(format!(
+                "根级文档 {relative} 不属于生成产物、双语对或登记单语三类之一"
+            ));
+        }
+    }
+
+    // en/zh 目录内每个 Markdown 都必须登记在双语对里。
+    for language in ["docs/en", "docs/zh"] {
+        let directory = root.join(language);
+        for entry in support::top_level_entries(&directory) {
+            let relative = entry
+                .strip_prefix(&root)
+                .expect("条目位于 docs 之下")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let registered = if language == "docs/en" {
+                bilingual_en.contains(relative.as_str())
+            } else {
+                bilingual_zh.contains(relative.as_str())
+            };
+            if !registered {
+                errors.push(format!("{relative} 未登记为双语对成员"));
+            }
+        }
+    }
+
+    assert!(errors.is_empty(), "文档归属未登记: {errors:?}");
+}
+
 /// 双语目录只放 Markdown：机器可读的对照表固定放 `docs/catalogue.json`。
 /// 任何把 JSON/其他产物塞进 `docs/en`、`docs/zh` 的行为都会被这条挡下。
 #[test]
 fn bilingual_docs_hold_only_markdown() {
     for language in ["docs/en", "docs/zh"] {
         let directory = root().join(language);
-        let entries = std::fs::read_dir(&directory)
-            .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", directory.display()));
-        for entry in entries {
-            let path = entry.expect("目录项可读").path();
+        let entries = support::top_level_entries(&directory);
+        for path in entries {
             assert_eq!(
                 path.extension().and_then(|extension| extension.to_str()),
                 Some("md"),

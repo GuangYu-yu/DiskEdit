@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::platform::{
     Carrier, DeviceMatch, LoopBinding, MountFacts, Occupancy, PartitionMount, Platform,
     PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind, ToolRun,
+    execution,
 };
 
 mod record;
@@ -173,24 +174,27 @@ impl Platform for LinuxPlatform {
     }
 
     fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun> {
-        let executable = tools::executable(program);
+        let executable = tools::locate(program)
+            .ok_or_else(|| PlatformError::not_applicable(tools::locate_failure(program)))?;
         // `Err` 只表示"程序没启动"；启动之后等不到退出状态属于结局不可知，用
         // `code: None` 回答，不能让调用方以为目标一个字节都没动。
-        let child = Command::new(executable)
-            .args(args)
+        let mut command = Command::new(&executable);
+        command.args(args);
+        execution::lock_environment(&mut command);
+        let child = command
             // 采集输出而不让它继承到本进程的终端：调用方按 ToolRun 判断结局。
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| PlatformError::io(Path::new(executable), error))?;
+            .map_err(|error| PlatformError::io(&executable, error))?;
         match child.wait_with_output() {
             Ok(output) => {
                 // 成功时调用方不会复读输出，把原样字节转写到本进程 stderr，
                 // 保留工具的进度与诊断可见性；失败时由错误文案引用 stderr。
                 if output.status.code() == Some(0) {
                     let mut terminal = io::stderr().lock();
-                    let _ = terminal.write_all(&output.stdout);
-                    let _ = terminal.write_all(&output.stderr);
+                    drop(terminal.write_all(&output.stdout));
+                    drop(terminal.write_all(&output.stderr));
                 }
                 Ok(ToolRun {
                     code: output.status.code(),
@@ -201,7 +205,7 @@ impl Platform for LinuxPlatform {
             Err(error) => Ok(ToolRun {
                 code: None,
                 stdout: String::new(),
-                stderr: format!("cannot collect {executable}'s status: {error}"),
+                stderr: format!("cannot collect {}'s status: {error}", executable.display()),
             }),
         }
     }
@@ -219,14 +223,20 @@ impl Platform for LinuxPlatform {
     }
 
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
-        let output = Command::new(tools::executable(Program::Losetup))
+        let executable = tools::locate(Program::Losetup).ok_or_else(|| {
+            PlatformError::not_applicable(tools::locate_failure(Program::Losetup))
+        })?;
+        let mut command = Command::new(executable);
+        command
             .arg("--find")
             .arg("--show")
             .arg("--offset")
             .arg(offset.to_string())
             .arg("--sizelimit")
             .arg(len.to_string())
-            .arg(path)
+            .arg(path);
+        execution::lock_environment(&mut command);
+        let output = command
             .output()
             .map_err(|error| PlatformError::io(path, error))?;
         if !output.status.success() {
@@ -236,11 +246,13 @@ impl Platform for LinuxPlatform {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        let device = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if device.is_empty() {
+        let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if reported.is_empty() {
             return Err(PlatformError::parse("losetup reported no device"));
         }
-        Ok(LoopBinding::new(PathBuf::from(device)))
+        let device = execution::validate_loop_device(&reported)
+            .ok_or_else(|| PlatformError::parse("losetup reported an unexpected device path"))?;
+        Ok(LoopBinding::new(device))
     }
 
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
@@ -338,12 +350,25 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn remove_directory_tree(&self, path: &Path) -> PlatformResult<()> {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(PlatformError::io(path, error)),
+        }
+    }
+
     fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf> {
         let suffix = self.entropy(8)?;
         let name = format!("diskedit.{tag}.{}", hex(&suffix));
         let path = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&path).map_err(|error| PlatformError::io(&path, error))?;
         Ok(path)
+    }
+
+    fn restrict_directory(&self, path: &Path) -> PlatformResult<()> {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| PlatformError::io(path, error))
     }
 
     fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
@@ -371,12 +396,12 @@ impl StateLock for ExclusiveLock {}
 
 impl Drop for LoopBinding {
     fn drop(&mut self) {
-        drop(
-            Command::new(tools::executable(Program::Losetup))
-                .arg("--detach")
-                .arg(&self.device)
-                .output(),
-        );
+        let mut command = match tools::locate(Program::Losetup) {
+            Some(path) => Command::new(path),
+            None => Command::new(tools::executable(Program::Losetup)),
+        };
+        execution::lock_environment(&mut command);
+        drop(command.arg("--detach").arg(&self.device).output());
     }
 }
 
@@ -466,35 +491,31 @@ impl TargetHandle for LinuxHandle {
         self.sector_size
     }
 
+    fn raw_fd(&self) -> Option<i32> {
+        Some(self.file.as_raw_fd())
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         FileExt::read_at(&self.file, buf, offset)
             .map_err(|error| PlatformError::io(&self.path, error))
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> PlatformResult<usize> {
-        // 普通文件的长度会随外部截断而变：每次写入前取此刻长度，不用打开时缓存，
-        // 否则越界写会静默稀疏扩展目标。
-        if self.kind == TargetKind::File {
-            let current = self
-                .file
-                .metadata()
-                .map_err(|error| PlatformError::io(&self.path, error))?
-                .len();
-            let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
-                PlatformError::io(
-                    &self.path,
-                    io::Error::new(io::ErrorKind::InvalidInput, "write range overflows u64"),
-                )
-            })?;
-            if end > current {
-                return Err(PlatformError::io(
-                    &self.path,
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("write [{offset}, {end}) extends past the target length {current}"),
-                    ),
-                ));
-            }
+        // 普通文件的长度会随外部截断而变：每次写入前取此刻长度；块设备用打开时记下的
+        // 长度。两个分支共用同一条区间判据，越界即拒，不静默稀疏扩展目标。
+        let target_len = match self.kind {
+            TargetKind::BlockDevice => Some(self.len),
+            TargetKind::File => Some(
+                self.file
+                    .metadata()
+                    .map_err(|error| PlatformError::io(&self.path, error))?
+                    .len(),
+            ),
+            TargetKind::Other => None,
+        };
+        if let Some(target_len) = target_len {
+            execution::write_range_end(offset, buf.len(), target_len)
+                .map_err(|error| PlatformError::io(&self.path, error))?;
         }
         FileExt::write_at(&self.file, buf, offset)
             .map_err(|error| PlatformError::io(&self.path, error))
@@ -604,6 +625,18 @@ fn mount_facts(path: &Path) -> PlatformResult<MountFacts> {
         disk: Path::new("/dev").join(disk_name),
         partition: number,
     })
+}
+
+/// 两条挂载/交换记录的来源路径是否指向同一对象。
+///
+/// 两边都先按 `/proc` 八进制转义还原，再各自 canonicalize；解析不到时回退到
+/// 还原后的字面路径。来源比较只保留这一份口径，不在别处另写一套转义或归一化。
+fn mount_source_eq(left: &str, right: &str) -> bool {
+    fn resolve(text: &str) -> PathBuf {
+        let raw = PathBuf::from(unescape_mount(text));
+        std::fs::canonicalize(&raw).unwrap_or(raw)
+    }
+    resolve(left) == resolve(right)
 }
 
 /// `/proc/self/mounts` 把空格、制表、换行与反斜杠写成八进制转义。
@@ -810,7 +843,7 @@ fn resize_partition_live(
     } else {
         file_fingerprint(&metadata)
     };
-    if !expected.is_declared() && !fingerprint.matches(expected) {
+    if !fingerprint.matches(expected) {
         return Err(PlatformError::not_applicable(
             "the opened disk is not the target the plan was made for",
         ));
@@ -1105,12 +1138,12 @@ fn block_occupancy(path: &Path, _metadata: &std::fs::Metadata) -> PlatformResult
 }
 
 fn block_occupancy_in(sysfs: &Path, path: &Path) -> PlatformResult<Occupancy> {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = path.to_string_lossy();
     if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts")
         && let Some(mount) = mounts
             .lines()
             .filter_map(|line| line.split_whitespace().next())
-            .find(|source| Path::new(source) == canonical)
+            .find(|source| mount_source_eq(source, &target))
     {
         return Ok(Occupancy::Used {
             evidence: format!("mounted from {mount}"),
@@ -1121,7 +1154,7 @@ fn block_occupancy_in(sysfs: &Path, path: &Path) -> PlatformResult<Occupancy> {
             .lines()
             .skip(1)
             .filter_map(|line| line.split_whitespace().next())
-            .any(|source| Path::new(source) == canonical)
+            .any(|source| mount_source_eq(source, &target))
     {
         return Ok(Occupancy::Used {
             evidence: "active swap area".to_owned(),
@@ -1367,6 +1400,18 @@ mod tests {
         root
     }
 
+    #[test]
+    fn restricted_directory_is_owner_only() {
+        let root = temporary_root("r14");
+        LinuxPlatform.restrict_directory(&root).expect("目录可收敛");
+        let mode = std::fs::metadata(&root)
+            .expect("目录可读")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "临时目录只对属主开放");
+    }
+
     fn link_holder(sysfs: &Path, device: &str, holder: &str) {
         std::fs::create_dir_all(
             sysfs
@@ -1376,6 +1421,29 @@ mod tests {
                 .join(holder),
         )
         .expect("holder 节点可建立");
+    }
+
+    #[test]
+    fn mount_source_eq_decodes_escape_slash_and_canonicalizes_both_sides() {
+        let root = temporary_root("m6");
+        let target = root.join("diskedit m6.img");
+        std::fs::write(&target, b"x").expect("镜像可写");
+        let target_text = target.to_string_lossy().into_owned();
+        let escaped = target_text.replace(' ', "\\040");
+        let with_slash = format!("{target_text}/");
+        assert!(
+            mount_source_eq(&escaped, &target_text),
+            "八进制转义还原后两侧应判同一对象"
+        );
+        assert!(
+            mount_source_eq(&target_text, &with_slash),
+            "尾斜杠不改变对象归属"
+        );
+        assert!(
+            !mount_source_eq(&escaped, "/dev/does/not/match"),
+            "不同对象必须判不同"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 
     #[test]
@@ -1572,5 +1640,30 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_block_device_write_past_the_open_length_is_refused() {
+        let directory = temporary_root("x03");
+        let path = directory.join("stub.img");
+        std::fs::write(&path, vec![0u8; 4096]).expect("临时文件可写");
+        let file = File::open(&path).expect("可打开");
+        let mut handle = LinuxHandle {
+            path: path.clone(),
+            file,
+            len: 4096,
+            kind: TargetKind::BlockDevice,
+            sector_size: Some(512),
+        };
+        let error = handle
+            .write_at(4090, &[0xde, 0xad, 0xbe])
+            .expect_err("越过块设备打开长度的写必须被拒绝");
+        assert!(error.to_string().contains("extends past"), "{error}");
+        // 区间内写入成立，且能被读回。
+        handle.write_at(0, &[0x01]).expect("区间内写入成立");
+        let mut buffer = [0u8; 1];
+        assert_eq!(handle.read_at(0, &mut buffer).expect("可读回"), 1);
+        assert_eq!(buffer, [0x01]);
+        std::fs::remove_dir_all(&directory).expect("清理临时根");
     }
 }

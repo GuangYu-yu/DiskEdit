@@ -10,6 +10,8 @@
 //! 写了一半"与"别的程序改过"分开：只有当前字节是原像、写后字节或其唯一断点切分时，
 //! 才允许把原像写回。
 
+use crate::record::seal;
+use crate::region::Region;
 use crate::table::crc32;
 
 /// 单条原像摘要的字节数。
@@ -202,11 +204,19 @@ impl Frame {
             if !after.is_empty() && after.len() != data_len {
                 return Err(FrameError::PostimageLengthMismatch);
             }
+            let data = bytes[header_end..data_end].to_vec();
+            if !data.is_empty() && data.len() as u64 != len {
+                return Err(FrameError::PreimageLengthMismatch);
+            }
+            Region::sized(offset, len).map_err(|_| FrameError::RegionGeometry { offset, len })?;
+            if seal::content_digest16(&data) != digest {
+                return Err(FrameError::RegionDigestMismatch);
+            }
             regions.push(Preimage {
                 offset,
                 len,
                 digest,
-                data: bytes[header_end..data_end].to_vec(),
+                data,
                 after,
             });
             cursor = after_end;
@@ -265,6 +275,10 @@ pub enum FrameError {
     PostimageLengthMismatch,
     /// 原像字节数超出 `u32`。
     PreimageTooLarge,
+    /// 区间几何在地址空间内倒置或溢出。
+    RegionGeometry { offset: u64, len: u64 },
+    /// 区间摘要与原像字节重算结果不符。
+    RegionDigestMismatch,
 }
 
 impl std::fmt::Display for FrameError {
@@ -285,6 +299,13 @@ impl std::fmt::Display for FrameError {
                 f.write_str("frame postimage length does not match its preimage")
             }
             Self::PreimageTooLarge => f.write_str("frame preimage exceeds the size limit"),
+            Self::RegionGeometry { offset, len } => write!(
+                f,
+                "frame region [{offset}, +{len}) is inverted or overflows the address space"
+            ),
+            Self::RegionDigestMismatch => {
+                f.write_str("frame region digest does not match its preimage bytes")
+            }
         }
     }
 }
@@ -300,6 +321,7 @@ mod tests {
     use super::*;
 
     fn frame(seq: u32, kind: FrameKind, completed: bool) -> Frame {
+        let empty = seal::content_digest16(&[]);
         Frame {
             seq,
             kind,
@@ -310,14 +332,14 @@ mod tests {
                 Preimage {
                     offset: 512,
                     len: 4096,
-                    digest: [0x11; PREIMAGE_DIGEST_BYTES],
+                    digest: empty,
                     data: Vec::new(),
                     after: Vec::new(),
                 },
                 Preimage {
                     offset: 8192,
                     len: 512,
-                    digest: [0x22; PREIMAGE_DIGEST_BYTES],
+                    digest: empty,
                     data: Vec::new(),
                     after: Vec::new(),
                 },
@@ -339,6 +361,7 @@ mod tests {
     fn table_preimage_bytes_survive_the_round_trip() {
         let mut original = frame(0, FrameKind::Preimage, false);
         original.regions[0].data = vec![0xab; 4096];
+        original.regions[0].digest = seal::content_digest16(&original.regions[0].data);
         let mut bytes = Vec::new();
         original.encode_into(&mut bytes).expect("编码应成立");
         let (parsed, _) = Frame::parse(&bytes).expect("解析应成立");
@@ -350,6 +373,7 @@ mod tests {
     fn postimage_bytes_survive_the_round_trip() {
         let mut original = frame(0, FrameKind::Preimage, false);
         original.regions[0].data = vec![0xab; 4096];
+        original.regions[0].digest = seal::content_digest16(&original.regions[0].data);
         original.regions[0].after = vec![0xcd; 4096];
         let mut bytes = Vec::new();
         original.encode_into(&mut bytes).expect("编码应成立");
@@ -379,6 +403,50 @@ mod tests {
             original.encode_into(&mut bytes),
             Err(FrameError::PreimageLengthMismatch)
         );
+    }
+
+    #[test]
+    fn a_region_digest_that_does_not_match_the_preimage_is_rejected() {
+        let mut original = frame(0, FrameKind::Preimage, false);
+        original.regions[0].len = 64;
+        original.regions[0].data = vec![0xab; 64];
+        original.regions[0].digest = [0xff; PREIMAGE_DIGEST_BYTES];
+        let mut bytes = Vec::new();
+        original.encode_into(&mut bytes).expect("编码应成立");
+        assert!(matches!(
+            Frame::parse(&bytes),
+            Err(FrameError::RegionDigestMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_region_geometry_that_overflows_the_address_space_is_rejected() {
+        let mut original = frame(0, FrameKind::Preimage, false);
+        original.regions[0].offset = u64::MAX;
+        original.regions[0].len = 1;
+        let mut bytes = Vec::new();
+        original.encode_into(&mut bytes).expect("编码应成立");
+        assert!(matches!(
+            Frame::parse(&bytes),
+            Err(FrameError::RegionGeometry { .. })
+        ));
+    }
+
+    #[test]
+    fn a_region_length_that_disagrees_with_the_preimage_is_rejected() {
+        let mut original = frame(0, FrameKind::Preimage, false);
+        original.regions[0].len = 4;
+        original.regions[0].data = vec![0xab; 4];
+        original.regions[0].digest = seal::content_digest16(&original.regions[0].data);
+        let mut bytes = Vec::new();
+        original.encode_into(&mut bytes).expect("编码应成立");
+        // 篡改区间长度字段：原像字节数仍为 4。
+        let len_at = FRAME_PREFIX_BYTES + 8;
+        bytes[len_at..len_at + 8].copy_from_slice(&8u64.to_le_bytes());
+        assert!(matches!(
+            Frame::parse(&bytes),
+            Err(FrameError::PreimageLengthMismatch)
+        ));
     }
 
     #[test]

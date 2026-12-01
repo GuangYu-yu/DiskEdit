@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+use diskedit::platform::remove_tree_best_effort;
 use diskedit::platform::{OnlineRequest, Platform, host};
 use diskedit_core::fs::FsKind;
 
@@ -177,6 +179,56 @@ fn run(argv: &[&str]) {
         "{argv:?} 失败: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// 载体拿到的必须是宿主已打开、已加锁的那个对象：句柄描述符与打开路径指向同一
+/// inode，而不是会话启动时按路径另开一份。路径事后被换成别的文件也不影响已持有的
+/// 句柄。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
+    use std::os::unix::fs::MetadataExt;
+
+    use diskedit::platform::linux::carrier::session::Disk;
+
+    let root = std::env::temp_dir().join(format!("diskedit-x05-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&root).expect("临时根可建");
+    let image = root.join("image.img");
+    std::fs::write(&image, vec![0u8; 4096]).expect("镜像可写");
+    let other = root.join("other.img");
+    std::fs::write(&other, vec![0u8; 8192]).expect("另一镜像可写");
+
+    let disk = Disk::open(&image).expect("句柄可打开");
+    let fd = disk.raw_fd().expect("Linux 句柄提供描述符");
+
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fd 来自已打开的句柄；stat 缓冲由本函数持有。
+    let rc = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    assert_eq!(rc, 0, "fstat 成功");
+    let fd_stat = unsafe { stat.assume_init() };
+    let image_meta = std::fs::metadata(&image).expect("路径元数据可读");
+    assert_eq!(
+        fd_stat.st_dev,
+        image_meta.dev(),
+        "描述符必须指向打开时的对象"
+    );
+    assert_eq!(
+        fd_stat.st_ino,
+        image_meta.ino(),
+        "描述符必须指向打开时的对象"
+    );
+    let other_meta = std::fs::metadata(&other).expect("另一镜像元数据可读");
+    assert_ne!(
+        fd_stat.st_ino,
+        other_meta.ino(),
+        "不得按路径重开到另一份对象"
+    );
+    assert_eq!(disk.len, image_meta.len());
+    assert_eq!(disk.path(), image.as_path());
+
+    // 临时根里有镜像与挂载点，必须整棵删掉；清理失败不影响本条判定，故走 best-effort 入口。
+    remove_tree_best_effort(&host(), &root);
 }
 
 /// 帧读写的超时闸门：不回帧的对端不得让宿主线程永久挂起。

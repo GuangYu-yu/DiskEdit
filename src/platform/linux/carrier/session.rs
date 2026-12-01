@@ -2,13 +2,14 @@
 //!
 //! 会话只负责把请求送达来宾并把几何带回来；记录、锁与退出码留在宿主。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::platform::{
     DiskWriteRequest, OnlineReport, OnlineRequest, Platform, PlatformError, PlatformResult,
+    TargetHandle,
 };
 
 use super::manifest::Bundle;
@@ -16,8 +17,11 @@ use super::protocol::{self, Reply};
 use super::qemu::Guest;
 
 /// 宿主上的整盘：来宾将通过 virtio-blk 看到它的当前内容。
+///
+/// 句柄在打开时取得并一直持有；载体转交的是这个已打开、已加锁的对象，不再按路径
+/// 重新打开一份——路径在打开之后被换成别的文件，来宾看到的仍是原对象。
 pub struct Disk {
-    pub path: PathBuf,
+    handle: Box<dyn TargetHandle>,
     pub len: u64,
     pub sector: u64,
 }
@@ -28,11 +32,22 @@ impl Disk {
         let sector = handle.resolved_sector_size().ok_or_else(|| {
             PlatformError::not_supported("the disk does not report a logical sector size")
         })?;
+        let len = handle.len();
         Ok(Self {
-            path: path.to_path_buf(),
-            len: handle.len(),
+            handle,
+            len,
             sector,
         })
+    }
+
+    /// 打开时使用的路径，只用于诊断与报文，不用于重新打开对象。
+    pub fn path(&self) -> &Path {
+        self.handle.path()
+    }
+
+    /// 已打开句柄的描述符；载体经继承把同一对象交给来宾。
+    pub fn raw_fd(&self) -> Option<i32> {
+        self.handle.raw_fd()
     }
 }
 
@@ -52,13 +67,12 @@ pub struct Session {
 impl Session {
     /// 启动来宾并完成握手；`sector` 声明目标逻辑块大小。
     pub fn open(bundle: &Bundle, disk: &Disk, sector: u64, token: String) -> PlatformResult<Self> {
-        let mut guest = Guest::start(
-            &bundle.kernel,
-            &bundle.initramfs,
-            &disk.path,
-            sector,
-            &token,
-        )?;
+        let fd = disk.raw_fd().ok_or_else(|| {
+            PlatformError::not_supported(
+                "this host's target handle exposes no descriptor for the VM carrier",
+            )
+        })?;
+        let mut guest = Guest::start(&bundle.kernel, &bundle.initramfs, fd, sector, &token)?;
         expect(&mut guest, "boot", BOOT_TIMEOUT)?;
         guest.write(&protocol::hello(
             &token,

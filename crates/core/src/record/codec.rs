@@ -13,7 +13,7 @@ use crate::fingerprint::Fingerprint;
 use crate::table::crc32;
 
 /// 一份完整解码的记录。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DecodedRecord {
     pub body: RecordBody,
     pub frames: Vec<Frame>,
@@ -56,6 +56,10 @@ pub enum RecordError {
     PostimageLengthMismatch,
     /// 原像字节数超出 `u32`。
     PreimageTooLarge,
+    /// 区间几何倒置或溢出地址空间。
+    RegionGeometry { offset: u64, len: u64 },
+    /// 区间摘要与原像字节重算结果不符。
+    RegionDigestMismatch,
 }
 
 impl std::fmt::Display for RecordError {
@@ -93,6 +97,13 @@ impl std::fmt::Display for RecordError {
                 f.write_str("record postimage length does not match its preimage")
             }
             Self::PreimageTooLarge => f.write_str("record preimage exceeds the size limit"),
+            Self::RegionGeometry { offset, len } => write!(
+                f,
+                "record region [{offset}, +{len}) is inverted or overflows the address space"
+            ),
+            Self::RegionDigestMismatch => {
+                f.write_str("record region digest does not match its preimage bytes")
+            }
         }
     }
 }
@@ -120,6 +131,8 @@ impl From<FrameError> for RecordError {
             FrameError::PreimageLengthMismatch => Self::PreimageLengthMismatch,
             FrameError::PostimageLengthMismatch => Self::PostimageLengthMismatch,
             FrameError::PreimageTooLarge => Self::PreimageTooLarge,
+            FrameError::RegionGeometry { offset, len } => Self::RegionGeometry { offset, len },
+            FrameError::RegionDigestMismatch => Self::RegionDigestMismatch,
         }
     }
 }
@@ -190,6 +203,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
     Ok(DecodedRecord { body, frames })
 }
 
+// accepted-residual: D-CRC — 记录三段校验用 CRC32，只检偶然位翻转、不抗刻意改写后重算；撤回条件是威胁模型扩大或需要跨机搬运记录。
 /// 写出载荷固定前缀。
 pub fn encode_body(body: &RecordBody, out: &mut Vec<u8>) {
     let start = out.len();
@@ -256,6 +270,7 @@ mod tests {
     use super::*;
     use crate::fingerprint::Strength;
     use crate::record::frame::{FrameKind, Preimage};
+    use crate::record::seal;
 
     fn body() -> RecordBody {
         RecordBody {
@@ -279,7 +294,7 @@ mod tests {
             regions: vec![Preimage {
                 offset: 1024,
                 len: 512,
-                digest: [0x33; 16],
+                digest: seal::content_digest16(&[]),
                 data: Vec::new(),
                 after: Vec::new(),
             }],
@@ -288,10 +303,13 @@ mod tests {
 
     #[test]
     fn round_trip_is_exact() {
+        let expected = body();
         let frames = vec![frame(0), frame(1), frame(2)];
-        let bytes = encode(&body(), &frames).expect("编码应成立");
+        let bytes = encode(&expected, &frames).expect("编码应成立");
         let decoded = decode(&bytes).expect("解码应成立");
-        assert_eq!(decoded.body, body());
+        assert!(decoded.body.target.matches(expected.target));
+        assert_eq!(decoded.body.length_generation, expected.length_generation);
+        assert_eq!(decoded.body.plan_digest, expected.plan_digest);
         assert_eq!(decoded.frames, frames);
     }
 
@@ -301,7 +319,7 @@ mod tests {
         named.target = Fingerprint::declared("export-a");
         let bytes = encode(&named, &[]).expect("编码应成立");
         let decoded = decode(&bytes).expect("解码应成立");
-        assert_eq!(decoded.body.target, named.target);
+        assert!(decoded.body.target.matches(named.target));
         assert!(decoded.body.target.is_declared(), "声明来源必须落盘并读回");
 
         let mut unusable = body();
@@ -326,7 +344,10 @@ mod tests {
         let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
-        assert_eq!(decode(&bytes), Err(RecordError::PayloadCrcMismatch));
+        assert!(matches!(
+            decode(&bytes),
+            Err(RecordError::PayloadCrcMismatch)
+        ));
     }
 
     #[test]
@@ -334,25 +355,31 @@ mod tests {
         let mut payload = Vec::new();
         encode_body(&body(), &mut payload);
         payload[0] ^= 0xff;
-        assert_eq!(decode_body(&payload), Err(RecordError::BodyCrcMismatch));
+        assert!(matches!(
+            decode_body(&payload),
+            Err(RecordError::BodyCrcMismatch)
+        ));
     }
 
     #[test]
     fn frame_sequence_must_be_contiguous() {
         let bytes = encode(&body(), &[frame(1)]).expect("编码应成立");
-        assert_eq!(
+        assert!(matches!(
             decode(&bytes),
             Err(RecordError::FrameSequence {
                 expected: 0,
                 actual: 1
             })
-        );
+        ));
     }
 
     #[test]
     fn frames_after_a_terminal_frame_are_rejected() {
         let bytes = encode(&body(), &[frame(0), frame(1), frame(2), frame(3)]).expect("编码应成立");
-        assert_eq!(decode(&bytes), Err(RecordError::FramesAfterTerminal));
+        assert!(matches!(
+            decode(&bytes),
+            Err(RecordError::FramesAfterTerminal)
+        ));
     }
 
     #[test]
@@ -383,10 +410,10 @@ mod tests {
         let last = appended.len() - 1;
         appended[last] ^= 0xff;
         bytes.extend_from_slice(&appended);
-        assert_eq!(
+        assert!(matches!(
             decode(&bytes),
             Err(RecordError::FrameCrcMismatch { seq: 1 })
-        );
+        ));
     }
 
     #[test]
@@ -398,9 +425,9 @@ mod tests {
         let interior = appended.len() - 8;
         appended[interior] ^= 0xff;
         bytes.extend_from_slice(&appended);
-        assert_eq!(
+        assert!(matches!(
             decode(&bytes),
             Err(RecordError::FrameCrcMismatch { seq: 1 })
-        );
+        ));
     }
 }

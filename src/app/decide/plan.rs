@@ -1,9 +1,11 @@
 //! 已判定的计划：有序步骤、摘要与目标身份。
 //!
-//! 写目标的计划必须携带强身份；只读计划不带身份。构造时计算摘要，之后不再
-//! 改动步骤，确认阶段只做比对。
+//! 写目标的计划必须携带可写身份（设备事实或受控声明名）；只读计划不带身份。构造时
+//! 计算摘要，之后不再改动步骤，确认阶段只做比对。
 
-use diskedit_core::fingerprint::{Fingerprint, Strength};
+use diskedit_core::fingerprint::Fingerprint;
+
+use super::identity::WriteIdentity;
 
 use super::OccupancySnapshot;
 use super::digest::plan_digest;
@@ -21,7 +23,7 @@ pub struct PartitionGeometry {
 }
 
 /// 一份有序计划。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Plan {
     steps: Vec<Step>,
     digest: [u8; 32],
@@ -39,14 +41,13 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 构造会写目标的计划；身份必须是可比较等级。
-    pub fn write(steps: Vec<Step>, identity: Fingerprint) -> Result<Self, super::Refusal> {
-        if identity.strength() != Strength::Strong {
-            return Err(super::Refusal::IdentityUnprovable {
-                why: "target identity is insufficient for the plan".to_owned(),
-            });
-        }
+    /// 构造会写目标的计划；身份必须是可写计划身份（设备事实或受控声明名）。
+    pub fn write(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+    ) -> Result<Self, super::Refusal> {
         validate_steps(&steps)?;
+        let identity = identity.into().inner();
         let digest = plan_digest(Some(identity), &steps);
         Ok(Self {
             steps,
@@ -75,15 +76,14 @@ impl Plan {
 
     /// 构造落盘由外部工具或内核接口承担的计划。
     ///
-    /// 这类计划同样要求确认与强身份：外部工具会改动目标字节或目标之外的
+    /// 这类计划同样要求确认与可写身份：外部工具会改动目标字节或目标之外的
     /// 外部状态。
-    pub fn external(steps: Vec<Step>, identity: Fingerprint) -> Result<Self, super::Refusal> {
-        if identity.strength() != Strength::Strong {
-            return Err(super::Refusal::IdentityUnprovable {
-                why: "target identity is insufficient for the external-state plan".to_owned(),
-            });
-        }
+    pub fn external(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+    ) -> Result<Self, super::Refusal> {
         validate_steps(&steps)?;
+        let identity = identity.into().inner();
         let digest = plan_digest(Some(identity), &steps);
         Ok(Self {
             steps,
@@ -178,6 +178,12 @@ fn validate_steps(steps: &[Step]) -> Result<(), super::Refusal> {
     if steps.is_empty() {
         return Err(super::Refusal::PlanDigestMismatch);
     }
+    // 一份计划至多一个 LVM 步骤：PV 缩链与 PV 增长链互斥，两个一起排会在锁内
+    // 互相改对方刚动过的元数据。
+    let lvm_count = steps.iter().filter(|step| step.kind.is_lvm()).count();
+    if lvm_count > 1 {
+        return Err(super::Refusal::PlanDigestMismatch);
+    }
     for (index, step) in steps.iter().enumerate() {
         if steps[..index].contains(step) {
             return Err(super::Refusal::PlanDigestMismatch);
@@ -191,14 +197,26 @@ fn validate_steps(steps: &[Step]) -> Result<(), super::Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use diskedit_core::fingerprint::StrongFingerprint;
     use diskedit_core::region::Region;
 
     use super::*;
     use crate::app::decide::Refusal;
+    use crate::app::decide::identity::DeclaredIdentity;
     use crate::app::decide::step::StepKind;
 
-    fn identity() -> Fingerprint {
+    fn identity() -> StrongFingerprint {
         Fingerprint::strong([0x21; 32])
+            .try_strong()
+            .expect("设备事实指纹可收窄")
+    }
+
+    #[test]
+    fn unusable_fingerprint_cannot_narrow_to_a_write_identity() {
+        // 不可用等级既收窄不出 Attested，也包装不成 Declared。
+        let unusable = Fingerprint::unusable([0x11; 32]);
+        assert!(unusable.try_strong().is_none());
+        assert!(DeclaredIdentity::from_declared(unusable).is_none());
     }
 
     fn write_step() -> Step {
@@ -227,6 +245,37 @@ mod tests {
         let step = write_step();
         assert!(matches!(
             Plan::write(vec![step.clone(), step], identity()),
+            Err(Refusal::PlanDigestMismatch)
+        ));
+    }
+
+    fn lvm_shrink_step(region: Region) -> Step {
+        Step::new(
+            StepKind::LvmPvShrink {
+                partition: 1,
+                start_bytes: 0,
+                bytes: 1024,
+            },
+            vec![region],
+        )
+    }
+
+    #[test]
+    fn a_plan_carries_at_most_one_lvm_step() {
+        let region = Region::sized(0, 512).expect("区间");
+        let grow = Step::new(
+            StepKind::LvmGrowChain {
+                partition: 1,
+                start_bytes: 0,
+                old_bytes: 512,
+                new_bytes: 1024,
+                grow_lv: false,
+                lv: None,
+            },
+            vec![region],
+        );
+        assert!(matches!(
+            Plan::write(vec![lvm_shrink_step(region), grow], identity()),
             Err(Refusal::PlanDigestMismatch)
         ));
     }

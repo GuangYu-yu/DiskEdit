@@ -125,8 +125,8 @@ fn outcomes_and_refusals_map_to_the_seven_codes() {
     );
     assert_eq!(exit::exit_of_refusal(&Refusal::TableMissing), exit::REFUSED);
     assert_eq!(
-        exit::exit_of_refusal(&Refusal::MountNotBlockDevice {
-            source: "/dev/sda".to_owned()
+        exit::exit_of_refusal(&Refusal::PlatformCannotRunTools {
+            why: "no tools on this host".to_owned()
         }),
         exit::UNSUPPORTED
     );

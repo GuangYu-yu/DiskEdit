@@ -4,7 +4,9 @@
 //! 扩容时先写表、后扩文件系统；收缩时先缩文件系统、后写表。
 //! 表字节由纯核的编辑判据生成，执行层只消费由此得到的写段。
 
-use diskedit_core::fs::{ContentKind, FsKind, Program, Support, Verb, catalog};
+use diskedit_core::fs::{
+    ContentKind, FsKind, MountNeed, Program, ShrinkFloor, Support, Verb, catalog,
+};
 use diskedit_core::table::create::Segment;
 use diskedit_core::table::edit::{self, GptTable};
 
@@ -73,10 +75,14 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
                 .to_owned(),
         });
     }
-    let Some(identity) = snapshot.target.identity else {
+    let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let sector = snapshot.target.sector_size;
     if sector == 0 {
@@ -117,24 +123,21 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let free = free_right(&table.used_ranges(), old_end, last_usable);
+    let free = match free_right(&table.used_ranges(), old_end, last_usable) {
+        Ok(free) => free,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
 
     // `--allow-move` 只在 GPT 上成立（MBR 已在上面拒绝）：让 `grow` 能吃掉右侧被
     // 邻接分区占住的空间，并把这些分区整体右移。
     let relocatable = matches!(table, Resizable::Gpt(_)) && resize.allow_move;
     // `grow --allow-move` 的天花板：右侧分区整体右移后仍要落在 last usable 之内，
     // 因此可扩的量 = 右侧空隙 + 盘尾余量。
-    // 判定层禁止 `saturating_*`（见 tests/arithmetic.rs）：这里用显式 checked 减法，
-    // 不允许 clippy 反向改回折中写法。
-    #[allow(clippy::manual_saturating_arithmetic)]
     let grow_ceiling = if relocatable && resize.size.as_ref() == Some(&SizeSpec::Grow) {
-        let tail = table
-            .used_ranges()
-            .iter()
-            .map(|&(_, end)| end)
-            .filter(|&end| end > old_end)
-            .max()
-            .map_or(last_usable, |end| last_usable.checked_sub(end).unwrap_or(0));
+        let tail = match relocation_tail(&table.used_ranges(), old_end, last_usable) {
+            Ok(tail) => tail,
+            Err(refusal) => return Decision::Refuse(refusal),
+        };
         match old_end
             .checked_add(free)
             .and_then(|sum| sum.checked_add(tail))
@@ -237,10 +240,25 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         new_bytes,
         sector,
     };
-    // ext 收缩写前闸：最小尺寸在离线采集阶段由只读探针取到。
+    // 档案标注收缩也需要挂载的文件系统，在离线现场收缩不成立：先要求挂载，
+    // 不把收缩排进计划。
+    if shrink
+        && snapshot.online.is_none()
+        && matches!(
+            catalog::profile(partition.content).mount,
+            MountNeed::GrowAndShrink
+        )
+    {
+        return Decision::Refuse(Refusal::MountRequired);
+    }
+    // 档案标注收缩下限由只读探针采集的族：最小尺寸在离线采集阶段取到。
     // 目标小于最小值即拒绝，探针本身失败按"最小值未知"拒绝；两者都发生在任何
     // 写盘之前。layout、dry-run 与 MBR 路径共用同一判据。
-    if shrink && !resize.no_fs && partition.content == ContentKind::Filesystem(FsKind::Ext) {
+    let floor_probed = matches!(
+        catalog::profile(partition.content).shrink_floor,
+        ShrinkFloor::Probed
+    );
+    if shrink && !resize.no_fs && floor_probed {
         match &snapshot.min_bytes {
             Some(Ok(minimum)) if geometry.new_bytes < *minimum => {
                 return Decision::Refuse(Refusal::BelowMinimumSize {
@@ -708,7 +726,9 @@ mod proven {
 
 /// PV 链所需的外部程序必须在现场采集时都可用。
 fn require_lvm_tools(snapshot: &ResizeSnapshot, grow_lv: bool) -> Result<(), Refusal> {
-    let mut required = vec![Program::Pvs, Program::Pvresize];
+    let mut required = Vec::new();
+    required.push(Program::Pvs);
+    required.push(Program::Pvresize);
     if grow_lv {
         required.push(Program::Lvs);
         required.push(Program::Lvextend);
@@ -880,10 +900,24 @@ fn filesystem_step(
     Ok(Some(Step::new(kind, vec![region])))
 }
 
-/// 右侧连续空闲的扇区数。
-fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
+/// 右侧连续空闲的 LBA：选中分区末端到右侧第一个占用分区起点之间的空隙；右侧无占用
+/// 时空隙到 last usable。
+///
+/// 占用末端越过 last usable 说明表解析自相矛盾，按表损坏拒绝；越界不能折成 0，
+/// 否则扩缩判定会把被占空间当成空闲。算出的空隙起点早于选中末端（空隙为负）时同样
+/// 按表损坏拒绝，不做减法回绕。
+fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> Result<u64, Refusal> {
     if old_end >= last_usable {
-        return 0;
+        return Ok(0);
+    }
+    for &(_, end) in used {
+        if end > last_usable {
+            return Err(Refusal::TableDamaged {
+                why: format!(
+                    "a blocking partition ends at LBA {end}, past the last usable LBA {last_usable}"
+                ),
+            });
+        }
     }
     let mut next = last_usable;
     for &(start, _end) in used {
@@ -891,10 +925,34 @@ fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
             next = start - 1;
         }
     }
-    // 循环条件保证 `next` 不低于 `old_end`：初值是更大的 `last_usable`，
-    // 更新值是 `start - 1` 且 `start > old_end`。
-    debug_assert!(next >= old_end);
-    next - old_end
+    next.checked_sub(old_end)
+        .ok_or_else(|| Refusal::TableDamaged {
+            why: "a partition on the right starts at or before the selected partition end"
+                .to_owned(),
+        })
+}
+
+/// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
+/// 时余量即 last usable。
+///
+/// 占用末端越过 last usable 说明表解析自相矛盾，按表损坏拒绝；越界不能折成 0，
+/// 否则后续加法会把天花板算大。
+fn relocation_tail(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> Result<u64, Refusal> {
+    let Some(max_end) = used
+        .iter()
+        .map(|&(_, end)| end)
+        .filter(|&end| end > old_end)
+        .max()
+    else {
+        return Ok(last_usable);
+    };
+    last_usable
+        .checked_sub(max_end)
+        .ok_or_else(|| Refusal::TableDamaged {
+            why: format!(
+                "a blocking partition ends at LBA {max_end}, past the last usable LBA {last_usable}"
+            ),
+        })
 }
 
 fn table_step(
@@ -965,10 +1023,14 @@ fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
             why: "--chunk has no effect on a superfloppy — there is nothing to relocate".to_owned(),
         });
     }
-    let Some(identity) = snapshot.target.identity else {
+    let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let current = snapshot.target.bytes;
     let Some(size) = &resize.size else {
@@ -1215,10 +1277,14 @@ fn pv_online_decide(
                     .to_owned(),
         });
     }
-    let Some(identity) = snapshot.target.identity else {
+    let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let sector = snapshot.target.sector_size;
     if sector == 0 {
@@ -1238,7 +1304,10 @@ fn pv_online_decide(
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let free = free_right(&table.used_ranges(), old_end, last_usable);
+    let free = match free_right(&table.used_ranges(), old_end, last_usable) {
+        Ok(free) => free,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let new_end = match resolve_end(
         resize,
         EndContext {
@@ -1395,10 +1464,14 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
             what: "the mounted partition does not match the selected partition".to_owned(),
         });
     }
-    let Some(identity) = snapshot.target.identity else {
+    let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let sector = snapshot.target.sector_size;
     if sector == 0 {
@@ -1418,7 +1491,10 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let free = free_right(&table.used_ranges(), old_end, last_usable);
+    let free = match free_right(&table.used_ranges(), old_end, last_usable) {
+        Ok(free) => free,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let new_end = match resolve_end(
         resize,
         EndContext {
@@ -1458,8 +1534,8 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         });
     }
     let filesystem = if shrink {
-        // 在线收缩只有 btrfs 支持；其余族仍拒绝。
-        if !matches!(partition.content, ContentKind::Filesystem(FsKind::Btrfs)) {
+        // 在线收缩的族与程序由档案给出；档案没有在线收缩方式的内容仍拒绝。
+        let Some(program) = catalog::online_shrink(partition.content) else {
             return Decision::Refuse(Refusal::OnlineShrink {
                 why: format!(
                     "{} cannot shrink while mounted; unmount it and shrink through the offline \
@@ -1467,17 +1543,21 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
                     partition.content.as_str()
                 ),
             });
-        }
+        };
+        let Some(filesystem) = partition.content.filesystem() else {
+            return Decision::Refuse(Refusal::NoFilesystem {
+                number,
+                what: partition.content.as_str().to_owned(),
+            });
+        };
         if !snapshot
             .tools
             .iter()
-            .any(|(known, ok)| *known == Program::Btrfs && *ok)
+            .any(|(known, ok)| *known == program && *ok)
         {
-            return Decision::Refuse(Refusal::ToolMissing {
-                program: Program::Btrfs,
-            });
+            return Decision::Refuse(Refusal::ToolMissing { program });
         }
-        FsKind::Btrfs
+        filesystem
     } else {
         match online_filesystem(partition.content, number, &snapshot.tools) {
             Ok(filesystem) => filesystem,
@@ -1934,7 +2014,11 @@ fn fs_offline(snapshot: &FilesystemSnapshot) -> Decision {
         Ok(partition) => partition,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let identity = match filesystem::identity(snapshot) {
+    let fingerprint = match filesystem::identity(snapshot) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let identity = match super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -2083,10 +2167,14 @@ fn filesystem_online(snapshot: &FilesystemSnapshot, requested: Option<&SizeSpec>
     if let Some((program, _)) = snapshot.tools.iter().find(|(_, available)| !available) {
         return Decision::Refuse(Refusal::ToolMissing { program: *program });
     }
-    let Ok(identity) = filesystem::identity(snapshot) else {
+    let Ok(fingerprint) = filesystem::identity(snapshot) else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
         });
+    };
+    let identity = match super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let region = match filesystem::region(selected) {
         Ok(region) => region,
@@ -2127,6 +2215,37 @@ mod tests {
             ),
             "解析不出分区记录的 MBR 必须拒绝，不能按无占用继续"
         );
+    }
+
+    #[test]
+    fn a_blocking_partition_past_last_usable_is_refused_not_folded_to_zero() {
+        // 占用末端 4096 越过 last usable 3000：旧写法把越界折成 0 继续算天花板，
+        // 这里必须按表损坏拒绝。
+        let used = [(2048u64, 4096u64)];
+        assert!(matches!(
+            relocation_tail(&used, 1024, 3000),
+            Err(Refusal::TableDamaged { .. })
+        ));
+        // 末端落在 last usable 之内：余量可表达。
+        assert_eq!(relocation_tail(&used, 1024, 5000).expect("余量可表达"), 904);
+        // 右侧无占用：盘尾余量即 last usable。
+        assert_eq!(relocation_tail(&[], 1024, 5000).expect("右侧空闲"), 5000);
+    }
+
+    #[test]
+    fn free_right_gap_covers_adjacent_boundary_empty_table_and_reversed_end() {
+        // 右侧分区起点紧接选中末端：空隙为 0。
+        assert_eq!(
+            free_right(&[(1025u64, 2048u64)], 1024, 5000).expect("邻接边界可表达"),
+            0
+        );
+        // 选中末端不早于 last usable：右侧没有可表达的空隙，返回 0。
+        assert_eq!(
+            free_right(&[], 5000, 3000).expect("末端不早于 last usable"),
+            0
+        );
+        // 右侧无占用：空隙即 last usable 与选中末端之差。
+        assert_eq!(free_right(&[], 1024, 5000).expect("右侧空闲"), 3976);
     }
 
     fn lvm_facts(allocated_end: Result<u64, LvmError>) -> LvmFacts {

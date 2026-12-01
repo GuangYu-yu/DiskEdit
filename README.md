@@ -131,6 +131,7 @@ Identification (`layout`): ext, xfs, btrfs, f2fs, ntfs, vfat, exfat, swap, squas
 - [docs/en/internals.md](docs/en/internals.md) — behaviour boundaries: capability gate, occupancy and locking, target identity, recovery records, resume semantics, external tools, verification scope.
 - [docs/en/interop.md](docs/en/interop.md) — working with qcow2/vmdk/vdi, remote targets and sparse images around the tool: commands, seams and what is unverified.
 - [docs/policy.md](docs/policy.md) — fallback and refusal policy: when continuing is safe, when to refuse, and which state belongs to this tool.
+- [docs/en/internals.md](docs/en/internals.md#accepted-residuals) — behaviours deliberately not promised today: the fact and observable behaviour of each accepted residual; the implementation site and this section each carry an `accepted-residual` marker, cross-checked one-to-one by `tests/declarations.rs`.
 
 ## License
 

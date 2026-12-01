@@ -10,6 +10,8 @@ use diskedit::platform::{Occupancy, TargetKind};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{Frame, FrameKind, Preimage, RecordBody, encode};
 
+mod support;
+
 const TARGET: Fingerprint = Fingerprint::strong([0x42; 32]);
 const OTHER: Fingerprint = Fingerprint::strong([0x99; 32]);
 const MIB: u64 = 1024 * 1024;
@@ -310,14 +312,11 @@ mod cli {
     }
 
     fn abandoned(directory: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(directory)
-            .expect("记录目录可读")
-            .map(|entry| {
-                entry
-                    .expect("目录项可读")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
+        let mut names: Vec<String> = crate::support::top_level_entries(directory)
+            .iter()
+            .filter_map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
             })
             .filter(|name| name.ends_with(".abandoned"))
             .collect();

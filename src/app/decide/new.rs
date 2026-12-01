@@ -131,7 +131,11 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         },
         regions,
     );
-    match Plan::write(vec![step], identity) {
+    let strong = match super::write_identity(identity) {
+        Ok(strong) => strong,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    match Plan::write(vec![step], strong) {
         Ok(plan) => Decision::Execute {
             plan: plan
                 .with_request_digest(request_digest)

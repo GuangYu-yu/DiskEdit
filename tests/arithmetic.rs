@@ -35,29 +35,15 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) {
-    if directory.is_file() {
-        out.push(directory.to_path_buf());
-        return;
-    }
-    if !directory.is_dir() {
-        return;
-    }
-    for entry in std::fs::read_dir(directory).expect("判定层目录可读") {
-        let path = entry.expect("目录项可读").path();
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
 fn offences(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for layer in LAYERS {
-        let mut files = Vec::new();
-        rust_files(&root.join(layer), &mut files);
+        let path = root.join(layer);
+        if !path.exists() {
+            continue;
+        }
+        let files = support::collect_paths(&[path], &support::WalkOptions::rust_paths())
+            .expect("源码遍历失败");
         for file in files {
             let text = std::fs::read_to_string(&file).expect("逻辑层源文件可读");
             let code = code_only(&text);
@@ -256,7 +242,9 @@ fn every_step_kind() -> Vec<StepKind> {
 /// 清单，两者就会在这里分叉。
 #[test]
 fn plan_region_requirement_follows_access_writes_target_bytes() {
-    let identity = Fingerprint::strong([0x5a; 32]);
+    let identity = Fingerprint::strong([0x5a; 32])
+        .try_strong()
+        .expect("强身份");
     for kind in every_step_kind() {
         let expects_regions = kind.access().writes_target_bytes();
         let accepted = Plan::write(vec![Step::new(kind.clone(), Vec::new())], identity).is_ok();

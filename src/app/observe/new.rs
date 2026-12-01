@@ -46,7 +46,7 @@ pub enum PriorState {
 }
 
 /// `new` 消费的现场。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct NewSnapshot {
     pub target: TargetFacts,
     pub occupancy: Occupancy,

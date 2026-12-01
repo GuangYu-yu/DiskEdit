@@ -48,7 +48,7 @@ pub enum TableFacts {
 }
 
 /// `add` / `delete` / `set` 消费的现场。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct EditSnapshot {
     pub target: TargetFacts,
     pub occupancy: Occupancy,
