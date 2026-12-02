@@ -207,7 +207,7 @@ jobs:
           # 这些驱动必须内建：初始化进程没有 modprobe，模块不会在来宾里加载。
           # virtio-rng 是文档里写明的来宾熵源；init 没有 modprobe，因此必须内建。
           for option in CONFIG_EXT4_FS CONFIG_VIRTIO_BLK CONFIG_VIRTIO_PCI CONFIG_HW_RANDOM_VIRTIO CONFIG_BLK_DEV_LOOP CONFIG_DEVTMPFS; do
-            if ! printf '%s\n' "$config_text" | grep -q "^$option=y"; then
+            if ! grep -q "^$option=y" <<<"$config_text"; then
               echo "$option is not built into kernel $kernel_version" >&2
               exit 1
             fi

@@ -13,9 +13,9 @@ use crate::platform::{
 };
 
 use super::manifest::Bundle;
-use super::{direct_io_matches, fd_flags};
 use super::protocol::{self, Reply};
 use super::qemu::Guest;
+use super::{direct_io_matches, fd_flags};
 
 /// 宿主上的整盘：来宾将通过 virtio-blk 看到它的当前内容。
 ///

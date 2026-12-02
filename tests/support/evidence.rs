@@ -222,6 +222,8 @@ fn git_status_lines(root: &Path) -> Result<(), String> {
             "--",
             ".",
             ":!tmp",
+            ":!target",
+            ":!Cargo.lock",
         ])
         .output()
         .map_err(|error| format!("cannot run git status: {error}"))?;
