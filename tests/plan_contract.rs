@@ -98,23 +98,21 @@ fn record(anchor: &str) {
     }));
 }
 
-/// 发布流程显式关闭等价对照：调用方传 `equivalence: false`，被调作业以该输入为
-/// 执行条件。两半都读到才构成"发布不跑对照"，只查一侧会在删掉 `if` 后仍然为真。
+/// 发布只构建并发布，不运行测试，也不读取测试结论来阻塞：测试是独立工作流。
+/// 两侧都读到才构成"发布不碰测试"：复用测试工作流，或查询测试运行来挡发布，
+/// 任一种都算把测试重新塞回发布路径。
 #[test]
-fn release_does_not_gate_on_equivalence() {
+fn the_release_does_not_run_or_wait_for_tests() {
     let build = read(&root().join(".github/workflows/build.yml"));
-    let caller = job_block(&build, "test");
     assert!(
-        caller.contains("equivalence: false"),
-        "发布流程必须以 equivalence: false 调用测试"
+        !build.contains("uses: ./.github/workflows/tests.yml"),
+        "发布流程不得复用测试工作流"
     );
-    let tests = read(&root().join(".github/workflows/tests.yml"));
-    let job = job_block(&tests, "equivalence");
     assert!(
-        job.contains("if: ${{ inputs.equivalence }}"),
-        "等价对照作业必须由 equivalence 输入决定是否执行"
+        !build.contains("gh run list"),
+        "发布流程不得查询测试结论来阻塞发布"
     );
-    record("tests/plan_contract.rs::release_does_not_gate_on_equivalence");
+    record("tests/plan_contract.rs::the_release_does_not_run_or_wait_for_tests");
 }
 
 /// root 档必须把场景输出放出来，不能只留一句测试框架摘要。

@@ -1,22 +1,45 @@
 name: 构建和发布
 
-# 触发：推送 v* 标签，或手动。
+# 手动触发并填写版本号；标签由发布作业在该提交上创建。默认是预发布，
+# 需要人工取消预发布标记后才会成为最新版；勾选正式发布则直接成为最新版。
+# 同一版本号不能发布两次。测试是 tests.yml 的事：发布不运行测试，也不等待
+# 测试结论，填好版本号就构建并发布。
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（不带 v，例如 1.1.0）
+        required: true
+        type: string
+      latest:
+        description: 勾选后作为最新正式版发布；默认只发预发布
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  # 发布前复用 tests.yml 跑同一套检查（lint / root / 载体）。
-  # 等价对照仍在测试流程里运行，但发布流水线不因它阻塞。
-  # 需要单独跑对照时直接 dispatch tests.yml（其 equivalence 输入默认 true）。
-  test:
-    uses: ./.github/workflows/tests.yml
-    with:
-      equivalence: false
+  prepare:
+    name: 校验版本号
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "版本号格式不合法：$VERSION（示例：1.1.0）" >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "标签 v$VERSION 已存在，不能重复发布" >&2
+            exit 1
+          fi
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
   matrix:
     runs-on: ubuntu-latest
@@ -32,9 +55,9 @@ jobs:
           arr+=('{"os":"Linux","arch":"ARM64_GNU","target":"aarch64-unknown-linux-gnu","runner":"ubuntu-latest","bin":"DiskEdit"}')
           echo "include=[$(IFS=,; echo "${arr[*]}")]" >> $GITHUB_OUTPUT
 
-  release:
+  build:
     name: 构建 ${{ matrix.entry.os }} ${{ matrix.entry.arch }}
-    needs: [matrix, test]
+    needs: [prepare, matrix]
     runs-on: ${{ matrix.entry.runner }}
     strategy:
       fail-fast: false
@@ -51,6 +74,8 @@ jobs:
         with:
           version: 0.17.0
       - name: 构建 release
+        env:
+          DISKEDIT_VERSION: ${{ inputs.version }}
         run: |
           cargo install --locked cargo-zigbuild --version 0.24.1
           cargo zigbuild --release --target ${{ matrix.entry.target }}
@@ -60,17 +85,31 @@ jobs:
           cp target/${{ matrix.entry.target }}/release/${{ matrix.entry.bin }} dist/
           tar czf DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}.tar.gz -C dist $(basename ${{ matrix.entry.bin }})
           sha256sum DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}.tar.gz > DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}.tar.gz.sha256
-      - name: 挂到 GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            DiskEdit-*.tar.gz
-            DiskEdit-*.tar.gz.sha256
-          generate_release_notes: true
-      - name: 上传 artifact（手动触发时）
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}
           path: DiskEdit-*.tar.gz*
+          if-no-files-found: error
+
+  # 所有目标都构建成功后一次性挂到一个预发布上；并行的矩阵作业各自发布
+  # 会争着创建同一个标签，留下草稿或缺失资产。
+  publish:
+    name: 发布预发布版本
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: DiskEdit ${{ inputs.version }}
+          prerelease: ${{ !inputs.latest }}
+          make_latest: ${{ inputs.latest && 'true' || 'false' }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.tar.gz.sha256

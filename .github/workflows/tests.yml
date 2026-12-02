@@ -1,25 +1,25 @@
-name: 全量测试
+name: 测试
 
-# 手动触发，或由 build.yml 复用同一套。
+# 唯一的测试定义：main 推送自动运行，也可手动触发。
+# 发布流水线不复用本工作流，只读取同一提交在这里的结论。
 #
 # 作业分工：
 #   lint          —— clippy / fmt，告警即失败
 #   cargo-test    —— 非 root 的全部 Rust target
 #   root          —— 把 runner 当一次性专用测试机，以 root 跑全部 target：
 #                    loop/mount/文件系统工具类用例在这里真正执行，不进来宾
-#   equivalence   —— 旧基线二进制对照；发布流水线可显式关闭（equivalence: false）
+#   equivalence   —— 从固定提交构建旧实现作为行为对照
 #   carrier       —— 载体语义：只有这一档在 job 内启动 QEMU；有 KVM 用 KVM，没有则用 TCG
 env:
   CARRIER_BUNDLE_DIR: ${{ github.workspace }}/target/carrier-bundle
 
 on:
+  push:
+    branches: [main]
+    # 只改工作流文件不触发全套；需要时手动 dispatch。
+    paths-ignore:
+      - '.github/**'
   workflow_dispatch:
-    inputs:
-      equivalence:
-        description: 是否运行旧基线等价对照
-        type: boolean
-        default: true
-  workflow_call:
     inputs:
       equivalence:
         description: 是否运行旧基线等价对照
@@ -59,7 +59,7 @@ jobs:
             tests/contract.rs::a_missing_root_is_refused_everywhere,
             tests/refusal_surface.rs::every_refusal_variant_is_constructed_outside_the_declaration,
             tests/process_surface.rs::the_carrier_never_attaches_a_network_device,
-            tests/plan_contract.rs::release_does_not_gate_on_equivalence,
+            tests/plan_contract.rs::the_release_does_not_run_or_wait_for_tests,
             tests/plan_contract.rs::the_root_job_keeps_scenario_output,
             tests/plan_contract.rs::the_carrier_has_its_own_gated_job,
             tests/plan_contract.rs::the_ci_jobs_are_the_expected_set,
@@ -106,27 +106,27 @@ jobs:
             cargo test --test evidence_gate -- --nocapture
 
   equivalence:
-    # G7：旧基线二进制是行为 oracle。资产取自 main-latest release，摘要写死在
-    # 这里——main-latest 一旦被换成别的构建（例如把新实现发上去），对照会直接
-    # 失败而不是变成"新实现与自己比"。换基线是显式动作：改这里的两行。
+    # 旧实现是行为 oracle：从固定提交现场构建，不依赖发布资产。
+    # 换基线是显式动作：改这一个提交号，并确认 tests/equivalence.rs 的漂移登记。
     # 新→旧命令行翻译由 tests/equivalence.rs 的 legacy 适配层完成。
-    # 对照仍在测试流程里跑，但发布流水线可以显式关闭，不再阻塞发布。
     name: 等价对照（旧基线二进制）
-    if: ${{ inputs.equivalence }}
+    if: ${{ github.event_name == 'push' || inputs.equivalence }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: 下载旧基线二进制（main-latest，摘要固定）
+      - name: 构建旧基线（固定提交）
+        env:
+          BASELINE_REV: d82cba6002ccf2eac1501e46a3e7dd2f5112c5d7
         run: |
+          git worktree add /tmp/baseline-tree "$BASELINE_REV"
+          cargo build --release --manifest-path /tmp/baseline-tree/Cargo.toml --bin DiskEdit
           mkdir -p /tmp/baseline
-          url=https://github.com/GuangYu-yu/DiskEdit/releases/download/main-latest/DiskEdit_linux_amd64_GNU.tar.gz
-          digest=86a8c592a4ce942ea7f9d8408507f9084fd850a418cc90b82b23ec0fa3732003
-          curl -fsSL -o /tmp/baseline/base.tgz "$url"
-          echo "$digest  /tmp/baseline/base.tgz" | sha256sum -c -
-          tar xzf /tmp/baseline/base.tgz -C /tmp/baseline
+          cp /tmp/baseline-tree/target/release/DiskEdit /tmp/baseline/DiskEdit
           chmod +x /tmp/baseline/DiskEdit
           /tmp/baseline/DiskEdit --version
       - name: 以 root 运行等价对照
@@ -171,8 +171,7 @@ jobs:
           cargo build --bin DiskEdit
           bundle_dir="$CARRIER_BUNDLE_DIR"
           worker_bin="target/debug/DiskEdit"
-          version=$(cargo metadata --format-version 1 \
-            | jq -r '.packages[] | select(.name == "DiskEdit") | .version')
+          version=$("$worker_bin" --version | awk '{print $2}')
           arch="$(uname -m)"
           mkdir -p "$bundle_dir/bin"
           kernel_source=$(ls -1 /boot/vmlinuz-* | grep -v -- '-azure$' | head -n 1)
