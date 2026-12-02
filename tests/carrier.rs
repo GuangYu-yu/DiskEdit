@@ -441,6 +441,7 @@ fn run(argv: &[&str]) {
 fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
     use std::os::unix::fs::MetadataExt;
 
+    use diskedit::platform::PlatformError;
     use diskedit::platform::linux::carrier::session::Disk;
 
     let root = carrier_dir().join(format!("x05-{}", std::process::id()));
@@ -451,7 +452,16 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
     let other = root.join("other.img");
     std::fs::write(&other, vec![0u8; 8192]).expect("另一镜像可写");
 
-    let disk = Disk::open(&image).expect("句柄可打开");
+    // 载体必须用 O_DIRECT 打开目标；所在文件系统不支持时明确跳过，而不是假装通过。
+    let disk = match Disk::open(&image) {
+        Ok(disk) => disk,
+        Err(PlatformError::NotSupported(message)) => {
+            eprintln!("跳过：宿主文件系统不支持 O_DIRECT：{message}");
+            remove_tree_best_effort(&host(), &root);
+            return;
+        }
+        Err(error) => panic!("句柄可打开: {error}"),
+    };
     let fd = disk.raw_fd().expect("Linux 句柄提供描述符");
 
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();

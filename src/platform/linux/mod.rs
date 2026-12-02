@@ -517,11 +517,14 @@ impl TargetHandle for LinuxHandle {
         // 块设备可能被外部进程经分区节点或 O_DIRECT 改写。整盘节点与分区节点是不同
         // 的 inode，各有页缓存，内核不保证二者一致；先丢掉这段范围的干净页，本次
         // 读取就落到设备后端。DONTNEED 不动脏页，本进程刚写的字节仍从缓存读回。
-        // 空读取必须跳过：fadvise 的 len=0 表示"到文件尾"，会丢掉整个设备的缓存。
+        // 内核保留范围首尾的部分页，因此必须扩到整页才会真的丢弃；空读取跳过——
+        // fadvise 的 len=0 表示"到文件尾"，会丢掉整个设备的缓存。
         if self.kind.is_block_device() && !buf.is_empty() {
-            let start = libc::off_t::try_from(offset)
+            let (start, end) = page_aligned_span(offset, buf.len(), page_size())?;
+            let length = end - start;
+            let start = libc::off_t::try_from(start)
                 .map_err(|_| PlatformError::parse("block device read offset exceeds off_t"))?;
-            let length = libc::off_t::try_from(buf.len())
+            let length = libc::off_t::try_from(length)
                 .map_err(|_| PlatformError::parse("block device read length exceeds off_t"))?;
             // SAFETY: fd 由打开的句柄保证有效；DONTNEED 只丢弃干净页，不写用户缓冲。
             let advised = unsafe {
@@ -609,6 +612,23 @@ fn block_sector_size(file: &File) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// 本机页大小；`sysconf` 读不到时退回 4 KiB。arm64 可能是 16 KiB 或 64 KiB。
+fn page_size() -> u64 {
+    // SAFETY: sysconf 只读系统常量，无写回。
+    let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if value > 0 { value as u64 } else { 4096 }
+}
+
+/// 把 `[offset, offset+len)` 向外扩到整页。内核丢弃 DONTNEED 范围时会保留首尾的
+/// 部分页，不扩到页边界等于什么都没丢。
+fn page_aligned_span(offset: u64, len: usize, page: u64) -> PlatformResult<(u64, u64)> {
+    let end = offset
+        .checked_add(len as u64)
+        .and_then(|end| end.checked_add(page - 1))
+        .ok_or_else(|| PlatformError::parse("block device read range overflows"))?;
+    Ok((offset / page * page, end / page * page))
 }
 
 /// 本进程能否对这块设备执行分区表重读。
@@ -1459,6 +1479,33 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DONTNEED 会保留首尾部分页：分区起点上的 4 字节读必须扩到覆盖它的整页。
+    #[test]
+    fn a_block_read_is_discarded_by_whole_pages() {
+        assert_eq!(
+            page_aligned_span(4096 + 100, 4, 4096).expect("范围可扩"),
+            (4096, 8192)
+        );
+        assert_eq!(
+            page_aligned_span(4095, 2, 4096).expect("跨页范围可扩"),
+            (0, 8192)
+        );
+        assert_eq!(
+            page_aligned_span(0, 4096, 4096).expect("整页范围不变"),
+            (0, 4096)
+        );
+        // 页大小不能写死 4 KiB：arm64 可能是 16 KiB 或 64 KiB。
+        assert_eq!(
+            page_aligned_span(16384 + 7, 4, 16384).expect("大页范围可扩"),
+            (16384, 32768)
+        );
+    }
+
+    #[test]
+    fn a_block_read_range_overflow_is_refused() {
+        assert!(page_aligned_span(u64::MAX - 2, 4, 4096).is_err());
+    }
 
     #[test]
     fn state_files_are_private_and_written_atomically() {
