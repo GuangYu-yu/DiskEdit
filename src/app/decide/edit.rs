@@ -31,8 +31,7 @@ use super::step::{
     sectors_floor, span_bytes, span_sectors,
 };
 use super::{
-    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
-    repair,
+    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, Plan, Refusal, repair,
 };
 
 /// 判定 `move`：保持长度，把分区内容与条目平移到新起点。
@@ -1457,17 +1456,9 @@ fn record_path(snapshot: &EditSnapshot) -> String {
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
 }
 
-/// 本次观察得到的占用现场；设备形态下带上受影响分区的挂载、swap 与占用。
+/// 本次观察得到的占用现场；受影响分区的使用事实按 `Device`/`ImageContent` 原样带上。
 fn occupancy_snapshot(snapshot: &EditSnapshot) -> OccupancySnapshot {
-    let partition = snapshot
-        .partition_usage
-        .as_ref()
-        .map(|usage| PartitionUsage {
-            number: usage.number,
-            mount: usage.mount.clone(),
-            swap_active: usage.swap_active.clone(),
-            occupancy: usage.occupancy.clone(),
-        });
+    let partition = snapshot.partition_usage.as_ref().cloned();
     OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: snapshot.occupancy.clone(),

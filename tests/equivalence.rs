@@ -6,6 +6,7 @@
 use std::process::Command;
 
 mod fixtures;
+mod support;
 
 struct Scenario {
     name: &'static str,
@@ -535,6 +536,67 @@ fn code_owned(program: &std::path::Path, argv: &[String]) -> i32 {
         .expect("子进程应正常退出而不是被信号终止")
 }
 
+/// 有意偏差：旧版与现行实现对同一场景给出不同但各自正确的退出码。
+///
+/// 偏差集中登记，两侧都钉住：基线资产被换掉、候选语义漂移，任一方向都会红。
+/// 未登记场景仍要求严格相等，避免顺手放宽。
+struct Drift {
+    /// 场景名，必须与 `SCENARIOS` 中的名字逐字一致。
+    scenario: &'static str,
+    /// 旧基线在该场景的退出码。
+    baseline: i32,
+    /// 现行实现在该场景的退出码。
+    candidate: i32,
+}
+
+/// 有意偏差登记表。
+///
+/// 缺失目标：旧版把读不到降级为成功 + 空列表，现行契约是拒绝（见 `contract.rs`
+/// 的缺失目标用例）。这不是回归，而是有意收紧；因此不能要求两侧相等，也不能
+/// 把断言放宽成"0 或 3 都行"。
+const DRIFTS: &[Drift] = &[Drift {
+    scenario: "records list on a missing target",
+    baseline: 0,
+    candidate: 3,
+}];
+
+/// 偏差上限：超过就说明对照正在失去约束力，必须重新审视而不是继续登记。
+const DRIFT_LIMIT: usize = 4;
+
+/// 查一个场景的已登记偏差；未登记返回 `None`，调用方必须严格相等。
+fn drift_for(name: &str) -> Option<&'static Drift> {
+    DRIFTS.iter().find(|drift| drift.scenario == name)
+}
+
+/// 登记本身也受检：场景必须存在、两侧码必须不同、不得重复登记、总数有上限。
+#[test]
+fn registered_drifts_are_real_and_asymmetric() {
+    assert!(
+        DRIFTS.len() <= DRIFT_LIMIT,
+        "有意偏差超过上限 {DRIFT_LIMIT}：对照已失去约束力"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for drift in DRIFTS {
+        assert!(
+            SCENARIOS
+                .iter()
+                .any(|scenario| scenario.name == drift.scenario),
+            "登记了不存在的场景: {}",
+            drift.scenario
+        );
+        assert!(
+            seen.insert(drift.scenario),
+            "场景被重复登记: {}",
+            drift.scenario
+        );
+        assert_ne!(
+            drift.baseline, drift.candidate,
+            "两侧退出码相同就不该登记为偏差: {}",
+            drift.scenario
+        );
+    }
+}
+
 /// 两份字节之间所有不同的扇区；按扇区比较，GUID 等随机内容的逐字节差异不参与。
 fn changed_offsets(before: &[u8], after: &[u8]) -> Vec<usize> {
     let sector = 512;
@@ -571,14 +633,27 @@ fn owned(argv: &[&str]) -> Vec<String> {
     argv.iter().map(|token| (*token).to_owned()).collect()
 }
 
+/// 对照档的开关：必跑档缺基线即失败，其余环境允许明确的不适用。
+fn baseline_binary() -> Option<std::path::PathBuf> {
+    match std::env::var_os("DISKEDIT_BASELINE") {
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => {
+            assert!(
+                std::env::var("DISKEDIT_REQUIRE_EQUIVALENCE").as_deref() != Ok("1"),
+                "the equivalence suite is required but DISKEDIT_BASELINE is not set"
+            );
+            eprintln!("NotApplicable: 未提供 DISKEDIT_BASELINE，等价对照未执行");
+            None
+        }
+    }
+}
+
 // 对照前先经 `legacy` 适配（改名/形态合并），无等价物的条目跳过。
 #[test]
 fn both_binaries_agree_on_layout_json_fields() {
-    let Some(baseline) = std::env::var_os("DISKEDIT_BASELINE") else {
-        eprintln!("NotApplicable: 未提供 DISKEDIT_BASELINE，JSON 字段对照未执行");
+    let Some(baseline) = baseline_binary() else {
         return;
     };
-    let baseline = std::path::PathBuf::from(baseline);
     let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
     fixtures::prepare();
     let cases: &[&[&str]] = &[
@@ -633,11 +708,9 @@ fn both_binaries_agree_on_layout_json_fields() {
 /// 写场景必须各用自己的副本：两个二进制看到同一初始字节，互不污染。
 #[test]
 fn both_binaries_agree_on_write_scenarios() {
-    let Some(baseline) = std::env::var_os("DISKEDIT_BASELINE") else {
-        eprintln!("NotApplicable: 未提供 DISKEDIT_BASELINE，写场景对照未执行");
+    let Some(baseline) = baseline_binary() else {
         return;
     };
-    let baseline = std::path::PathBuf::from(baseline);
     let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
     fixtures::prepare();
     let cases: &[(&str, &str, &[&str])] = &[
@@ -686,11 +759,9 @@ fn both_binaries_agree_on_write_scenarios() {
 
 #[test]
 fn both_binaries_agree_on_table_edits() {
-    let Some(baseline) = std::env::var_os("DISKEDIT_BASELINE") else {
-        eprintln!("NotApplicable: 未提供 DISKEDIT_BASELINE，表编辑对照未执行");
+    let Some(baseline) = baseline_binary() else {
         return;
     };
-    let baseline = std::path::PathBuf::from(baseline);
     let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
     fixtures::prepare();
     let cases: &[(&str, &str, &[&str])] = &[
@@ -766,25 +837,69 @@ fn both_binaries_agree_on_table_edits() {
 
 #[test]
 fn both_binaries_agree_on_every_scenario() {
-    let Some(baseline) = std::env::var_os("DISKEDIT_BASELINE") else {
-        eprintln!("NotApplicable: 未提供 DISKEDIT_BASELINE，等价对照未执行");
+    let Some(baseline) = baseline_binary() else {
+        support::evidence::record(&support::evidence::Run {
+            gate: "equivalence",
+            anchors: &[
+                "tests/equivalence.rs::drift_for",
+                "tests/equivalence.rs::DISKEDIT_BASELINE",
+            ],
+            executor: "cargo-test",
+            acceleration: "none",
+            passed: 0,
+            failed: 0,
+            skipped: 1,
+            not_applicable: Some("DISKEDIT_BASELINE is not set"),
+            no_network: false,
+        });
         return;
     };
-    let baseline = std::path::PathBuf::from(baseline);
     let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
     fixtures::prepare();
+    let mut compared = 0;
 
     for scenario in SCENARIOS {
         let Some(reference) = legacy(&owned(scenario.argv)) else {
             // 新面没有旧等价物（如 add --dry-run），由候选侧用例覆盖。
             continue;
         };
+        compared += 1;
         let expected = code_owned(&baseline, &reference);
         let actual = code(&candidate, scenario.argv);
-        assert_eq!(
-            actual, expected,
-            "{} 的退出码不一致：基线 {expected}，本实现 {actual}",
-            scenario.name
-        );
+        eprintln!("{}: baseline={expected} candidate={actual}", scenario.name);
+        match drift_for(scenario.name) {
+            Some(drift) => {
+                assert_eq!(
+                    expected, drift.baseline,
+                    "{} 的基线退出码偏离登记值：基线漂移或资产被换掉",
+                    scenario.name
+                );
+                assert_eq!(
+                    actual, drift.candidate,
+                    "{} 的候选退出码偏离登记值：有意偏差变成了别的行为",
+                    scenario.name
+                );
+            }
+            None => assert_eq!(
+                actual, expected,
+                "{} 的退出码不一致：基线 {expected}，本实现 {actual}；若这是有意的收紧，必须在 DRIFTS 中两侧登记",
+                scenario.name
+            ),
+        }
     }
+
+    support::evidence::record(&support::evidence::Run {
+        gate: "equivalence",
+        anchors: &[
+            "tests/equivalence.rs::drift_for",
+            "tests/equivalence.rs::DISKEDIT_BASELINE",
+        ],
+        executor: "cargo-test",
+        acceleration: "none",
+        passed: compared,
+        failed: 0,
+        skipped: 0,
+        not_applicable: None,
+        no_network: false,
+    });
 }

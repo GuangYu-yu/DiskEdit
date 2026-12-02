@@ -77,13 +77,13 @@ pub(crate) fn write_identity(identity: Fingerprint) -> Result<WriteIdentity, Ref
 /// 计划期读到的一次占用现场。
 ///
 /// `scope` 说明占用结论是按哪个对象探测的；`occupancy` 是当时的结论，其中
-/// [`Occupancy::Unknown`] 表示读不出，不是空闲。设备形态下另记所选分区的挂载与
-/// swap 现场，未涉及单个分区时为 `None`。
+/// [`Occupancy::Unknown`] 表示读不出，不是空闲。涉及单个分区时另记该分区的使用
+/// 事实（设备形态带挂载与 swap，镜像形态只带内容），未涉及单个分区时为 `None`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OccupancySnapshot {
     pub scope: OccupancyScope,
     pub occupancy: Occupancy,
-    pub partition: Option<PartitionUsage>,
+    pub partition: Option<PartitionUsageFacts>,
 }
 
 /// 计划期占用结论的探测对象。
@@ -97,18 +97,6 @@ pub enum OccupancyScope {
     TargetThenPartition { number: u32 },
 }
 
-/// 计划期所选分区的挂载、swap 与分区设备占用现场。
-///
-/// 三项都用 [`Probe`] 记录：计划只可能在全部 `Known(空闲)` 时产生，执行前重探得到
-/// 的 `Unknown` 会与计划里的 `Known` 不等，从而拒绝写盘。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PartitionUsage {
-    pub number: u32,
-    pub mount: Probe<PartitionMount>,
-    pub swap_active: Probe<bool>,
-    pub occupancy: Probe<Occupancy>,
-}
-
 /// 占用三态的统一准入：只有确定空闲放行。
 ///
 /// 整目标 `Used` 与 `Unknown`、分区挂载/swap/holders 的 `Used` 与 `Unknown` 都拒绝；
@@ -120,22 +108,43 @@ pub(crate) fn admit_usage(
     admit_whole_occupancy(occupancy).or_else(|| partition.and_then(admit_partition_usage))
 }
 
-/// 整目标占用：`Used` 与 `Unknown` 都拒绝。
+/// 整目标占用：`Used`、多设备 btrfs 成员与 `Unknown` 都拒绝。
 pub(crate) fn admit_whole_occupancy(occupancy: &Occupancy) -> Option<Refusal> {
     match occupancy {
         Occupancy::Idle => None,
         Occupancy::Used { evidence } => Some(Refusal::Occupied {
             evidence: evidence.clone(),
         }),
+        Occupancy::MultiDeviceBtrfsMember { evidence } => {
+            Some(multi_device_member_refusal("writing this target", evidence))
+        }
         Occupancy::Unknown { why } => Some(Refusal::OccupancyUnknown { why: why.clone() }),
     }
 }
 
-/// 分区级使用：挂载、swap、holders 三项都要确定空闲。
+/// 多设备 btrfs 成员：能力边界，按内容不支持拒绝（退出码 6），不是使用拒绝。
+pub(crate) fn multi_device_member_refusal(what: &str, evidence: &str) -> Refusal {
+    Refusal::ContentUnsupported {
+        what: what.to_owned(),
+        why: format!("a multi-device btrfs member cannot be written alone: {evidence}"),
+    }
+}
+
+/// 分区级使用：`Device` 核挂载、swap、holders 三项，`ImageContent` 只核内容占用。
 pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<Refusal> {
-    admit_partition_mount(usage.number, &usage.mount, false)
-        .or_else(|| admit_partition_swap(usage.number, &usage.swap_active))
-        .or_else(|| admit_partition_occupancy(usage.number, &usage.occupancy))
+    match usage {
+        PartitionUsageFacts::Device {
+            number,
+            mount,
+            swap_active,
+            occupancy,
+        } => admit_partition_mount(*number, mount, false)
+            .or_else(|| admit_partition_swap(*number, swap_active))
+            .or_else(|| admit_partition_occupancy(*number, occupancy)),
+        PartitionUsageFacts::ImageContent {
+            number, occupancy, ..
+        } => admit_partition_occupancy(*number, occupancy),
+    }
 }
 
 /// 分区挂载：`Unknown` 拒绝；`Elsewhere`/`Ambiguous` 拒绝；`Here` 仅在线路径允许。
@@ -201,6 +210,9 @@ pub(crate) fn admit_partition_occupancy(
         Probe::Known(Occupancy::Used { evidence }) => Some(Refusal::Occupied {
             evidence: evidence.clone(),
         }),
+        Probe::Known(Occupancy::MultiDeviceBtrfsMember { evidence }) => {
+            Some(multi_device_member_refusal("writing this target", evidence))
+        }
         Probe::Known(Occupancy::Unknown { why }) => {
             Some(Refusal::OccupancyUnknown { why: why.clone() })
         }

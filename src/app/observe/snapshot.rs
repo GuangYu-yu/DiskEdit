@@ -52,16 +52,54 @@ impl<T> Probe<T> {
     }
 }
 
-/// 一个分区的使用事实：挂载、活动 swap、分区设备占用。
+/// 一个分区的使用事实；语义按目标形态分开，只有 `Device` 才谈挂载与 swap。
 ///
-/// 这三项都可能采集失败，统一用 [`Probe`] 表达；任一项 `Unknown` 都由判定层拒绝。
+/// 各项都可能采集失败，统一用 [`Probe`] 表达；任一项 `Unknown` 都由判定层拒绝。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PartitionUsageFacts {
-    pub number: u32,
-    pub mount: Probe<PartitionMount>,
-    pub swap_active: Probe<bool>,
-    /// 分区设备自身的占用（holders/挂载/swap）；镜像形态不适用。
-    pub occupancy: Probe<Occupancy>,
+pub enum PartitionUsageFacts {
+    /// 有独立设备节点的分区：挂载、活动 swap、设备占用三项都要确定空闲。
+    Device {
+        number: u32,
+        mount: Probe<PartitionMount>,
+        swap_active: Probe<bool>,
+        occupancy: Probe<Occupancy>,
+    },
+    /// 镜像里的分区：没有设备节点与独立挂载，只按偏移核内容占用。
+    ImageContent {
+        number: u32,
+        offset: u64,
+        occupancy: Probe<Occupancy>,
+    },
+}
+
+impl PartitionUsageFacts {
+    pub fn number(&self) -> u32 {
+        match self {
+            Self::Device { number, .. } | Self::ImageContent { number, .. } => *number,
+        }
+    }
+
+    /// 挂载事实；镜像分区没有设备节点，返回 `None`。
+    pub fn mount(&self) -> Option<&Probe<PartitionMount>> {
+        match self {
+            Self::Device { mount, .. } => Some(mount),
+            Self::ImageContent { .. } => None,
+        }
+    }
+
+    /// 活动 swap 事实；镜像分区没有独立 swap，返回 `None`。
+    pub fn swap_active(&self) -> Option<&Probe<bool>> {
+        match self {
+            Self::Device { swap_active, .. } => Some(swap_active),
+            Self::ImageContent { .. } => None,
+        }
+    }
+
+    pub fn occupancy(&self) -> &Probe<Occupancy> {
+        match self {
+            Self::Device { occupancy, .. } | Self::ImageContent { occupancy, .. } => occupancy,
+        }
+    }
 }
 
 /// 采集一个分区的使用事实；任何一项读不到都留下 `Unknown`，不折成"没有"。
@@ -84,11 +122,54 @@ pub fn capture_partition_usage(
             .and_then(|device| platform.occupancy(&device)),
         "the partition usage",
     );
-    PartitionUsageFacts {
+    PartitionUsageFacts::Device {
         number,
         mount,
         swap_active,
         occupancy,
+    }
+}
+
+/// 采集镜像里分区的使用事实：没有设备节点与独立挂载，只按分区起始字节读内容。
+///
+/// 镜像里的分区要被挂载或作为 swap 使用，必须先把镜像绑成 loop；整镜像的占用
+/// 判定覆盖了这条路径，所以这里不产生挂载与 swap 事实。
+pub fn capture_partition_content(
+    platform: &dyn Platform,
+    image: &std::path::Path,
+    number: u32,
+    offset: u64,
+) -> PartitionUsageFacts {
+    let occupancy = Probe::from_result(
+        platform.content_occupancy_at(image, offset),
+        "the partition content usage",
+    );
+    PartitionUsageFacts::ImageContent {
+        number,
+        offset,
+        occupancy,
+    }
+}
+
+/// 写命令影响的分区使用事实：设备形态逐项采集，镜像按分区起点读内容。
+///
+/// 镜像按内容类型分流由平台决定：当前只有 btrfs 分区会被真正识别，其余按 `Idle`
+/// 记录——即"没有核过内容"，不是"核过且空闲"。`TargetKind::Other` 没有分区级事实。
+pub fn capture_affected_partition(
+    platform: &dyn Platform,
+    target: &TargetFacts,
+    number: u32,
+    base_bytes: u64,
+) -> Option<PartitionUsageFacts> {
+    match target.kind {
+        TargetKind::BlockDevice => Some(capture_partition_usage(platform, &target.path, number)),
+        TargetKind::File => Some(capture_partition_content(
+            platform,
+            &target.path,
+            number,
+            base_bytes,
+        )),
+        TargetKind::Other => None,
     }
 }
 

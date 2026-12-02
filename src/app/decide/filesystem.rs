@@ -10,7 +10,7 @@ use crate::app::observe::table::TableView;
 use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector, PriorState};
 
 use super::plan::PartitionGeometry;
-use super::{Decision, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal};
+use super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
 
 /// 写命令的公共前置：分区节点、表形态、占用。
 pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal> {
@@ -100,17 +100,9 @@ fn record_path(snapshot: &FilesystemSnapshot) -> String {
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
 }
 
-/// 本次观察得到的占用现场；设备形态下带上所选分区的挂载、swap 与占用。
+/// 本次观察得到的占用现场；所选分区的使用事实按 `Device`/`ImageContent` 原样带上。
 fn occupancy_snapshot(snapshot: &FilesystemSnapshot) -> OccupancySnapshot {
-    let partition = snapshot
-        .partition_usage
-        .as_ref()
-        .map(|usage| PartitionUsage {
-            number: usage.number,
-            mount: usage.mount.clone(),
-            swap_active: usage.swap_active.clone(),
-            occupancy: usage.occupancy.clone(),
-        });
+    let partition = snapshot.partition_usage.as_ref().cloned();
     OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: snapshot.occupancy.clone(),

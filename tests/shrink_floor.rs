@@ -1,13 +1,13 @@
 //! 收缩下限覆盖：每个可离线收缩的族，写前都有最小尺寸探针，或在残留文档留有负向声明。
 //!
-//! 档案里 `shrink` 为 [`Support::Tools`] 的族才参与收缩；`mount` 标注
-//! `GrowAndShrink` 的族离线收缩由挂载闸拒绝，不要求收缩探针。探针证据是判定/观察层
-//! 可定位的标识符；残留文档里的声明编号用于"本族不做探针"的残留项。
+//! 档案里 `shrink` 为 [`Support::Tools`] 的族才参与收缩，无论收缩是否经临时挂载
+//! （btrfs）都要有下限判据。探针证据是判定/观察层可定位的标识符；残留文档里的
+//! 声明编号用于"本族不做探针"的残留项。
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use diskedit_core::fs::{ContentKind, MountNeed, Support, catalog};
+use diskedit_core::fs::{ContentKind, Support, catalog};
 
 mod support;
 
@@ -29,6 +29,11 @@ const FLOORS: &[Floor] = &[
     Floor {
         kind: "ntfs",
         probe: Some("probe_ntfs_min_bytes"),
+        declaration: None,
+    },
+    Floor {
+        kind: "btrfs",
+        probe: Some("probe_btrfs_min_bytes"),
         declaration: None,
     },
     Floor {
@@ -57,9 +62,6 @@ fn every_offline_shrink_family_has_a_probe_or_a_declaration() {
     for kind in ContentKind::ALL {
         let row = catalog::profile(kind);
         if !matches!(row.shrink, Support::Tools(_)) {
-            continue;
-        }
-        if matches!(row.mount, MountNeed::GrowAndShrink) {
             continue;
         }
         audited.push(kind.as_str().to_owned());

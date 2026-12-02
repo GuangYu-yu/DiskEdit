@@ -19,9 +19,9 @@ use diskedit_core::fingerprint::Fingerprint;
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
 use crate::app::decide::{Access, OccupancyScope, Step, StepKind};
-use crate::app::observe::Probe;
 use crate::app::observe::new::stamp_of;
 use crate::app::observe::table;
+use crate::app::observe::{PartitionUsageFacts, Probe};
 use crate::platform::{Occupancy, Platform, PlatformError, TargetHandle};
 
 /// 写前重验通过后铸造的凭据。
@@ -258,45 +258,73 @@ fn verify_occupancy(
     let Some(partition) = &snapshot.partition else {
         return Ok(());
     };
-    let mount = Probe::from_result(
-        platform.partition_mount(target, partition.number),
-        "the partition mount state",
-    );
-    let swap_active = Probe::from_result(
-        platform.swap_active(target, partition.number),
-        "the partition swap state",
-    );
-    let occupancy = Probe::from_result(
-        platform
-            .partition_device(target, partition.number)
-            .and_then(|device| platform.occupancy(&device)),
-        "the partition usage",
-    );
-    if is_unknown(&mount) || is_unknown(&swap_active) || inner_unknown(&occupancy) {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition #{} usage is unknown before the write",
-            partition.number
-        )));
+    match partition {
+        // 镜像分区没有设备节点：按计划记录的偏移重读内容，口径与观测期一致。
+        PartitionUsageFacts::ImageContent {
+            number,
+            offset,
+            occupancy: planned,
+        } => {
+            let occupancy = Probe::from_result(
+                platform.content_occupancy_at(target, *offset),
+                "the partition content usage",
+            );
+            if inner_unknown(&occupancy) {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} content usage is unknown before the write"
+                )));
+            }
+            if occupancy != *planned {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} content usage changed after planning"
+                )));
+            }
+            Ok(())
+        }
+        // 设备分区：挂载、swap、设备占用三项都按计划重探。
+        PartitionUsageFacts::Device {
+            number,
+            mount: planned_mount,
+            swap_active: planned_swap,
+            occupancy: planned_occupancy,
+        } => {
+            let mount = Probe::from_result(
+                platform.partition_mount(target, *number),
+                "the partition mount state",
+            );
+            let swap_active = Probe::from_result(
+                platform.swap_active(target, *number),
+                "the partition swap state",
+            );
+            let occupancy = Probe::from_result(
+                platform
+                    .partition_device(target, *number)
+                    .and_then(|device| platform.occupancy(&device)),
+                "the partition usage",
+            );
+            if is_unknown(&mount) || is_unknown(&swap_active) || inner_unknown(&occupancy) {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} usage is unknown before the write"
+                )));
+            }
+            if mount != *planned_mount {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} mount changed after planning"
+                )));
+            }
+            if swap_active != *planned_swap {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} swap usage changed after planning"
+                )));
+            }
+            if occupancy != *planned_occupancy {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} usage changed after planning"
+                )));
+            }
+            Ok(())
+        }
     }
-    if mount != partition.mount {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition #{} mount changed after planning",
-            partition.number
-        )));
-    }
-    if swap_active != partition.swap_active {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition #{} swap usage changed after planning",
-            partition.number
-        )));
-    }
-    if occupancy != partition.occupancy {
-        return Err(ExecError::IdentityChanged(format!(
-            "partition #{} usage changed after planning",
-            partition.number
-        )));
-    }
-    Ok(())
 }
 
 fn is_unknown<T>(probe: &Probe<T>) -> bool {
@@ -308,6 +336,7 @@ fn inner_unknown(probe: &Probe<Occupancy>) -> bool {
         Probe::Unknown { .. } => true,
         Probe::Known(Occupancy::Unknown { .. }) => true,
         Probe::Known(Occupancy::Idle | Occupancy::Used { .. }) => false,
+        Probe::Known(Occupancy::MultiDeviceBtrfsMember { .. }) => false,
     }
 }
 
@@ -335,6 +364,9 @@ fn usage_summary(occupancy: &Occupancy) -> String {
     match occupancy {
         Occupancy::Idle => "idle".to_owned(),
         Occupancy::Used { evidence } => format!("in use ({evidence})"),
+        Occupancy::MultiDeviceBtrfsMember { evidence } => {
+            format!("multi-device btrfs member ({evidence})")
+        }
         Occupancy::Unknown { why } => format!("unknown ({why})"),
     }
 }

@@ -63,7 +63,7 @@
         { "en": "## Accepted residuals", "zh": "## 未承诺的残留行为", "paragraphs": 2 },
         { "en": "## Resume boundary", "zh": "## 续跑边界", "paragraphs": 1 },
         { "en": "## External tools", "zh": "## 外部工具", "paragraphs": 3 },
-        { "en": "## Tool behaviour and criteria", "zh": "## 工具行为与判据", "paragraphs": 5 },
+        { "en": "## Tool behaviour and criteria", "zh": "## 工具行为与判据", "paragraphs": 6 },
         { "en": "## OpenWrt combined layout", "zh": "## OpenWrt 组合布局", "paragraphs": 1 },
         { "en": "## Verification scope", "zh": "## 验证范围", "paragraphs": 2 },
         { "en": "## Options", "zh": "## 选项", "paragraphs": 2 }

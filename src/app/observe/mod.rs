@@ -20,7 +20,7 @@ pub mod table;
 pub use edit::{EditSnapshot, TableFacts, capture_edit};
 pub use filesystem::{FilesystemSnapshot, PartitionFacts, capture as capture_filesystem};
 pub use new::{CapturedRegion, NewSnapshot, PriorRecord, PriorState, capture_new};
-pub use resize::{ResizeSnapshot, capture_resize};
+pub use resize::{MinimumSizeError, ResizeSnapshot, capture_resize};
 pub use snapshot::{
     CaptureError, PartitionUsageFacts, Probe, RecordSiteSnapshot, RecordSnapshot, RecoverSnapshot,
     Snapshot, TargetFacts, capture, capture_partition_usage, capture_record_site, capture_records,

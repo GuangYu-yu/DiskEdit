@@ -48,6 +48,42 @@ fn guest_is_reaped_on_drop_and_bound_to_parent_death() {
     );
 }
 
+/// 载体启动参数不接网络：`-nodefaults` 关掉默认设备，且不出现任何网卡参数。
+#[test]
+fn the_carrier_never_attaches_a_network_device() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/linux/carrier");
+    let text = read(&root.join("qemu.rs"));
+    let start = text
+        .find("fn arguments(")
+        .expect("qemu.rs 必须保留参数构造函数");
+    let end = text[start..]
+        .find("\n}\n")
+        .map(|at| start + at)
+        .expect("参数函数有结尾");
+    let args = &text[start..end];
+    assert!(
+        args.contains("\"-nodefaults\""),
+        "载体必须关闭默认设备，避免默认网卡被带回"
+    );
+    for forbidden in ["-netdev", "-nic", "virtio-net", "e1000", "-net "] {
+        assert!(
+            !args.contains(forbidden),
+            "载体参数不得包含网络设备 {forbidden}"
+        );
+    }
+    support::evidence::record(&support::evidence::Run {
+        gate: "ci",
+        anchors: &["tests/process_surface.rs::the_carrier_never_attaches_a_network_device"],
+        executor: "cargo-test",
+        acceleration: "none",
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        not_applicable: None,
+        no_network: true,
+    });
+}
+
 /// 外部命令一律结构化 argv：不经过 shell，参数不拼进一条命令串。
 #[test]
 fn platform_commands_never_go_through_a_shell() {

@@ -18,8 +18,9 @@ help: `WriteIdentity` implements trait `From<T>`
 note: required by a bound in `Plan::write`
  --> src/app/decide/plan.rs
   |
+  | impl Plan {
+  |     /// 构造会写目标的计划；身份必须是可写计划身份（设备事实或受控声明名）。
   |     pub fn write(
-  |            ----- required by a bound in this associated function
   |         steps: Vec<Step>,
   |         identity: impl Into<WriteIdentity>,
   |                        ^^^^^^^^^^^^^^^^^^^ required by this bound in `Plan::write`

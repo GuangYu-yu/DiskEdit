@@ -40,7 +40,6 @@ const REGISTRY: &[RegistryEntry] = &[
     ("OnlineShrink", || Refusal::OnlineShrink {
         why: String::new(),
     }),
-    ("MountRequired", || Refusal::MountRequired),
     ("TableDamaged", || Refusal::TableDamaged {
         why: String::new(),
     }),

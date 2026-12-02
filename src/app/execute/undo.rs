@@ -601,9 +601,11 @@ pub(super) fn failure(error: ExecError, wrote: bool) -> Outcome {
     }
     let kind = match &error {
         ExecError::Unsupported(_) => FailureKind::Unsupported,
-        ExecError::Record(_) | ExecError::IdentityChanged(_) | ExecError::InvalidPlan(_) => {
-            FailureKind::Refused
-        }
+        ExecError::Record(_)
+        | ExecError::IdentityChanged(_)
+        | ExecError::InvalidPlan(_)
+        | ExecError::Occupied(_)
+        | ExecError::UsageUnknown(_) => FailureKind::Refused,
         ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
         ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
     };

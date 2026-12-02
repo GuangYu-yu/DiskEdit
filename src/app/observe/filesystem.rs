@@ -3,14 +3,14 @@
 //! 外部程序能否运行是宿主事实，与分区内容一起一次采齐；判定层据此给出
 //! `ToolMissing`，而不是等执行时才发现。这里不决定任何做法，只如实记录。
 
-use diskedit_core::fs::{ContentKind, FsKind, Program, Verb, catalog};
+use diskedit_core::fs::{ContentKind, MountNeed, Program, Verb, catalog};
 
-use crate::platform::{MountFacts, Occupancy, Platform, TargetKind};
+use crate::platform::{MountFacts, Occupancy, Platform};
 
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{
-    CaptureError, PartitionUsageFacts, TargetFacts, capture_partition_usage, open_path,
+    CaptureError, PartitionUsageFacts, TargetFacts, capture_affected_partition, open_path,
     open_target, record_state,
 };
 use super::table::{self, PartitionView, TableView};
@@ -77,26 +77,20 @@ pub fn capture(
     let selected = selector
         .and_then(|selector| resolve(&view, selector))
         .map(PartitionFacts::from);
-    // 设备形态的分区级使用单独采集；读不到就是 `Unknown`，判定层据此拒绝。
-    let partition_usage = match (&selected, target.kind) {
-        (Some(partition), TargetKind::BlockDevice) => Some(capture_partition_usage(
-            platform,
-            &target.path,
-            partition.number,
-        )),
-        _ => None,
-    };
+    // 设备形态逐项采集分区使用；镜像按分区起点读内容。读不到就是 `Unknown`，
+    // 判定层据此拒绝。
+    let partition_usage = selected.as_ref().and_then(|partition| {
+        capture_affected_partition(platform, &target, partition.number, partition.base_bytes)
+    });
     let mut tools: Vec<(Program, bool)> = required_programs(request.command(), selected.as_ref())
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
         .collect();
-    // 离线扩容经临时挂载的家族还要证明挂载与卸载程序可用。
+    // 档案标注需要挂载完成 resize（扩或缩）的家族，还要证明挂载与卸载程序可用；
+    // 哪些族需要挂载由档案的 mount 列给出，不在这里手写族清单。
     if matches!(request.command(), Command::Resize(resize) if resize.fs_only)
         && let Some(partition) = &selected
-        && matches!(
-            partition.content,
-            ContentKind::Filesystem(FsKind::Xfs) | ContentKind::Filesystem(FsKind::Btrfs)
-        )
+        && catalog::profile(partition.content).mount != MountNeed::Never
     {
         for program in [Program::Mount, Program::Umount] {
             if !tools.iter().any(|(known, _)| *known == program) {

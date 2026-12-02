@@ -63,6 +63,9 @@ pub fn show(report: &RecordSiteReport) -> String {
     let occupancy = match &report.occupancy {
         Occupancy::Idle => "idle".to_owned(),
         Occupancy::Used { evidence } => format!("used: {evidence}"),
+        Occupancy::MultiDeviceBtrfsMember { evidence } => {
+            format!("multi-device btrfs member (cannot be written alone): {evidence}")
+        }
         Occupancy::Unknown { why } => format!("undecidable: {why}"),
     };
     format!(
@@ -113,6 +116,9 @@ pub fn recovery(cause: &str) -> String {
 fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
     match (record, occupancy) {
         (RecordVerdict::Unresolved { .. }, _) => "nothing inspected",
+        (_, Occupancy::MultiDeviceBtrfsMember { .. }) => {
+            "this member cannot be written alone; read-only commands remain available"
+        }
         (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
         (_, Occupancy::Used { .. }) => "target is in use; read-only commands remain available",
         (_, Occupancy::Unknown { .. }) => {

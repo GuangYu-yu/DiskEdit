@@ -50,6 +50,10 @@ pub enum ExecError {
     IdentityChanged(String),
     /// 本平台不提供所需能力。
     Unsupported(String),
+    /// 目标正在被使用（挂载、swap 或成员关系），拒绝而不是按"不支持"处理。
+    Occupied(String),
+    /// 占用读不出来：无法证明安全，按拒绝处理，与判定层 `OccupancyUnknown` 一致。
+    UsageUnknown(String),
     /// 计划内部不自洽，例如区间未被声明。
     InvalidPlan(String),
     /// 目标读写失败。
@@ -73,6 +77,8 @@ impl std::fmt::Display for ExecError {
             Self::Record(why)
             | Self::IdentityChanged(why)
             | Self::Unsupported(why)
+            | Self::Occupied(why)
+            | Self::UsageUnknown(why)
             | Self::InvalidPlan(why)
             | Self::Io(why)
             | Self::Postcondition(why)

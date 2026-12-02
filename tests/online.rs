@@ -14,8 +14,8 @@ use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::resize::{LvmFacts, OnlineFacts, ResizeSnapshot};
 use diskedit::app::observe::table::{MbrView, PartitionView, TableView};
 use diskedit::app::observe::{
-    Command, PartitionSelector, PartitionUsageFacts, PriorState, Probe, Request, ResizeRequest,
-    SizeSpec, TableFacts, TableFormat, TargetFacts, TargetSpec,
+    Command, MinimumSizeError, PartitionSelector, PartitionUsageFacts, PriorState, Probe, Request,
+    ResizeRequest, SizeSpec, TableFacts, TableFormat, TargetFacts, TargetSpec,
 };
 use diskedit::app::report::exit;
 use diskedit::platform::{
@@ -626,11 +626,70 @@ fn offline_ext_shrink_below_the_probed_minimum_is_refused_before_any_write() {
 #[test]
 fn offline_ext_shrink_with_an_unreadable_minimum_is_refused_as_unknown() {
     let mut snapshot = offline_ext_snapshot(2048, 1024);
-    snapshot.min_bytes = Some(Err("resize2fs -P exited Some(1): bad".to_owned()));
+    snapshot.min_bytes = Some(Err(MinimumSizeError::Probe(
+        "resize2fs -P exited Some(1): bad".to_owned(),
+    )));
     let decision =
         diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("探针失败必须按最小值未知拒绝：{decision:?}");
+    };
+    assert!(
+        matches!(
+            refusal,
+            diskedit::app::decide::Refusal::MinimumSizeUnknown { .. }
+        ),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn a_missing_shrink_floor_tool_is_refused_as_tool_missing() {
+    let mut btrfs = btrfs_snapshot(2048, 1024);
+    btrfs.online = None;
+    btrfs.partition_usage = None;
+    btrfs.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::Btrfs)));
+
+    let mut ext = offline_ext_snapshot(2048, 1024);
+    ext.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::Resize2fs)));
+
+    let mut ntfs = offline_ext_snapshot(2048, 1024);
+    let content = ContentKind::Filesystem(FsKind::Ntfs);
+    if let Some(partition) = ntfs.selected.as_mut() {
+        partition.content = content;
+    }
+    if let TableView::Mbr(view) = &mut ntfs.view {
+        view.partitions[0].content = content;
+    }
+    ntfs.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::Ntfsresize)));
+
+    for (snapshot, program) in [
+        (btrfs, Program::Btrfs),
+        (ext, Program::Resize2fs),
+        (ntfs, Program::Ntfsresize),
+    ] {
+        let decision =
+            diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+        let diskedit::app::decide::Decision::Refuse(diskedit::app::decide::Refusal::ToolMissing {
+            program: refused,
+        }) = decision
+        else {
+            panic!("缺 {program:?} 必须按 ToolMissing 拒绝：{decision:?}");
+        };
+        assert_eq!(refused, program);
+    }
+}
+
+#[test]
+fn an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools() {
+    let mut snapshot = offline_ext_snapshot(2048, 1024);
+    snapshot.tools.push((Program::Resize2fs, true));
+    snapshot.tools.push((Program::Dumpe2fs, true));
+    snapshot.min_bytes = None;
+    let decision =
+        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
+        panic!("工具齐全但没采到下限，必须按未知拒绝：{decision:?}");
     };
     assert!(
         matches!(
@@ -684,22 +743,137 @@ fn offline_mbr_entry_past_last_usable_is_refused_as_self_contradictory_table() {
 }
 
 #[test]
-fn offline_btrfs_shrink_is_refused_until_mounted() {
+fn offline_btrfs_shrink_plans_the_temporary_mounted_shrink() {
     let mut snapshot = btrfs_snapshot(2048, 1024);
     snapshot.online = None;
     snapshot.partition_usage = None;
-    snapshot.min_bytes = None;
+    snapshot.min_bytes = Some(Ok(1));
+    let request = resize_request(None, Some(2500));
+    // 离线 btrfs 收缩由执行器临时挂载完成：判定层放行，计划里带文件系统收缩步骤。
+    let diskedit::app::decide::Decision::Execute { plan, .. } =
+        diskedit::app::decide::resize::decide(&snapshot, &request)
+    else {
+        panic!("离线 btrfs 收缩应当排进计划，而不是先要求挂载");
+    };
+    assert!(
+        plan.steps()
+            .iter()
+            .any(|step| matches!(step.kind, StepKind::ShrinkFilesystem { .. })),
+        "{:?}",
+        plan.steps()
+            .iter()
+            .map(|step| &step.kind)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn offline_multidevice_btrfs_member_is_refused_as_unsupported() {
+    let mut snapshot = btrfs_snapshot(2048, 1024);
+    snapshot.online = None;
+    snapshot.partition_usage = None;
+    snapshot.min_bytes = Some(Ok(1));
+    snapshot.occupancy = diskedit::platform::Occupancy::MultiDeviceBtrfsMember {
+        evidence: "member 65bf0dca62a04ac0b4ade5a7189c9149 (device 1) of a 2-device btrfs \
+                   filesystem 7b9d4e15438145baaecc23b20e90560f"
+            .to_owned(),
+    };
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
         diskedit::app::decide::resize::decide(&snapshot, &request)
     else {
-        panic!("离线 btrfs 收缩必须先要求挂载");
+        panic!("多设备 btrfs 成员必须按内容不支持拒绝");
     };
-    assert!(matches!(
-        refusal,
-        diskedit::app::decide::Refusal::MountRequired
-    ));
-    assert_eq!(exit::exit_of_refusal(&refusal), exit::REFUSED);
+    assert!(
+        matches!(
+            refusal,
+            diskedit::app::decide::Refusal::ContentUnsupported { .. }
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(exit::exit_of_refusal(&refusal), exit::UNSUPPORTED);
+}
+
+#[test]
+fn an_image_partition_that_is_a_multidevice_btrfs_member_is_refused() {
+    let mut snapshot = btrfs_snapshot(2048, 1024);
+    snapshot.online = None;
+    snapshot.min_bytes = Some(Ok(1));
+    snapshot.partition_usage = Some(PartitionUsageFacts::ImageContent {
+        number: 1,
+        offset: 2048 * 512,
+        occupancy: Probe::Known(Occupancy::MultiDeviceBtrfsMember {
+            evidence: "member 65bf0dca62a04ac0b4ade5a7189c9149 (device 1) of a 2-device btrfs \
+                       filesystem 7b9d4e15438145baaecc23b20e90560f"
+                .to_owned(),
+        }),
+    });
+    let diskedit::app::decide::Decision::Refuse(refusal) =
+        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)))
+    else {
+        panic!("镜像里的多设备 btrfs 成员必须按内容不支持拒绝");
+    };
+    assert!(
+        matches!(
+            refusal,
+            diskedit::app::decide::Refusal::ContentUnsupported { .. }
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(exit::exit_of_refusal(&refusal), exit::UNSUPPORTED);
+}
+
+#[test]
+fn an_image_partition_with_unknown_content_is_refused() {
+    let mut snapshot = btrfs_snapshot(2048, 1024);
+    snapshot.online = None;
+    snapshot.min_bytes = Some(Ok(1));
+    snapshot.partition_usage = Some(PartitionUsageFacts::ImageContent {
+        number: 1,
+        offset: 2048 * 512,
+        occupancy: Probe::Known(Occupancy::Unknown {
+            why: "the partition content usage is unreadable".to_owned(),
+        }),
+    });
+    let diskedit::app::decide::Decision::Refuse(refusal) =
+        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)))
+    else {
+        panic!("读不出的分区内容必须拒绝");
+    };
+    assert!(
+        matches!(
+            refusal,
+            diskedit::app::decide::Refusal::OccupancyUnknown { .. }
+        ),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn an_image_partition_with_an_idle_content_probe_is_not_refused() {
+    let mut snapshot = btrfs_snapshot(2048, 1024);
+    snapshot.online = None;
+    snapshot.min_bytes = Some(Ok(1));
+    snapshot.partition_usage = Some(PartitionUsageFacts::ImageContent {
+        number: 1,
+        offset: 2048 * 512,
+        occupancy: Probe::Known(Occupancy::Idle),
+    });
+    let decision = diskedit::app::decide::resize::decide(
+        &snapshot,
+        &resize_request(Some(SizeSpec::Grow), None),
+    );
+    assert!(
+        !matches!(
+            decision,
+            diskedit::app::decide::Decision::Refuse(
+                diskedit::app::decide::Refusal::ContentUnsupported { .. }
+                    | diskedit::app::decide::Refusal::Occupied { .. }
+                    | diskedit::app::decide::Refusal::OccupancyUnknown { .. }
+            )
+        ),
+        "{decision:?}"
+    );
 }
 
 #[test]
@@ -1423,7 +1597,7 @@ fn pv_online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     // 整盘本身空闲；被 dm 持有的是分区设备，记录在分区级使用事实里。
     snapshot.occupancy = Occupancy::Idle;
     snapshot.online = None;
-    snapshot.partition_usage = Some(PartitionUsageFacts {
+    snapshot.partition_usage = Some(PartitionUsageFacts::Device {
         number: 1,
         mount: Probe::Known(PartitionMount::NotMounted),
         swap_active: Probe::Known(false),
@@ -1605,7 +1779,7 @@ fn block_partition_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     snapshot.target.kind = TargetKind::BlockDevice;
     snapshot.online = None;
     snapshot.occupancy = Occupancy::Idle;
-    snapshot.partition_usage = Some(PartitionUsageFacts {
+    snapshot.partition_usage = Some(PartitionUsageFacts::Device {
         number: 1,
         mount: Probe::Known(PartitionMount::NotMounted),
         swap_active: Probe::Known(false),
@@ -1628,8 +1802,8 @@ fn refuse_of(snapshot: &ResizeSnapshot) -> Refusal {
 #[test]
 fn an_unknown_partition_mount_is_refused() {
     let mut snapshot = block_partition_snapshot(2048, 1024);
-    if let Some(usage) = snapshot.partition_usage.as_mut() {
-        usage.mount = Probe::Unknown {
+    if let Some(PartitionUsageFacts::Device { mount, .. }) = snapshot.partition_usage.as_mut() {
+        *mount = Probe::Unknown {
             why: "permission denied".to_owned(),
         };
     }
@@ -1642,8 +1816,9 @@ fn an_unknown_partition_mount_is_refused() {
 #[test]
 fn an_unknown_active_swap_state_is_refused() {
     let mut snapshot = block_partition_snapshot(2048, 1024);
-    if let Some(usage) = snapshot.partition_usage.as_mut() {
-        usage.swap_active = Probe::Unknown {
+    if let Some(PartitionUsageFacts::Device { swap_active, .. }) = snapshot.partition_usage.as_mut()
+    {
+        *swap_active = Probe::Unknown {
             why: "cannot read /proc/swaps".to_owned(),
         };
     }
@@ -1660,8 +1835,8 @@ fn an_unknown_pv_usage_is_refused() {
     if let Some(partition) = snapshot.selected.as_mut() {
         partition.content = content;
     }
-    if let Some(usage) = snapshot.partition_usage.as_mut() {
-        usage.occupancy = Probe::Unknown {
+    if let Some(PartitionUsageFacts::Device { occupancy, .. }) = snapshot.partition_usage.as_mut() {
+        *occupancy = Probe::Unknown {
             why: "cannot read the holders".to_owned(),
         };
     }
@@ -1687,8 +1862,8 @@ fn a_definitely_idle_partition_still_resizes() {
 #[test]
 fn a_definitely_held_partition_is_refused() {
     let mut snapshot = block_partition_snapshot(2048, 1024);
-    if let Some(usage) = snapshot.partition_usage.as_mut() {
-        usage.occupancy = Probe::Known(Occupancy::Used {
+    if let Some(PartitionUsageFacts::Device { occupancy, .. }) = snapshot.partition_usage.as_mut() {
+        *occupancy = Probe::Known(Occupancy::Used {
             evidence: "held by dm-0".to_owned(),
         });
     }

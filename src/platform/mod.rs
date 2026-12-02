@@ -345,6 +345,21 @@ impl PlatformError {
         }
     }
 
+    /// O_DIRECT 打开失败：`EINVAL` 是"文件系统不支持直接 I/O"，按能力缺口报告；
+    /// 其余错误照常按 I/O 失败带上路径。
+    pub fn direct_io(path: &Path, error: std::io::Error) -> Self {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+        ) {
+            return Self::not_supported(format!(
+                "the target's filesystem does not support O_DIRECT, which the carrier requires: \
+                 {error}"
+            ));
+        }
+        Self::io(path, error)
+    }
+
     /// 本平台不提供该能力。
     pub fn not_supported(why: impl Into<String>) -> Self {
         Self::NotSupported(why.into())
@@ -404,6 +419,10 @@ pub enum Occupancy {
     Idle,
     /// 已被占用，附带来源说明。
     Used { evidence: String },
+    /// 是多设备 btrfs 的一个成员：设备本身可能未挂载，但单独写入会破坏整个
+    /// 文件系统。这是内容的能力边界，不是"临时被使用者占用"——判定层按内容
+    /// 不支持拒绝，用户无需也无法先卸载来绕过。
+    MultiDeviceBtrfsMember { evidence: String },
     /// 无法判定，附带原因。
     Unknown { why: String },
 }
@@ -634,6 +653,17 @@ pub trait Platform: Send + Sync {
     /// 以只读方式打开目标。
     fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
 
+    /// 以读写方式打开目标，并要求内核绕开页缓存。
+    ///
+    /// 载体把这个句柄继承给来宾；来宾的写入与宿主的读取不能靠同一份页缓存粘连，
+    /// 否则边界处的字节可能看见旧内容。宿主不需要直接 I/O 的路径不走这里。
+    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        let _ = path;
+        Err(PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
     /// 目标的宿主形态；只读元数据，不打开文件。
     fn path_kind(&self, path: &Path) -> TargetKind;
 
@@ -715,6 +745,23 @@ pub trait Platform: Send + Sync {
     /// 元数据，持有它的 dm 栈不解析这部分字节）。默认与 [`Self::occupancy`] 相同。
     fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
         self.occupancy(path)
+    }
+
+    /// 只读探针：内容在只读元数据里声明的可收缩下限（字节）。
+    ///
+    /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
+    /// 调用方按探针失败拒绝，不折成"没有下限"。
+    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
+    ///
+    /// 供镜像里的分区使用：按字节偏移直接读内容元数据，不建立块设备视图、不受
+    /// loop 工具影响。默认不分类（`Idle`）；实现的平台读不出时返回 `Unknown`，
+    /// 调用方据此拒绝，不折成空闲。
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
     }
 
     /// 记录根目录；宿主没有可写状态目录时返回 `None`。

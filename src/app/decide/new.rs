@@ -104,6 +104,12 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
                 evidence: evidence.clone(),
             });
         }
+        Occupancy::MultiDeviceBtrfsMember { evidence } => {
+            return Decision::Refuse(super::multi_device_member_refusal(
+                "creating a table",
+                evidence,
+            ));
+        }
         Occupancy::Unknown { why } => {
             return Decision::Refuse(Refusal::OccupancyUnknown { why: why.clone() });
         }

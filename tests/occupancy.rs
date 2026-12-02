@@ -9,14 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use diskedit::app::decide::step::TableSegment;
-use diskedit::app::decide::{
-    OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Step, StepKind, confirm,
-};
+use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
 use diskedit::app::execute::{ExecutionState, FailureKind};
-use diskedit::app::observe::Probe;
 use diskedit::app::observe::TableFormat;
+use diskedit::app::observe::{PartitionUsageFacts, Probe};
 use diskedit::platform::{
     LoopBinding, Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry,
     StateLock, TargetHandle, TargetKind, ToolRun,
@@ -88,6 +86,7 @@ impl TargetHandle for MemoryTarget {
 struct Memory {
     bytes: Arc<Mutex<Vec<u8>>>,
     occupancy: Mutex<Occupancy>,
+    content_occupancy: Mutex<Occupancy>,
     mount: Mutex<PartitionMount>,
     swap_active: AtomicBool,
     files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
@@ -98,6 +97,7 @@ impl Memory {
         Self {
             bytes: Arc::new(Mutex::new(bytes)),
             occupancy: Mutex::new(Occupancy::Idle),
+            content_occupancy: Mutex::new(Occupancy::Idle),
             mount: Mutex::new(PartitionMount::NotMounted),
             swap_active: AtomicBool::new(false),
             files: Mutex::new(BTreeMap::new()),
@@ -106,6 +106,10 @@ impl Memory {
 
     fn set_occupancy(&self, occupancy: Occupancy) {
         *self.occupancy.lock().unwrap() = occupancy;
+    }
+
+    fn set_content_occupancy(&self, occupancy: Occupancy) {
+        *self.content_occupancy.lock().unwrap() = occupancy;
     }
 
     fn set_swap_active(&self, active: bool) {
@@ -140,6 +144,9 @@ impl Platform for Memory {
     }
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(self.occupancy.lock().unwrap().clone())
+    }
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(self.content_occupancy.lock().unwrap().clone())
     }
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
         Ok(self.mount.lock().unwrap().clone())
@@ -279,11 +286,24 @@ fn partition_occupancy(number: u32) -> OccupancySnapshot {
     OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: Occupancy::Idle,
-        partition: Some(PartitionUsage {
+        partition: Some(PartitionUsageFacts::Device {
             number,
             mount: Probe::Known(PartitionMount::NotMounted),
             swap_active: Probe::Known(false),
             occupancy: Probe::Known(Occupancy::Idle),
+        }),
+    }
+}
+
+/// 镜像分区的占用现场：只有内容事实，按记录的内容起点复探。
+fn partition_content_occupancy(number: u32, occupancy: Occupancy) -> OccupancySnapshot {
+    OccupancySnapshot {
+        scope: OccupancyScope::Target,
+        occupancy: Occupancy::Idle,
+        partition: Some(PartitionUsageFacts::ImageContent {
+            number,
+            offset: 0x20_0000,
+            occupancy: Probe::Known(occupancy),
         }),
     }
 }
@@ -376,6 +396,60 @@ fn unchanged_usage_lets_the_table_write_commit() {
     );
     let written = memory.bytes();
     assert_eq!(&written[..SECTOR as usize], &[0x33; SECTOR as usize]);
+}
+
+#[test]
+fn a_partition_content_that_changes_after_planning_is_refused() {
+    let bytes = initial_bytes();
+    let memory = Memory::new(bytes.clone());
+    let plan = table_plan(&bytes, partition_content_occupancy(1, Occupancy::Idle));
+    memory.set_content_occupancy(Occupancy::MultiDeviceBtrfsMember {
+        evidence: "member of a 2-device btrfs filesystem".to_owned(),
+    });
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+    let reason = outcome.reason().expect("拒绝要带成因");
+    assert!(reason.contains("content usage changed"), "{reason}");
+    assert_eq!(memory.bytes(), bytes, "拒绝时不得写目标字节");
+}
+
+#[test]
+fn unchanged_partition_content_lets_the_table_write_commit() {
+    let bytes = initial_bytes();
+    let memory = Memory::new(bytes.clone());
+    let plan = table_plan(&bytes, partition_content_occupancy(1, Occupancy::Idle));
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::Committed,
+        "{:?}",
+        outcome.reason()
+    );
+    let written = memory.bytes();
+    assert_eq!(&written[..SECTOR as usize], &[0x33; SECTOR as usize]);
+}
+
+#[test]
+fn an_unknown_partition_content_refuses_before_the_table_write() {
+    let bytes = initial_bytes();
+    let memory = Memory::new(bytes.clone());
+    let plan = table_plan(&bytes, partition_content_occupancy(1, Occupancy::Idle));
+    memory.set_content_occupancy(Occupancy::Unknown {
+        why: "the partition content usage is unreadable".to_owned(),
+    });
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+    let reason = outcome.reason().expect("拒绝要带成因");
+    assert!(reason.contains("content usage is unknown"), "{reason}");
+    assert_eq!(memory.bytes(), bytes);
 }
 
 #[test]

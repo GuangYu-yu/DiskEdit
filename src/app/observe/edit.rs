@@ -18,7 +18,7 @@ use crate::platform::{Occupancy, Platform, TargetHandle};
 use super::new::{PriorState, prior_state, read_region, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{
-    CaptureError, PartitionUsageFacts, TargetFacts, capture_partition_usage, open_target,
+    CaptureError, PartitionUsageFacts, TargetFacts, capture_affected_partition, open_target,
     record_state,
 };
 use super::table::{self, TableView};
@@ -143,17 +143,14 @@ pub fn capture_edit(
 
 /// 采集受影响分区的使用事实：`move`/`copy`/`delete`/`set` 指向的那个分区。
 ///
-/// 镜像形态没有分区设备节点，分区级使用不适用，返回 `None`；设备形态只要选中了
-/// 分区就逐项采集，读不到即是 `Unknown`，不由采集层折成"空闲"。
+/// 设备分区按节点逐项采集挂载、swap 与 holders；镜像分区按文件偏移读内容。
+/// `Other` 形态或分区在视图里不存在时没有可采集的对象，返回 `None`。
 fn affected_partition_usage(
     platform: &dyn Platform,
     target: &TargetFacts,
     view: &TableView,
     request: &Request,
 ) -> Option<PartitionUsageFacts> {
-    if !target.kind.is_block_device() {
-        return None;
-    }
     let selector = match request.command() {
         Command::Move(moved) => moved.partition,
         Command::Copy(copied) => copied.partition,
@@ -172,11 +169,11 @@ fn affected_partition_usage(
         | Command::Release { .. }
         | Command::New { .. } => return None,
     };
-    let number = match selector {
-        PartitionSelector::Number(number) => view.find(number).map(|partition| partition.number),
-        PartitionSelector::Last => view.last().map(|partition| partition.number),
+    let partition = match selector {
+        PartitionSelector::Number(number) => view.find(number),
+        PartitionSelector::Last => view.last(),
     }?;
-    Some(capture_partition_usage(platform, &target.path, number))
+    capture_affected_partition(platform, target, partition.number, partition.base_bytes)
 }
 
 /// `set` 的内容属性所需程序；表属性、缺失分区或不支持的内容都没有程序。

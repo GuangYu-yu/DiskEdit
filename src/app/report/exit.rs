@@ -59,7 +59,6 @@ pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
         | Refusal::RecordStoreMissing { .. }
         | Refusal::RecordDirectoryUnresolved { .. }
         | Refusal::OnlineShrink { .. }
-        | Refusal::MountRequired
         | Refusal::PartitionMissing { .. }
         | Refusal::PartitionOverlap { .. }
         | Refusal::CapacityInsufficient { .. }

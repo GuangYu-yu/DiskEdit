@@ -4,17 +4,15 @@
 //! 扩容时先写表、后扩文件系统；收缩时先缩文件系统、后写表。
 //! 表字节由纯核的编辑判据生成，执行层只消费由此得到的写段。
 
-use diskedit_core::fs::{
-    ContentKind, FsKind, MountNeed, Program, ShrinkFloor, Support, Verb, catalog,
-};
+use diskedit_core::fs::{ContentKind, FsKind, Program, ShrinkFloor, Support, Verb, catalog};
 use diskedit_core::table::create::Segment;
 use diskedit_core::table::edit::{self, GptTable};
 
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 use crate::app::observe::{
-    Command, FilesystemSnapshot, PartitionSelector, PriorState, Probe, Request, ResizeRequest,
-    SizeSpec, TableFacts, TableFormat,
+    Command, FilesystemSnapshot, MinimumSizeError, PartitionSelector, PriorState, Probe, Request,
+    ResizeRequest, SizeSpec, TableFacts, TableFormat,
 };
 use crate::platform::Occupancy;
 
@@ -25,7 +23,8 @@ use super::step::{
     Displacement, Step, StepKind, TableSegment, lba_bytes, sectors_floor, span_bytes, span_sectors,
 };
 use super::{
-    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsage, Plan, Refusal,
+    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsageFacts, Plan,
+    Refusal,
 };
 
 /// 判定一次 `resize`。
@@ -234,25 +233,17 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         new_bytes,
         sector,
     };
-    // 档案标注收缩也需要挂载的文件系统，在离线现场收缩不成立：先要求挂载，
-    // 不把收缩排进计划。
-    if shrink
-        && snapshot.online.is_none()
-        && matches!(
-            catalog::profile(partition.content).mount,
-            MountNeed::GrowAndShrink
-        )
-    {
-        return Decision::Refuse(Refusal::MountRequired);
-    }
-    // 档案标注收缩下限由只读探针采集的族：最小尺寸在离线采集阶段取到。
-    // 目标小于最小值即拒绝，探针本身失败按"最小值未知"拒绝；两者都发生在任何
-    // 写盘之前。layout、dry-run 与 MBR 路径共用同一判据。
+    // btrfs 的收缩由执行器临时挂载完成，判定层不再要求先挂载；执行器在挂载前
+    // 核对多设备成员占用，把"成员不能单独缩"按不支持拒绝。档案标注需要下限探针
+    // 的族（ext、ntfs、btrfs）在离线采集阶段取到最小尺寸：目标小于最小值即拒绝，
+    // 探针本身失败按"最小值未知"拒绝，两者都发生在任何写盘之前。layout、dry-run
+    // 与 MBR 路径共用同一判据。
     let floor_probed = matches!(
         catalog::profile(partition.content).shrink_floor,
         ShrinkFloor::Probed
     );
-    if shrink && !resize.no_fs && floor_probed {
+    // 在线形态不做下限判断：收缩下限由 `btrfs filesystem resize` 在执行期判。
+    if shrink && !resize.no_fs && floor_probed && snapshot.online.is_none() {
         match &snapshot.min_bytes {
             Some(Ok(minimum)) if geometry.new_bytes < *minimum => {
                 return Decision::Refuse(Refusal::BelowMinimumSize {
@@ -261,13 +252,24 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
                     requested: geometry.new_bytes,
                 });
             }
-            Some(Err(why)) => {
+            Some(Ok(_)) => {}
+            // 缺工具与基线同义，按 ToolMissing（不支持）拒绝；探针失败按下限未知。
+            Some(Err(MinimumSizeError::ToolMissing(program))) => {
+                return Decision::Refuse(Refusal::ToolMissing { program: *program });
+            }
+            Some(Err(MinimumSizeError::Probe(why))) => {
                 return Decision::Refuse(Refusal::MinimumSizeUnknown {
                     number,
                     why: why.clone(),
                 });
             }
-            Some(Ok(_)) | None => {}
+            // 标了"必须探"却没有探到：判据不依赖上游记得填。
+            None => {
+                return Decision::Refuse(Refusal::MinimumSizeUnknown {
+                    number,
+                    why: "the shrink floor was not probed for this offline target".to_owned(),
+                });
+            }
         }
     }
     let lvm_step = if pv {
@@ -1160,9 +1162,9 @@ fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     let selected = snapshot.selected.as_ref();
     let usage = snapshot.partition_usage.as_ref();
     if let Some(partition) = selected {
-        let in_use = usage.is_some_and(|usage| {
+        let in_use = usage.and_then(|usage| usage.mount()).is_some_and(|mount| {
             matches!(
-                usage.mount,
+                mount,
                 Probe::Known(
                     crate::platform::PartitionMount::Here { .. }
                         | crate::platform::PartitionMount::Elsewhere { .. }
@@ -1170,7 +1172,9 @@ fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
                 )
             )
         });
-        let mount_unknown = usage.is_some_and(|usage| matches!(usage.mount, Probe::Unknown { .. }));
+        let mount_unknown = usage
+            .and_then(|usage| usage.mount())
+            .is_some_and(|mount| matches!(mount, Probe::Unknown { .. }));
         if partition.content == ContentKind::Lvm2Pv
             && (snapshot.online.is_some() || in_use || mount_unknown)
         {
@@ -1191,8 +1195,12 @@ fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         Some(usage) => {
             // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
             // swap 与未知都拒绝。
-            super::admit_partition_mount(number, &usage.mount, true)?;
-            super::admit_partition_swap(number, &usage.swap_active)?;
+            if let Some(mount) = usage.mount() {
+                super::admit_partition_mount(number, mount, true)?;
+            }
+            if let Some(swap_active) = usage.swap_active() {
+                super::admit_partition_swap(number, swap_active)?;
+            }
         }
         // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。
         None if snapshot.target.kind.is_block_device() => {
@@ -1219,16 +1227,21 @@ fn pv_online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Option<Decisi
     if !snapshot.target.kind.is_block_device() || snapshot.online.is_some() {
         return None;
     }
-    let usage = snapshot.partition_usage.as_ref()?;
+    // 在线 PV 只存在于设备形态；镜像没有分区设备节点。
+    let PartitionUsageFacts::Device {
+        swap_active,
+        occupancy,
+        ..
+    } = snapshot.partition_usage.as_ref()?
+    else {
+        return None;
+    };
     // 活动 swap 不能走在线 PV；swap 未知同样不能证明可安全处理，交回占用闸拒绝。
-    if matches!(
-        usage.swap_active,
-        Probe::Known(true) | Probe::Unknown { .. }
-    ) {
+    if matches!(swap_active, Probe::Known(true) | Probe::Unknown { .. }) {
         return None;
     }
     // 只有分区设备被 dm 持有（`Used`）才是在线；`Idle` 走离线 PV 链，`Unknown` 交给占用闸。
-    if !matches!(usage.occupancy, Probe::Known(Occupancy::Used { .. })) {
+    if !matches!(occupancy, Probe::Known(Occupancy::Used { .. })) {
         return None;
     }
     Some(pv_online_decide(snapshot, resize, partition))
@@ -1737,15 +1750,7 @@ fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
     } else {
         OccupancyScope::Target
     };
-    let partition = snapshot
-        .partition_usage
-        .as_ref()
-        .map(|usage| PartitionUsage {
-            number: usage.number,
-            mount: usage.mount.clone(),
-            swap_active: usage.swap_active.clone(),
-            occupancy: usage.occupancy.clone(),
-        });
+    let partition = snapshot.partition_usage.as_ref().cloned();
     OccupancySnapshot {
         scope,
         occupancy: snapshot.occupancy.clone(),

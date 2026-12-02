@@ -28,8 +28,6 @@ pub enum Refusal {
     TableMissing,
     /// 在线形态只扩容，不收窄文件系统。
     OnlineShrink { why: String },
-    /// 该方向需要文件系统处于已挂载状态。
-    MountRequired,
     /// 分区表损坏。
     TableDamaged { why: String },
     /// 该形态需要 GPT 分区表。
@@ -120,7 +118,6 @@ impl Refusal {
             Self::OnlineShrink { .. } => {
                 "use resize to shrink the partition and filesystem together"
             }
-            Self::MountRequired => "mount the filesystem, then rerun the resize",
             Self::TableDamaged { .. } => {
                 "inspect the evidence with read-only commands first, and recover from a backup copy if necessary"
             }
@@ -218,7 +215,6 @@ impl Refusal {
             Self::GeometryUnknown { why } => format!("target geometry is unknown: {why}"),
             Self::TableMissing => "there is no usable partition table".to_owned(),
             Self::OnlineShrink { why } => format!("this form cannot shrink the filesystem: {why}"),
-            Self::MountRequired => "this operation needs the filesystem to be mounted".to_owned(),
             Self::TableDamaged { why } => format!("the partition table is damaged: {why}"),
             Self::GptRequired { what } => what.clone(),
             Self::RecordNotFound { token } => format!("no recovery record has id {token}"),

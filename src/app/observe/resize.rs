@@ -8,14 +8,14 @@ use std::path::PathBuf;
 use diskedit_core::fs::{ContentKind, FsKind, Program, Support, Verb, catalog};
 
 use crate::app::lvm::{self, LvSelection, LvmError};
-use crate::platform::{MountFacts, Occupancy, PartitionMount, Platform, TargetKind};
+use crate::platform::{LoopBinding, MountFacts, Occupancy, PartitionMount, Platform, TargetKind};
 
 use super::edit::{self, TableFacts};
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{
-    CaptureError, PartitionUsageFacts, Probe, TargetFacts, capture_partition_usage, open_target,
-    record_state,
+    CaptureError, PartitionUsageFacts, Probe, TargetFacts, capture_affected_partition,
+    capture_partition_usage, open_target, record_state,
 };
 use super::table::{self, PartitionView, TableView};
 use super::{Command, PartitionSelector, Request, ResizeRequest, SizeSpec};
@@ -43,12 +43,22 @@ pub struct ResizeSnapshot {
     pub lvm: Option<LvmFacts>,
     /// 所选分区正在本命名空间里挂载时的在线现场；离线形态为 `None`。
     pub online: Option<OnlineFacts>,
-    /// 设备形态下所选分区的使用事实（挂载、活动 swap、分区设备占用）；镜像形态为 `None`。
+    /// 所选分区的使用事实；`Device` 带挂载与活动 swap，`ImageContent` 只带内容占用。
     pub partition_usage: Option<PartitionUsageFacts>,
     /// 收缩时的最小字节估算（ext 为最小块数 × 超级块块大小；ntfs 为 info 探针报的
-    /// 可收缩字节数）。其余族、非收缩、`--no-fs`、在线形态或工具缺失时为 `None`；
-    /// 探针本身失败为 `Some(Err)`，由判定层折成 `MinimumSizeUnknown` 拒绝。
-    pub min_bytes: Option<Result<u64, String>>,
+    /// 可收缩字节数；btrfs 为超级块记录的本设备已分配字节数）。其余族、非收缩与
+    /// `--no-fs`、在线形态为 `None`；需要下限却没取到时是 `Some(Err(..))`，由判定层
+    /// 按"缺工具"或"探针失败"分别拒绝。
+    pub min_bytes: Option<Result<u64, MinimumSizeError>>,
+}
+
+/// 收缩下限读不到的原因：与判定层的拒绝一一对应。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MinimumSizeError {
+    /// 所需外部程序不在 PATH 上；与基线的 `ToolMissing` 同义。
+    ToolMissing(Program),
+    /// 探针本身失败：命令退出非零、输出不可解析或超级块没有可用值。
+    Probe(String),
 }
 
 /// 已挂载分区的在线几何调整现场。
@@ -135,18 +145,14 @@ pub fn capture_resize(
     };
     // 设备形态：所选分区的挂载、swap 与 holders 都要在锁前如实采集。任何一项读不到
     // 都是 `Unknown`，不折叠成"未挂载/空闲"；整盘占用看不到分区级的 dm 持有者，所以
-    // 不再按"内容是否识别为 PV"决定要不要探分区，而是只要选中就探。
-    let partition_usage = match &selected {
-        Some(partition) if target.kind.is_block_device() => Some(capture_partition_usage(
-            platform,
-            &target.path,
-            partition.number,
-        )),
-        _ => None,
-    };
+    // 不再按"内容是否识别为 PV"决定要不要探分区，而是只要选中就探。镜像形态没有
+    // 设备节点，按分区起点读内容，才能看见多设备成员。
+    let partition_usage = selected.as_ref().and_then(|partition| {
+        capture_affected_partition(platform, &target, partition.number, partition.base_bytes)
+    });
     let online = match (&partition_usage, &selected) {
-        (Some(usage), Some(partition)) if !is_pv => match &usage.mount {
-            Probe::Known(PartitionMount::Here { mount_point }) => {
+        (Some(usage), Some(partition)) if !is_pv => match usage.mount() {
+            Some(Probe::Known(PartitionMount::Here { mount_point })) => {
                 let device = platform.partition_device(&target.path, partition.number)?;
                 Some(OnlineFacts {
                     mount_point: mount_point.clone(),
@@ -155,11 +161,14 @@ pub fn capture_resize(
                     partition: partition.number,
                 })
             }
-            // 未挂载、挂载在别处或读不出：没有在线事实，按离线路径走。
-            Probe::Known(PartitionMount::NotMounted)
-            | Probe::Known(PartitionMount::Elsewhere { .. })
-            | Probe::Known(PartitionMount::Ambiguous)
-            | Probe::Unknown { .. } => None,
+            // 未挂载、挂载在别处、读不出，或镜像分区没有挂载事实：按离线路径走。
+            Some(
+                Probe::Known(PartitionMount::NotMounted)
+                | Probe::Known(PartitionMount::Elsewhere { .. })
+                | Probe::Known(PartitionMount::Ambiguous)
+                | Probe::Unknown { .. },
+            )
+            | None => None,
         },
         _ => None,
     };
@@ -294,21 +303,21 @@ fn capture_mounted(
     // 探测整盘占用与分区级使用，读不到就是 `Unknown`，不再硬编码成空闲。
     let occupancy = platform.occupancy(&target.path)?;
     let partition_usage = Some(capture_partition_usage(platform, &target.path, number));
-    let online = match &partition_usage {
-        Some(usage) => match &usage.mount {
-            Probe::Known(PartitionMount::Here { mount_point }) => Some(OnlineFacts {
-                mount_point: mount_point.clone(),
-                device,
-                disk,
-                partition: number,
-            }),
-            // 未挂载、挂载在别处或读不出：没有在线事实，按离线路径走。
+    let online = match partition_usage.as_ref().and_then(|usage| usage.mount()) {
+        Some(Probe::Known(PartitionMount::Here { mount_point })) => Some(OnlineFacts {
+            mount_point: mount_point.clone(),
+            device,
+            disk,
+            partition: number,
+        }),
+        // 未挂载、挂载在别处或读不出：没有在线事实，按离线路径走。
+        Some(
             Probe::Known(PartitionMount::NotMounted)
             | Probe::Known(PartitionMount::Elsewhere { .. })
             | Probe::Known(PartitionMount::Ambiguous)
-            | Probe::Unknown { .. } => None,
-        },
-        None => None,
+            | Probe::Unknown { .. },
+        )
+        | None => None,
     };
     Ok(ResizeSnapshot {
         target: TargetFacts {
@@ -407,9 +416,9 @@ fn capture_lvm(
 
 /// 收缩前的最小尺寸探针：只对"离线 + 未 `--no-fs` + 可收缩族 + 收缩请求"采集。
 ///
-/// 其余情形返回 `None`，由文件系统步骤按工具是否缺失自行拒绝；在线形态不在此处
-/// 采（在线收缩只允许 btrfs）。探针本身失败为 `Some(Err)`，由判定层折成
-/// `MinimumSizeUnknown` 拒绝，不折成"可收缩"。
+/// 其余情形返回 `None`；在线形态不在此处采（在线收缩只允许 btrfs）。需要下限却
+/// 没取到时区分两种原因：程序缺失是 [`MinimumSizeError::ToolMissing`]，探针失败是
+/// [`MinimumSizeError::Probe`]，两者都不折成"可收缩"。
 fn offline_min_bytes(
     platform: &dyn Platform,
     target: &TargetFacts,
@@ -417,7 +426,7 @@ fn offline_min_bytes(
     resize: &ResizeRequest,
     online: Option<&OnlineFacts>,
     tools: &[(Program, bool)],
-) -> Option<Result<u64, String>> {
+) -> Option<Result<u64, MinimumSizeError>> {
     if resize.no_fs || online.is_some() {
         return None;
     }
@@ -426,18 +435,28 @@ fn offline_min_bytes(
         return None;
     }
     let available = |program: Program| tools.iter().any(|(known, ok)| *known == program && *ok);
+    let missing = |program: Program| Some(Err(MinimumSizeError::ToolMissing(program)));
+    let probe = |result: Result<u64, String>| Some(result.map_err(MinimumSizeError::Probe));
     match partition.content {
         ContentKind::Filesystem(FsKind::Ext) => {
-            if !available(Program::Resize2fs) || !available(Program::Dumpe2fs) {
-                return None;
+            for program in [Program::Resize2fs, Program::Dumpe2fs] {
+                if !available(program) {
+                    return missing(program);
+                }
             }
-            Some(probe_min_bytes(platform, target, partition))
+            probe(probe_min_bytes(platform, target, partition))
         }
         ContentKind::Filesystem(FsKind::Ntfs) => {
             if !available(Program::Ntfsresize) {
-                return None;
+                return missing(Program::Ntfsresize);
             }
-            Some(probe_ntfs_min_bytes(platform, target, partition))
+            probe(probe_ntfs_min_bytes(platform, target, partition))
+        }
+        ContentKind::Filesystem(FsKind::Btrfs) => {
+            if !available(Program::Btrfs) {
+                return missing(Program::Btrfs);
+            }
+            probe(probe_btrfs_min_bytes(platform, target, partition))
         }
         ContentKind::Filesystem(_)
         | ContentKind::Swap
@@ -462,29 +481,54 @@ fn is_shrink_request(resize: &ResizeRequest, partition: &PartitionView) -> bool 
     }
 }
 
-/// 探针定位到的分区设备节点；镜像先绑定临时块设备视图。
+/// 探针用的分区设备节点。
+///
+/// 镜像要先绑定临时块设备视图；解绑发生在绑定的析构里，所以绑定必须跟着返回值
+/// 活到探针读完之后。
+struct ProbeDevice {
+    path: String,
+    _binding: Option<LoopBinding>,
+}
+
+impl ProbeDevice {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// 定位分区设备节点；镜像同时拿到保持到探针结束的临时绑定。
 fn probe_device(
     platform: &dyn Platform,
     target: &TargetFacts,
     partition: &PartitionView,
-) -> Result<String, String> {
+) -> Result<ProbeDevice, String> {
     let start = partition.first_lba.saturating_mul(target.sector_size);
     let bytes = partition.bytes;
-    let path = match target.kind {
-        TargetKind::BlockDevice => platform
-            .partition_device(&target.path, partition.number)
-            .map_err(|error| error.to_string())?,
-        TargetKind::File => platform
-            .bind_loop(&target.path, start, bytes)
-            .map(|binding| binding.device().to_path_buf())
-            .map_err(|error| error.to_string())?,
+    let (path, binding) = match target.kind {
+        TargetKind::BlockDevice => (
+            platform
+                .partition_device(&target.path, partition.number)
+                .map_err(|error| error.to_string())?,
+            None,
+        ),
+        TargetKind::File => {
+            let binding = platform
+                .bind_loop(&target.path, start, bytes)
+                .map_err(|error| error.to_string())?;
+            (binding.device().to_path_buf(), Some(binding))
+        }
         TargetKind::Other => {
             return Err("the target is neither an image nor a block device".to_owned());
         }
     };
-    path.to_str()
-        .ok_or_else(|| "the partition device path is not valid UTF-8".to_owned())
-        .map(str::to_owned)
+    let path = path
+        .to_str()
+        .ok_or_else(|| "the partition device path is not valid UTF-8".to_owned())?
+        .to_owned();
+    Ok(ProbeDevice {
+        path,
+        _binding: binding,
+    })
 }
 
 /// ext 只读探针：最小块数 × 超级块块大小。
@@ -495,7 +539,10 @@ fn probe_min_bytes(
 ) -> Result<u64, String> {
     let device = probe_device(platform, target, partition)?;
     let run = platform
-        .run(Program::Resize2fs, &["-P".to_owned(), device.clone()])
+        .run(
+            Program::Resize2fs,
+            &["-P".to_owned(), device.path().to_owned()],
+        )
         .map_err(|error| error.to_string())?;
     if run.code != Some(0) {
         return Err(format!(
@@ -513,7 +560,10 @@ fn probe_min_bytes(
             .to_owned()
     })?;
     let run = platform
-        .run(Program::Dumpe2fs, &["-h".to_owned(), device])
+        .run(
+            Program::Dumpe2fs,
+            &["-h".to_owned(), device.path().to_owned()],
+        )
         .map_err(|error| error.to_string())?;
     if run.code != Some(0) {
         return Err(format!(
@@ -541,7 +591,11 @@ fn probe_ntfs_min_bytes(
     let run = platform
         .run(
             Program::Ntfsresize,
-            &["--info".to_owned(), "--force".to_owned(), device],
+            &[
+                "--info".to_owned(),
+                "--force".to_owned(),
+                device.path().to_owned(),
+            ],
         )
         .map_err(|error| error.to_string())?;
     if run.code != Some(0) {
@@ -558,6 +612,26 @@ fn probe_ntfs_min_bytes(
     .ok_or_else(|| {
         "the ntfs minimum-size probe (--info) did not report \"You might resize at\"".to_owned()
     })
+}
+
+/// btrfs 只读探针：平台从超级块读出的本设备已分配字节数。
+///
+/// 超级块里没有可用尺寸、或是多设备成员时平台返回 `None`，这里按探针失败处理，
+/// 不折成"可收缩"。
+fn probe_btrfs_min_bytes(
+    platform: &dyn Platform,
+    target: &TargetFacts,
+    partition: &PartitionView,
+) -> Result<u64, String> {
+    let device = probe_device(platform, target, partition)?;
+    match platform.minimum_content_bytes(std::path::Path::new(device.path())) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(format!(
+            "the btrfs superblock of {} does not carry a usable minimum size",
+            device.path()
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// 取以 `prefix` 开头的行里紧随其后的十进制数。

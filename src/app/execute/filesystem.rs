@@ -1140,7 +1140,7 @@ pub(super) fn grow(
             }
             Ok(())
         }
-        GrowPlan::Mounted(ops) => grow_mounted(
+        GrowPlan::Mounted(ops) => run_while_mounted(
             platform,
             device,
             &ops,
@@ -1185,10 +1185,32 @@ pub(super) fn shrink(
         // 多设备 btrfs 收缩不受支持：任何成员设备都不能单独改小。占用证据在挂载前
         // 由目标自己的 superblock 给出，所以未挂载也能拒绝，且不写任何字节。
         FsKind::Btrfs => {
-            if let Occupancy::Used { evidence } = platform
+            let evidence = match platform
                 .occupancy(device)
                 .map_err(|error| (ExecError::from(error), false))?
             {
+                Occupancy::Used { evidence } => {
+                    return Err((
+                        ExecError::Occupied(format!(
+                            "the btrfs filesystem is in use: {evidence}; unmount it first"
+                        )),
+                        false,
+                    ));
+                }
+                Occupancy::MultiDeviceBtrfsMember { evidence } => Some(evidence),
+                Occupancy::Idle => None,
+                // Unknown 不是空闲：无法证明安全时按拒绝处理，不能让"没看到占用"
+                // 冒充"没有占用"。
+                Occupancy::Unknown { why } => {
+                    return Err((
+                        ExecError::UsageUnknown(format!(
+                            "cannot shrink this btrfs filesystem: {why}"
+                        )),
+                        false,
+                    ));
+                }
+            };
+            if let Some(evidence) = evidence {
                 return Err((
                     ExecError::Unsupported(format!(
                         "cannot shrink this btrfs filesystem: {evidence}"
@@ -1196,7 +1218,7 @@ pub(super) fn shrink(
                     false,
                 ));
             }
-            grow_mounted(
+            run_while_mounted(
                 platform,
                 device,
                 &[(
@@ -1247,12 +1269,12 @@ fn run_sequence(
     Ok(last)
 }
 
-/// 临时挂载后运行外部工具，再卸载。
+/// 临时挂载后运行外部工具，再卸载；扩容与收缩共用。
 ///
 /// `verify` 给出家族、目标字节数与方向：挂载期间的核对（XFS 的 `-n` 读挂载点）
 /// 必须在卸载之前完成；失败按"已写、待恢复"报告，但仍然先卸载。
 /// 临时目录的属主收敛由平台端口完成。
-fn grow_mounted(
+fn run_while_mounted(
     platform: &dyn Platform,
     device: &Path,
     ops: &[(Program, Vec<String>)],
@@ -1971,9 +1993,11 @@ fn failure(error: ExecError, touched: bool) -> Outcome {
         ExecError::Unsupported(_) => {
             Outcome::unwritten(FailureKind::Unsupported, error.to_string())
         }
-        ExecError::Record(_) | ExecError::IdentityChanged(_) | ExecError::InvalidPlan(_) => {
-            Outcome::unwritten(FailureKind::Refused, error.to_string())
-        }
+        ExecError::Record(_)
+        | ExecError::IdentityChanged(_)
+        | ExecError::InvalidPlan(_)
+        | ExecError::Occupied(_)
+        | ExecError::UsageUnknown(_) => Outcome::unwritten(FailureKind::Refused, error.to_string()),
         ExecError::Platform(_) | ExecError::Io(_) => {
             Outcome::unwritten(FailureKind::FailedBeforeWrite, error.to_string())
         }
@@ -1999,6 +2023,7 @@ mod tests {
     struct Probe {
         replies: Mutex<VecDeque<ToolRun>>,
         calls: Mutex<Vec<(Program, Vec<String>)>>,
+        occupancy: Mutex<Option<Occupancy>>,
     }
 
     impl Probe {
@@ -2010,6 +2035,7 @@ mod tests {
                     stderr: String::new(),
                 }])),
                 calls: Mutex::new(Vec::new()),
+                occupancy: Mutex::new(None),
             }
         }
 
@@ -2038,7 +2064,12 @@ mod tests {
             Err(PlatformError::not_supported("no identity in this test"))
         }
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-            Ok(Occupancy::Idle)
+            Ok(self
+                .occupancy
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Occupancy::Idle))
         }
         fn state_root(&self) -> Option<std::path::PathBuf> {
             None
@@ -2565,6 +2596,51 @@ mod tests {
     }
 
     #[test]
+    fn a_used_btrfs_shrink_is_refused_as_occupied() {
+        let platform = Probe::default();
+        *platform.occupancy.lock().unwrap() = Some(Occupancy::Used {
+            evidence: "mounted at /mnt".to_owned(),
+        });
+        let (error, touched) = shrink(
+            &platform,
+            FsKind::Btrfs,
+            Path::new("fixture-partition"),
+            1 << 20,
+        )
+        .expect_err("使用中的 btrfs 不能收缩");
+        assert!(!touched, "占用拒绝不得声称写过字节");
+        assert!(matches!(error, ExecError::Occupied(_)), "{error:?}");
+        assert!(error.to_string().contains("unmount"), "{error}");
+        assert_eq!(
+            failure(error, false).failure(),
+            Some(FailureKind::Refused),
+            "占用必须按拒绝映射，而不是不支持"
+        );
+    }
+
+    #[test]
+    fn an_unknown_btrfs_usage_is_refused_as_occupancy_unknown() {
+        let platform = Probe::default();
+        *platform.occupancy.lock().unwrap() = Some(Occupancy::Unknown {
+            why: "the holders could not be read".to_owned(),
+        });
+        let (error, touched) = shrink(
+            &platform,
+            FsKind::Btrfs,
+            Path::new("fixture-partition"),
+            1 << 20,
+        )
+        .expect_err("占用未知的 btrfs 不能收缩");
+        assert!(!touched, "占用未知不得声称写过字节");
+        assert!(matches!(error, ExecError::UsageUnknown(_)), "{error:?}");
+        assert_eq!(
+            failure(error, false).failure(),
+            Some(FailureKind::Refused),
+            "占用未知必须按拒绝映射，与判定/预检一致"
+        );
+    }
+
+    #[test]
     fn an_xfs_grow_is_verified_by_the_data_geometry() {
         // 真实探针输出形态：data 行给出块大小与块数。
         let probe = ToolRun {
@@ -2769,7 +2845,11 @@ mod tests {
             ),
             (ContentKind::Filesystem(FsKind::Ntfs), "DATA\n", "DATA"),
             (ContentKind::Filesystem(FsKind::Vfat), "DATA\n", "DATA"),
-            (ContentKind::Filesystem(FsKind::Exfat), "DATA\n", "DATA"),
+            (
+                ContentKind::Filesystem(FsKind::Exfat),
+                "exfatprogs version : 1.2.2\nlabel: DATA\n",
+                "DATA",
+            ),
             (ContentKind::Swap, "LABEL: SWAP\n", "SWAP"),
         ];
         for (kind, stdout, expected) in cases {
@@ -2798,6 +2878,7 @@ mod tests {
         Probe {
             replies: Mutex::new(VecDeque::from(replies)),
             calls: Mutex::new(Vec::new()),
+            occupancy: Mutex::new(None),
         }
     }
 
@@ -3107,7 +3188,7 @@ mod tests {
     fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
         let temp = PathBuf::from("target/fixtures/r14-mount-fail");
         let fake = MountDir::new(temp, vec![ok_run(), fail_run()]);
-        assert!(grow_mounted(&fake, Path::new("fixture-disk"), &[], None).is_err());
+        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], None).is_err());
         assert!(
             fake.removed().is_empty(),
             "卸载失败时临时目录必须保留，不得删除"
@@ -3118,7 +3199,7 @@ mod tests {
     fn unmount_success_removes_the_mount_temp_dir() {
         let temp = PathBuf::from("target/fixtures/r14-mount-ok");
         let fake = MountDir::new(temp.clone(), vec![ok_run(), ok_run()]);
-        assert!(grow_mounted(&fake, Path::new("fixture-disk"), &[], None).is_ok());
+        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], None).is_ok());
         assert_eq!(fake.removed(), vec![temp]);
     }
 

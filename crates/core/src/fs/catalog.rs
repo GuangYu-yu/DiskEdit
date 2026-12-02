@@ -217,7 +217,8 @@ const VFAT_LABEL_READ: LabelReadback = LabelReadback::Verified {
 const EXFAT_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Exfatlabel,
     flags: &[],
-    parse: LabelParse::RawLine,
+    // 该工具先打一行版本横幅，真正标签在 `label: ...` 行。
+    parse: LabelParse::Labelled { prefix: "label:" },
 };
 const SWAP_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Swaplabel,
@@ -269,7 +270,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             check: Support::Tools(BTRFS),
             mkfs: Support::Tools(&[Program::MkfsBtrfs]),
             mount: MountNeed::GrowAndShrink,
-            shrink_floor: ShrinkFloor::Direct,
+            shrink_floor: ShrinkFloor::Probed,
             label_readback: BTRFS_LABEL_READ,
         },
         ContentKind::Filesystem(FsKind::F2fs) => Profile {
@@ -483,6 +484,7 @@ mod tests {
         let row = profile(ContentKind::Filesystem(FsKind::Btrfs));
         assert_eq!(row.mount, MountNeed::GrowAndShrink);
         assert_eq!(row.shrink, Support::Tools(BTRFS));
+        assert_eq!(row.shrink_floor, ShrinkFloor::Probed);
     }
 
     #[test]

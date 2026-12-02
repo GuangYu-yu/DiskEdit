@@ -155,10 +155,22 @@ pub(super) fn execute_plan(
     let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
         .map_err(|error| (error, false))?;
     super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
-    // 纯 LVM 链同样在首个写目标字节之前过持锁重验闸：身份、占用、表摘要与几何按
-    // 锁前判据在现场再核一遍，计划阶段的结论不能替代这一次重探。
-    let _pass = super::preflight::gate(platform, target, plan, probe.as_ref(), None)
-        .map_err(|error| (error, false))?;
+    // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
+    // 后续的 LVM 步看到的不再是计划前的表。
+    let step_index = plan
+        .steps()
+        .iter()
+        .position(|step| step.kind.is_lvm())
+        .ok_or_else(|| {
+            (
+                ExecError::InvalidPlan("the plan has no LVM step".to_owned()),
+                false,
+            )
+        })?;
+    if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
+        super::preflight::gate(platform, target, plan, probe.as_ref(), None)
+            .map_err(|error| (error, false))?;
+    }
 
     let partition = match &action {
         Action::Shrink { partition, .. } | Action::Grow { partition, .. } => *partition,

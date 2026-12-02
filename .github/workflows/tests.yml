@@ -1,18 +1,30 @@
 name: 全量测试
 
-# 手动触发，或由 build.yml 复用同一套（发布前强制）。
+# 手动触发，或由 build.yml 复用同一套。
 #
 # 作业分工：
 #   lint          —— clippy / fmt，告警即失败
 #   cargo-test    —— 非 root 的全部 Rust target
-#   root          —— 以 root 重跑全部 target：loop/mount/文件系统工具类用例
-#                    在 runner 用户下会静默跳过，必须用 euid 0 再跑一遍
-#   equivalence   —— 旧基线二进制对照（G7）：从 main-latest release 取旧版，
-#                    资产摘要固定；main-latest 被换成别的构建时这里直接失败
-#   qemu          —— 真实内核套件：QEMU 来宾里以 root 驱动 loop/挂载/LVM/mkfs
+#   root          —— 把 runner 当一次性专用测试机，以 root 跑全部 target：
+#                    loop/mount/文件系统工具类用例在这里真正执行，不进来宾
+#   equivalence   —— 旧基线二进制对照；发布流水线可显式关闭（equivalence: false）
+#   carrier       —— 载体语义：只有这一档在 job 内启动 QEMU；有 KVM 用 KVM，没有则用 TCG
+env:
+  CARRIER_BUNDLE_DIR: ${{ github.workspace }}/target/carrier-bundle
+
 on:
   workflow_dispatch:
+    inputs:
+      equivalence:
+        description: 是否运行旧基线等价对照
+        type: boolean
+        default: true
   workflow_call:
+    inputs:
+      equivalence:
+        description: 是否运行旧基线等价对照
+        type: boolean
+        default: true
 
 jobs:
   lint:
@@ -40,35 +52,67 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets --all-features
+      - name: 校验本档证据
+        env:
+          DISKEDIT_EXPECT: >-
+            tests/contract.rs::a_missing_target_is_not_an_empty_list,
+            tests/contract.rs::a_missing_root_is_refused_everywhere,
+            tests/refusal_surface.rs::every_refusal_variant_is_constructed_outside_the_declaration,
+            tests/process_surface.rs::the_carrier_never_attaches_a_network_device,
+            tests/plan_contract.rs::release_does_not_gate_on_equivalence,
+            tests/plan_contract.rs::the_root_job_keeps_scenario_output,
+            tests/plan_contract.rs::the_carrier_has_its_own_gated_job,
+            tests/plan_contract.rs::the_ci_jobs_are_the_expected_set,
+            tests/plan_contract.rs::the_runtime_reinstall_entry_is_gone,
+            tests/plan_contract.rs::the_toolchain_is_not_pinned
+        run: cargo test --test evidence_gate -- --nocapture
 
   root:
-    # 需要 losetup/mount 建真实文件系统的用例以 euid 0 为前置；runner 用户下
-    # 这些用例会静默跳过而 CI 仍是绿的，这一条以 root 重跑全部 target。
+    # runner 就是这次运行的一次性测试机：以 root 直接做 loop/mount/文件系统动作。
+    # 这些用例在普通用户下会明确跳过，必须用 euid 0 真正跑一遍。
     name: cargo test（Linux, root 特权用例）
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: 安装外部工具依赖
+      - name: 安装文件系统工具
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends e2fsprogs
-      - name: 以 root 运行全部 target
+          sudo apt-get install -y --no-install-recommends \
+            e2fsprogs xfsprogs btrfs-progs dosfstools exfatprogs ntfs-3g \
+            f2fs-tools lvm2 util-linux kmod
+      - name: 以 root 运行全部 target 并保留输出
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
-            cargo test --workspace --all-targets --all-features -- --test-threads=1
+            "DISKEDIT_ROOT=1" "DISKEDIT_REQUIRE_ROOT=1" \
+            cargo test --workspace --all-targets --all-features -- --nocapture --test-threads=1
+      - name: 校验本档证据
+        env:
+          DISKEDIT_EXPECT: >-
+            tests/real_kernel.rs::real_kernel_behaviour_suite,
+            tests/real_kernel.rs::DISKEDIT_REQUIRE_ROOT,
+            tests/real_kernel.rs::the_readiness_predicate_parses_partition_geometry
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+            "DISKEDIT_EXPECT=$DISKEDIT_EXPECT" \
+            cargo test --test evidence_gate -- --nocapture
 
   equivalence:
     # G7：旧基线二进制是行为 oracle。资产取自 main-latest release，摘要写死在
     # 这里——main-latest 一旦被换成别的构建（例如把新实现发上去），对照会直接
     # 失败而不是变成"新实现与自己比"。换基线是显式动作：改这里的两行。
     # 新→旧命令行翻译由 tests/equivalence.rs 的 legacy 适配层完成。
-    # 旧版 add 需要 loop 设备，故以 root 运行。
+    # 对照仍在测试流程里跑，但发布流水线可以显式关闭，不再阻塞发布。
     name: 等价对照（旧基线二进制）
+    if: ${{ inputs.equivalence }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -91,30 +135,178 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
             "DISKEDIT_BASELINE=/tmp/baseline/DiskEdit" \
-            cargo test --test equivalence -- --test-threads=1
-
-  qemu:
-    # 真实内核套件：宿主没有 CAP_SYS_ADMIN，分区扫描/挂载/device-mapper 无法在
-    # 进程内测；把同一份二进制放进 QEMU 来宾，在真内核上验证。
-    # 依赖：qemu-system-x86、debootstrap、e2fsprogs，以及 /boot 中与 /lib/modules
-    # 配对的内核（来宾无 initramfs，内核需内建 virtio 与 ext4，或改用自备内核并
-    # 设 DISKEDIT_QEMU_KERNEL）。
-    name: 真实内核套件（QEMU）
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: 安装 QEMU 与来宾构建依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 debootstrap e2fsprogs
-      - name: 运行真实内核套件
+            "DISKEDIT_REQUIRE_EQUIVALENCE=1" \
+            cargo test --test equivalence -- --nocapture --test-threads=1
+      - name: 校验本档证据
+        env:
+          DISKEDIT_EXPECT: >-
+            tests/equivalence.rs::drift_for,
+            tests/equivalence.rs::DISKEDIT_BASELINE
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
-            "DISKEDIT_QEMU=1" \
-            cargo test --test qemu_suite -- --nocapture --test-threads=1
+            "DISKEDIT_EXPECT=$DISKEDIT_EXPECT" \
+            cargo test --test evidence_gate -- --nocapture
+
+  carrier:
+    # 载体语义是唯一必须经过来宾的路径：同一 job 内启动 QEMU。加速方式由 QEMU
+    # 自行选择——有 /dev/kvm 用 KVM，托管 runner 没有时退回 TCG 纯软件模拟，
+    # 但绝不改用宿主路径替代来宾。启动包在本作业内构建到 CARRIER_BUNDLE_DIR。
+    name: 载体语义（QEMU，KVM/TCG）
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 安装内核、QEMU 与磁盘工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 e2fsprogs cpio jq linux-image-generic
+      - name: 构建来宾启动包
+        run: |
+          set -eu
+          cargo build --bin DiskEdit
+          bundle_dir="$CARRIER_BUNDLE_DIR"
+          worker_bin="target/debug/DiskEdit"
+          version=$(cargo metadata --format-version 1 \
+            | jq -r '.packages[] | select(.name == "DiskEdit") | .version')
+          arch="$(uname -m)"
+          mkdir -p "$bundle_dir/bin"
+          kernel_source=$(ls -1 /boot/vmlinuz-* | grep -v -- '-azure$' | head -n 1)
+          if [ -z "$kernel_source" ] || ! [ -r "$kernel_source" ]; then
+            kernel_source=$(ls -1 /boot/vmlinuz-* | head -n 1)
+          fi
+          if [ -z "$kernel_source" ]; then
+            echo "cannot find a kernel image under /boot" >&2
+            exit 1
+          fi
+          sudo cp "$kernel_source" "$bundle_dir/kernel"
+          sudo chmod 644 "$bundle_dir/kernel"
+          cp "$worker_bin" "$bundle_dir/bin/worker"
+          chmod 755 "$bundle_dir/bin/worker"
+          kernel_version=$(basename "$kernel_source" | sed 's#^vmlinuz-##')
+          config=""
+          for candidate in "/boot/config-$kernel_version" "/proc/config.gz"; do
+            if [ -r "$candidate" ]; then
+              config="$candidate"
+              break
+            fi
+          done
+          if [ -z "$config" ]; then
+            echo "cannot read the config of kernel $kernel_version" >&2
+            exit 1
+          fi
+          if [ "${config##*.}" = gz ]; then
+            config_text=$(zcat "$config")
+          else
+            config_text=$(cat "$config")
+          fi
+          # 这些驱动必须内建：初始化进程没有 modprobe，模块不会在来宾里加载。
+          # virtio-rng 是文档里写明的来宾熵源；init 没有 modprobe，因此必须内建。
+          for option in CONFIG_EXT4_FS CONFIG_VIRTIO_BLK CONFIG_VIRTIO_PCI CONFIG_HW_RANDOM_VIRTIO CONFIG_BLK_DEV_LOOP CONFIG_DEVTMPFS; do
+            if ! printf '%s\n' "$config_text" | grep -q "^$option=y"; then
+              echo "$option is not built into kernel $kernel_version" >&2
+              exit 1
+            fi
+          done
+          initramfs_dir=$(mktemp -d)
+          trap 'rm -rf "$initramfs_dir"' EXIT
+          mkdir -p "$initramfs_dir/bin" "$initramfs_dir/dev" "$initramfs_dir/proc" "$initramfs_dir/sys"
+          copy_libs() {
+            ldd "$1" 2>/dev/null \
+              | awk '{ for (field = 1; field <= NF; field++) if ($field ~ /^\//) print $field }' \
+              | sort -u \
+              | while read -r lib; do
+                  mkdir -p "$initramfs_dir$(dirname "$lib")"
+                  cp "$lib" "$initramfs_dir$lib"
+                done
+          }
+          cp "$bundle_dir/bin/worker" "$initramfs_dir/bin/DiskEdit"
+          chmod 755 "$initramfs_dir/bin/DiskEdit"
+          copy_libs "$initramfs_dir/bin/DiskEdit"
+          sh_binary=$(readlink -f "$(command -v sh)")
+          mkdir -p "$initramfs_dir/bin"
+          cp "$sh_binary" "$initramfs_dir/bin/sh"
+          copy_libs "$sh_binary"
+          for tool in mount umount resize2fs dumpe2fs blkid; do
+            src=$(command -v "$tool") || {
+              echo "cannot find $tool" >&2
+              exit 1
+            }
+            mkdir -p "$initramfs_dir$(dirname "$src")"
+            cp "$src" "$initramfs_dir$src"
+            copy_libs "$src"
+          done
+          cat > "$initramfs_dir/init" <<'INIT'
+          #!/bin/sh
+          export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+          export DISKEDIT_WORKER_FROM_INIT=1
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          read -r cmdline < /proc/cmdline || exit 1
+          for arg in $cmdline; do
+            case "$arg" in
+              diskedit.protocol=*) protocol=${arg#diskedit.protocol=} ;;
+              diskedit.token=*) export DISKEDIT_WORKER_TOKEN=${arg#diskedit.token=} ;;
+            esac
+          done
+          if [ -z "${protocol:-}" ]; then
+            echo "the kernel command line has no diskedit.protocol" >&2
+            exit 1
+          fi
+          # 帧只走协议串口；诊断留在控制台，不污染帧流。
+          exec /bin/DiskEdit __worker <"$protocol" >"$protocol"
+          INIT
+          chmod 755 "$initramfs_dir/init"
+          (cd "$initramfs_dir" && find . | sort | cpio -o -H newc | gzip -9 > "$bundle_dir/initramfs")
+          kernel_sha=$(sha256sum "$bundle_dir/kernel" | awk '{print $1}')
+          initramfs_sha=$(sha256sum "$bundle_dir/initramfs" | awk '{print $1}')
+          worker_sha=$(sha256sum "$bundle_dir/bin/worker" | awk '{print $1}')
+          worker_path="bin/worker"
+          cat > "$bundle_dir/manifest.json" <<MANIFEST
+          {
+            "schema": 1,
+            "arch": "$arch",
+            "binary_version": "$version",
+            "kernel": { "path": "kernel", "sha256": "$kernel_sha" },
+            "initramfs": { "path": "initramfs", "sha256": "$initramfs_sha" },
+            "worker": { "path": "$worker_path", "sha256": "$worker_sha" }
+          }
+          MANIFEST
+          printf 'carrier bundle written to %s\n' "$bundle_dir"
+      - name: 校验启动包
+        run: |
+          test -d "$CARRIER_BUNDLE_DIR"
+          test -r "$CARRIER_BUNDLE_DIR/manifest.json"
+          test -r "$CARRIER_BUNDLE_DIR/kernel"
+          test -r "$CARRIER_BUNDLE_DIR/initramfs"
+          test -r "$CARRIER_BUNDLE_DIR/bin/worker"
+          sha256sum -c <(
+            jq -r '.kernel.sha256 + "  " + .kernel.path, .initramfs.sha256 + "  " + .initramfs.path, .worker.sha256 + "  " + .worker.path' \
+              manifest.json
+          )
+        working-directory: ${{ env.CARRIER_BUNDLE_DIR }}
+      - name: 运行载体用例
+        env:
+          DISKEDIT_VM_BUNDLE: ${{ env.CARRIER_BUNDLE_DIR }}
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+            "DISKEDIT_REQUIRE_CARRIER=1" "DISKEDIT_VM_BUNDLE=$DISKEDIT_VM_BUNDLE" \
+            cargo test --test carrier -- --nocapture --test-threads=1
+      - name: 校验本档证据
+        env:
+          DISKEDIT_EXPECT: >-
+            tests/carrier.rs::the_carrier_grows_a_mounted_filesystem_without_the_host_capability,
+            tests/carrier.rs::the_carrier_writes_whole_disk_segments_without_the_host_capability
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+            "DISKEDIT_EXPECT=$DISKEDIT_EXPECT" \
+            cargo test --test evidence_gate -- --nocapture

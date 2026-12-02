@@ -28,7 +28,7 @@ pub struct Disk {
 
 impl Disk {
     pub fn open(path: &Path) -> PlatformResult<Self> {
-        let handle = crate::platform::host().open_target_read_only(path)?;
+        let handle = crate::platform::host().open_target_direct(path)?;
         let sector = handle.resolved_sector_size().ok_or_else(|| {
             PlatformError::not_supported("the disk does not report a logical sector size")
         })?;
@@ -167,4 +167,29 @@ fn until(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<V
 
 fn expect(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<()> {
     until(guest, wanted, timeout).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filesystem_without_direct_io_is_reported_as_unsupported() {
+        let error = PlatformError::direct_io(
+            Path::new("/tmp/image.img"),
+            std::io::Error::from_raw_os_error(libc::EINVAL),
+        );
+        assert!(matches!(error, PlatformError::NotSupported(_)), "{error:?}");
+        assert!(error.to_string().contains("O_DIRECT"), "{error}");
+    }
+
+    #[test]
+    fn other_open_failures_keep_the_path_and_the_os_error() {
+        let error = PlatformError::direct_io(
+            Path::new("/tmp/image.img"),
+            std::io::Error::from_raw_os_error(libc::EACCES),
+        );
+        assert!(matches!(error, PlatformError::Io { .. }), "{error:?}");
+        assert!(error.to_string().contains("/tmp/image.img"), "{error}");
+    }
 }

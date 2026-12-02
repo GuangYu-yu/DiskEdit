@@ -51,6 +51,16 @@ impl Platform for LinuxPlatform {
         LinuxHandle::open(path.to_path_buf(), file)
     }
 
+    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECT)
+            .open(path)
+            .map_err(|error| PlatformError::direct_io(path, error))?;
+        LinuxHandle::open(path.to_path_buf(), file)
+    }
+
     fn path_kind(&self, path: &Path) -> TargetKind {
         match std::fs::metadata(path) {
             Ok(metadata) if metadata.file_type().is_block_device() => TargetKind::BlockDevice,
@@ -136,6 +146,14 @@ impl Platform for LinuxPlatform {
             return block_occupancy(path, &metadata);
         }
         image_occupancy_allow_dm(path)
+    }
+
+    fn minimum_content_bytes(&self, path: &Path) -> PlatformResult<Option<u64>> {
+        btrfs_minimum_content_bytes(path)
+    }
+
+    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
+        btrfs_occupancy(path, offset, "no btrfs member at this offset")
     }
 
     fn state_root(&self) -> Option<PathBuf> {
@@ -533,13 +551,27 @@ impl TargetHandle for LinuxHandle {
         }
         // BLKRRPART：让内核丢弃并重读该设备的分区表。
         const BLKRRPART: libc::Ioctl = 0x125f;
-        // SAFETY: fd 由打开的设备句柄保证有效，ioctl 不读取用户缓冲。
-        let result = unsafe { libc::ioctl(self.file.as_raw_fd(), BLKRRPART) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(PlatformError::io(&self.path, io::Error::last_os_error()))
+        // udev 或另一个扫描进程会短暂持有设备，让这次 ioctl 返回 EBUSY；这是
+        // 瞬时状态。上限 2s：足以覆盖一次分区扫描，又不把持久占用拖成假成功。
+        const ATTEMPTS: u32 = 40;
+        const INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+        let mut last = None;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(INTERVAL);
+            }
+            // SAFETY: fd 由打开的设备句柄保证有效，ioctl 不读取用户缓冲。
+            let result = unsafe { libc::ioctl(self.file.as_raw_fd(), BLKRRPART) };
+            if result == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBUSY) {
+                return Err(PlatformError::io(&self.path, error));
+            }
+            last = Some(error);
         }
+        Err(PlatformError::io(&self.path, last.expect("至少尝试一次")))
     }
 }
 
@@ -1111,13 +1143,15 @@ fn image_occupancy_in(sysfs: &Path, path: &Path, allow_dm: bool) -> PlatformResu
             },
         });
     }
-    btrfs_occupancy(path, "the image holds no loop binding")
+    btrfs_occupancy(path, 0, "the image holds no loop binding")
 }
 
 /// 多设备 btrfs 成员：未挂载、没有 loop 绑定也要判为占用。
-fn btrfs_occupancy(path: &Path, idle_context: &str) -> PlatformResult<Occupancy> {
-    match btrfs_membership(path) {
-        BtrfsMembers::Multi(facts) => Ok(Occupancy::Used {
+///
+/// `base` 是内容在文件里的起点；整盘与分区设备节点为 0，镜像里的分区用分区起始。
+fn btrfs_occupancy(path: &Path, base: u64, idle_context: &str) -> PlatformResult<Occupancy> {
+    match btrfs_membership_at(path, base) {
+        BtrfsMembers::Multi(facts) => Ok(Occupancy::MultiDeviceBtrfsMember {
             evidence: format!(
                 "member {} (device {}) of a {}-device btrfs filesystem {}",
                 hex(&facts.member.uuid),
@@ -1171,7 +1205,7 @@ fn block_occupancy_in(sysfs: &Path, path: &Path) -> PlatformResult<Occupancy> {
         Ok(_) => {
             // 未挂载、无 holders 的多设备 btrfs 成员仍是别人的数据：superblock 记录着
             // 全网设备数，成员数大于 1 时不能当空闲分区盘处理。
-            btrfs_occupancy(path, "no holders")
+            btrfs_occupancy(path, 0, "no holders")
         }
         // 没有 sysfs 节点：无从判定。
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Occupancy::Unknown {
@@ -1200,10 +1234,14 @@ const BTRFS_UUID_SIZE: usize = 16;
 const BTRFS_FSID: std::ops::Range<usize> = 0x20..0x30;
 /// superblock 中 `num_devices` 的位置。
 const BTRFS_NUM_DEVICES: std::ops::Range<usize> = 0x88..0x90;
+/// superblock 中 `sectorsize` 的位置。
+const BTRFS_SECTORSIZE: std::ops::Range<usize> = 0x90..0x94;
 /// superblock 中本设备 `DEV_ITEM` 的位置。
 const BTRFS_DEV_ITEM: std::ops::Range<usize> = 0xC9..0x12B;
 /// `DEV_ITEM` 中 `devid` 的位置。
 const BTRFS_DEV_ITEM_DEVID: std::ops::Range<usize> = 0xC9..0xD1;
+/// `DEV_ITEM` 中本设备已分配字节数的位置。
+const BTRFS_DEV_ITEM_BYTES_USED: std::ops::Range<usize> = 0xD9..0xE1;
 /// `DEV_ITEM` 中本设备 UUID 的位置。
 const BTRFS_DEV_ITEM_UUID: std::ops::Range<usize> = 0x10B..0x11B;
 
@@ -1248,7 +1286,7 @@ struct BtrfsMember {
     uuid: [u8; BTRFS_UUID_SIZE],
 }
 
-/// 一份 superblock 能给出的成员事实。
+/// 一份 superblock 能给出的事实：成员身份与收缩下限用到的尺寸字段。
 #[derive(Debug, PartialEq, Eq)]
 struct BtrfsFacts {
     /// 文件系统声明的成员总数。
@@ -1257,6 +1295,10 @@ struct BtrfsFacts {
     member: BtrfsMember,
     /// 文件系统 UUID，所有成员共享。
     fsid: [u8; BTRFS_UUID_SIZE],
+    /// 扇区大小；收缩下限按它取整。
+    sectorsize: u32,
+    /// 本设备已分配的字节数；btrfs 收缩不能低于它。
+    device_bytes_used: u64,
 }
 
 /// 目标在 btrfs 里的成员身份：不是 btrfs、单设备、多设备成员、或读不出来。
@@ -1269,25 +1311,29 @@ enum BtrfsMembers {
     Unreadable(String),
 }
 
-/// 读超级块判断成员身份；读失败或字段不全都是未知，不是"不是 btrfs"。
-fn btrfs_membership(path: &Path) -> BtrfsMembers {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            return BtrfsMembers::Unreadable(format!("cannot open {}: {error}", path.display()));
-        }
-    };
+/// 读第一份带魔数的 superblock 副本，连同它在目标里的绝对偏移。
+///
+/// `base` 是内容在文件里的起点：整盘与分区设备节点为 0，镜像里的分区是分区起始
+/// 字节。第一份副本读不出才算读故障；后面的副本在短设备上越界是正常的，跳过。
+/// `Ok(None)` 表示三份副本都不是 btrfs。
+fn read_btrfs_superblock_at(path: &Path, base: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
+    let file =
+        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
     let mut buffer = vec![0u8; 4096];
     let mut first_error = None;
     for (index, offset) in BTRFS_SUPERBLOCK_OFFSETS.into_iter().enumerate() {
-        let read = match FileExt::read_at(&file, &mut buffer, offset) {
+        let absolute = base.checked_add(offset).ok_or_else(|| {
+            format!(
+                "the btrfs superblock offset of {} overflows at {base}+{offset}",
+                path.display()
+            )
+        })?;
+        let read = match FileExt::read_at(&file, &mut buffer, absolute) {
             Ok(read) => read,
             Err(error) => {
-                // 第一份副本读不出来才是"读故障"；后面的副本在短设备上可能越界，
-                // 那不影响"这是不是 btrfs"的判断。
                 if index == 0 {
                     first_error = Some(format!(
-                        "cannot read the btrfs superblock of {} at {offset}: {error}",
+                        "cannot read the btrfs superblock of {} at {absolute}: {error}",
                         path.display()
                     ));
                 }
@@ -1297,20 +1343,57 @@ fn btrfs_membership(path: &Path) -> BtrfsMembers {
         if read < BTRFS_MAGIC_AT.end || &buffer[BTRFS_MAGIC_AT] != BTRFS_MAGIC {
             continue;
         }
+        buffer.truncate(read);
+        return Ok(Some((buffer, absolute)));
+    }
+    match first_error {
+        Some(why) => Err(why),
+        None => Ok(None),
+    }
+}
+
+/// 读超级块判断成员身份；读失败或字段不全都是未知，不是"不是 btrfs"。
+///
+/// `base` 是内容在目标里的起点，含义同 [`read_btrfs_superblock_at`]。
+fn btrfs_membership_at(path: &Path, base: u64) -> BtrfsMembers {
+    match read_btrfs_superblock_at(path, base) {
+        Err(why) => BtrfsMembers::Unreadable(why),
+        Ok(None) => BtrfsMembers::NotBtrfs,
         // 魔数已确认是 btrfs：字段读不全就不再往下猜，按未知处理。
-        return match btrfs_facts(&buffer[..read]) {
+        Ok(Some((superblock, offset))) => match btrfs_facts(&superblock) {
             Some(facts) if facts.devices > 1 => BtrfsMembers::Multi(facts),
             Some(_) => BtrfsMembers::Single,
             None => BtrfsMembers::Unreadable(format!(
                 "the btrfs superblock of {} at {offset} is too short to hold a device item",
                 path.display()
             )),
-        };
+        },
     }
-    match first_error {
-        Some(why) => BtrfsMembers::Unreadable(why),
-        None => BtrfsMembers::NotBtrfs,
+}
+
+/// 单设备 btrfs 的收缩下限：本设备已分配字节数向上取整到扇区。
+///
+/// 多设备成员不能单独收缩，本设备的已分配字节数不是整机的下限，返回 `None`。
+/// 收缩只是把越过新末端的 chunk 搬迁到里面，chunk 本身不会因此消失，所以所有
+/// 已分配的 chunk 都必须落在新尺寸之内：已分配字节数就是工具与内核判定的阈值。
+/// 内核另有一条 256 MiB 的硬下限没有在这里模拟，低于它的请求仍由工具拒绝。
+fn btrfs_minimum_content_bytes(path: &Path) -> PlatformResult<Option<u64>> {
+    let superblock = match read_btrfs_superblock_at(path, 0) {
+        Ok(Some((superblock, _))) => superblock,
+        Ok(None) => return Ok(None),
+        Err(why) => return Err(PlatformError::parse(why)),
+    };
+    let Some(facts) = btrfs_facts(&superblock) else {
+        return Ok(None);
+    };
+    if facts.devices != 1 || !facts.sectorsize.is_power_of_two() || facts.device_bytes_used == 0 {
+        return Ok(None);
     }
+    let sector = u64::from(facts.sectorsize);
+    Ok(facts
+        .device_bytes_used
+        .checked_add(sector - 1)
+        .map(|end| end / sector * sector))
 }
 
 /// 从 superblock 读成员总数、本设备标识与文件系统 UUID。
@@ -1327,10 +1410,15 @@ fn btrfs_facts(superblock: &[u8]) -> Option<BtrfsFacts> {
     let devid = u64::from_le_bytes(superblock[BTRFS_DEV_ITEM_DEVID].try_into().ok()?);
     let uuid: [u8; BTRFS_UUID_SIZE] = superblock[BTRFS_DEV_ITEM_UUID].try_into().ok()?;
     let fsid: [u8; BTRFS_UUID_SIZE] = superblock[BTRFS_FSID].try_into().ok()?;
+    let sectorsize = u32::from_le_bytes(superblock[BTRFS_SECTORSIZE].try_into().ok()?);
+    let device_bytes_used =
+        u64::from_le_bytes(superblock[BTRFS_DEV_ITEM_BYTES_USED].try_into().ok()?);
     Some(BtrfsFacts {
         devices,
         member: BtrfsMember { devid, uuid },
         fsid,
+        sectorsize,
+        device_bytes_used,
     })
 }
 
@@ -1486,6 +1574,8 @@ mod tests {
                 devices: 2,
                 member: BtrfsMember { devid: 3, uuid },
                 fsid,
+                sectorsize: 0,
+                device_bytes_used: 0,
             })
         );
 
@@ -1495,21 +1585,23 @@ mod tests {
         bytes[0x1_0000..0x1_0000 + 4096].copy_from_slice(&superblock);
         std::fs::write(&image, &bytes).expect("镜像可写");
         assert_eq!(
-            btrfs_membership(&image),
+            btrfs_membership_at(&image, 0),
             BtrfsMembers::Multi(BtrfsFacts {
                 devices: 2,
                 member: BtrfsMember { devid: 3, uuid },
                 fsid,
+                sectorsize: 0,
+                device_bytes_used: 0,
             }),
             "多设备成员即便未挂载也应判为已占用"
         );
         // 镜像形态也要走同一条判定：没有 loop 绑定不代表它是空闲的。
         let empty_sysfs = root.join("empty-sysfs");
         std::fs::create_dir_all(empty_sysfs.join("block")).expect("空 sysfs 可建立");
-        let Occupancy::Used { evidence } =
+        let Occupancy::MultiDeviceBtrfsMember { evidence } =
             image_occupancy_in(&empty_sysfs, &image, false).expect("可判定")
         else {
-            panic!("多设备成员应判为已占用");
+            panic!("多设备成员应判为成员占用");
         };
         assert!(evidence.contains(&hex(&uuid)), "{evidence}");
         assert!(evidence.contains(&hex(&fsid)), "{evidence}");
@@ -1519,7 +1611,7 @@ mod tests {
         bytes[0x1_0000..0x1_0000 + 4096].copy_from_slice(&superblock);
         std::fs::write(&image, &bytes).expect("镜像可写");
         assert_eq!(
-            btrfs_membership(&image),
+            btrfs_membership_at(&image, 0),
             BtrfsMembers::Single,
             "单设备不算多设备成员"
         );
@@ -1527,6 +1619,103 @@ mod tests {
             image_occupancy_in(&empty_sysfs, &image, false).expect("可判定"),
             Occupancy::Idle
         ));
+
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_btrfs_member_inside_an_image_partition_is_classified_at_its_offset() {
+        let uuid = [0x33u8; BTRFS_UUID_SIZE];
+        let fsid = [0x44u8; BTRFS_UUID_SIZE];
+        let mut superblock = vec![0u8; 4096];
+        superblock[BTRFS_MAGIC_AT].copy_from_slice(BTRFS_MAGIC);
+        superblock[BTRFS_FSID].copy_from_slice(&fsid);
+        superblock[BTRFS_NUM_DEVICES].copy_from_slice(&2u64.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_DEVID].copy_from_slice(&2u64.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_UUID].copy_from_slice(&uuid);
+
+        let root = temporary_root("b20");
+        let image = root.join("partitioned.img");
+        let partition_start = 0x20_0000u64;
+        let mut bytes = vec![0u8; partition_start as usize + 0x1_0000 + 4096];
+        let at = partition_start as usize + 0x1_0000;
+        bytes[at..at + 4096].copy_from_slice(&superblock);
+        std::fs::write(&image, &bytes).expect("镜像可写");
+
+        let Occupancy::MultiDeviceBtrfsMember { evidence } =
+            btrfs_occupancy(&image, partition_start, "no btrfs member at this offset")
+                .expect("可判定")
+        else {
+            panic!("分区起点处的多设备成员应判为成员占用");
+        };
+        assert!(evidence.contains(&hex(&uuid)), "{evidence}");
+        assert!(evidence.contains(&hex(&fsid)), "{evidence}");
+        // 同一份字节只有在分区起点处才是成员身份：从镜像起点读不到魔数。
+        assert!(matches!(
+            btrfs_occupancy(&image, 0, "no btrfs member at this offset").expect("可判定"),
+            Occupancy::Idle
+        ));
+
+        superblock[BTRFS_NUM_DEVICES].copy_from_slice(&1u64.to_le_bytes());
+        bytes[at..at + 4096].copy_from_slice(&superblock);
+        std::fs::write(&image, &bytes).expect("镜像可写");
+        assert!(matches!(
+            btrfs_occupancy(&image, partition_start, "no btrfs member at this offset")
+                .expect("可判定"),
+            Occupancy::Idle
+        ));
+
+        // 偏移无法表达时是未知，不是空闲。
+        assert!(matches!(
+            btrfs_occupancy(&image, u64::MAX, "no btrfs member at this offset").expect("可判定"),
+            Occupancy::Unknown { .. }
+        ));
+
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_single_device_btrfs_superblock_reports_a_shrink_floor() {
+        let root = temporary_root("b19");
+        let image = root.join("single.img");
+        let mut superblock = vec![0u8; 4096];
+        superblock[BTRFS_MAGIC_AT].copy_from_slice(BTRFS_MAGIC);
+        superblock[BTRFS_FSID].copy_from_slice(&[0x22u8; BTRFS_UUID_SIZE]);
+        superblock[BTRFS_NUM_DEVICES].copy_from_slice(&1u64.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_DEVID].copy_from_slice(&1u64.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_UUID].copy_from_slice(&[0x11u8; BTRFS_UUID_SIZE]);
+        superblock[BTRFS_SECTORSIZE].copy_from_slice(&4096u32.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_BYTES_USED].copy_from_slice(&(3u64 * 4096 + 1).to_le_bytes());
+        let mut bytes = vec![0u8; 0x1_0000 + 4096];
+        bytes[0x1_0000..].copy_from_slice(&superblock);
+        std::fs::write(&image, &bytes).expect("镜像可写");
+        assert_eq!(
+            btrfs_minimum_content_bytes(&image).expect("可读"),
+            Some(4 * 4096),
+            "下限是本设备已分配字节数向上取整到扇区"
+        );
+
+        // 多设备成员不能单独收缩：本设备的已用字节不是文件系统的下限。
+        superblock[BTRFS_NUM_DEVICES].copy_from_slice(&2u64.to_le_bytes());
+        bytes[0x1_0000..].copy_from_slice(&superblock);
+        std::fs::write(&image, &bytes).expect("镜像可写");
+        assert_eq!(btrfs_minimum_content_bytes(&image).expect("可读"), None);
+
+        // 不是 btrfs：没有下限可探。
+        let empty = root.join("empty.img");
+        std::fs::write(&empty, vec![0u8; 0x1_0000 + 4096]).expect("镜像可写");
+        assert_eq!(btrfs_minimum_content_bytes(&empty).expect("可读"), None);
+
+        // 扇区大小不是 2 的幂、或已分配字节数无法取整时不报下限。
+        superblock[BTRFS_SECTORSIZE].copy_from_slice(&1000u32.to_le_bytes());
+        bytes[0x1_0000..].copy_from_slice(&superblock);
+        std::fs::write(&image, &bytes).expect("镜像可写");
+        assert_eq!(btrfs_minimum_content_bytes(&image).expect("可读"), None);
+        superblock[BTRFS_SECTORSIZE].copy_from_slice(&4096u32.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_BYTES_USED].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[0x1_0000..].copy_from_slice(&superblock);
+        std::fs::write(&image, &bytes).expect("镜像可写");
+        assert_eq!(btrfs_minimum_content_bytes(&image).expect("可读"), None);
 
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
@@ -1540,7 +1729,7 @@ mod tests {
             .copy_from_slice(BTRFS_MAGIC);
         std::fs::write(&image, &bytes).expect("镜像可写");
         assert!(
-            matches!(btrfs_membership(&image), BtrfsMembers::Unreadable(_)),
+            matches!(btrfs_membership_at(&image, 0), BtrfsMembers::Unreadable(_)),
             "魔数之后字段不全必须报未知，不能折成单设备"
         );
         let sysfs = root.join("sysfs");
@@ -1560,7 +1749,7 @@ mod tests {
         bytes[0x1_0000..0x1_0000 + 4096].copy_from_slice(&superblock);
         std::fs::write(&image, &bytes).expect("镜像可写");
         assert!(matches!(
-            btrfs_membership(&image),
+            btrfs_membership_at(&image, 0),
             BtrfsMembers::Unreadable(_)
         ));
 
@@ -1601,7 +1790,10 @@ mod tests {
         let directory = root.join("not-a-file");
         std::fs::create_dir_all(&directory).expect("目录可建立");
         assert!(
-            matches!(btrfs_membership(&directory), BtrfsMembers::Unreadable(_)),
+            matches!(
+                btrfs_membership_at(&directory, 0),
+                BtrfsMembers::Unreadable(_)
+            ),
             "打不开的目标必须报未知"
         );
 
@@ -1647,7 +1839,11 @@ mod tests {
         let directory = temporary_root("x03");
         let path = directory.join("stub.img");
         std::fs::write(&path, vec![0u8; 4096]).expect("临时文件可写");
-        let file = File::open(&path).expect("可打开");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("可打开");
         let mut handle = LinuxHandle {
             path: path.clone(),
             file,
@@ -1656,7 +1852,7 @@ mod tests {
             sector_size: Some(512),
         };
         let error = handle
-            .write_at(4090, &[0xde, 0xad, 0xbe])
+            .write_at(4094, &[0xde, 0xad, 0xbe])
             .expect_err("越过块设备打开长度的写必须被拒绝");
         assert!(error.to_string().contains("extends past"), "{error}");
         // 区间内写入成立，且能被读回。

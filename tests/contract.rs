@@ -2,11 +2,15 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
 
 use diskedit::app::cli::{declare, declared_entries};
 use diskedit::app::decide::Refusal;
 use diskedit::app::execute::{FailureKind, Outcome};
 use diskedit::app::report::exit;
+
+mod support;
 
 fn run(arguments: &[&str]) -> u8 {
     let args: Vec<OsString> = std::iter::once("diskedit")
@@ -14,6 +18,112 @@ fn run(arguments: &[&str]) -> u8 {
         .map(OsString::from)
         .collect();
     diskedit::app::run(args)
+}
+
+/// 进程级捕获：退出码与两路输出都要能看，成因不能只靠退出码推断。
+fn capture(arguments: &[&str]) -> (u8, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+        .args(arguments)
+        .output()
+        .expect("运行被测二进制");
+    (
+        u8::try_from(output.status.code().expect("子进程应正常退出")).expect("退出码在 0..=255"),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// 一个确定不存在的路径；只用于"读不到"的性质，不依赖宿主身份后端。
+fn missing_target() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "diskedit-missing-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+    ))
+}
+
+/// 读不到不等于空列表：缺失目标必须拒绝，而不是降级成成功 + 空列表。拒绝文案
+/// 来自本工具（`refused:`），不依赖操作系统的错误串。
+#[test]
+fn a_missing_target_is_not_an_empty_list() {
+    let missing = missing_target();
+    let path = missing.to_str().expect("临时路径可表示");
+    for argv in [
+        vec!["records", "list", path],
+        vec!["records", "show", path],
+        vec![
+            "records",
+            "verify",
+            path,
+            "00000000000000000000000000000000",
+        ],
+    ] {
+        let (code, stdout, stderr) = capture(&argv);
+        assert_eq!(
+            code,
+            exit::REFUSED,
+            "{argv:?} 必须拒绝而不是把读不到当作空：{stderr}"
+        );
+        assert!(
+            stdout.trim().is_empty(),
+            "{argv:?} 不得输出空列表：{stdout}"
+        );
+        assert!(
+            stderr.starts_with("refused:"),
+            "{argv:?} 的拒绝成因应来自本工具：{stderr}"
+        );
+    }
+    support::evidence::record(&support::evidence::Run {
+        gate: "contract",
+        anchors: &["tests/contract.rs::a_missing_target_is_not_an_empty_list"],
+        executor: "cargo-test",
+        acceleration: "none",
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        not_applicable: None,
+        no_network: false,
+    });
+}
+
+/// 显式根目录缺失时，拒绝与否不取决于宿主身份后端：只要给了根目录，就只核对
+/// 根目录本身。目录不存在与被文件占住都必须拒绝。
+#[test]
+fn a_missing_root_is_refused_everywhere() {
+    let missing = missing_target();
+    let missing_text = missing.to_str().expect("临时路径可表示");
+    let (code, stdout, stderr) = capture(&["records", "list", "--root", missing_text]);
+    assert_eq!(code, exit::REFUSED, "{stderr}");
+    assert!(stdout.trim().is_empty(), "不得输出空列表：{stdout}");
+    assert!(stderr.starts_with("refused:"), "{stderr}");
+    assert!(
+        stderr.contains("does not exist or is not a directory"),
+        "拒绝应说明根目录不成立：{stderr}"
+    );
+
+    let file = missing_target();
+    std::fs::write(&file, b"not a directory").expect("占位文件可写");
+    let file_text = file.to_str().expect("临时路径可表示");
+    let (code, stdout, stderr) = capture(&["records", "list", "--root", file_text]);
+    assert_eq!(code, exit::REFUSED, "{stderr}");
+    assert!(stdout.trim().is_empty(), "不得输出空列表：{stdout}");
+    assert!(stderr.starts_with("refused:"), "{stderr}");
+    drop(std::fs::remove_file(&file));
+
+    support::evidence::record(&support::evidence::Run {
+        gate: "contract",
+        anchors: &["tests/contract.rs::a_missing_root_is_refused_everywhere"],
+        executor: "cargo-test",
+        acceleration: "none",
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        not_applicable: None,
+        no_network: false,
+    });
 }
 
 #[test]

@@ -50,6 +50,12 @@ pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerp
                 evidence: evidence.clone(),
             });
         }
+        Occupancy::MultiDeviceBtrfsMember { evidence } => {
+            return Err(super::multi_device_member_refusal(
+                "recovering this target",
+                evidence,
+            ));
+        }
         Occupancy::Unknown { why } => {
             return Err(Refusal::OccupancyUnknown { why: why.clone() });
         }

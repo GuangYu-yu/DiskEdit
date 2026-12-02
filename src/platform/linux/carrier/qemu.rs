@@ -1,11 +1,13 @@
-//! QEMU 启动：把目标作为 virtio-blk 交给来宾，串口承载协议帧。
+//! QEMU 启动：把目标作为 virtio-blk 交给来宾，第二个串口承载协议帧。
 //!
 //! 目标以继承的文件描述符进入虚拟机（`-add-fd` + `/dev/fdset`）；宿主已持有的
 //! 句柄在会话期间不再写目标。逻辑扇区尺寸只接受 512 或 4096，其他几何在启动前
 //! 拒绝，避免来宾看到与宿主不同的块尺寸。
+//!
+//! 内核控制台与协议各占一个串口：控制台写到 stderr 供诊断，协议独占 stdio。
+//! 两路混在一根串口上时，内核的启动日志会插进帧流，把一次正常启动判成协议错误。
 
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -29,7 +31,7 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// 启动来宾。`fd` 是宿主已打开整盘的描述符；QEMU 经继承的副本访问同一对象，
+    /// 启动来宾。`fd` 必须以 `O_RDWR|O_DIRECT` 打开；QEMU 经继承的副本访问同一对象，
     /// 不在来宾启动时按路径另开一份。
     pub fn start(
         kernel: &Path,
@@ -39,12 +41,13 @@ impl Guest {
         token: &str,
     ) -> PlatformResult<Self> {
         check_sector(sector_size)?;
-        let (program, machine, console) = emulator(std::env::consts::ARCH).ok_or_else(|| {
-            PlatformError::not_supported(format!(
-                "no virtual machine carrier is available for architecture {}",
-                std::env::consts::ARCH
-            ))
-        })?;
+        let (program, machine, console, protocol) =
+            emulator(std::env::consts::ARCH).ok_or_else(|| {
+                PlatformError::not_supported(format!(
+                    "no virtual machine carrier is available for architecture {}",
+                    std::env::consts::ARCH
+                ))
+            })?;
         let executable = locate(program)?;
         let (accel, cpu) = acceleration();
         let args = arguments(
@@ -55,6 +58,7 @@ impl Guest {
             program,
             machine,
             console,
+            protocol,
             fd,
             accel,
             cpu,
@@ -66,6 +70,13 @@ impl Guest {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        let fd_flags =
+            fd_flags(fd).map_err(|error| PlatformError::io(Path::new(GUEST_DISK), error))?;
+        if !direct_io_matches(fd_flags) {
+            return Err(PlatformError::not_supported(
+                "carrier block device fd was not opened with O_DIRECT",
+            ));
+        }
         // SAFETY: pre_exec 只做 fcntl/prctl 两个 async-signal-safe 调用。
         unsafe {
             command.pre_exec(move || {
@@ -134,6 +145,24 @@ impl Drop for Guest {
     }
 }
 
+/// 读取 fd 的打开标志；块层要求继承 fd 以读写方式打开且带 `O_DIRECT`，
+/// 才能与 `-blockdev` 的 `cache.direct=on` 一致。
+fn fd_flags(fd: RawFd) -> std::io::Result<i32> {
+    // SAFETY: fcntl 只读取该描述符自身的状态标志。
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(flags)
+        }
+    }
+}
+
+fn direct_io_matches(flags: i32) -> bool {
+    (flags & libc::O_ACCMODE) == libc::O_RDWR && (flags & libc::O_DIRECT) != 0
+}
+
 /// 把承载协议的管道置为非阻塞；失败时调用方负责回收已启动的子进程。
 fn make_nonblocking(
     stdin: &Option<ChildStdin>,
@@ -156,35 +185,27 @@ fn make_nonblocking(
     Ok(())
 }
 
-/// QEMU 程序名、机器类型与控制台名。
-fn emulator(arch: &str) -> Option<(&'static str, &'static str, &'static str)> {
+/// QEMU 程序名、机器类型、内核控制台与协议串口。
+fn emulator(arch: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
     match arch {
-        "x86_64" => Some(("qemu-system-x86_64", "q35", "ttyS0")),
-        "aarch64" => Some(("qemu-system-aarch64", "virt", "ttyAMA0")),
+        "x86_64" => Some(("qemu-system-x86_64", "q35", "ttyS0", "ttyS1")),
+        "aarch64" => Some(("qemu-system-aarch64", "virt", "ttyAMA0", "ttyAMA1")),
         _ => None,
     }
 }
 
-/// 在受信目录中查找 QEMU：目录受信、非符号链接、带可执行位。
+/// 在受信目录中查找 QEMU：目录受信、落点是真实可执行文件（符号链接解析后核对）。
 fn locate(name: &str) -> PlatformResult<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for directory in std::env::split_paths(&path) {
         if !execution::is_trusted_tool_dir(&directory) {
             continue;
         }
-        let candidate = directory.join(name);
-        let metadata = match std::fs::symlink_metadata(&candidate) {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-        let file_type = metadata.file_type();
-        if file_type.is_symlink() || !file_type.is_file() {
-            continue;
+        if let Some(executable) =
+            crate::platform::linux::tools::trusted_executable(&directory.join(name))
+        {
+            return Ok(executable);
         }
-        if metadata.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        return Ok(candidate);
     }
     Err(PlatformError::not_supported(format!(
         "cannot find {name} in PATH; install QEMU or point DISKEDIT_VM_BUNDLE at a usable carrier"
@@ -222,6 +243,7 @@ fn arguments(
     program: &str,
     machine: &str,
     console: &str,
+    protocol: &str,
     fd: i32,
     accel: &str,
     cpu: &str,
@@ -237,6 +259,11 @@ fn arguments(
         "none".into(),
         "-monitor".into(),
         "none".into(),
+        // 串口 0 只承接内核控制台，写到 stderr 供诊断；串口 1 只承接协议，走 stdio。
+        "-chardev".into(),
+        "file,id=console,path=/dev/stderr".into(),
+        "-serial".into(),
+        "chardev:console".into(),
         "-serial".into(),
         "stdio".into(),
         "-no-reboot".into(),
@@ -260,7 +287,9 @@ fn arguments(
         "-initrd".into(),
         initramfs.display().to_string(),
         "-append".into(),
-        format!("console={console},115200 quiet loglevel=3 diskedit.token={token}"),
+        format!(
+            "console={console},115200 quiet loglevel=3 diskedit.protocol=/dev/{protocol} diskedit.token={token}"
+        ),
         "-machine".into(),
         format!("{machine},accel={accel}"),
         "-cpu".into(),
@@ -286,10 +315,40 @@ mod tests {
             "qemu-system-x86_64",
             "q35",
             "ttyS0",
+            "ttyS1",
             7,
             "tcg",
             "max",
         )
+    }
+
+    /// 内核控制台和协议各占一个串口；控制台的启动日志不能进入承载帧的 stdio。
+    #[test]
+    fn the_kernel_console_and_the_protocol_use_separate_serials() {
+        let args = args(512);
+        let serials: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-serial")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            serials,
+            ["chardev:console", "stdio"],
+            "串口 0 必须是控制台、串口 1 必须是协议：{args:?}"
+        );
+        let chardev = args
+            .windows(2)
+            .find(|pair| pair[0] == "-chardev")
+            .map(|pair| pair[1].as_str())
+            .expect("控制台 chardev 参数");
+        assert_eq!(chardev, "file,id=console,path=/dev/stderr");
+        let append = args
+            .windows(2)
+            .find(|pair| pair[0] == "-append")
+            .map(|pair| pair[1].as_str())
+            .expect("内核命令行");
+        assert!(append.contains("console=ttyS0,"), "{append}");
+        assert!(append.contains("diskedit.protocol=/dev/ttyS1"), "{append}");
     }
 
     #[test]
@@ -303,6 +362,18 @@ mod tests {
         );
         assert!(text.contains("-machine q35,accel=tcg"), "{text}");
         assert!(text.contains("diskedit.token=token"), "{text}");
+    }
+
+    #[test]
+    fn direct_cache_declaration_matches_fd_open_flags() {
+        assert!(direct_io_matches(libc::O_RDWR | libc::O_DIRECT));
+        assert!(!direct_io_matches(libc::O_RDONLY | libc::O_DIRECT));
+        assert!(!direct_io_matches(libc::O_RDWR));
+        let blockdev = args(512)
+            .into_iter()
+            .find(|argument| argument.starts_with("driver=file,"))
+            .expect("file blockdev argument");
+        assert!(blockdev.contains("cache.direct=on"), "{blockdev}");
     }
 
     #[test]

@@ -1,50 +1,128 @@
 //! 载体对照：同一份在线扩容在来宾里执行。
 //!
-//! 需要 `DISKEDIT_VM_BUNDLE` 指向一个已组装的 bundle、QEMU 与 `mke2fs`；缺任何一项
-//! 时明确回报 `NotApplicable`，不把"没跑"当作通过。
+//! 需要 `DISKEDIT_VM_BUNDLE` 指向一个已组装的 bundle、QEMU 与 `mke2fs`；缺任何
+//! 一项时明确回报 `NotApplicable`，不把"没跑"当作通过。`DISKEDIT_REQUIRE_CARRIER=1`
+//! 表示本档为必跑：缺件即失败，且不允许退回到宿主路径。
+//!
+//! 加速方式由 QEMU 自己决定：有可用的 `/dev/kvm` 就用 KVM，没有就退回 TCG 纯软件
+//! 模拟。托管 runner 通常没有 `/dev/kvm`，所以这里不把 KVM 当作前置条件。
+//!
+//! 加速方式与网络隔离不由测试自报：启动前在 PATH 的受信目录里临时放一个同名包装
+//! 程序，由它把 QEMU 的真实 argv 记下来再交给真正的 QEMU；证据里的 `acceleration`
+//! 与 `no_network` 取自这份 argv。
+
+// 包装程序是"带 shebang 的脚本 + 执行位"，只有 unix 有这套语义，所以本档在
+// Windows 上为空；载体实现本身也在 Linux 之下。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 
 #[cfg(target_os = "linux")]
 use diskedit::platform::remove_tree_best_effort;
 use diskedit::platform::{OnlineRequest, Platform, host};
 use diskedit_core::fs::FsKind;
 
+mod support;
+
 const SECTOR: u64 = 512;
 const PARTITION_START: u64 = 2048;
 const PARTITION_SECTORS: u64 = 65536;
 
+/// 每条用例只证明自己那条性质：扩容走通载体；整盘写入走通载体，且启动条件可观测。
+const GROWTH_ANCHOR: &str =
+    "tests/carrier.rs::the_carrier_grows_a_mounted_filesystem_without_the_host_capability";
+const WRITE_ANCHOR: &str =
+    "tests/carrier.rs::the_carrier_writes_whole_disk_segments_without_the_host_capability";
+
+/// QEMU argv 里观测到的启动条件。
+struct Observed {
+    acceleration: String,
+    no_network: bool,
+}
+
+/// 某条用例真实走通、且启动条件符合要求后，才为它自己的锚点写闭合证据。
+fn record_pass(anchor: &str, observed: &Observed) {
+    support::evidence::record(&support::evidence::Run {
+        gate: "carrier",
+        anchors: &[anchor],
+        executor: "qemu-system-x86_64",
+        acceleration: &observed.acceleration,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        not_applicable: None,
+        no_network: observed.no_network,
+    });
+}
+
+/// 缺少载体前置条件：必跑档失败，否则明确不适用。
+fn record_skip(anchor: &str, why: &str) {
+    support::evidence::record(&support::evidence::Run {
+        gate: "carrier",
+        anchors: &[anchor],
+        executor: "qemu-system-x86_64",
+        acceleration: "none",
+        passed: 0,
+        failed: 0,
+        skipped: 1,
+        not_applicable: Some(why),
+        no_network: false,
+    });
+    if std::env::var("DISKEDIT_REQUIRE_CARRIER").as_deref() == Ok("1") {
+        panic!("the carrier suite is required but unavailable: {why}");
+    }
+    eprintln!("NotApplicable: {why}");
+}
+
+macro_rules! skip_carrier {
+    ($anchor:expr, $($arg:tt)*) => {{
+        record_skip($anchor, &format!($($arg)*));
+        return;
+    }};
+}
+
+/// 一次只允许一个用例改 PATH 里的 QEMU 入口。
+static SHIM: Mutex<()> = Mutex::new(());
+
+fn shim_lock() -> MutexGuard<'static, ()> {
+    SHIM.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn bundle_path() -> Option<PathBuf> {
+    match std::env::var_os("DISKEDIT_VM_BUNDLE") {
+        Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
+        _ => None,
+    }
+}
+
 #[test]
 fn the_carrier_grows_a_mounted_filesystem_without_the_host_capability() {
-    let Some(bundle) = std::env::var_os("DISKEDIT_VM_BUNDLE") else {
-        eprintln!("NotApplicable: DISKEDIT_VM_BUNDLE is not set");
-        return;
+    let _serial = shim_lock();
+    let Some(bundle) = bundle_path() else {
+        skip_carrier!(GROWTH_ANCHOR, "DISKEDIT_VM_BUNDLE is not set");
     };
     let _ = bundle;
     if Command::new("mke2fs").arg("-V").output().is_err() {
-        eprintln!("NotApplicable: mke2fs is not installed");
-        return;
+        skip_carrier!(GROWTH_ANCHOR, "mke2fs is not installed");
     }
     if Command::new("qemu-system-x86_64")
         .arg("--version")
         .output()
         .is_err()
     {
-        eprintln!("NotApplicable: qemu-system-x86_64 is not installed");
-        return;
+        skip_carrier!(GROWTH_ANCHOR, "qemu-system-x86_64 is not installed");
     }
     let platform = host();
     let carrier = match platform.carrier() {
         Ok(Some(carrier)) => carrier,
-        Ok(None) => {
-            eprintln!("NotApplicable: no carrier is configured");
-            return;
-        }
-        Err(error) => {
-            eprintln!("NotApplicable: the bundle was rejected: {error}");
-            return;
-        }
+        Ok(None) => skip_carrier!(GROWTH_ANCHOR, "no carrier is configured"),
+        Err(error) => skip_carrier!(GROWTH_ANCHOR, "the bundle was rejected: {error}"),
+    };
+    let shim = match QemuShim::install() {
+        Ok(shim) => shim,
+        Err(why) => skip_carrier!(GROWTH_ANCHOR, "{why}"),
     };
 
     let image = image();
@@ -77,13 +155,16 @@ fn the_carrier_grows_a_mounted_filesystem_without_the_host_capability() {
     );
     assert!(blocks * block_size <= PARTITION_SECTORS * SECTOR);
     std::fs::remove_file(&image).ok();
+
+    let observed = require_observed(&shim);
+    record_pass(GROWTH_ANCHOR, &observed);
 }
 
 #[test]
 fn the_carrier_writes_whole_disk_segments_without_the_host_capability() {
-    let Some(bundle) = std::env::var_os("DISKEDIT_VM_BUNDLE") else {
-        eprintln!("NotApplicable: DISKEDIT_VM_BUNDLE is not set");
-        return;
+    let _serial = shim_lock();
+    let Some(bundle) = bundle_path() else {
+        skip_carrier!(WRITE_ANCHOR, "DISKEDIT_VM_BUNDLE is not set");
     };
     let _ = bundle;
     if Command::new("qemu-system-x86_64")
@@ -91,21 +172,19 @@ fn the_carrier_writes_whole_disk_segments_without_the_host_capability() {
         .output()
         .is_err()
     {
-        eprintln!("NotApplicable: qemu-system-x86_64 is not installed");
-        return;
+        skip_carrier!(WRITE_ANCHOR, "qemu-system-x86_64 is not installed");
     }
     let platform = host();
     let carrier = match platform.carrier() {
         Ok(Some(carrier)) => carrier,
-        Ok(None) => {
-            eprintln!("NotApplicable: no carrier is configured");
-            return;
-        }
-        Err(error) => {
-            eprintln!("NotApplicable: the bundle was rejected: {error}");
-            return;
-        }
+        Ok(None) => skip_carrier!(WRITE_ANCHOR, "no carrier is configured"),
+        Err(error) => skip_carrier!(WRITE_ANCHOR, "the bundle was rejected: {error}"),
     };
+    let shim = match QemuShim::install() {
+        Ok(shim) => shim,
+        Err(why) => skip_carrier!(WRITE_ANCHOR, "{why}"),
+    };
+
     let image = image();
     let offset = 64 * SECTOR;
     let payload: Vec<u8> = (0..SECTOR).map(|index| (index % 251) as u8).collect();
@@ -127,14 +206,187 @@ fn the_carrier_writes_whole_disk_segments_without_the_host_capability() {
         "来宾应把该段字节写到宿主镜像的同一偏移"
     );
     std::fs::remove_file(&image).ok();
+
+    let observed = require_observed(&shim);
+    record_pass(WRITE_ANCHOR, &observed);
+}
+
+/// 读取本次启动的 argv，并要求加速方式为 KVM 或 TCG、没有网络设备。
+fn require_observed(shim: &QemuShim) -> Observed {
+    let observed = shim
+        .observe()
+        .unwrap_or_else(|why| panic!("无法观测 QEMU 启动：{why}"));
+    assert!(
+        matches!(observed.acceleration.as_str(), "kvm" | "tcg"),
+        "载体必须使用 KVM 或 TCG，实际观测到 {}",
+        observed.acceleration
+    );
+    assert!(
+        observed.no_network,
+        "来宾启动参数不得接入网络设备：{}",
+        shim.log().display()
+    );
+    observed
+}
+
+/// 一个临时替换 `qemu-system-x86_64` 的包装程序：记录真实 argv 后执行原程序。
+struct QemuShim {
+    path: PathBuf,
+    backup: Option<PathBuf>,
+    log: PathBuf,
+}
+
+/// 产品只在受信目录里找 QEMU；`/usr/local/bin` 是其中靠前且可写的那个。
+const SHIM_DIR: &str = "/usr/local/bin";
+
+impl QemuShim {
+    /// 装好包装程序。没有真正的 QEMU、`/usr/local/bin` 不可写或它不在 QEMU 的
+    /// 查找顺序之前时返回原因，由调用方明确跳过，而不是假装跑过。
+    fn install() -> Result<Self, String> {
+        let dir = Path::new(SHIM_DIR);
+        let search: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default();
+        let index = search
+            .iter()
+            .position(|entry| entry == dir)
+            .ok_or_else(|| format!("{SHIM_DIR} is not in PATH"))?;
+        let real = search[index + 1..]
+            .iter()
+            .map(|entry| entry.join("qemu-system-x86_64"))
+            .find(|candidate| is_executable(candidate))
+            .ok_or_else(|| {
+                "qemu-system-x86_64 is not installed after the shim directory".to_owned()
+            })?;
+
+        let path = dir.join("qemu-system-x86_64");
+        let stamp = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        );
+        let backup = if path.exists() {
+            let backup = dir.join(format!("qemu-system-x86_64.saved-{stamp}"));
+            std::fs::rename(&path, &backup)
+                .map_err(|error| format!("cannot move {SHIM_DIR} aside: {error}"))?;
+            Some(backup)
+        } else {
+            None
+        };
+        let log = std::env::temp_dir().join(format!("diskedit-qemu-argv-{stamp}.log"));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        );
+        if let Err(error) = write_script(&path, &script) {
+            restore(&path, &backup);
+            return Err(format!("cannot install the QEMU wrapper: {error}"));
+        }
+        Ok(Self { path, backup, log })
+    }
+
+    fn log(&self) -> &Path {
+        &self.log
+    }
+
+    /// 从包装程序记下的 argv 里读出加速方式与是否接入网络。
+    fn observe(&self) -> Result<Observed, String> {
+        let text = std::fs::read_to_string(&self.log).map_err(|error| {
+            format!("QEMU was never launched or the argv log is unreadable: {error}")
+        })?;
+        observed_from(&text)
+    }
+}
+
+/// 解析逐行记录的 argv：`accel=` 决定加速方式，出现任一网络设备即视为接入网络。
+fn observed_from(text: &str) -> Result<Observed, String> {
+    let mut acceleration = None;
+    let mut network = false;
+    for line in text.lines() {
+        if let Some(rest) = line.split("accel=").nth(1) {
+            acceleration = Some(rest.split([',', ' ']).next().unwrap_or(rest).to_owned());
+        }
+        if line == "-netdev"
+            || line == "-nic"
+            || line == "-net"
+            || line.contains("virtio-net")
+            || line.contains("e1000")
+        {
+            network = true;
+        }
+    }
+    let acceleration =
+        acceleration.ok_or_else(|| "the observed QEMU argv has no accel= setting".to_owned())?;
+    Ok(Observed {
+        acceleration,
+        no_network: !network,
+    })
+}
+
+#[test]
+fn the_argv_observation_reads_acceleration_and_network_isolation() {
+    let quiet = "-nodefaults\n-machine\nq35,accel=kvm\n-device\nvirtio-blk-pci,drive=target\n";
+    let observed = observed_from(quiet).expect("应有 accel=");
+    assert_eq!(observed.acceleration, "kvm");
+    assert!(observed.no_network, "没有网络参数时应判定为无网络");
+
+    let networked = "-machine\nq35,accel=tcg\n-netdev\nuser,id=n0\n";
+    let observed = observed_from(networked).expect("应有 accel=");
+    assert_eq!(observed.acceleration, "tcg");
+    assert!(!observed.no_network, "出现 -netdev 时必须判定为接入网络");
+
+    assert!(
+        observed_from("-nodefaults\n").is_err(),
+        "缺少 accel= 应报错"
+    );
+}
+
+impl Drop for QemuShim {
+    fn drop(&mut self) {
+        restore(&self.path, &self.backup);
+        drop(std::fs::remove_file(&self.log));
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn write_script(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+/// 撤掉包装程序，恢复原来占位的那个可执行文件。
+fn restore(path: &Path, backup: &Option<PathBuf>) {
+    drop(std::fs::remove_file(path));
+    if let Some(backup) = backup {
+        drop(std::fs::rename(backup, path));
+    }
 }
 
 /// 建一个 32 MiB 分区、里面装着 16 MiB ext4 的 64 MiB 镜像。
+/// 载体镜像必须放在支持 O_DIRECT 的位置：`/tmp` 可能是 tmpfs，直接 I/O 会 EINVAL。
+fn carrier_dir() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("carrier");
+    std::fs::create_dir_all(&dir).expect("镜像目录可建");
+    dir
+}
+
 fn image() -> PathBuf {
-    // 两条用例并行运行；只用 pid 会让它们落到同一个临时镜像上互相改写。
+    // 两条用例串行运行；仍带上序号，避免上一次残留的镜像被复用。
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let path = std::env::temp_dir().join(format!(
+    let dir = carrier_dir();
+    let path = dir.join(format!(
         "diskedit-carrier-{}-{serial}.img",
         std::process::id()
     ));
@@ -191,7 +443,7 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
 
     use diskedit::platform::linux::carrier::session::Disk;
 
-    let root = std::env::temp_dir().join(format!("diskedit-x05-{}", std::process::id()));
+    let root = carrier_dir().join(format!("x05-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     std::fs::create_dir_all(&root).expect("临时根可建");
     let image = root.join("image.img");
@@ -229,6 +481,35 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
 
     // 临时根里有镜像与挂载点，必须整棵删掉；清理失败不影响本条判定，故走 best-effort 入口。
     remove_tree_best_effort(&host(), &root);
+}
+
+/// tmpfs 不支持 O_DIRECT：真实打开路径必须把它报成能力缺口，而不是裸 `EINVAL`。
+/// `/dev/shm` 不是 tmpfs 的环境跳过该用例。
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_target_on_tmpfs_reports_the_direct_io_gap() {
+    use diskedit::platform::PlatformError;
+    use diskedit::platform::linux::carrier::session::Disk;
+
+    let directory = std::path::Path::new("/dev/shm");
+    let probe = Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(directory)
+        .output();
+    let tmpfs = probe.is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "tmpfs"
+    });
+    if !tmpfs {
+        eprintln!("跳过：/dev/shm 不是 tmpfs");
+        return;
+    }
+    let path = directory.join(format!("diskedit-direct-{}.img", std::process::id()));
+    std::fs::write(&path, vec![0u8; 4096]).expect("镜像可写");
+    let result = Disk::open(&path).map(|_| ());
+    drop(std::fs::remove_file(&path));
+    let error = result.expect_err("tmpfs 上的 O_DIRECT 必须失败");
+    assert!(matches!(error, PlatformError::NotSupported(_)), "{error:?}");
+    assert!(error.to_string().contains("O_DIRECT"), "{error}");
 }
 
 /// 帧读写的超时闸门：不回帧的对端不得让宿主线程永久挂起。

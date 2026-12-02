@@ -30,6 +30,19 @@ fn every_refusal_variant_is_constructed_outside_the_declaration() {
         missing.is_empty(),
         "这些 Refusal 变体在 src/ 没有构造点（死变体）：{missing:?}"
     );
+    support::evidence::record(&support::evidence::Run {
+        gate: "contract",
+        anchors: &[
+            "tests/refusal_surface.rs::every_refusal_variant_is_constructed_outside_the_declaration",
+        ],
+        executor: "cargo-test",
+        acceleration: "none",
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        not_applicable: None,
+        no_network: false,
+    });
 }
 
 /// 解析 `pub enum Refusal` 块内的变体名。

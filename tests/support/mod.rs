@@ -3,6 +3,8 @@
 //! 只留下代码：注释里的示例、字面量里的单词都不应算作定义或引用。
 #![allow(dead_code)] // 不同测试二进制只消费其中一部分辅助入口。
 
+pub mod evidence;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
