@@ -514,6 +514,31 @@ impl TargetHandle for LinuxHandle {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+        // 块设备可能被外部进程经分区节点或 O_DIRECT 改写。整盘节点与分区节点是不同
+        // 的 inode，各有页缓存，内核不保证二者一致；先丢掉这段范围的干净页，本次
+        // 读取就落到设备后端。DONTNEED 不动脏页，本进程刚写的字节仍从缓存读回。
+        // 空读取必须跳过：fadvise 的 len=0 表示"到文件尾"，会丢掉整个设备的缓存。
+        if self.kind.is_block_device() && !buf.is_empty() {
+            let start = libc::off_t::try_from(offset)
+                .map_err(|_| PlatformError::parse("block device read offset exceeds off_t"))?;
+            let length = libc::off_t::try_from(buf.len())
+                .map_err(|_| PlatformError::parse("block device read length exceeds off_t"))?;
+            // SAFETY: fd 由打开的句柄保证有效；DONTNEED 只丢弃干净页，不写用户缓冲。
+            let advised = unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    start,
+                    length,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+            if advised != 0 {
+                return Err(PlatformError::io(
+                    &self.path,
+                    io::Error::from_raw_os_error(advised),
+                ));
+            }
+        }
         FileExt::read_at(&self.file, buf, offset)
             .map_err(|error| PlatformError::io(&self.path, error))
     }

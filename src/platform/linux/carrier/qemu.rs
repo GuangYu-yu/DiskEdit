@@ -260,10 +260,6 @@ fn arguments(
         format!(
             "virtio-blk-pci,drive=target,logical_block_size={sector},physical_block_size={sector}"
         ),
-        "-object".into(),
-        "rng-random,filename=/dev/urandom,id=rng0".into(),
-        "-device".into(),
-        "virtio-rng-pci,rng=rng0".into(),
         "-kernel".into(),
         kernel.display().to_string(),
         "-initrd".into(),
@@ -344,6 +340,11 @@ mod tests {
         );
         assert!(text.contains("-machine q35,accel=tcg"), "{text}");
         assert!(text.contains("diskedit.token=token"), "{text}");
+        // 来宾的 init 没有模块加载能力，而且 worker 不需要熵设备；传入就是一台死设备。
+        assert!(
+            !text.contains("virtio-rng") && !text.contains("rng-random"),
+            "{text}"
+        );
     }
 
     #[test]

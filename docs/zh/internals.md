@@ -20,7 +20,7 @@ README 只保留"它是什么、怎么用"。本文件记录行为约束：能�
 
 bundle 目录包含 `manifest.json`、`kernel` 与 `initramfs`。清单声明 `schema`、`arch`、`binary_version`，并为每件制品给出相对 `path` 与 `sha256`；可选的 `worker.sha256` 把 worker 映像固定为本可执行文件。只有以下全部成立才接受：schema 是当前版本、架构与本进程一致、`binary_version` 与本可执行文件版本一致、每件制品的路径都落在 bundle 目录内、每个 SHA-256 都对得上。任何一项不符都在启动 QEMU 之前拒绝——宿主不会把目标交给身份不明的 guest。
 
-启动器把已打开的目标经文件描述符交给 QEMU（`-add-fd` 加 `/dev/fdset/`），通过 `-blockdev` 交给块层、缓存固定为 `cache.direct=on`，以 virtio-blk 按目标的逻辑扇区大小（512 或 4096）呈现，协议走串口控制台，熵由 virtio-rng 提供。镜像所在文件系统必须支持 `O_DIRECT`（载体以 `cache.direct=on` 交给块层）；不支持时打开阶段即以"不支持"拒绝，而不是进入会话后失败。QEMU 自身的退出状态只描述虚拟机如何结束；某一步是否落盘由协议的 `result` 在 guest 自己完成回读核对之后回答，不看该状态。
+启动器把已打开的目标经文件描述符交给 QEMU（`-add-fd` 加 `/dev/fdset/`），通过 `-blockdev` 交给块层、缓存固定为 `cache.direct=on`，以 virtio-blk 按目标的逻辑扇区大小（512 或 4096）呈现，协议走串口控制台。镜像所在文件系统必须支持 `O_DIRECT`（载体以 `cache.direct=on` 交给块层）；不支持时打开阶段即以"不支持"拒绝，而不是进入会话后失败。QEMU 自身的退出状态只描述虚拟机如何结束；某一步是否落盘由协议的 `result` 在 guest 自己完成回读核对之后回答，不看该状态。
 
 把宿主与同一管道上的陌生人分开的是会话边界，而不是 token。一次性 `DISKEDIT_WORKER_TOKEN`（从 `DISKEDIT_WORKER_TOKEN` 读取，经内核命令行传给 guest，因为 guest 侧引导脚本不在本仓库内）只在 `hello` 帧校验一次。worker 随后用 128 位进程熵生成的会话 id 回答 `ready`，**之后每一帧都必须回显该 id**（协议版本 3）；宿主在唯一的发送路径里补上它，所以新增帧类型不可能漏带。该 id 只经 stdout 从 guest 传向宿主，因此即便某一方对 worker 的 stdin 有写权限（这正是 token 唯一拦不住的一方），也无法构造出 worker 接受的帧。缺少该 id 的帧以协议错误结束会话，目标不受影响。
 

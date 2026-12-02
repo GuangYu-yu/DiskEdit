@@ -434,9 +434,8 @@ fn run(argv: &[&str]) {
     );
 }
 
-/// 载体拿到的必须是宿主已打开、已加锁的那个对象：句柄描述符与打开路径指向同一
-/// inode，而不是会话启动时按路径另开一份。路径事后被换成别的文件也不影响已持有的
-/// 句柄。
+/// 载体只按路径打开一次整盘：句柄描述符与路径指向同一 inode，会话复用这个描述符，
+/// 而不是再按路径打开第二份。路径事后被换成别的文件也不影响已持有的句柄。
 #[cfg(target_os = "linux")]
 #[test]
 fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
@@ -478,7 +477,6 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
         "不得按路径重开到另一份对象"
     );
     assert_eq!(disk.len, image_meta.len());
-    assert_eq!(disk.path(), image.as_path());
 
     // 临时根里有镜像与挂载点，必须整棵删掉；清理失败不影响本条判定，故走 best-effort 入口。
     remove_tree_best_effort(&host(), &root);

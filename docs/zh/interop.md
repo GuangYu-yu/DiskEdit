@@ -89,7 +89,7 @@ bundle 是一个目录，包含 `manifest.json`、`kernel` 与 `initramfs`：
 ```
 
 - `arch` 为 `x86_64` 或 `aarch64`；`binary_version` 是本可执行文件的版本。任一不符、任一 SHA-256 与文件不符，或制品路径为绝对路径、离开 bundle 目录，清单即被拒绝。
-- initramfs 携带本可执行文件、guest 需要的文件系统工具及其共享库，以及一个 init：它先挂好 devtmpfs、proc 与 sys，再从内核命令行读取 `diskedit.protocol` 与 `diskedit.token`，把 `__worker` 的 stdin/stdout 接到协议串口、stderr 留在控制台。内核需要 virtio-blk、virtio-rng、devtmpfs 与对应串口驱动（x86 为 8250，arm64 为 PL011）；控制台与协议必须各占一个串口，内核启动日志不能进入帧流。二进制版本变化后要重建 bundle：worker 的版本必须与宿主一致。
+- initramfs 携带本可执行文件、guest 需要的文件系统工具及其共享库，以及一个 init：它先挂好 devtmpfs、proc 与 sys，再从内核命令行读取 `diskedit.protocol` 与 `diskedit.token`，把 `__worker` 的 stdin/stdout 接到协议串口、stderr 留在控制台。内核需要 virtio-blk、devtmpfs 与对应串口驱动（x86 为 8250，arm64 为 PL011）；控制台与协议必须各占一个串口，内核启动日志不能进入帧流。二进制版本变化后要重建 bundle：worker 的版本必须与宿主一致。
 - guest 回报步骤结果与屏障事件；宿主把记录落盘并在每个 checkpoint 之后回 ack，guest 才继续。QEMU 的退出状态说明 VM 如何结束，不是程序返回了什么。
 - 经 9p 共享手工运行该二进制不是受支持路径。记录、锁与输出属于宿主；这样启动的 guest 会形成第二个命名空间。
 
