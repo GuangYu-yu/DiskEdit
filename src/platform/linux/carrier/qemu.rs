@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::platform::{PlatformError, PlatformResult, execution};
 
-use super::protocol;
+use super::{direct_io_matches, fd_flags, protocol};
 
 /// 来宾看到的整盘设备。
 pub const GUEST_DISK: &str = "/dev/vda";
@@ -143,24 +143,6 @@ impl Drop for Guest {
     fn drop(&mut self) {
         self.terminate();
     }
-}
-
-/// 读取 fd 的打开标志；块层要求继承 fd 以读写方式打开且带 `O_DIRECT`，
-/// 才能与 `-blockdev` 的 `cache.direct=on` 一致。
-fn fd_flags(fd: RawFd) -> std::io::Result<i32> {
-    // SAFETY: fcntl 只读取该描述符自身的状态标志。
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags == -1 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(flags)
-        }
-    }
-}
-
-fn direct_io_matches(flags: i32) -> bool {
-    (flags & libc::O_ACCMODE) == libc::O_RDWR && (flags & libc::O_DIRECT) != 0
 }
 
 /// 把承载协议的管道置为非阻塞；失败时调用方负责回收已启动的子进程。

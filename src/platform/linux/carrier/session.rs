@@ -13,6 +13,7 @@ use crate::platform::{
 };
 
 use super::manifest::Bundle;
+use super::{direct_io_matches, fd_flags};
 use super::protocol::{self, Reply};
 use super::qemu::Guest;
 
@@ -29,6 +30,16 @@ pub struct Disk {
 impl Disk {
     pub fn open(path: &Path) -> PlatformResult<Self> {
         let handle = crate::platform::host().open_target_direct(path)?;
+        // open 接受 O_DIRECT 不等于内核保留了它；载体把同一描述符交给 QEMU 的
+        // cache.direct=on，标志丢失会静默退化成缓冲 I/O。
+        if let Some(fd) = handle.raw_fd() {
+            let flags = fd_flags(fd).map_err(|error| PlatformError::io(path, error))?;
+            if !direct_io_matches(flags) {
+                return Err(PlatformError::not_supported(
+                    "the opened target did not retain O_DIRECT for the carrier",
+                ));
+            }
+        }
         let sector = handle.resolved_sector_size().ok_or_else(|| {
             PlatformError::not_supported("the disk does not report a logical sector size")
         })?;
@@ -174,7 +185,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_filesystem_without_direct_io_is_reported_as_unsupported() {
+    fn an_einval_open_is_reported_as_unsupported() {
         let error = PlatformError::direct_io(
             Path::new("/tmp/image.img"),
             std::io::Error::from_raw_os_error(libc::EINVAL),

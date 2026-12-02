@@ -10,6 +10,8 @@ pub mod qemu;
 pub mod session;
 pub mod worker;
 
+use std::os::fd::RawFd;
+
 use crate::platform::{Carrier, DiskWriteRequest, OnlineReport, OnlineRequest, PlatformResult};
 
 /// 载体 bundle 的环境变量名。
@@ -43,6 +45,25 @@ impl Carrier for VmCarrier {
             session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())?;
         guest.write_disk(request)
     }
+}
+
+/// 读取 fd 的打开标志；块层要求继承 fd 以读写方式打开且带 `O_DIRECT`，
+/// 才能与 `-blockdev` 的 `cache.direct=on` 一致。
+pub(super) fn fd_flags(fd: RawFd) -> std::io::Result<i32> {
+    // SAFETY: fcntl 只读取该描述符自身的状态标志。
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(flags)
+        }
+    }
+}
+
+/// 描述符是否以读写方式打开且保留了 `O_DIRECT`。
+pub(super) fn direct_io_matches(flags: i32) -> bool {
+    (flags & libc::O_ACCMODE) == libc::O_RDWR && (flags & libc::O_DIRECT) != 0
 }
 
 /// 会话令牌：只用来发现宿主与来宾接错通道，不承担安全边界。

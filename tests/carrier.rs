@@ -374,7 +374,8 @@ fn restore(path: &Path, backup: &Option<PathBuf>) {
 }
 
 /// 建一个 32 MiB 分区、里面装着 16 MiB ext4 的 64 MiB 镜像。
-/// 载体镜像必须放在支持 O_DIRECT 的位置：`/tmp` 可能是 tmpfs，直接 I/O 会 EINVAL。
+/// 载体镜像放在 `CARGO_TARGET_TMPDIR`：它随仓库落在常规文件系统上，不把测试
+/// 绑到 `/tmp` 的具体文件系统类型。
 fn carrier_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("carrier");
     std::fs::create_dir_all(&dir).expect("镜像目录可建");
@@ -483,11 +484,11 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
     remove_tree_best_effort(&host(), &root);
 }
 
-/// tmpfs 不支持 O_DIRECT：真实打开路径必须把它报成能力缺口，而不是裸 `EINVAL`。
-/// `/dev/shm` 不是 tmpfs 的环境跳过该用例。
+/// 载体契约：目标要么以保留 `O_DIRECT` 的句柄打开，要么被明确报成能力缺口。
+/// tmpfs 是否接受该标志随内核变化，不作为断言对象；`/dev/shm` 不是 tmpfs 时跳过。
 #[cfg(target_os = "linux")]
 #[test]
-fn opening_a_target_on_tmpfs_reports_the_direct_io_gap() {
+fn a_target_either_opens_with_direct_io_or_reports_the_gap() {
     use diskedit::platform::PlatformError;
     use diskedit::platform::linux::carrier::session::Disk;
 
@@ -505,11 +506,21 @@ fn opening_a_target_on_tmpfs_reports_the_direct_io_gap() {
     }
     let path = directory.join(format!("diskedit-direct-{}.img", std::process::id()));
     std::fs::write(&path, vec![0u8; 4096]).expect("镜像可写");
-    let result = Disk::open(&path).map(|_| ());
+    let result = Disk::open(&path);
     drop(std::fs::remove_file(&path));
-    let error = result.expect_err("tmpfs 上的 O_DIRECT 必须失败");
-    assert!(matches!(error, PlatformError::NotSupported(_)), "{error:?}");
-    assert!(error.to_string().contains("O_DIRECT"), "{error}");
+    match result {
+        Ok(disk) => {
+            let fd = disk.raw_fd().expect("打开成功的载体目标必须暴露描述符");
+            // SAFETY: fcntl 只读取该描述符自身的状态标志。
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(flags >= 0, "读取打开标志失败");
+            assert_ne!(flags & libc::O_DIRECT, 0, "O_DIRECT 未被保留");
+        }
+        Err(PlatformError::NotSupported(message)) => {
+            assert!(message.contains("O_DIRECT"), "{message}");
+        }
+        Err(other) => panic!("未预期的错误类型: {other:?}"),
+    }
 }
 
 /// 帧读写的超时闸门：不回帧的对端不得让宿主线程永久挂起。

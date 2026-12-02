@@ -345,15 +345,14 @@ impl PlatformError {
         }
     }
 
-    /// O_DIRECT 打开失败：`EINVAL` 是"文件系统不支持直接 I/O"，按能力缺口报告；
-    /// 其余错误照常按 I/O 失败带上路径。
+    /// O_DIRECT 打开被拒绝：按能力缺口报告；其余错误照常按 I/O 失败带上路径。
     pub fn direct_io(path: &Path, error: std::io::Error) -> Self {
         if matches!(
             error.kind(),
             std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
         ) {
             return Self::not_supported(format!(
-                "the target's filesystem does not support O_DIRECT, which the carrier requires: \
+                "opening the target with O_DIRECT was rejected, which the carrier requires: \
                  {error}"
             ));
         }
