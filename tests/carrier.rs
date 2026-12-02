@@ -484,13 +484,12 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
     remove_tree_best_effort(&host(), &root);
 }
 
-/// 载体契约：目标要么以保留 `O_DIRECT` 的句柄打开，要么被明确报成能力缺口。
+/// 载体契约：交给来宾的句柄要么保留 `O_DIRECT`，要么被明确报成能力缺口。
 /// tmpfs 是否接受该标志随内核变化，不作为断言对象；`/dev/shm` 不是 tmpfs 时跳过。
 #[cfg(target_os = "linux")]
 #[test]
 fn a_target_either_opens_with_direct_io_or_reports_the_gap() {
     use diskedit::platform::PlatformError;
-    use diskedit::platform::linux::carrier::session::Disk;
 
     let directory = std::path::Path::new("/dev/shm");
     let probe = Command::new("stat")
@@ -506,11 +505,11 @@ fn a_target_either_opens_with_direct_io_or_reports_the_gap() {
     }
     let path = directory.join(format!("diskedit-direct-{}.img", std::process::id()));
     std::fs::write(&path, vec![0u8; 4096]).expect("镜像可写");
-    let result = Disk::open(&path);
+    let result = diskedit::platform::host().open_target_direct(&path);
     drop(std::fs::remove_file(&path));
     match result {
-        Ok(disk) => {
-            let fd = disk.raw_fd().expect("打开成功的载体目标必须暴露描述符");
+        Ok(handle) => {
+            let fd = handle.raw_fd().expect("打开成功的载体目标必须暴露描述符");
             // SAFETY: fcntl 只读取该描述符自身的状态标志。
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             assert!(flags >= 0, "读取打开标志失败");
