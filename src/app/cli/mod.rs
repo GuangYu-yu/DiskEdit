@@ -41,7 +41,7 @@ pub fn dispatch_with(platform: &dyn Platform, args: impl IntoIterator<Item = OsS
         return help_topic(&rest);
     }
     if argv.len() == 1 && (argv[0] == "--version" || argv[0] == "-V") {
-        println!("diskedit {}", env!("CARGO_PKG_VERSION"));
+        println!("diskedit {}", crate::version::VERSION);
         return exit::SUCCESS;
     }
 

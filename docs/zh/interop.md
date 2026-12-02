@@ -81,7 +81,7 @@ bundle 是一个目录，包含 `manifest.json`、`kernel` 与 `initramfs`：
 {
   "schema": 1,
   "arch": "x86_64",
-  "binary_version": "0.1.0",
+  "binary_version": "<与二进制一致>",
   "kernel":    { "path": "kernel",    "sha256": "…" },
   "initramfs": { "path": "initramfs", "sha256": "…" },
   "worker":    { "sha256": "…" }

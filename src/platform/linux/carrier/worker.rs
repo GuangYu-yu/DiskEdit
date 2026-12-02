@@ -62,7 +62,7 @@ pub fn run() -> u8 {
         eprintln!("token mismatch");
         return 3;
     }
-    if hello.get("binary_version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")) {
+    if hello.get("binary_version").and_then(Value::as_str) != Some(crate::version::VERSION) {
         eprintln!("binary version does not match the host");
         return 3;
     }
@@ -94,7 +94,7 @@ pub fn run() -> u8 {
     let sid = session_id();
     if protocol::emit(
         &mut output,
-        &protocol::ready(env!("CARGO_PKG_VERSION"), disk_size, sector, &sid),
+        &protocol::ready(crate::version::VERSION, disk_size, sector, &sid),
     )
     .is_err()
     {

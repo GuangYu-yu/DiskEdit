@@ -66,12 +66,12 @@ impl Session {
         expect(&mut guest, "boot", BOOT_TIMEOUT)?;
         guest.write(&protocol::hello(
             &token,
-            env!("CARGO_PKG_VERSION"),
+            crate::version::VERSION,
             disk.len,
             sector,
         ))?;
         let ready = until(&mut guest, "ready", BOOT_TIMEOUT)?;
-        if ready.get("binary_version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")) {
+        if ready.get("binary_version").and_then(Value::as_str) != Some(crate::version::VERSION) {
             guest.terminate();
             return Err(PlatformError::not_supported(
                 "the guest worker version differs from the host",

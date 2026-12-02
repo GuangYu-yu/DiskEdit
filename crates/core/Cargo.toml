@@ -1,6 +1,6 @@
 [package]
 name = "diskedit-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Pure computational core of DiskEdit: regions, geometry, partition tables, filesystem profiles, evidence and persistent records"
 license = "MIT"

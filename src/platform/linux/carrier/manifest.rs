@@ -55,10 +55,10 @@ impl Bundle {
             )));
         }
         let version = field(value, "binary_version")?;
-        if version != env!("CARGO_PKG_VERSION") {
+        if version != crate::version::VERSION {
             return Err(bad(format!(
                 "the VM bundle carries worker {version}, this host speaks {}",
-                env!("CARGO_PKG_VERSION")
+                crate::version::VERSION
             )));
         }
         let canonical = fs::canonicalize(root)
@@ -202,7 +202,7 @@ mod tests {
         serde_json::json!({
             "schema": 1,
             "arch": std::env::consts::ARCH,
-            "binary_version": env!("CARGO_PKG_VERSION"),
+            "binary_version": crate::version::VERSION,
             "kernel": { "path": kernel, "sha256": show(&digest_of(b"kernel")) },
             "initramfs": { "path": "initramfs", "sha256": show(&digest_of(b"initramfs")) },
             "worker": { "sha256": "00".repeat(32) },

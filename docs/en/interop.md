@@ -81,7 +81,7 @@ A bundle is a directory holding `manifest.json`, `kernel` and `initramfs`:
 {
   "schema": 1,
   "arch": "x86_64",
-  "binary_version": "0.1.0",
+  "binary_version": "<matches the binary>",
   "kernel":    { "path": "kernel",    "sha256": "…" },
   "initramfs": { "path": "initramfs", "sha256": "…" },
   "worker":    { "sha256": "…" }
