@@ -84,11 +84,10 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.entry.target }}/release/${{ matrix.entry.bin }} dist/
           tar czf DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}.tar.gz -C dist $(basename ${{ matrix.entry.bin }})
-          sha256sum DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}.tar.gz > DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: DiskEdit-${{ matrix.entry.os }}-${{ matrix.entry.arch }}
-          path: DiskEdit-*.tar.gz*
+          path: DiskEdit-*.tar.gz
           if-no-files-found: error
 
   # 所有目标都构建成功后一次性挂到一个预发布上；并行的矩阵作业各自发布
@@ -112,4 +111,3 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
-            artifacts/*.tar.gz.sha256
