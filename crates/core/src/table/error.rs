@@ -49,6 +49,10 @@ pub enum TableError {
     ExtendedChainOutOfRange { lba: u64, base: u64, end: u64 },
     /// 扩展链中的已用记录带了非法的引导指示字节。
     ExtendedEntryBoot { lba: u64, boot: u8 },
+    /// 扩展链的链接槽有内容，但类型不是扩展分区。
+    ExtendedLinkNotExtended { lba: u64, part_type: u8 },
+    /// 扩展链的逻辑分区记录有类型但不声明长度。
+    ExtendedEntryZeroLength { lba: u64 },
     /// 扩展链超过给定上限仍未结束。
     ExtendedChainTooLong { max: usize },
     /// 扩展链出现环或回指自身。
@@ -105,6 +109,14 @@ impl fmt::Display for TableError {
             Self::ExtendedEntryBoot { lba, boot } => write!(
                 f,
                 "extended entry at LBA {lba} has boot indicator 0x{boot:02X}"
+            ),
+            Self::ExtendedLinkNotExtended { lba, part_type } => write!(
+                f,
+                "extended chain link at LBA {lba} has type 0x{part_type:02X}, which is not an extended partition"
+            ),
+            Self::ExtendedEntryZeroLength { lba } => write!(
+                f,
+                "extended entry at LBA {lba} declares a type but no sectors"
             ),
             Self::ExtendedChainTooLong { max } => {
                 write!(f, "extended partition chain exceeds {max} entries")
