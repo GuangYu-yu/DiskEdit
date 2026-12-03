@@ -961,6 +961,14 @@ mod tests {
         assert_eq!(growth_extents(8 << 20, 4 << 20, 2), Ok(Some(2)));
     }
 
+    #[test]
+    fn a_read_back_below_the_recorded_target_is_not_success() {
+        // lvextend 报成功但读回尺寸低于计划目标：不能当成功，必须按未达成拒绝。
+        assert!(!growth_reached(1023, 1024));
+        assert!(growth_reached(1024, 1024));
+        assert!(growth_reached(2048, 1024));
+    }
+
     fn exact(target: &str) -> impl Fn(&str) -> DeviceMatch + '_ {
         move |reported| {
             if reported == target {
