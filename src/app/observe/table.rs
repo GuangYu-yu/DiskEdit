@@ -250,9 +250,9 @@ fn read_gpt(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<GptRe
     let primary_array = read_bytes(handle, array_offset, array_bytes as usize)?;
     let span = (array_bytes as u64).div_ceil(sector_size);
     let backup_header_offset = sector_offset(last_lba, sector_size)?;
-    let backup_header = read_or_empty(handle, backup_header_offset, sector_size as usize)?;
+    let backup_header = read_backup(handle, backup_header_offset, sector_size as usize)?;
     let backup_array_lba = last_lba.saturating_sub(span);
-    let backup_array = read_or_empty(
+    let backup_array = read_backup(
         handle,
         sector_offset(backup_array_lba, sector_size)?,
         array_bytes as usize,
@@ -342,9 +342,17 @@ fn read_bytes(handle: &dyn TargetHandle, offset: u64, len: usize) -> PlatformRes
     Ok(buffer)
 }
 
-fn read_or_empty(handle: &dyn TargetHandle, offset: u64, len: usize) -> PlatformResult<Vec<u8>> {
+/// 读取 GPT 备份区；越出介质即表与介质不一致，按读失败拒绝而不是当成缺失。
+///
+/// 备份位置来自盘面头部：越界时返回错误，调用方不会把"读不到备份"误判成
+/// "这张表没有备份"，也不会拿主副本继续改写一个自相矛盾的目标。
+fn read_backup(handle: &dyn TargetHandle, offset: u64, len: usize) -> PlatformResult<Vec<u8>> {
     if offset.saturating_add(len as u64) > handle.len() {
-        return Ok(Vec::new());
+        return Err(PlatformError::parse(format!(
+            "backup GPT at bytes {offset}..{} lies beyond the {}-byte target",
+            offset.saturating_add(len as u64),
+            handle.len()
+        )));
     }
     read_bytes(handle, offset, len)
 }
@@ -360,10 +368,11 @@ enum MbrRead {
 }
 
 fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<MbrRead> {
-    let sector = read_or_empty(handle, 0, MBR_SECTOR_BYTES)?;
-    if sector.len() < MBR_SECTOR_BYTES {
+    // 目标装不下一个 MBR 扇区时没有表可读，这是"无表"而不是读故障。
+    if handle.len() < MBR_SECTOR {
         return Ok(MbrRead::Absent);
     }
+    let sector = read_bytes(handle, 0, MBR_SECTOR_BYTES)?;
     let mbr = match mbr_primary::parse(&sector) {
         Ok(mbr) => mbr,
         Err(TableError::MbrSignatureMissing) => return Ok(MbrRead::Absent),
@@ -432,11 +441,17 @@ fn read_mbr(handle: &dyn TargetHandle) -> PlatformResult<MbrRead> {
 }
 
 /// 一个 MBR 条目声称的字节范围是否越出介质；越出即表损坏。
+///
+/// 零长度条目不是"空槽"：空槽在这里之前已按类型字节滤掉，留下的是声明了类型
+/// 却不声明长度的记录。它同样是不自洽的盘面事实，按表损坏拒绝，不按跳过处理。
 fn mbr_entry_damage(entry: &MbrEntry, media_bytes: u64) -> Option<String> {
     let first = u64::from(entry.start_lba).checked_mul(MBR_SECTOR)?;
     let bytes = u64::from(entry.size_lba).checked_mul(MBR_SECTOR)?;
     if bytes == 0 {
-        return None;
+        return Some(format!(
+            "MBR entry of type 0x{:02X} claims a zero-length range at LBA {}",
+            entry.part_type, entry.start_lba
+        ));
     }
     let end = first.checked_add(bytes)?;
     (end > media_bytes).then(|| {

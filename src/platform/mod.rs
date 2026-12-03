@@ -104,6 +104,17 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            fn content_occupancy_at(
+                &self,
+                _path: &std::path::Path,
+                _offset: u64,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no content-occupancy backend in this build"
+                )))
+            }
+
             fn state_root(&self) -> Option<std::path::PathBuf> {
                 None
             }
@@ -180,6 +191,7 @@ macro_rules! unsupported_platform {
                 &self,
                 _program: diskedit_core::fs::Program,
                 _args: &[String],
+                _deadline: std::time::Duration,
             ) -> $crate::platform::PlatformResult<$crate::platform::ToolRun> {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
@@ -405,6 +417,12 @@ pub enum TargetKind {
 /// 镜像文件没有内核扇区事实时采用的固定块大小。
 pub const IMAGE_SECTOR_SIZE: u64 = 512;
 
+/// 单次外部命令的默认时限。
+///
+/// 外部文件系统工具在正常输入上远低于这个值；超过即按结局不可知终止，避免一个
+/// 卡死的子进程把整个命令永久挂起。需要更短时限的调用点显式传入。
+pub const TOOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
 impl TargetKind {
     pub const fn is_block_device(self) -> bool {
         matches!(self, Self::BlockDevice)
@@ -436,12 +454,63 @@ pub enum DeviceMatch {
 }
 
 /// 外部程序的一次运行结果。
+///
+/// 结局是三态而不是"退出码或缺失"：被信号终止、等待失败与超时都属于"结局不可知"，
+/// 不能被折叠成普通失败，也不能让调用方以为目标一个字节都没动。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRun {
-    /// 进程退出码；被信号终止时为 `None`。
-    pub code: Option<i32>,
+    /// 这次运行的结局。
+    pub outcome: ToolOutcome,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// 外部程序的结局。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolOutcome {
+    /// 进程正常退出且退出码为零。
+    Succeeded,
+    /// 进程正常退出但退出码非零。
+    Failed(i32),
+    /// 进程没有给出可解释的退出码：被信号终止、等待失败或超过时限。
+    Indeterminate(IndeterminateReason),
+}
+
+/// 结局不可知的原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndeterminateReason {
+    /// 超过命令级时限，进程已被终止。
+    TimedOut,
+    /// 进程被信号终止，没有退出码。
+    Signaled,
+    /// 收集进程状态失败。
+    WaitFailed(String),
+}
+
+impl fmt::Display for IndeterminateReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("the command exceeded its deadline and was killed"),
+            Self::Signaled => f.write_str("the command was terminated by a signal"),
+            Self::WaitFailed(why) => write!(f, "the command's exit status is unavailable: {why}"),
+        }
+    }
+}
+
+impl ToolRun {
+    /// 进程是否正常退出且退出码为零。
+    pub fn succeeded(&self) -> bool {
+        matches!(self.outcome, ToolOutcome::Succeeded)
+    }
+
+    /// 结局的一句话描述，供错误文案引用。
+    pub fn outcome_text(&self) -> String {
+        match &self.outcome {
+            ToolOutcome::Succeeded => "succeeded".to_owned(),
+            ToolOutcome::Failed(code) => format!("exited with code {code}"),
+            ToolOutcome::Indeterminate(reason) => reason.to_string(),
+        }
+    }
 }
 
 /// 记录位置上是什么。
@@ -757,11 +826,9 @@ pub trait Platform: Send + Sync {
     /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
     ///
     /// 供镜像里的分区使用：按字节偏移直接读内容元数据，不建立块设备视图、不受
-    /// loop 工具影响。默认不分类（`Idle`）；实现的平台读不出时返回 `Unknown`，
-    /// 调用方据此拒绝，不折成空闲。
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
+    /// loop 工具影响。没有默认实现：每个宿主必须显式表态，读不了内容元数据的宿主
+    /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
+    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
 
     /// 记录根目录；宿主没有可写状态目录时返回 `None`。
     fn state_root(&self) -> Option<PathBuf>;
@@ -794,7 +861,15 @@ pub trait Platform: Send + Sync {
     fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()>;
 
     /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
-    fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun>;
+    ///
+    /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
+    /// 子进程并返回 [`ToolOutcome::Indeterminate`]，而不是无限等待。
+    fn run(
+        &self,
+        program: Program,
+        args: &[String],
+        deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun>;
 
     /// 只读检查类程序必须带上的固定旗标（例如 `e2fsck -f -n`）；其他调用为空。
     fn check_arguments(&self, _program: Program) -> &'static [&'static str] {

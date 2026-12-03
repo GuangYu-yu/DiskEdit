@@ -76,7 +76,7 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     );
     finish(
         snapshot,
-        Plan::write(vec![step], identity),
+        Plan::write(vec![step], identity, snapshot.stamp),
         format!(
             "created {} on partition #{} (verify with: diskedit layout {})",
             filesystem.as_str(),

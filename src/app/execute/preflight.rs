@@ -18,7 +18,7 @@ use diskedit_core::fingerprint::Fingerprint;
 
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
-use crate::app::decide::{Access, OccupancyScope, Step, StepKind};
+use crate::app::decide::{Access, OccupancyScope, Step};
 use crate::app::observe::new::stamp_of;
 use crate::app::observe::table;
 use crate::app::observe::{PartitionUsageFacts, Probe};
@@ -131,15 +131,25 @@ fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<()
 
 /// 计划携带的表摘要必须与此刻的表区字节一致。
 ///
-/// 摘要优先取计划字段；只带写表步骤的计划（例如直接构造的测试计划）回退到该步骤
-/// 记录的写前摘要，两个来源在判定层是同一个值。
+/// 判定层的写计划在构造期就带上摘要（D6），执行端不再从步骤里找第二份摘要。
+/// 不带摘要只允许两类计划：只读/外部状态计划（不写目标字节）与以记录链为凭据
+/// 的恢复写计划（`Plan::recover_write`）；其余写目标却缺摘要的计划按无效计划拒绝。
 fn verify_stamp(
     plan: &ConfirmedPlan,
     handle: &dyn TargetHandle,
     sector_size: Option<u64>,
 ) -> Result<(), ExecError> {
-    let Some(expected) = expected_stamp(plan) else {
-        return Ok(());
+    let Some(expected) = plan.stamp() else {
+        if plan
+            .steps()
+            .iter()
+            .all(|step| !step.access().writes_target_bytes())
+        {
+            return Ok(());
+        }
+        return Err(ExecError::InvalidPlan(
+            "a plan that writes the target carries no table stamp".to_owned(),
+        ));
     };
     let sector_size = sector_size
         .or_else(|| handle.resolved_sector_size())
@@ -155,38 +165,6 @@ fn verify_stamp(
         ));
     }
     Ok(())
-}
-
-/// 计划要核对的写前摘要。
-fn expected_stamp(plan: &ConfirmedPlan) -> Option<[u8; 32]> {
-    plan.stamp().or_else(|| {
-        // 只带写表步骤的计划（直接构造的测试计划）没有计划级摘要，回退到该步骤
-        // 记录的写前摘要；两个来源在判定层是同一个值。
-        plan.steps().iter().find_map(|step| match &step.kind {
-            StepKind::WriteTable { stamp, .. } => Some(*stamp),
-            StepKind::Inspect
-            | StepKind::Check { .. }
-            | StepKind::ListRecords
-            | StepKind::VerifyRecord { .. }
-            | StepKind::ScanRecords
-            | StepKind::AddPartition { .. }
-            | StepKind::DeletePartition { .. }
-            | StepKind::ResizePartition { .. }
-            | StepKind::SetProperty { .. }
-            | StepKind::MakeFilesystem { .. }
-            | StepKind::GrowFilesystem { .. }
-            | StepKind::ShrinkFilesystem { .. }
-            | StepKind::RebuildSwap { .. }
-            | StepKind::GrowFilesystemOnline { .. }
-            | StepKind::ShrinkFilesystemOnline { .. }
-            | StepKind::LvmPvShrink { .. }
-            | StepKind::LvmGrowChain { .. }
-            | StepKind::CopyPartition { .. }
-            | StepKind::MovePartition { .. }
-            | StepKind::RefreshKernelView { .. }
-            | StepKind::RecoverRecords { .. } => None,
-        })
-    })
 }
 
 /// 重读分区表，逐个核对计划记录的受影响分区起点与长度。

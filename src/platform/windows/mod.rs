@@ -82,6 +82,12 @@ impl Platform for WindowsPlatform {
         })
     }
 
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Err(PlatformError::not_supported(
+            "this host cannot inspect content metadata inside an image",
+        ))
+    }
+
     fn state_root(&self) -> Option<PathBuf> {
         if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
             return Some(PathBuf::from(root).join("diskedit"));
@@ -117,7 +123,12 @@ impl Platform for WindowsPlatform {
         record::rename(from, to)
     }
 
-    fn run(&self, _program: Program, _args: &[String]) -> PlatformResult<ToolRun> {
+    fn run(
+        &self,
+        _program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
         Err(PlatformError::not_supported(
             "this host does not run external filesystem tools",
         ))

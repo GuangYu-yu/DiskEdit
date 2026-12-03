@@ -80,6 +80,10 @@ impl Platform for ReadOnlyHost {
         Err(unwired())
     }
 
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Err(unwired())
+    }
+
     fn state_root(&self) -> Option<PathBuf> {
         None
     }
@@ -112,7 +116,12 @@ impl Platform for ReadOnlyHost {
         Err(unwired())
     }
 
-    fn run(&self, _program: Program, _args: &[String]) -> PlatformResult<ToolRun> {
+    fn run(
+        &self,
+        _program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
         Err(unwired())
     }
 

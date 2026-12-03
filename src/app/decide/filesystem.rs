@@ -67,11 +67,14 @@ pub fn finish(
     plan: Result<Plan, Refusal>,
     note: String,
 ) -> Decision {
+    let geometry = match geometry_snapshot(snapshot) {
+        Ok(geometry) => geometry,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let plan = match plan {
         Ok(plan) => plan
-            .with_stamp(snapshot.stamp)
             .with_occupancy(occupancy_snapshot(snapshot))
-            .with_geometry(geometry_snapshot(snapshot)),
+            .with_geometry(geometry),
         Err(refusal) => return Decision::Refuse(refusal),
     };
     match &snapshot.prior {
@@ -111,21 +114,124 @@ fn occupancy_snapshot(snapshot: &FilesystemSnapshot) -> OccupancySnapshot {
 }
 
 /// 本次观察到的所选分区几何；整目标形态没有可核对的分区表几何。
-fn geometry_snapshot(snapshot: &FilesystemSnapshot) -> Vec<PartitionGeometry> {
+///
+/// 选中了分区却换算出不了一个完整几何，说明判定要核对的凭据取不出来：这不是
+/// "无需核对"，而是无法核对，按拒绝处理。
+fn geometry_snapshot(snapshot: &FilesystemSnapshot) -> Result<Vec<PartitionGeometry>, Refusal> {
     let Some(partition) = &snapshot.selected else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let sector = snapshot.target.sector_size;
     if sector == 0 {
-        return Vec::new();
+        return Err(Refusal::GeometryUnknown {
+            why: "the target reports no logical sector size".to_owned(),
+        });
     }
     let sectors = partition.bytes / sector;
     if sectors == 0 {
-        return Vec::new();
+        return Err(Refusal::GeometryUnknown {
+            why: format!(
+                "partition {} is shorter than one {sector}-byte sector",
+                partition.number
+            ),
+        });
     }
-    vec![PartitionGeometry {
+    Ok(vec![PartitionGeometry {
         number: partition.number,
         start_lba: partition.base_bytes / sector,
         sectors,
-    }]
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::observe::records::RecordState;
+    use crate::app::observe::table::TableView;
+    use crate::app::observe::{PartitionSelector, PriorState, TargetFacts};
+    use crate::platform::{Occupancy, TargetKind};
+
+    fn snapshot(selected: Option<PartitionFacts>, sector_size: u64) -> FilesystemSnapshot {
+        FilesystemSnapshot {
+            target: TargetFacts {
+                display: "disk.img".to_owned(),
+                path: "disk.img".into(),
+                bytes: 1 << 20,
+                kind: TargetKind::File,
+                sector_size,
+                identity: None,
+            },
+            view: TableView::None,
+            record: RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            occupancy: Occupancy::Idle,
+            prior: PriorState::Absent,
+            is_partition_node: false,
+            selector: selected
+                .as_ref()
+                .map(|partition| PartitionSelector::Number(partition.number)),
+            selected,
+            tools: Vec::new(),
+            partition_usage: None,
+            mount: None,
+            stamp: [0; 32],
+        }
+    }
+
+    #[test]
+    fn a_selected_partition_without_a_sector_size_refuses() {
+        let partition = PartitionFacts {
+            number: 1,
+            base_bytes: 0,
+            bytes: 4096,
+            content: diskedit_core::fs::ContentKind::Unknown,
+        };
+        assert!(matches!(
+            geometry_snapshot(&snapshot(Some(partition), 0)),
+            Err(Refusal::GeometryUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn a_selected_partition_shorter_than_a_sector_refuses() {
+        let partition = PartitionFacts {
+            number: 1,
+            base_bytes: 0,
+            bytes: 100,
+            content: diskedit_core::fs::ContentKind::Unknown,
+        };
+        assert!(matches!(
+            geometry_snapshot(&snapshot(Some(partition), 512)),
+            Err(Refusal::GeometryUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn a_selected_partition_yields_its_geometry() {
+        let partition = PartitionFacts {
+            number: 2,
+            base_bytes: 1 << 20,
+            bytes: 4096,
+            content: diskedit_core::fs::ContentKind::Unknown,
+        };
+        let geometry = geometry_snapshot(&snapshot(Some(partition), 512)).expect("几何可核对");
+        assert_eq!(geometry.len(), 1);
+        assert_eq!(geometry[0].number, 2);
+        assert_eq!(geometry[0].start_lba, 2048);
+        assert_eq!(geometry[0].sectors, 8);
+    }
+
+    #[test]
+    fn a_target_without_a_selected_partition_has_nothing_to_verify() {
+        assert!(
+            geometry_snapshot(&snapshot(None, 512))
+                .expect("整目标形态")
+                .is_empty()
+        );
+    }
 }

@@ -8,7 +8,7 @@
 //! 复用这里的闸门。
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover, seal};
+use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover};
 use diskedit_core::region::Region;
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
@@ -170,7 +170,8 @@ fn rollback(
                 Ok(strong) => strong,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
-            match Plan::write(vec![step], strong) {
+            // D6 豁免：回滚写入的凭据是记录链（帧摘要与前像核对已在写入路径）。
+            match Plan::recover_write(vec![step], strong) {
                 Ok(plan) => Decision::Execute {
                     plan,
                     note: "rolled back the recorded write and removed the recovery record"
@@ -204,6 +205,9 @@ fn data_may_have_moved(frames: &[Frame]) -> bool {
 }
 
 /// 从记录帧里取出可回写的表区区间。
+///
+/// 每段原像的合法性由 core 的 [`diskedit_core::record::Preimage::verify`] 判定；
+/// 判定层只消费结论，不另写长度与摘要比较。
 fn collect_regions(frames: &[Frame]) -> Result<Vec<Region>, Refusal> {
     let mut regions = Vec::new();
     for frame in frames {
@@ -211,18 +215,11 @@ fn collect_regions(frames: &[Frame]) -> Result<Vec<Region>, Refusal> {
             if preimage.data.is_empty() {
                 continue;
             }
-            if preimage.data.len() as u64 != preimage.len {
-                return Err(Refusal::RecoveryRefused {
-                    why: "the recorded preimage length and region length disagree".to_owned(),
-                });
-            }
-            // 决策层先核对原像字节与登记摘要：摘要不符的原像不能进入回写计划，
-            // 否则执行层会拿到一段来源不明的字节。
-            if seal::content_digest16(&preimage.data) != preimage.digest {
-                return Err(Refusal::RecoveryRefused {
-                    why: "the recorded preimage content and digest disagree".to_owned(),
-                });
-            }
+            preimage
+                .verify()
+                .map_err(|error| Refusal::RecoveryRefused {
+                    why: format!("the recorded preimage is not replayable: {error}"),
+                })?;
             let region = Region::sized(preimage.offset, preimage.len).map_err(|_| {
                 Refusal::RecoveryRefused {
                     why: "the recorded preimage region is inverted or out of range".to_owned(),
@@ -426,14 +423,9 @@ mod tests {
         // 解码端先核对原像摘要：摘要不符的记录按不可回放拒绝，坏原像不能进入执行层。
         let mut preimage = frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]);
         preimage.regions[0].digest = [0x00; 16];
-        let frames = [frame(0, FrameKind::Intent, false, false, &[]), preimage];
-        let bytes = encode(&body(MIB), &frames).unwrap();
-        let decision = decide(
-            &snapshot(Some(bytes), Occupancy::Idle),
-            &request(Command::Undo),
-        );
-        let Decision::Refuse(Refusal::RecoveryRefused { why }) = decision else {
-            panic!("expected a recovery refusal, got {decision:?}");
+        let error = collect_regions(&[preimage]).expect_err("摘要不符必须拒绝");
+        let Refusal::RecoveryRefused { why } = error else {
+            panic!("expected a recovery refusal, got {error:?}");
         };
         assert!(why.contains("digest does not match"), "{why}");
     }

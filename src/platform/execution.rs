@@ -99,15 +99,16 @@ pub fn locate_failure_message(name: &str) -> String {
 
 /// 卸载成功（退出码 0）才允许回收挂载点临时目录。
 ///
-/// 卸载失败、被信号终止（`code: None`）或调用出错都保留目录：文件系统还挂着时
-/// 删掉挂载点会留下残留挂载点，故删除必须排在成功卸载之后。
+/// 卸载失败、被信号终止或结局不可知（超时、等待失败）都保留目录：文件系统还
+/// 挂着时删掉挂载点会留下残留挂载点，故删除必须排在成功卸载之后。
 pub fn may_remove_after_umount(run: &ToolRun) -> bool {
-    run.code == Some(0)
+    run.succeeded()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::{IndeterminateReason, ToolOutcome};
 
     #[test]
     fn only_absolute_trusted_prefix_dirs_are_accepted() {
@@ -164,19 +165,19 @@ mod tests {
     #[test]
     fn mount_point_is_removed_only_after_a_successful_umount() {
         let ok = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: String::new(),
             stderr: String::new(),
         };
         assert!(may_remove_after_umount(&ok), "卸载成功才回收目录");
         let failed = ToolRun {
-            code: Some(1),
+            outcome: ToolOutcome::Failed(1),
             stdout: String::new(),
             stderr: String::new(),
         };
         assert!(!may_remove_after_umount(&failed), "卸载失败必须保留目录");
         let signaled = ToolRun {
-            code: None,
+            outcome: ToolOutcome::Indeterminate(IndeterminateReason::TimedOut),
             stdout: String::new(),
             stderr: String::new(),
         };

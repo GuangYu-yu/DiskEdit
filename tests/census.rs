@@ -306,6 +306,178 @@ fn mentions_family_name(line: &str) -> bool {
     FAMILY.iter().any(|name| line.contains(*name))
 }
 
+/// 校验/核对路径不得用"读不到就放行"的默认值。
+///
+/// 三类形状各自对应一种逃逸：`unwrap_or(1)` 让缺失的分配单元退化成可放行的 1；
+/// trait 默认体给出 `Ok(Occupancy::Idle)` 让新宿主免于表态；`verify`/`check`/`audit`
+/// 函数在没有依据时 `return Ok(Vec::new())`，把"无法核对"折成"没有要核对的"。
+/// 发现一处即红，不留白名单。
+#[test]
+fn verification_paths_never_default_to_passing() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = support::root_src_and_crates(base);
+    let sources = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    for (path, source) in &sources {
+        let relative = relative_path(base, path);
+        let code = support::code_only(&non_test_code(source));
+        if code.contains("unwrap_or(1)") {
+            errors.push(format!(
+                "{relative} 用 `unwrap_or(1)` 为缺失的核对依据补默认值；读不到依据必须拒绝"
+            ));
+        }
+        if relative == "src/platform/mod.rs" && code.contains("Ok(Occupancy::Idle)") {
+            errors.push(format!(
+                "{relative} 的 trait 默认体把占用判成空闲；每个宿主必须显式表态"
+            ));
+        }
+        for (name, body) in function_bodies(&code) {
+            let audited = ["verify", "check", "audit"]
+                .iter()
+                .any(|needle| name.contains(needle));
+            if audited && body.contains("return Ok(Vec::new())") {
+                errors.push(format!(
+                    "{relative}::{name} 在核对路径上以空结果放行；无法核对必须拒绝"
+                ));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "核对路径出现放行式默认值：\n{}",
+        errors.join("\n")
+    );
+}
+
+/// 记录原像的完整性只由 core 的 [`Preimage::verify`] 判定。
+///
+/// 执行层若重新拼长度、摘要比较，就与决策层各持一份口径；两层对同一坏原像
+/// 给出相反结论时，计划会带着不可回放的字节进入写路径。执行层只允许调用谓词。
+#[test]
+fn recorded_preimage_integrity_lives_in_one_core_predicate() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = [base.join("src/app/execute")];
+    let sources = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    for (path, source) in &sources {
+        let relative = relative_path(base, path);
+        let code = support::code_only(&non_test_code(source));
+        for needle in ["content_digest16", "preimage.digest", "region.digest"] {
+            if code.contains(needle) {
+                errors.push(format!(
+                    "{relative} 重新拼了原像完整性判据 `{needle}`；必须调用 core 的 `Preimage::verify`"
+                ));
+            }
+        }
+    }
+    let frame = std::fs::read_to_string(base.join("crates/core/src/record/frame.rs"))
+        .expect("读取记录帧源码");
+    if !frame.contains("pub fn verify(&self)") {
+        errors.push("core 的 Preimage 缺少唯一的 `verify` 谓词".to_owned());
+    }
+    assert!(
+        errors.is_empty(),
+        "原像完整性判据分叉：\n{}",
+        errors.join("\n")
+    );
+}
+
+/// 外部程序的结局只能是三态，且每次运行都受命令级时限约束。
+///
+/// "结局不可知"必须能表达为一种状态，而不是从退出码缺失里推断；等待子进程
+/// 必须有期限，裸 `wait_with_output` 会让一个卡死的工具永久挂起本命令。
+#[test]
+fn external_tool_outcomes_are_three_state_and_deadline_bound() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roots = support::root_src_and_crates(base);
+    let sources = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    let mut definitions = 0;
+    for (path, source) in &sources {
+        let relative = relative_path(base, path);
+        let code = support::code_only(&non_test_code(source));
+        definitions += code.matches("enum ToolOutcome").count();
+        for (needle, why) in [
+            ("code: Option<i32>", "退出码又被折回可缺失的两态"),
+            ("run.code", "调用点又按退出码而非结局判定"),
+            ("wait_with_output(", "等待子进程时没有时限"),
+        ] {
+            if code.contains(needle) {
+                errors.push(format!("{relative} 出现了 `{needle}`：{why}"));
+            }
+        }
+    }
+    if definitions != 1 {
+        errors.push(format!(
+            "三态结局应当只有一处定义，实际找到 {definitions} 处"
+        ));
+    }
+    assert!(
+        errors.is_empty(),
+        "外部命令结局形状回潮：\n{}",
+        errors.join("\n")
+    );
+}
+
+/// 写计划的整表摘要只能由构造口强制，豁免口只有记录链一处。
+///
+/// D6：判定层产出的写计划在构造期携带整表摘要；回滚/回放的写计划以记录链为凭据，
+/// 由 `Plan::recover_write` 一个出口表达。`with_stamp` 这类事后补绑定的构造口一旦
+/// 复活，判定层就能再次产出"先有写计划、凭据后补"的中间态。
+#[test]
+fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut errors = Vec::new();
+    let roots = support::root_src_and_crate_srcs(base, &mut errors);
+    let sources = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut recover_definitions = 0;
+    for (path, source) in &sources {
+        let relative = relative_path(base, path);
+        let code = support::code_only(&non_test_code(source));
+        if code.contains("with_stamp") {
+            errors.push(format!(
+                "{relative} 重新引入了事后绑定整表摘要的 `with_stamp`；摘要必须在 `Plan::write` 构造期给出"
+            ));
+        }
+        if relative == "src/app/decide/plan.rs" {
+            if !code.contains("pub fn write(") || !code.contains("stamp: [u8; 32],") {
+                errors.push(
+                    "src/app/decide/plan.rs 的 `Plan::write` 未把整表摘要作为构造参数".to_owned(),
+                );
+            }
+            recover_definitions += code.matches("pub fn recover_write(").count();
+        } else if code.contains("Plan::recover_write(")
+            && relative != "src/app/decide/undo.rs"
+            && !relative.starts_with("src/app/execute/undo/")
+        {
+            errors.push(format!(
+                "{relative} 使用了记录链豁免构造口 `Plan::recover_write`；该出口只服务于 undo/recover 判定"
+            ));
+        }
+    }
+    if recover_definitions != 1 {
+        errors.push(format!(
+            "记录链豁免构造口应只有一处定义，实际找到 {recover_definitions} 处"
+        ));
+    }
+    assert!(
+        errors.is_empty(),
+        "写计划摘要凭据回潮：\n{}",
+        errors.join("\n")
+    );
+}
+
+fn relative_path(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// 生产源码：`src`、`tests` 与各 crate 的 `src`；读不到任何一处都是错误，不当作空。
 fn rust_sources(base: &Path) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
     let mut errors = Vec::new();

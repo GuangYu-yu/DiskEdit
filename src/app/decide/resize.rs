@@ -352,7 +352,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             steps.push(step);
         }
     }
-    let plan = match Plan::write(steps, identity) {
+    let plan = match Plan::write(steps, identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1102,7 +1102,7 @@ fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         },
         vec![region],
     );
-    let plan = match Plan::write(vec![step], identity) {
+    let plan = match Plan::write(vec![step], identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1404,7 +1404,11 @@ fn pv_online_decide(
         Vec::new(),
     );
     // 扩容：先写表、再同步内核视图、最后让 PV 吸收新空间。
-    let plan = match Plan::write(vec![table_step, refresh, lvm_step], identity) {
+    let plan = match Plan::write(
+        vec![table_step, refresh, lvm_step],
+        identity,
+        snapshot.stamp,
+    ) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1635,7 +1639,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
     } else {
         vec![table_step, refresh, filesystem_step]
     };
-    let plan = match Plan::write(steps, identity) {
+    let plan = match Plan::write(steps, identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1707,10 +1711,12 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
-    let geometry = geometry_snapshot(snapshot, &plan);
+    let geometry = match geometry_snapshot(snapshot, &plan) {
+        Ok(geometry) => geometry,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let plan = plan
         .with_occupancy(occupancy_snapshot(snapshot))
-        .with_stamp(snapshot.stamp)
         .with_geometry(geometry);
     match &snapshot.prior {
         PriorState::Absent => {}
@@ -1761,16 +1767,25 @@ fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
 /// 本次观察得到的受影响分区几何：所选分区，以及计划要搬移/复制的内容源。
 ///
 /// 执行层重读分区表后逐个核对起点与长度；任一不符说明表已被外部改动，写表会让
-/// 计划里的新几何覆盖掉别人的改动，因此拒绝。
-fn geometry_snapshot(snapshot: &ResizeSnapshot, plan: &Plan) -> Vec<PartitionGeometry> {
+/// 计划里的新几何覆盖掉别人的改动，因此拒绝。选中的分区或计划声明的数据区间
+/// 换不出一个完整几何时，核对凭据不存在，按拒绝处理而不是跳过核对。
+fn geometry_snapshot(
+    snapshot: &ResizeSnapshot,
+    plan: &Plan,
+) -> Result<Vec<PartitionGeometry>, Refusal> {
     let sector = snapshot.target.sector_size;
     if sector == 0 {
-        return Vec::new();
+        return Err(Refusal::GeometryUnknown {
+            why: "the target reports no logical sector size".to_owned(),
+        });
     }
     let mut out = Vec::new();
-    if let Some(selected) = &snapshot.selected
-        && let Some(sectors) = span_sectors(selected.first_lba, selected.last_lba)
-    {
+    if let Some(selected) = &snapshot.selected {
+        let sectors = span_sectors(selected.first_lba, selected.last_lba).ok_or_else(|| {
+            Refusal::GeometryUnknown {
+                why: format!("partition {} has an inverted LBA span", selected.number),
+            }
+        })?;
         out.push(PartitionGeometry {
             number: selected.number,
             start_lba: selected.first_lba,
@@ -1820,7 +1835,9 @@ fn geometry_snapshot(snapshot: &ResizeSnapshot, plan: &Plan) -> Vec<PartitionGeo
             continue;
         };
         let Some(sectors) = sectors.filter(|sectors| *sectors > 0) else {
-            continue;
+            return Err(Refusal::GeometryUnknown {
+                why: format!("the planned data step for partition {number} carries no sector span"),
+            });
         };
         out.push(PartitionGeometry {
             number,
@@ -1830,7 +1847,7 @@ fn geometry_snapshot(snapshot: &ResizeSnapshot, plan: &Plan) -> Vec<PartitionGeo
     }
     out.sort_by_key(|geometry| geometry.number);
     out.dedup();
-    out
+    Ok(out)
 }
 
 fn unusable(snapshot: &ResizeSnapshot) -> Refusal {
@@ -2072,7 +2089,7 @@ fn fs_offline(snapshot: &FilesystemSnapshot) -> Decision {
     );
     filesystem::finish(
         snapshot,
-        Plan::write(vec![step], identity),
+        Plan::write(vec![step], identity, snapshot.stamp),
         format!(
             "resized the filesystem on partition #{} (verify with: diskedit layout {})",
             partition.number, snapshot.target.display
@@ -2178,7 +2195,7 @@ fn filesystem_online(snapshot: &FilesystemSnapshot, requested: Option<&SizeSpec>
     );
     filesystem::finish(
         snapshot,
-        Plan::external(vec![step], identity),
+        Plan::write(vec![step], identity, snapshot.stamp),
         format!("resized the filesystem on partition #{number} through its mounted volume"),
     )
 }

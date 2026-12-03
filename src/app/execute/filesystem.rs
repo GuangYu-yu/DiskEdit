@@ -16,7 +16,8 @@ use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::{ConfirmedPlan, PropertyValue, Step, StepKind};
 use crate::app::observe::ContentProperty;
 use crate::platform::{
-    LoopBinding, Occupancy, Platform, TargetKind, ToolRun, remove_empty_directory_best_effort,
+    LoopBinding, Occupancy, Platform, TargetKind, ToolOutcome, ToolRun,
+    remove_empty_directory_best_effort,
 };
 
 /// 意图记录里的固定标签：一次文件系统改写。
@@ -344,23 +345,16 @@ fn run_online_native(
     program: Program,
     args: &[String],
 ) -> Result<(), (ExecError, bool)> {
-    match platform.run(program, args) {
+    match platform.run(program, args, crate::platform::TOOL_DEADLINE) {
         Err(error) => Err((ExecError::from(error), false)),
-        Ok(run) => match run.code {
-            Some(0) => verify_online_size(platform, online),
-            Some(_) => Err((
+        Ok(run) => match run.outcome {
+            ToolOutcome::Succeeded => verify_online_size(platform, online),
+            ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => Err((
                 ExecError::Postcondition(format!(
-                    "{} exited {}: {}",
+                    "{} {}: {}",
                     platform.tool_name(program),
-                    code_text(run.code),
+                    run.outcome_text(),
                     run.stderr.trim()
-                )),
-                true,
-            )),
-            None => Err((
-                ExecError::Postcondition(format!(
-                    "{} was terminated by a signal; its result is unknown",
-                    platform.tool_name(program)
                 )),
                 true,
             )),
@@ -456,14 +450,16 @@ fn verify_size(
 
 /// 运行一次只读探针；退出码非零即按"探针失败"报错，不解析半截输出。
 fn probe(platform: &dyn Platform, program: Program, args: &[String]) -> Result<ToolRun, ExecError> {
-    let run = platform.run(program, args).map_err(ExecError::from)?;
-    if run.code == Some(0) {
+    let run = platform
+        .run(program, args, crate::platform::TOOL_DEADLINE)
+        .map_err(ExecError::from)?;
+    if run.succeeded() {
         return Ok(run);
     }
     Err(ExecError::Postcondition(format!(
-        "{} exited {}: {}",
+        "{} {}: {}",
         platform.tool_name(program),
-        code_text(run.code),
+        run.outcome_text(),
         run.stderr.trim()
     )))
 }
@@ -733,7 +729,7 @@ pub(super) fn execute_plan(
     session
         .complete_irreversible()
         .map_err(|error| (error, true))?;
-    session.commit().map_err(|error| (error, true))?;
+    session.commit().into_exec(true)?;
     Ok(())
 }
 
@@ -1290,12 +1286,12 @@ fn run_while_mounted(
         device.display().to_string(),
         mount_point.display().to_string(),
     ];
-    let mounted = platform.run(Program::Mount, &mount_args);
+    let mounted = platform.run(Program::Mount, &mount_args, crate::platform::TOOL_DEADLINE);
     let mount_error = match mounted {
-        Ok(run) if run.code == Some(0) => None,
+        Ok(run) if run.succeeded() => None,
         Ok(run) => Some(ExecError::Postcondition(format!(
-            "mount exited {}: {}",
-            code_text(run.code),
+            "mount {}: {}",
+            run.outcome_text(),
             run.stderr.trim()
         ))),
         Err(error) => Some(ExecError::from(error)),
@@ -1334,12 +1330,16 @@ fn run_while_mounted(
         }
     }
 
-    let unmount = platform.run(Program::Umount, &[mount_point.display().to_string()]);
+    let unmount = platform.run(
+        Program::Umount,
+        &[mount_point.display().to_string()],
+        crate::platform::TOOL_DEADLINE,
+    );
     let unmount_error = match unmount {
-        Ok(run) if run.code == Some(0) => None,
+        Ok(run) if run.succeeded() => None,
         Ok(run) => Some(ExecError::Postcondition(format!(
-            "umount exited {}: {}",
-            code_text(run.code),
+            "umount {}: {}",
+            run.outcome_text(),
             run.stderr.trim()
         ))),
         Err(error) => Some(ExecError::from(error)),
@@ -1365,35 +1365,40 @@ pub(super) fn run_checked(
     program: Program,
     args: &[String],
 ) -> Result<ToolRun, (ExecError, bool)> {
-    match run_outcome(program, platform.run(program, args)) {
-        ToolOutcome::Done(run) => Ok(run),
+    match run_outcome(
+        program,
+        platform.run(program, args, crate::platform::TOOL_DEADLINE),
+    ) {
+        ToolDisposition::Done(run) => Ok(run),
         // 进程跑过、结局已知或不可知：目标可能已被改动，进恢复流程。
-        ToolOutcome::Failed(run) | ToolOutcome::Indeterminate(run) => Err((
+        ToolDisposition::Failed(run) | ToolDisposition::Indeterminate(run) => Err((
             ExecError::Postcondition(format!(
-                "{} exited {}: {}",
+                "{} {}: {}",
                 platform.tool_name(program),
-                code_text(run.code),
+                run.outcome_text(),
                 run.stderr.trim()
             )),
             true,
         )),
         // 进程根本没启动：目标一个字节都没动。
-        ToolOutcome::NotStarted(error) => Err((ExecError::from(error), false)),
+        ToolDisposition::NotStarted(error) => Err((ExecError::from(error), false)),
     }
 }
 
 /// 外部工具一次运行的可观察结局。
 ///
-/// 关键是"没跑起来"与"跑过但结局不可知"必须分开：前者可以直接报未改动，
-/// 后者可能已经写了一半，只有它能进入恢复流程。
-enum ToolOutcome {
-    /// 启动并正常结束（检查器的"已修复"也算）。
+/// 这是"是否达成预期"的语义层：进程退出码先由平台层判成三态结局，再叠加各程序
+/// 自己的成功码政策（如检查器的 1、2 表示已修复）。关键是"没跑起来"与"跑过但
+/// 结局不可知"必须分开：前者可以直接报未改动，后者可能已经写了一半，只有它能
+/// 进入恢复流程。
+enum ToolDisposition {
+    /// 启动并达成预期（检查器的"已修复"也算）。
     Done(ToolRun),
     /// 启动并退出非零且不是可接受的成功码。
     Failed(ToolRun),
     /// 没有启动，工具不可用或无法执行。
     NotStarted(crate::platform::PlatformError),
-    /// 启动了但拿不到退出状态（被信号终止）。
+    /// 启动了但结局不可知（被信号终止、超时或等待失败）。
     Indeterminate(ToolRun),
 }
 
@@ -1406,13 +1411,17 @@ fn exit_is_clean(program: Program, code: i32) -> bool {
     code == 0
 }
 
-fn run_outcome(program: Program, result: crate::platform::PlatformResult<ToolRun>) -> ToolOutcome {
+fn run_outcome(
+    program: Program,
+    result: crate::platform::PlatformResult<ToolRun>,
+) -> ToolDisposition {
     match result {
-        Err(error) => ToolOutcome::NotStarted(error),
-        Ok(run) => match run.code {
-            Some(code) if exit_is_clean(program, code) => ToolOutcome::Done(run),
-            Some(_) => ToolOutcome::Failed(run),
-            None => ToolOutcome::Indeterminate(run),
+        Err(error) => ToolDisposition::NotStarted(error),
+        Ok(run) => match run.outcome {
+            ToolOutcome::Succeeded => ToolDisposition::Done(run),
+            ToolOutcome::Failed(code) if exit_is_clean(program, code) => ToolDisposition::Done(run),
+            ToolOutcome::Failed(_) => ToolDisposition::Failed(run),
+            ToolOutcome::Indeterminate(_) => ToolDisposition::Indeterminate(run),
         },
     }
 }
@@ -1547,7 +1556,18 @@ fn verify_ntfs_size(
         }
         return Ok(());
     }
-    let unit = ntfs_cluster_size(&run.stdout).unwrap_or(1).max(1);
+    let unit = ntfs_cluster_size(&run.stdout).ok_or_else(|| {
+        ExecError::Postcondition(
+            "the ntfs info probe did not report \"Cluster size\"; the grow target cannot be \
+             verified against the volume's allocation unit"
+                .to_owned(),
+        )
+    })?;
+    if unit == 0 {
+        return Err(ExecError::Postcondition(
+            "the ntfs info probe reported a zero cluster size".to_owned(),
+        ));
+    }
     if total > expected || expected - total >= unit {
         return Err(ExecError::Postcondition(format!(
             "the filesystem is {total} bytes, not the expected {expected} bytes rounded to its \
@@ -1574,11 +1594,6 @@ fn ntfs_cluster_size(text: &str) -> Option<u64> {
         }
         rest.split_whitespace().next()?.parse().ok()
     })
-}
-
-fn code_text(code: Option<i32>) -> String {
-    code.map(|code| code.to_string())
-        .unwrap_or_else(|| "by a signal".to_owned())
 }
 
 /// 经唯一写通道把擦除区间的字节清零并落盘。
@@ -1667,11 +1682,11 @@ fn set_property(
         return Ok(());
     };
     let run = platform
-        .run(read_program, &read_args)
+        .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| (ExecError::from(error), true))?;
-    let shown = code_text(run.code);
-    let after = match run.code {
-        Some(0) => uuid_from_output(content, &run.stdout).ok_or_else(|| {
+    let shown = run.outcome_text();
+    let after = match run.outcome {
+        ToolOutcome::Succeeded => uuid_from_output(content, &run.stdout).ok_or_else(|| {
             (
                 ExecError::Postcondition(format!(
                     "{} printed no uuid in its output",
@@ -1680,10 +1695,10 @@ fn set_property(
                 true,
             )
         })?,
-        _ => {
+        ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => {
             return Err((
                 ExecError::Postcondition(format!(
-                    "{} exited {shown} while reading the uuid back: {}",
+                    "{} {shown} while reading the uuid back: {}",
                     platform.tool_name(read_program),
                     run.stderr.trim()
                 )),
@@ -1721,16 +1736,16 @@ fn verify_label(
         ));
     };
     let run = platform
-        .run(read_program, &read_args)
+        .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| (ExecError::from(error), true))?;
-    match run.code {
-        Some(0) => {}
-        _ => {
+    match run.outcome {
+        ToolOutcome::Succeeded => {}
+        ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => {
             return Err((
                 ExecError::Postcondition(format!(
-                    "{} exited {} while reading the label back: {}",
+                    "{} {} while reading the label back: {}",
                     platform.tool_name(read_program),
-                    code_text(run.code),
+                    run.outcome_text(),
                     run.stderr.trim()
                 )),
                 true,
@@ -1910,20 +1925,22 @@ fn read_uuid(
     let (program, args) = uuid_read_invocation(kind, device).ok_or_else(|| {
         ExecError::InvalidPlan("this content kind has no uuid readback".to_owned())
     })?;
-    let run = platform.run(program, &args).map_err(ExecError::from)?;
-    match run.code {
-        Some(0) => uuid_from_output(kind, &run.stdout).ok_or_else(|| {
+    let run = platform
+        .run(program, &args, crate::platform::TOOL_DEADLINE)
+        .map_err(ExecError::from)?;
+    match run.outcome {
+        ToolOutcome::Succeeded => uuid_from_output(kind, &run.stdout).ok_or_else(|| {
             ExecError::Io(format!(
                 "{} {} printed no uuid in its output",
                 platform.tool_name(program),
                 args.join(" ")
             ))
         }),
-        code => Err(ExecError::Io(format!(
-            "{} {} exited {} while reading the uuid",
+        ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => Err(ExecError::Io(format!(
+            "{} {} {} while reading the uuid",
             platform.tool_name(program),
             args.join(" "),
-            code_text(code)
+            run.outcome_text()
         ))),
     }
 }
@@ -2014,8 +2031,8 @@ mod tests {
 
     use super::*;
     use crate::platform::{
-        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock,
-        TargetHandle, TargetKind,
+        IndeterminateReason, LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry,
+        StateLock, TargetHandle, TargetKind,
     };
 
     /// 只回答外部工具调用的平台替身：尺寸核对只走只读探针，其余端口不应被调用。
@@ -2030,7 +2047,7 @@ mod tests {
         fn with(stdout: &str) -> Self {
             Self {
                 replies: Mutex::new(VecDeque::from([ToolRun {
-                    code: Some(0),
+                    outcome: ToolOutcome::Succeeded,
                     stdout: stdout.to_owned(),
                     stderr: String::new(),
                 }])),
@@ -2071,6 +2088,9 @@ mod tests {
                 .clone()
                 .unwrap_or(Occupancy::Idle))
         }
+        fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+            Ok(Occupancy::Idle)
+        }
         fn state_root(&self) -> Option<std::path::PathBuf> {
             None
         }
@@ -2099,7 +2119,12 @@ mod tests {
         fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
             Ok(())
         }
-        fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun> {
+        fn run(
+            &self,
+            program: Program,
+            args: &[String],
+            _deadline: std::time::Duration,
+        ) -> PlatformResult<ToolRun> {
             self.calls.lock().unwrap().push((program, args.to_vec()));
             self.replies
                 .lock()
@@ -2268,7 +2293,7 @@ mod tests {
     #[test]
     fn ntfs_shrink_readback_requires_current_volume_size() {
         let run = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "Current volume size: 104857600 bytes (105 MB)\n".to_owned(),
             stderr: String::new(),
         };
@@ -2281,7 +2306,7 @@ mod tests {
             "卷仍大于请求值应拒绝"
         );
         let missing = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "Volume: data\n".to_owned(),
             stderr: String::new(),
         };
@@ -2294,7 +2319,7 @@ mod tests {
     #[test]
     fn ntfs_grow_readback_requires_the_volume_to_reach_the_partition() {
         let run = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "Current volume size: 104857600 bytes (105 MB)\n\
                      Cluster size               : 4096 bytes\n"
                 .to_owned(),
@@ -2477,7 +2502,7 @@ mod tests {
             );
         }
         let filled = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "Block count:   16\nBlock size:    512\n".to_owned(),
             stderr: String::new(),
         };
@@ -2489,28 +2514,31 @@ mod tests {
         use crate::platform::PlatformError;
 
         let done = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: String::new(),
             stderr: String::new(),
         };
         assert!(matches!(
             run_outcome(Program::Resize2fs, Ok(done.clone())),
-            ToolOutcome::Done(_)
+            ToolDisposition::Done(_)
         ));
 
         let failed = ToolRun {
-            code: Some(1),
+            outcome: ToolOutcome::Failed(1),
             ..done.clone()
         };
         assert!(matches!(
             run_outcome(Program::Resize2fs, Ok(failed)),
-            ToolOutcome::Failed(_)
+            ToolDisposition::Failed(_)
         ));
 
-        let signalled = ToolRun { code: None, ..done };
+        let signalled = ToolRun {
+            outcome: ToolOutcome::Indeterminate(IndeterminateReason::Signaled),
+            ..done
+        };
         assert!(matches!(
             run_outcome(Program::Resize2fs, Ok(signalled)),
-            ToolOutcome::Indeterminate(_)
+            ToolDisposition::Indeterminate(_)
         ));
 
         assert!(matches!(
@@ -2518,7 +2546,7 @@ mod tests {
                 Program::Resize2fs,
                 Err(PlatformError::not_supported("no tool"))
             ),
-            ToolOutcome::NotStarted(_)
+            ToolDisposition::NotStarted(_)
         ));
     }
 
@@ -2526,23 +2554,23 @@ mod tests {
     fn a_repaired_filesystem_is_a_success_and_a_later_failure_is_partial() {
         // 脏 ext 上检查器会报 1（已修复）；那是成功，修复本身已写目标。
         let repaired = ToolRun {
-            code: Some(1),
+            outcome: ToolOutcome::Failed(1),
             stdout: String::new(),
             stderr: String::new(),
         };
         assert!(matches!(
             run_outcome(Program::E2fsck, Ok(repaired)),
-            ToolOutcome::Done(_)
+            ToolDisposition::Done(_)
         ));
         // 4 表示存在未修复的错误：不得当作修复成功。
         let uncorrected = ToolRun {
-            code: Some(4),
+            outcome: ToolOutcome::Failed(4),
             stdout: String::new(),
             stderr: String::new(),
         };
         assert!(matches!(
             run_outcome(Program::E2fsck, Ok(uncorrected)),
-            ToolOutcome::Failed(_)
+            ToolDisposition::Failed(_)
         ));
         assert!(exit_is_clean(Program::E2fsck, 2));
         assert!(!exit_is_clean(Program::Resize2fs, 1));
@@ -2551,7 +2579,7 @@ mod tests {
     #[test]
     fn the_size_readback_accepts_only_a_filled_filesystem() {
         let filled = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "Block count:              12288\nBlock size:               4096\n".to_owned(),
             stderr: String::new(),
         };
@@ -2562,7 +2590,7 @@ mod tests {
         assert!(verify_ext_size(&filled, 12288 * 4096 - 4096).is_err());
         // 输出里没有几何：无法核对，按错误交回。
         let silent = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: String::new(),
             stderr: String::new(),
         };
@@ -2572,7 +2600,7 @@ mod tests {
     #[test]
     fn a_btrfs_shrink_only_requires_the_filesystem_to_fit() {
         let superblock = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "total_bytes\t\t  104857600\nsectorsize\t\t\t4096\n".to_owned(),
             stderr: String::new(),
         };
@@ -2588,7 +2616,7 @@ mod tests {
         assert!(verify_btrfs_size(&superblock, 104857600 - 4096, false).is_err());
         // 输出里没有超级块字段：无法核对，按错误交回。
         let silent = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: String::new(),
             stderr: String::new(),
         };
@@ -2644,7 +2672,7 @@ mod tests {
     fn an_xfs_grow_is_verified_by_the_data_geometry() {
         // 真实探针输出形态：data 行给出块大小与块数。
         let probe = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: "meta-data=loop0p1              isize=512    agcount=5, agsize=20480 blks\n\
                      data     =                       bsize=4096   blocks=102139, imaxpct=25\n\
                      naming   =version 2              bsize=4096   ascii-ci=0, ftype=1\n\
@@ -2660,7 +2688,7 @@ mod tests {
         assert!(verify_xfs_size(&probe, total - 4096).is_err());
         // 输出里没有 data 行：不能凭工具退出码当作成功。
         let silent = ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: String::new(),
             stderr: String::new(),
         };
@@ -2882,9 +2910,9 @@ mod tests {
         }
     }
 
-    fn tool_run(code: Option<i32>, stdout: &str) -> ToolRun {
+    fn tool_run(outcome: ToolOutcome, stdout: &str) -> ToolRun {
         ToolRun {
-            code,
+            outcome,
             stdout: stdout.to_owned(),
             stderr: String::new(),
         }
@@ -2893,8 +2921,8 @@ mod tests {
     #[test]
     fn set_label_is_confirmed_by_a_read_back_matching_value() {
         let probe = label_probe(vec![
-            tool_run(Some(0), ""),
-            tool_run(Some(0), "Filesystem volume name:   DATA\n"),
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "Filesystem volume name:   DATA\n"),
         ]);
         let result = set_property(
             &probe,
@@ -2916,8 +2944,8 @@ mod tests {
     #[test]
     fn a_label_write_whose_read_back_disagrees_is_refused() {
         let probe = label_probe(vec![
-            tool_run(Some(0), ""),
-            tool_run(Some(0), "Filesystem volume name:   OLD\n"),
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "Filesystem volume name:   OLD\n"),
         ]);
         let result = set_property(
             &probe,
@@ -2934,8 +2962,8 @@ mod tests {
     #[test]
     fn an_unparseable_label_read_back_is_not_a_success() {
         let probe = label_probe(vec![
-            tool_run(Some(0), ""),
-            tool_run(Some(0), "completely unrecognized output\n"),
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "completely unrecognized output\n"),
         ]);
         let result = set_property(
             &probe,
@@ -2951,8 +2979,8 @@ mod tests {
     #[test]
     fn a_label_read_back_with_a_failed_exit_is_refused() {
         let probe = label_probe(vec![
-            tool_run(Some(0), ""),
-            tool_run(Some(2), "still old label\n"),
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Failed(2), "still old label\n"),
         ]);
         let result = set_property(
             &probe,
@@ -3095,6 +3123,9 @@ mod tests {
         fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
             self.inner.occupancy(path)
         }
+        fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
+            self.inner.content_occupancy_at(path, offset)
+        }
         fn state_root(&self) -> Option<PathBuf> {
             self.inner.state_root()
         }
@@ -3119,7 +3150,12 @@ mod tests {
         fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
             self.inner.rename_record(from, to)
         }
-        fn run(&self, program: Program, args: &[String]) -> PlatformResult<ToolRun> {
+        fn run(
+            &self,
+            program: Program,
+            args: &[String],
+            _deadline: std::time::Duration,
+        ) -> PlatformResult<ToolRun> {
             self.inner
                 .calls
                 .lock()
@@ -3170,7 +3206,7 @@ mod tests {
 
     fn ok_run() -> ToolRun {
         ToolRun {
-            code: Some(0),
+            outcome: ToolOutcome::Succeeded,
             stdout: String::new(),
             stderr: String::new(),
         }
@@ -3178,7 +3214,7 @@ mod tests {
 
     fn fail_run() -> ToolRun {
         ToolRun {
-            code: Some(1),
+            outcome: ToolOutcome::Failed(1),
             stdout: String::new(),
             stderr: "device busy".to_owned(),
         }

@@ -247,7 +247,8 @@ fn plan_region_requirement_follows_access_writes_target_bytes() {
         .expect("强身份");
     for kind in every_step_kind() {
         let expects_regions = kind.access().writes_target_bytes();
-        let accepted = Plan::write(vec![Step::new(kind.clone(), Vec::new())], identity).is_ok();
+        let accepted =
+            Plan::write(vec![Step::new(kind.clone(), Vec::new())], identity, [0; 32]).is_ok();
         assert_eq!(
             accepted, !expects_regions,
             "{kind:?} 的区间要求与 Access 判断不一致"
