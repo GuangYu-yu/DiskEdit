@@ -1,0 +1,340 @@
+id	kind	bucket	path	line	symbol	ledger_ref
+U-0001	file	non-code	.cargo/config.toml	0		
+U-0002	file	non-code	.devin/wiki.json	0		
+U-0003	file	non-code	.gitattributes	0		
+U-0004	file	ci	.github/workflows/build.yml	0		
+U-0005	file	ci	.github/workflows/tests.yml	0		
+U-0006	file	non-code	.gitignore	0		
+U-0007	file	build	Cargo.toml	0		
+U-0008	file	non-code	LICENSES/Apache-2.0.txt	0		
+U-0009	file	non-code	LICENSES/MIT.txt	0		
+U-0010	file	non-code	LICENSES/README.md	0		
+U-0011	file	non-code	README.md	0		
+U-0012	file	non-code	README.zh-CN.md	0		
+U-0013	file	core	crates/core/Cargo.toml	0		
+U-0014	file	core	crates/core/src/evidence.rs	0		
+U-0015	file	core	crates/core/src/fingerprint.rs	0		
+U-0016	file	core	crates/core/src/fs/attrs.rs	0		
+U-0017	file	core	crates/core/src/fs/catalog.rs	0		
+U-0018	file	core	crates/core/src/fs/mod.rs	0		
+U-0019	file	core	crates/core/src/fs/profile.rs	0		
+U-0020	file	core	crates/core/src/fs/program.rs	0		
+U-0021	file	core	crates/core/src/geometry/align.rs	0		
+U-0022	file	core	crates/core/src/geometry/mod.rs	0		
+U-0023	file	core	crates/core/src/geometry/sector.rs	0		
+U-0024	file	core	crates/core/src/geometry/units.rs	0		
+U-0025	file	core	crates/core/src/lib.rs	0		
+U-0026	file	core	crates/core/src/policy/gpt.rs	0		
+U-0027	fallback	core	crates/core/src/policy/gpt.rs	262	.unwrap_or(0);	
+U-0028	file	core	crates/core/src/policy/mod.rs	0		
+U-0029	file	core	crates/core/src/record/codec.rs	0		
+U-0030	fallback	core	crates/core/src/record/codec.rs	223	let expected = u32::try_from(frames.len()).unwrap_or(u32::MAX);	
+U-0031	file	core	crates/core/src/record/frame.rs	0		
+U-0032	file	core	crates/core/src/record/header.rs	0		
+U-0033	file	core	crates/core/src/record/mod.rs	0		
+U-0034	file	core	crates/core/src/record/recover.rs	0		
+U-0035	fallback	core	crates/core/src/record/recover.rs	89	let expected = u32::try_from(frames.len()).unwrap_or(u32::MAX);	
+U-0036	file	core	crates/core/src/region/diff.rs	0		
+U-0037	file	core	crates/core/src/region/mod.rs	0		
+U-0038	file	core	crates/core/src/region/set.rs	0		
+U-0039	file	core	crates/core/src/table/create.rs	0		
+U-0040	fallback	core	crates/core/src/table/create.rs	57	min_sectors.saturating_mul(sector_size)	
+U-0041	fallback	core	crates/core/src/table/create.rs	73	Ok(gpt_span(sector_size)?.saturating_mul(2).saturating_add(4))	
+U-0042	fallback	core	crates/core/src/table/create.rs	88	let Ok(min_sectors) = gpt_min_sectors(sector_size) else {	
+U-0043	fallback	core	crates/core/src/table/create.rs	317	let Ok(at) = usize::try_from(size) else {	
+U-0044	file	core	crates/core/src/table/edit.rs	0		
+U-0045	fallback	core	crates/core/src/table/edit.rs	278	.map(|(index, _)| u32::try_from(index + 1).unwrap_or(u32::MAX))	
+U-0046	fallback	core	crates/core/src/table/edit.rs	289	.map(|(index, _)| u32::try_from(index + 1).unwrap_or(u32::MAX))	
+U-0047	fallback	core	crates/core/src/table/edit.rs	339	max: u32::try_from(self.entries.len()).unwrap_or(u32::MAX),	
+U-0048	fallback	core	crates/core/src/table/edit.rs	524	cursor = cursor.max(end.saturating_add(1));	
+U-0049	fallback	core	crates/core/src/table/edit.rs	626	.saturating_add(u64::from(record.size_lba))	
+U-0050	fallback	core	crates/core/src/table/edit.rs	627	.saturating_sub(1);	
+U-0051	fallback	core	crates/core/src/table/edit.rs	745	last: total_lba.saturating_sub(1),	
+U-0052	fallback	core	crates/core/src/table/edit.rs	767	.saturating_add(u64::from(record.size_lba))	
+U-0053	fallback	core	crates/core/src/table/edit.rs	768	.saturating_sub(1);	
+U-0054	fallback	core	crates/core/src/table/edit.rs	815	total_lba.saturating_sub(1)	
+U-0055	fallback	core	crates/core/src/table/edit.rs	818	.saturating_add(u64::from(record.size_lba))	
+U-0056	fallback	core	crates/core/src/table/edit.rs	819	.saturating_sub(1)	
+U-0057	fallback	core	crates/core/src/table/edit.rs	835	.saturating_add(u64::from(record.size_lba))	
+U-0058	fallback	core	crates/core/src/table/edit.rs	836	.saturating_sub(1);	
+U-0059	file	core	crates/core/src/table/error.rs	0		
+U-0060	file	core	crates/core/src/table/gpt/entries.rs	0		
+U-0061	file	core	crates/core/src/table/gpt/header.rs	0		
+U-0062	file	core	crates/core/src/table/gpt/mod.rs	0		
+U-0063	file	core	crates/core/src/table/gpt/parse.rs	0		
+U-0064	file	core	crates/core/src/table/gpt/write.rs	0		
+U-0065	file	core	crates/core/src/table/mbr/extended.rs	0		
+U-0066	file	core	crates/core/src/table/mbr/mod.rs	0		
+U-0067	file	core	crates/core/src/table/mbr/primary.rs	0		
+U-0068	fallback	core	crates/core/src/table/mbr/primary.rs	88	total_lba.saturating_sub(1).min(u32::MAX as u64) as u32	
+U-0069	file	core	crates/core/src/table/mod.rs	0		
+U-0070	file	core	crates/core/src/table/relocate.rs	0		
+U-0071	fallback	core	crates/core/src/table/relocate.rs	37	first_lba: source_lba.saturating_add(offset),	
+U-0072	file	core	crates/core/src/table/stamp.rs	0		
+U-0073	fallback	core	crates/core/src/table/stamp.rs	15	let last_start = (total_bytes / sector_size).saturating_sub(1) * sector_size;	
+U-0074	file	docs	docs/catalogue.json	0		
+U-0075	file	docs	docs/en/capability-matrix.md	0		
+U-0076	file	docs	docs/en/exit-codes.md	0		
+U-0077	file	docs	docs/en/internals.md	0		
+U-0078	file	docs	docs/en/interop.md	0		
+U-0079	file	docs	docs/en/reference.md	0		
+U-0080	file	docs	docs/zh/capability-matrix.md	0		
+U-0081	file	docs	docs/zh/exit-codes.md	0		
+U-0082	file	docs	docs/zh/internals.md	0		
+U-0083	file	docs	docs/zh/interop.md	0		
+U-0084	file	docs	docs/zh/reference.md	0		
+U-0085	file	cli	src/app/cli/declare.rs	0		
+U-0086	file	cli	src/app/cli/mod.rs	0		
+U-0087	fallback	cli	src/app/cli/mod.rs	379	.unwrap_or(path);	
+U-0088	file	cli	src/app/cli/parse.rs	0		
+U-0089	fallback	cli	src/app/cli/parse.rs	579	extras.get(1).cloned().unwrap_or_default(),	
+U-0090	fallback	cli	src/app/cli/parse.rs	586	(extras.first().cloned().unwrap_or_default(), String::new())	
+U-0091	fallback	cli	src/app/cli/parse.rs	776	let (int_part, frac_part) = text.split_once('.').unwrap_or((text, ""));	
+U-0092	file	decide	src/app/decide/check.rs	0		
+U-0093	file	decide	src/app/decide/confirmed.rs	0		
+U-0094	credential	decide	src/app/decide/confirmed.rs	13	#[derive(Clone, Debug, PartialEq, Eq)]	
+U-0095	credential	decide	src/app/decide/confirmed.rs	14	pub struct ConfirmedPlan {	
+U-0096	file	decide	src/app/decide/digest.rs	0		
+U-0097	file	decide	src/app/decide/edit.rs	0		
+U-0098	fallback	decide	src/app/decide/edit.rs	98	let shift = i64::try_from(i128::from(new_start) - i128::from(old_start)).unwrap_or(i64::MAX);	
+U-0099	fallback	decide	src/app/decide/edit.rs	99	let chunk = moved.chunk.unwrap_or(DEFAULT_CHUNK);	
+U-0100	fallback	decide	src/app/decide/edit.rs	236	chunk: copied.chunk.unwrap_or(DEFAULT_CHUNK),	
+U-0101	fallback	decide	src/app/decide/edit.rs	339	number: u32::try_from(index + 1).unwrap_or(u32::MAX),	
+U-0102	fallback	decide	src/app/decide/edit.rs	485	let name = add.name.as_deref().unwrap_or("");	
+U-0103	fallback	decide	src/app/decide/edit.rs	562	total_lba.saturating_sub(1),	
+U-0104	fallback	decide	src/app/decide/edit.rs	1045	.unwrap_or(value);	
+U-0105	file	decide	src/app/decide/filesystem.rs	0		
+U-0106	file	decide	src/app/decide/layout.rs	0		
+U-0107	file	decide	src/app/decide/mkfs.rs	0		
+U-0108	file	decide	src/app/decide/mod.rs	0		
+U-0109	file	decide	src/app/decide/new.rs	0		
+U-0110	file	decide	src/app/decide/plan.rs	0		
+U-0111	fallback	decide	src/app/decide/plan.rs	83	self.request.unwrap_or(self.digest)	
+U-0112	file	decide	src/app/decide/records.rs	0		
+U-0113	fallback	decide	src/app/decide/records.rs	53	let path = snapshot.record.file.clone().unwrap_or_default();	
+U-0114	file	decide	src/app/decide/refusal.rs	0		
+U-0115	file	decide	src/app/decide/release.rs	0		
+U-0116	file	decide	src/app/decide/repair.rs	0		
+U-0117	fallback	decide	src/app/decide/repair.rs	59	let Ok(region) = Region::sized(0, bytes.len() as u64) else {	
+U-0118	file	decide	src/app/decide/replay.rs	0		
+U-0119	file	decide	src/app/decide/report.rs	0		
+U-0120	file	decide	src/app/decide/resize.rs	0		
+U-0121	fallback	decide	src/app/decide/resize.rs	132	.map_or(last_usable, |end| last_usable.saturating_sub(end));	
+U-0122	fallback	decide	src/app/decide/resize.rs	207	new_bytes: (new_end - start + 1).saturating_mul(sector),	
+U-0123	fallback	decide	src/app/decide/resize.rs	344	Self::Mbr { total_lba, .. } => total_lba.saturating_sub(1),	
+U-0124	fallback	decide	src/app/decide/resize.rs	352	edit::mbr_used_ranges(lba0, *total_lba).unwrap_or_default()	
+U-0125	fallback	decide	src/app/decide/resize.rs	418	grow_ceiling.unwrap_or(old_end + free)	
+U-0126	fallback	decide	src/app/decide/resize.rs	570	let delta = geometry.new_bytes.saturating_sub(geometry.old_bytes);	
+U-0127	fallback	decide	src/app/decide/resize.rs	806	next.saturating_sub(old_end)	
+U-0128	fallback	decide	src/app/decide/resize.rs	959	let Ok(region) = diskedit_core::region::Region::sized(0, current) else {	
+U-0129	fallback	decide	src/app/decide/resize.rs	1055	.unwrap_or(0),	
+U-0130	fallback	decide	src/app/decide/resize.rs	1081	.unwrap_or(0)	
+U-0131	fallback	decide	src/app/decide/resize.rs	1629	.unwrap_or(i64::MAX);	
+U-0132	fallback	decide	src/app/decide/resize.rs	1664	if new_start.saturating_add(sectors - 1) > last_usable {	
+U-0133	fallback	decide	src/app/decide/resize.rs	1672	number: u32::try_from(index + 1).unwrap_or(u32::MAX),	
+U-0134	fallback	decide	src/app/decide/resize.rs	1863	let Ok(identity) = fsops::identity(snapshot) else {	
+U-0135	file	decide	src/app/decide/step.rs	0		
+U-0136	file	decide	src/app/decide/undo.rs	0		
+U-0137	file	execute	src/app/execute/diagnose.rs	0		
+U-0138	file	execute	src/app/execute/digest.rs	0		
+U-0139	file	execute	src/app/execute/filesystem.rs	0		
+U-0140	fallback	execute	src/app/execute/filesystem.rs	429	let sector_size = target_sector_size(platform, online.disk).unwrap_or(512);	
+U-0141	fallback	execute	src/app/execute/filesystem.rs	442	let total = blocks.saturating_mul(block_size);	
+U-0142	fallback	execute	src/app/execute/filesystem.rs	814	Ok(handle.sector_size().unwrap_or(512))	
+U-0143	fallback	execute	src/app/execute/filesystem.rs	889	let label = &label[..label.iter().position(|byte| *byte == 0).unwrap_or(FIELD)];	
+U-0144	fallback	execute	src/app/execute/filesystem.rs	1462	let offset = floor_to_unit(part_len.saturating_mul(index) / count, unit);	
+U-0145	fallback	execute	src/app/execute/filesystem.rs	1469	let tail_start = floor_to_unit(part_len.saturating_sub(window), unit);	
+U-0146	fallback	execute	src/app/execute/filesystem.rs	1485	value.div_ceil(unit).saturating_mul(unit)	
+U-0147	file	execute	src/app/execute/lvm.rs	0		
+U-0148	fallback	execute	src/app/execute/lvm.rs	143	delta_bytes: new_bytes.saturating_sub(*old_bytes),	
+U-0149	file	execute	src/app/execute/mod.rs	0		
+U-0150	file	execute	src/app/execute/postcondition.rs	0		
+U-0151	fallback	execute	src/app/execute/postcondition.rs	18	bytes = bytes.saturating_add(region.len());	
+U-0152	file	execute	src/app/execute/release.rs	0		
+U-0153	file	execute	src/app/execute/relocate.rs	0		
+U-0154	fallback	execute	src/app/execute/relocate.rs	261	let sectors = regions.first().map(|region| region.len()).unwrap_or(0);	
+U-0155	fallback	execute	src/app/execute/relocate.rs	436	usize::try_from(value).unwrap_or(usize::MAX)	
+U-0156	fallback	execute	src/app/execute/relocate.rs	621	seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),	
+U-0157	fallback	execute	src/app/execute/relocate.rs	639	seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),	
+U-0158	fallback	execute	src/app/execute/relocate.rs	657	seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),	
+U-0159	file	execute	src/app/execute/replay.rs	0		
+U-0160	file	execute	src/app/execute/resize.rs	0		
+U-0161	file	execute	src/app/execute/state.rs	0		
+U-0162	file	execute	src/app/execute/table.rs	0		
+U-0163	file	execute	src/app/execute/token.rs	0		
+U-0164	credential	execute	src/app/execute/token.rs	10	#[derive(Clone, Copy, Debug)]	
+U-0165	credential	execute	src/app/execute/token.rs	11	pub struct Recorded {	
+U-0166	file	execute	src/app/execute/transaction.rs	0		
+U-0167	fallback	execute	src/app/execute/transaction.rs	78	.unwrap_or(true);	
+U-0168	file	execute	src/app/execute/undo.rs	0		
+U-0169	fallback	execute	src/app/execute/undo.rs	305	let patch_end = patch_at.saturating_add(patch.len() as u64);	
+U-0170	write_site	execute	src/app/execute/undo.rs	445	.write_at(offset, &item.data)	
+U-0171	file	execute	src/app/execute/undo/tests.rs	0		
+U-0172	file	execute	src/app/execute/write.rs	0		
+U-0173	file	lvm	src/app/lvm.rs	0		
+U-0174	fallback	lvm	src/app/lvm.rs	251	let int_part = token.trim().split('.').next().unwrap_or("");	
+U-0175	fallback	lvm	src/app/lvm.rs	761	let free = report.pv_pe_count.saturating_sub(report.pv_pe_alloc_count);	
+U-0176	file	app	src/app/mod.rs	0		
+U-0177	file	observe	src/app/observe/edit.rs	0		
+U-0178	fallback	observe	src/app/observe/edit.rs	152	.unwrap_or_default()	
+U-0179	file	observe	src/app/observe/filesystem.rs	0		
+U-0180	fallback	observe	src/app/observe/filesystem.rs	68	let sector_size = handle.sector_size().unwrap_or(target.sector_size);	
+U-0181	fallback	observe	src/app/observe/filesystem.rs	158	.unwrap_or_default()	
+U-0182	fallback	observe	src/app/observe/filesystem.rs	255	.unwrap_or_default(),	
+U-0183	fallback	observe	src/app/observe/filesystem.rs	275	support.tools().map(<[Program]>::to_vec).unwrap_or_default()	
+U-0184	file	observe	src/app/observe/mod.rs	0		
+U-0185	file	observe	src/app/observe/new.rs	0		
+U-0186	fallback	observe	src/app/observe/new.rs	75	let sector_size = request.sector_size().unwrap_or(target.sector_size);	
+U-0187	fallback	observe	src/app/observe/new.rs	133	let Ok(layout) = create::gpt_layout(total_bytes, sector_size) else {	
+U-0188	fallback	observe	src/app/observe/new.rs	170	let start = lba.saturating_mul(sector_size);	
+U-0189	fallback	observe	src/app/observe/new.rs	171	let len = sector_size.min(total_bytes.saturating_sub(start));	
+U-0190	fallback	observe	src/app/observe/new.rs	184	let len = 8u64.min(total_bytes.saturating_sub(offset));	
+U-0191	fallback	observe	src/app/observe/new.rs	259	.unwrap_or(true);	
+U-0192	file	observe	src/app/observe/records.rs	0		
+U-0193	file	observe	src/app/observe/resize.rs	0		
+U-0194	fallback	observe	src/app/observe/resize.rs	98	let sector_size = view.sector_size().unwrap_or(target.sector_size);	
+U-0195	fallback	observe	src/app/observe/resize.rs	271	let sector_size = view.sector_size().unwrap_or(target.sector_size);	
+U-0196	fallback	observe	src/app/observe/resize.rs	291	.unwrap_or_default()	
+U-0197	fallback	observe	src/app/observe/resize.rs	362	let start = partition.first_lba.saturating_mul(target.sector_size);	
+U-0198	fallback	observe	src/app/observe/resize.rs	447	let start = partition.first_lba.saturating_mul(target.sector_size);	
+U-0199	file	observe	src/app/observe/snapshot.rs	0		
+U-0200	fallback	observe	src/app/observe/snapshot.rs	100	self.table.sector_size().unwrap_or(self.target.sector_size)	
+U-0201	fallback	observe	src/app/observe/snapshot.rs	135	.unwrap_or(request.sector_size().unwrap_or(512));	
+U-0202	file	observe	src/app/observe/table.rs	0		
+U-0203	fallback	observe	src/app/observe/table.rs	192	let backup_array_lba = last_lba.saturating_sub(span);	
+U-0204	fallback	observe	src/app/observe/table.rs	240	.saturating_sub(first_lba)	
+U-0205	fallback	observe	src/app/observe/table.rs	241	.saturating_add(1)	
+U-0206	fallback	observe	src/app/observe/table.rs	242	.saturating_mul(sector_size);	
+U-0207	fallback	observe	src/app/observe/table.rs	243	let base_bytes = first_lba.saturating_mul(sector_size);	
+U-0208	fallback	observe	src/app/observe/table.rs	246	number: u32::try_from(index + 1).unwrap_or(u32::MAX),	
+U-0209	fallback	observe	src/app/observe/table.rs	264	if offset.saturating_add(len as u64) > handle.len() {	
+U-0210	fallback	observe	src/app/observe/table.rs	291	u32::try_from(index + 1).unwrap_or(u32::MAX),	
+U-0211	fallback	observe	src/app/observe/table.rs	307	u32::try_from(index + 5).unwrap_or(u32::MAX),	
+U-0212	fallback	observe	src/app/observe/table.rs	331	.saturating_add(u64::from(entry.size_lba))	
+U-0213	fallback	observe	src/app/observe/table.rs	332	.saturating_sub(1),	
+U-0214	file	report	src/app/report/exit.rs	0		
+U-0215	file	report	src/app/report/json.rs	0		
+U-0216	file	report	src/app/report/mod.rs	0		
+U-0217	file	report	src/app/report/text.rs	0		
+U-0218	fallback	report	src/app/report/text.rs	87	let bytes = (preview.end_lba - preview.start_lba + 1).saturating_mul(preview.sector_size);	
+U-0219	file	docsgen	src/docsgen.rs	0		
+U-0220	file	lib	src/lib.rs	0		
+U-0221	file	entry	src/main.rs	0		
+U-0222	exit_site	entry	src/main.rs	6	ExitCode::from(diskedit::entry(std::env::args_os()))	
+U-0223	file	platform	src/platform/linux/carrier/manifest.rs	0		
+U-0224	external_read	platform	src/platform/linux/carrier/manifest.rs	36	let text = fs::read_to_string(&manifest)	
+U-0225	fallback	platform	src/platform/linux/carrier/manifest.rs	187	.unwrap_or(0);	
+U-0226	unsafe	platform	src/platform/linux/carrier/manifest.rs	226	unsafe { std::env::set_var(BUNDLE_ENV, root) };	
+U-0227	unsafe	platform	src/platform/linux/carrier/manifest.rs	229	Some(value) => unsafe { std::env::set_var(BUNDLE_ENV, value) },	
+U-0228	unsafe	platform	src/platform/linux/carrier/manifest.rs	230	None => unsafe { std::env::remove_var(BUNDLE_ENV) },	
+U-0229	file	platform	src/platform/linux/carrier/mod.rs	0		
+U-0230	fallback	platform	src/platform/linux/carrier/mod.rs	55	.unwrap_or(0);	
+U-0231	file	platform	src/platform/linux/carrier/protocol.rs	0		
+U-0232	file	platform	src/platform/linux/carrier/qemu.rs	0		
+U-0233	unsafe	platform	src/platform/linux/carrier/qemu.rs	72	unsafe {	
+U-0234	fallback	platform	src/platform/linux/carrier/qemu.rs	134	let path = std::env::var_os("PATH").unwrap_or_default();	
+U-0235	file	platform	src/platform/linux/carrier/session.rs	0		
+U-0236	fallback	platform	src/platform/linux/carrier/session.rs	30	sector: handle.sector_size().unwrap_or(512),	
+U-0237	file	platform	src/platform/linux/carrier/worker.rs	0		
+U-0238	fallback	platform	src/platform/linux/carrier/worker.rs	120	let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);	
+U-0239	fallback	platform	src/platform/linux/carrier/worker.rs	130	let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);	
+U-0240	fallback	platform	src/platform/linux/carrier/worker.rs	347	.unwrap_or(0);	
+U-0241	file	platform	src/platform/linux/mod.rs	0		
+U-0242	external_read	platform	src/platform/linux/mod.rs	49	match std::fs::metadata(path) {	
+U-0243	external_read	platform	src/platform/linux/mod.rs	91	let Ok(metadata) = std::fs::metadata(path) else {	
+U-0244	fallback	platform	src/platform/linux/mod.rs	91	let Ok(metadata) = std::fs::metadata(path) else {	
+U-0245	fallback	platform	src/platform/linux/mod.rs	97	let Ok(resolved) = std::fs::canonicalize(path) else {	
+U-0246	external_read	platform	src/platform/linux/mod.rs	103	Path::new("/sys/class/block")	
+U-0247	external_read	platform	src/platform/linux/mod.rs	110	let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;	
+U-0248	external_read	platform	src/platform/linux/mod.rs	123	let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;	
+U-0249	external_read	platform	src/platform/linux/mod.rs	132	let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;	
+U-0250	external_read	platform	src/platform/linux/mod.rs	240	let left = match std::fs::metadata(target) {	
+U-0251	external_read	platform	src/platform/linux/mod.rs	246	let right = match std::fs::metadata(reported) {	
+U-0252	unsafe	platform	src/platform/linux/mod.rs	386	let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };	
+U-0253	unsafe	platform	src/platform/linux/mod.rs	435	let end = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END) };	
+U-0254	unsafe	platform	src/platform/linux/mod.rs	498	let result = unsafe { libc::ioctl(self.file.as_raw_fd(), BLKRRPART) };	
+U-0255	unsafe	platform	src/platform/linux/mod.rs	510	let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::BLKSSZGET, &mut value) };	
+U-0256	external_read	platform	src/platform/linux/mod.rs	522	let mounts = std::fs::read_to_string("/proc/self/mounts")	
+U-0257	external_read	platform	src/platform/linux/mod.rs	523	.map_err(|error| PlatformError::io(Path::new("/proc/self/mounts"), error))?;	
+U-0258	fallback	platform	src/platform/linux/mod.rs	540	let device = std::fs::canonicalize(&source).unwrap_or(source);	
+U-0259	external_read	platform	src/platform/linux/mod.rs	541	let metadata = match std::fs::metadata(&device) {	
+U-0260	external_read	platform	src/platform/linux/mod.rs	557	let node = Path::new("/sys/class/block").join(name);	
+U-0261	external_read	platform	src/platform/linux/mod.rs	558	let number = match std::fs::read_to_string(node.join("partition")) {	
+U-0262	external_read	platform	src/platform/linux/mod.rs	591	/// `/proc/self/mounts` 把空格、制表、换行与反斜杠写成八进制转义。	
+U-0263	external_read	platform	src/platform/linux/mod.rs	619	let metadata = std::fs::metadata(&node).map_err(|error| PlatformError::io(&node, error))?;	
+U-0264	external_read	platform	src/platform/linux/mod.rs	632	let text = std::fs::read_to_string(path)?;	
+U-0265	external_read	platform	src/platform/linux/mod.rs	656	/// 本命名空间的 `/proc/self/mountinfo`。	
+U-0266	external_read	platform	src/platform/linux/mod.rs	658	read_mountinfo(Path::new("/proc/self/mountinfo"))	
+U-0267	external_read	platform	src/platform/linux/mod.rs	659	.map_err(|error| PlatformError::io(Path::new("/proc/self/mountinfo"), error))	
+U-0268	external_read	platform	src/platform/linux/mod.rs	664	let Ok(entries) = std::fs::read_dir("/proc") else {	
+U-0269	fallback	platform	src/platform/linux/mod.rs	664	let Ok(entries) = std::fs::read_dir("/proc") else {	
+U-0270	fallback	platform	src/platform/linux/mod.rs	672	let Ok(pid) = name.parse::<u32>() else {	
+U-0271	external_read	platform	src/platform/linux/mod.rs	714	let text = std::fs::read_to_string("/proc/swaps")	
+U-0272	external_read	platform	src/platform/linux/mod.rs	715	.map_err(|error| PlatformError::io(Path::new("/proc/swaps"), error))?;	
+U-0273	external_read	platform	src/platform/linux/mod.rs	720	let metadata = std::fs::metadata(source).map_err(|error| {	
+U-0274	external_read	platform	src/platform/linux/mod.rs	725	format!("cannot resolve the /proc/swaps entry {source}: {error}"),	
+U-0275	unsafe	platform	src/platform/linux/mod.rs	793	let result = unsafe { libc::ioctl(file.as_raw_fd(), BLKPG, &mut arg) };	
+U-0276	fallback	platform	src/platform/linux/mod.rs	810	let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {	
+U-0277	unsafe	platform	src/platform/linux/mod.rs	816	if unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) } == 0 {	
+U-0278	external_read	platform	src/platform/linux/mod.rs	852	let directory = std::fs::canonicalize(Path::new("/sys/class/block").join(name)).ok()?;	
+U-0279	external_read	platform	src/platform/linux/mod.rs	871	std::fs::read_to_string(path).ok()?.trim().parse().ok()	
+U-0280	external_read	platform	src/platform/linux/mod.rs	875	let text = std::fs::read_to_string(path).ok()?;	
+U-0281	external_read	platform	src/platform/linux/mod.rs	882	let base = Path::new("/sys/class/block").join(&topology.disk);	
+U-0282	external_read	platform	src/platform/linux/mod.rs	918	let base = Path::new("/sys/class/block").join(&topology.disk);	
+U-0283	fallback	platform	src/platform/linux/mod.rs	920	let offset = sysfs_u64(&base.join("loop/offset")).unwrap_or(0);	
+U-0284	fallback	platform	src/platform/linux/mod.rs	921	let sizelimit = sysfs_u64(&base.join("loop/sizelimit")).unwrap_or(0);	
+U-0285	external_read	platform	src/platform/linux/mod.rs	924	let file = std::fs::metadata(Path::new("/").join(&backing)).ok()?;	
+U-0286	fallback	platform	src/platform/linux/mod.rs	933	let (start, size) = topology.partition.unwrap_or((0, 0));	
+U-0287	external_read	platform	src/platform/linux/mod.rs	941	let block = match std::fs::read_dir("/sys/block") {	
+U-0288	external_read	platform	src/platform/linux/mod.rs	951	let Ok(text) = std::fs::read_to_string(&backing) else {	
+U-0289	fallback	platform	src/platform/linux/mod.rs	951	let Ok(text) = std::fs::read_to_string(&backing) else {	
+U-0290	external_read	platform	src/platform/linux/mod.rs	978	let block = match std::fs::read_dir("/sys/block") {	
+U-0291	external_read	platform	src/platform/linux/mod.rs	988	let Ok(text) = std::fs::read_to_string(&backing) else {	
+U-0292	fallback	platform	src/platform/linux/mod.rs	988	let Ok(text) = std::fs::read_to_string(&backing) else {	
+U-0293	external_read	platform	src/platform/linux/mod.rs	1002	if let Ok(entries) = std::fs::read_dir(entry.path().join("holders")) {	
+U-0294	external_read	platform	src/platform/linux/mod.rs	1024	if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts")	
+U-0295	external_read	platform	src/platform/linux/mod.rs	1034	if let Ok(swaps) = std::fs::read_to_string("/proc/swaps")	
+U-0296	external_read	platform	src/platform/linux/mod.rs	1099	let entries = match std::fs::read_dir(&directory) {	
+U-0297	external_read	platform	src/platform/linux/mod.rs	1146	let entries = std::fs::read_dir(root).map_err(|error| PlatformError::io(root, error))?;	
+U-0298	external_read	platform	src/platform/linux/mod.rs	1187	std::fs::metadata(path)	
+U-0299	external_read	platform	src/platform/linux/mod.rs	1207	let file_mode = std::fs::metadata(&file)	
+U-0300	external_read	platform	src/platform/linux/mod.rs	1214	let leftovers: Vec<String> = std::fs::read_dir(&directory)	
+U-0301	file	platform	src/platform/linux/tools.rs	0		
+U-0302	file	platform	src/platform/macos/mod.rs	0		
+U-0303	file	platform	src/platform/mod.rs	0		
+U-0304	macro	platform	src/platform/mod.rs	59	macro_rules! unsupported_platform {	
+U-0305	file	platform	src/platform/probe.rs	0		
+U-0306	unsafe	platform	src/platform/probe.rs	211	let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };	
+U-0307	file	platform	src/platform/windows/mod.rs	0		
+U-0308	file	tests	tests/ascii_output.rs	0		
+U-0309	file	tests	tests/carrier.rs	0		
+U-0310	file	tests	tests/case_runner.rs	0		
+U-0311	file	tests	tests/cases/mod.rs	0		
+U-0312	file	tests	tests/contract.rs	0		
+U-0313	file	tests	tests/contract_surface.rs	0		
+U-0314	file	tests	tests/equivalence.rs	0		
+U-0315	file	tests	tests/fault_injection.rs	0		
+U-0316	file	tests	tests/fixtures/mod.rs	0		
+U-0317	file	tests	tests/generated_docs.rs	0		
+U-0318	file	tests	tests/gpt_repair.rs	0		
+U-0319	file	tests	tests/invariants.rs	0		
+U-0320	file	tests	tests/inventory.rs	0		
+U-0321	file	tests	tests/layer_direction.rs	0		
+U-0322	file	tests	tests/lvm.rs	0		
+U-0323	file	tests	tests/online.rs	0		
+U-0324	file	tests	tests/properties.rs	0		
+U-0325	file	tests	tests/qemu_suite.rs	0		
+U-0326	file	tests	tests/refusal_claims.rs	0		
+U-0327	file	tests	tests/residue.rs	0		
+U-0328	file	tests	tests/single_construction.rs	0		
+U-0329	file	tests	tests/ui.rs	0		
+U-0330	file	tests	tests/ui/confirmed_plan_cannot_be_forged.rs	0		
+U-0331	file	tests	tests/ui/confirmed_plan_cannot_be_forged.stderr	0		
+U-0332	file	tests	tests/ui/facts_are_not_option.rs	0		
+U-0333	file	tests	tests/ui/facts_are_not_option.stderr	0		
+U-0334	file	tests	tests/ui/invalid_sector_size_is_not_constructible.rs	0		
+U-0335	file	tests	tests/ui/invalid_sector_size_is_not_constructible.stderr	0		
+U-0336	file	tests	tests/ui/missing_fact_is_not_defaulted.rs	0		
+U-0337	file	tests	tests/ui/missing_fact_is_not_defaulted.stderr	0		
+U-0338	file	tests	tests/ui/outcome_cannot_be_forged.rs	0		
+U-0339	file	tests	tests/ui/outcome_cannot_be_forged.stderr	0		

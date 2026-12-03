@@ -1,0 +1,15 @@
+{
+  "files": 160,
+  "items": 179,
+  "by_kind": {
+    "credential": 4,
+    "exit_site": 1,
+    "external_read": 43,
+    "fallback": 118,
+    "file": 160,
+    "macro": 1,
+    "unsafe": 11,
+    "write_site": 1
+  },
+  "other_rs": []
+}

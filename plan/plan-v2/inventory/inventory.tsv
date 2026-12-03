@@ -1,0 +1,624 @@
+id	class	rule	path	line	confidence	disposition	owner	status	snippet
+X-0001	E1	caller-guarantee	crates/core/src/evidence.rs	90	high	未裁定		未裁定	/// 返回 `Option` 不是把缺失折叠成默认值：调用方必须显式处理 `None`，
+X-0002	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	48	low	未裁定		未裁定	pub const fn uuid_support(kind: ContentKind) -> UuidSupport {
+X-0003	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	70	low	未裁定		未裁定	pub const fn uuid_program(kind: ContentKind, generate: bool) -> Option<Program> {
+X-0004	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	176	low	未裁定		未裁定	uuid_support(kind),
+X-0005	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	180	low	未裁定		未裁定	assert!(uuid_program(kind, false).is_some());
+X-0006	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	181	low	未裁定		未裁定	assert!(uuid_program(kind, true).is_some());
+X-0007	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	183	low	未裁定		未裁定	assert_eq!(uuid_support(ContentKind::Swap), UuidSupport::ExplicitOnly);
+X-0008	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	184	low	未裁定		未裁定	assert!(uuid_program(ContentKind::Swap, false).is_some());
+X-0009	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	185	low	未裁定		未裁定	assert!(uuid_program(ContentKind::Swap, true).is_none());
+X-0010	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	188	low	未裁定		未裁定	uuid_support(ContentKind::Filesystem(FsKind::Ntfs)),
+X-0011	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	191	low	未裁定		未裁定	assert!(uuid_program(ContentKind::Filesystem(FsKind::Ntfs), true).is_some());
+X-0012	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	193	low	未裁定		未裁定	uuid_program(ContentKind::Filesystem(FsKind::Ntfs), false).is_none(),
+X-0013	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	204	low	未裁定		未裁定	assert!(matches!(uuid_support(kind), UuidSupport::No(_)), "{kind:?}");
+X-0014	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	205	low	未裁定		未裁定	assert!(uuid_program(kind, false).is_none(), "{kind:?}");
+X-0015	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	206	low	未裁定		未裁定	assert!(uuid_program(kind, true).is_none(), "{kind:?}");
+X-0016	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	209	low	未裁定		未裁定	uuid_support(ContentKind::Luks),
+X-0017	E2	duplicate-symbol	crates/core/src/fs/attrs.rs	213	low	未裁定		未裁定	uuid_support(ContentKind::BitLocker),
+X-0018	E2	duplicate-symbol	crates/core/src/fs/catalog.rs	288	low	未裁定		未裁定	pub const fn online_grow(kind: ContentKind) -> OnlineGrow {
+X-0019	E2	duplicate-symbol	crates/core/src/fs/catalog.rs	441	low	未裁定		未裁定	online_grow(ContentKind::Filesystem(FsKind::Ext)),
+X-0020	E2	duplicate-symbol	crates/core/src/fs/catalog.rs	445	low	未裁定		未裁定	online_grow(ContentKind::Filesystem(FsKind::Xfs)),
+X-0021	E2	duplicate-symbol	crates/core/src/fs/catalog.rs	449	low	未裁定		未裁定	online_grow(ContentKind::Filesystem(FsKind::Btrfs)),
+X-0022	E2	duplicate-symbol	crates/core/src/fs/catalog.rs	457	low	未裁定		未裁定	assert!(online_grow(kind).program().is_none(), "{kind:?}");
+X-0023	E2	duplicate-symbol	crates/core/src/fs/mod.rs	8	low	未裁定		未裁定	pub use attrs::{UuidSupport, label_problem, label_program, uuid_program, uuid_support};
+X-0024	E2	duplicate-symbol	crates/core/src/fs/mod.rs	10	low	未裁定		未裁定	MountNeed, OnlineGrow, Profile, ShrinkScope, Support, Verb, online_grow, profile,
+X-0025	E3	fallback-generic	crates/core/src/policy/gpt.rs	262	medium	未裁定		未裁定	.unwrap_or(0);
+X-0026	E6	frame-header	crates/core/src/record/codec.rs	146	medium	未裁定		未裁定	if payload.len() < header.payload_len as usize {
+X-0027	E6	frame-header	crates/core/src/record/codec.rs	148	medium	未裁定		未裁定	needed: HEADER_LEN + header.payload_len as usize,
+X-0028	E6	frame-header	crates/core/src/record/codec.rs	152	medium	未裁定		未裁定	if payload.len() > header.payload_len as usize {
+X-0029	E6	frame-header	crates/core/src/record/codec.rs	155	medium	未裁定		未裁定	if crc32(payload) != header.payload_crc {
+X-0030	E3	fallback-generic	crates/core/src/record/codec.rs	223	medium	未裁定		未裁定	let expected = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+X-0031	E6	completed-flag	crates/core/src/record/codec.rs	254	medium	未裁定		未裁定	completed: seq < 2,
+X-0032	E6	frame-header	crates/core/src/record/codec.rs	287	medium	未裁定		未裁定	fn payload_crc_detects_payload_change() {
+X-0033	E6	frame-header	crates/core/src/record/codec.rs	295	medium	未裁定		未裁定	fn body_crc_is_independent_of_the_whole_payload_crc() {
+X-0034	E6	completed-flag	crates/core/src/record/frame.rs	105	medium	未裁定		未裁定	pub completed: bool,
+X-0035	E6	completed-flag	crates/core/src/record/frame.rs	237	medium	未裁定		未裁定	completed: flags & FLAG_COMPLETED != 0,
+X-0036	E6	completed-flag	crates/core/src/record/frame.rs	302	medium	未裁定		未裁定	fn frame(seq: u32, kind: FrameKind, completed: bool) -> Frame {
+X-0037	E6	frame-header	crates/core/src/record/header.rs	24	medium	未裁定		未裁定	pub payload_len: u32,
+X-0038	E6	frame-header	crates/core/src/record/header.rs	25	medium	未裁定		未裁定	pub payload_crc: u32,
+X-0039	E6	frame-header	crates/core/src/record/header.rs	32	medium	未裁定		未裁定	let payload_len = u32::try_from(payload.len()).ok()?;
+X-0040	E6	frame-header	crates/core/src/record/header.rs	33	medium	未裁定		未裁定	if payload_len > MAX_PAYLOAD_BYTES {
+X-0041	E6	frame-header	crates/core/src/record/header.rs	38	medium	未裁定		未裁定	bytes[4..8].copy_from_slice(&payload_len.to_le_bytes());
+X-0042	E6	frame-header	crates/core/src/record/header.rs	43	medium	未裁定		未裁定	payload_len,
+X-0043	E6	frame-header	crates/core/src/record/header.rs	44	medium	未裁定		未裁定	payload_crc: crc32(payload),
+X-0044	E6	frame-header	crates/core/src/record/header.rs	53	medium	未裁定		未裁定	bytes[4..8].copy_from_slice(&self.payload_len.to_le_bytes());
+X-0045	E6	frame-header	crates/core/src/record/header.rs	54	medium	未裁定		未裁定	bytes[8..12].copy_from_slice(&self.payload_crc.to_le_bytes());
+X-0046	E6	frame-header	crates/core/src/record/header.rs	59	medium	未裁定		未裁定	/// 解析头；返回的 `header_crc` 与 `payload_len` 已通过自洽校验。
+X-0047	E6	frame-header	crates/core/src/record/header.rs	75	medium	未裁定		未裁定	let payload_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+X-0048	E6	frame-header	crates/core/src/record/header.rs	76	medium	未裁定		未裁定	if payload_len > MAX_PAYLOAD_BYTES {
+X-0049	E6	frame-header	crates/core/src/record/header.rs	77	medium	未裁定		未裁定	return Err(HeaderError::PayloadTooLarge(payload_len));
+X-0050	E6	frame-header	crates/core/src/record/header.rs	80	medium	未裁定		未裁定	payload_len,
+X-0051	E6	frame-header	crates/core/src/record/header.rs	81	medium	未裁定		未裁定	payload_crc: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+X-0052	E6	frame-header	crates/core/src/record/header.rs	110	medium	未裁定		未裁定	assert_eq!(parsed.payload_len as usize, payload.len());
+X-0053	E6	frame-header	crates/core/src/record/header.rs	111	medium	未裁定		未裁定	assert_eq!(parsed.payload_crc, crc32(payload));
+X-0054	E9	record-read-fold	crates/core/src/record/recover.rs	17	medium	未裁定		未裁定	Absent,
+X-0055	E9	record-read-fold	crates/core/src/record/recover.rs	33	medium	未裁定		未裁定	return RecoveryPlan::Absent;
+X-0056	E6	frame-header	crates/core/src/record/recover.rs	51	medium	未裁定		未裁定	let declared = header.payload_len as usize;
+X-0057	E6	frame-header	crates/core/src/record/recover.rs	67	medium	未裁定		未裁定	if available >= declared && crate::table::crc32(payload) != header.payload_crc {
+X-0058	E6	completed-flag	crates/core/src/record/recover.rs	78	medium	未裁定		未裁定	Some(frame) if frame.completed => RecoveryPlan::Replay { frames },
+X-0059	E3	fallback-generic	crates/core/src/record/recover.rs	89	medium	未裁定		未裁定	let expected = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+X-0060	E6	completed-flag	crates/core/src/record/recover.rs	141	medium	未裁定		未裁定	fn frame(seq: u32, kind: FrameKind, completed: bool) -> Frame {
+X-0061	E9	record-read-fold	crates/core/src/record/recover.rs	172	medium	未裁定		未裁定	assert_eq!(recover(&[], TARGET), RecoveryPlan::Absent);
+X-0062	E9	record-read-fold	crates/core/src/record/recover.rs	191	medium	未裁定		未裁定	RecoveryPlan::Absent
+X-0063	E9	record-read-fold	crates/core/src/record/recover.rs	205	medium	未裁定		未裁定	RecoveryPlan::Absent
+X-0064	E9	record-read-fold	crates/core/src/record/recover.rs	240	medium	未裁定		未裁定	RecoveryPlan::Absent
+X-0065	E3	fallback-generic	crates/core/src/table/create.rs	57	medium	未裁定		未裁定	min_sectors.saturating_mul(sector_size)
+X-0066	E3	fallback-generic	crates/core/src/table/create.rs	73	medium	未裁定		未裁定	Ok(gpt_span(sector_size)?.saturating_mul(2).saturating_add(4))
+X-0067	E3	fallback-generic	crates/core/src/table/create.rs	88	medium	未裁定		未裁定	let Ok(min_sectors) = gpt_min_sectors(sector_size) else {
+X-0068	E3	let-ok-else	crates/core/src/table/create.rs	88	medium	未裁定		未裁定	let Ok(min_sectors) = gpt_min_sectors(sector_size) else {
+X-0069	E3	fallback-generic	crates/core/src/table/create.rs	317	medium	未裁定		未裁定	let Ok(at) = usize::try_from(size) else {
+X-0070	E3	let-ok-else	crates/core/src/table/create.rs	317	medium	未裁定		未裁定	let Ok(at) = usize::try_from(size) else {
+X-0071	E3	fallback-generic	crates/core/src/table/edit.rs	278	medium	未裁定		未裁定	.map(|(index, _)| u32::try_from(index + 1).unwrap_or(u32::MAX))
+X-0072	E3	fallback-generic	crates/core/src/table/edit.rs	289	medium	未裁定		未裁定	.map(|(index, _)| u32::try_from(index + 1).unwrap_or(u32::MAX))
+X-0073	E3	fallback-generic	crates/core/src/table/edit.rs	339	medium	未裁定		未裁定	max: u32::try_from(self.entries.len()).unwrap_or(u32::MAX),
+X-0074	E1	caller-guarantee	crates/core/src/table/edit.rs	411	high	未裁定		未裁定	/// 新增条目的落地：0 属性位、空名字，名字由调用方先行校验。
+X-0075	E3	fallback-generic	crates/core/src/table/edit.rs	524	medium	未裁定		未裁定	cursor = cursor.max(end.saturating_add(1));
+X-0076	E3	fallback-generic	crates/core/src/table/edit.rs	626	medium	未裁定		未裁定	.saturating_add(u64::from(record.size_lba))
+X-0077	E3	fallback-generic	crates/core/src/table/edit.rs	627	medium	未裁定		未裁定	.saturating_sub(1);
+X-0078	E3	fallback-generic	crates/core/src/table/edit.rs	745	medium	未裁定		未裁定	last: total_lba.saturating_sub(1),
+X-0079	E3	fallback-generic	crates/core/src/table/edit.rs	767	medium	未裁定		未裁定	.saturating_add(u64::from(record.size_lba))
+X-0080	E3	fallback-generic	crates/core/src/table/edit.rs	768	medium	未裁定		未裁定	.saturating_sub(1);
+X-0081	E3	fallback-generic	crates/core/src/table/edit.rs	815	medium	未裁定		未裁定	total_lba.saturating_sub(1)
+X-0082	E3	fallback-generic	crates/core/src/table/edit.rs	818	medium	未裁定		未裁定	.saturating_add(u64::from(record.size_lba))
+X-0083	E3	fallback-generic	crates/core/src/table/edit.rs	819	medium	未裁定		未裁定	.saturating_sub(1)
+X-0084	E3	fallback-generic	crates/core/src/table/edit.rs	835	medium	未裁定		未裁定	.saturating_add(u64::from(record.size_lba))
+X-0085	E3	fallback-generic	crates/core/src/table/edit.rs	836	medium	未裁定		未裁定	.saturating_sub(1);
+X-0086	E3	fallback-generic	crates/core/src/table/mbr/primary.rs	88	medium	未裁定		未裁定	total_lba.saturating_sub(1).min(u32::MAX as u64) as u32
+X-0087	E3	fallback-generic	crates/core/src/table/relocate.rs	37	medium	未裁定		未裁定	first_lba: source_lba.saturating_add(offset),
+X-0088	E3	fallback-generic	crates/core/src/table/stamp.rs	15	medium	未裁定		未裁定	let last_start = (total_bytes / sector_size).saturating_sub(1) * sector_size;
+X-0089	E19	doc-drift	docs/en/capability-matrix.md	1	low	未裁定		未裁定	Generated from `app/cli/declare.rs`, `app/report/exit.rs` and `diskedit_core::fs::catalog` by `docsgen`.
+X-0090	E19	doc-drift	docs/en/capability-matrix.md	2	low	未裁定		未裁定	Regenerate with `DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.
+X-0091	E17	platform-stub	docs/en/capability-matrix.md	13	low	未裁定		未裁定	| `squashfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0092	E17	platform-stub	docs/en/capability-matrix.md	14	low	未裁定		未裁定	| `erofs` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0093	E17	platform-stub	docs/en/capability-matrix.md	16	low	未裁定		未裁定	| `xfs` | supported | unsupported | supported | supported | supported |
+X-0094	E17	platform-stub	docs/en/capability-matrix.md	18	low	未裁定		未裁定	| `f2fs` | supported | unsupported | unsupported | unsupported | supported |
+X-0095	E17	platform-stub	docs/en/capability-matrix.md	19	low	未裁定		未裁定	| `exfat` | unsupported | unsupported | supported | supported | supported |
+X-0096	E17	platform-stub	docs/en/capability-matrix.md	20	low	未裁定		未裁定	| `vfat` | unsupported | unsupported | supported | supported | supported |
+X-0097	E17	platform-stub	docs/en/capability-matrix.md	22	low	未裁定		未裁定	| `hfsplus` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0098	E17	platform-stub	docs/en/capability-matrix.md	23	low	未裁定		未裁定	| `apfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0099	E17	platform-stub	docs/en/capability-matrix.md	24	low	未裁定		未裁定	| `bcachefs` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0100	E17	platform-stub	docs/en/capability-matrix.md	25	low	未裁定		未裁定	| `jfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0101	E17	platform-stub	docs/en/capability-matrix.md	26	low	未裁定		未裁定	| `reiserfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0102	E17	platform-stub	docs/en/capability-matrix.md	27	low	未裁定		未裁定	| `udf` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0103	E17	platform-stub	docs/en/capability-matrix.md	28	low	未裁定		未裁定	| `swap` | supported | unsupported | supported | unsupported | supported |
+X-0104	E17	platform-stub	docs/en/capability-matrix.md	29	low	未裁定		未裁定	| `lvm2_pv` | not applicable | supported | unsupported | unsupported | unsupported |
+X-0105	E17	platform-stub	docs/en/capability-matrix.md	30	low	未裁定		未裁定	| `luks` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0106	E17	platform-stub	docs/en/capability-matrix.md	31	low	未裁定		未裁定	| `bitlocker` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0107	E17	platform-stub	docs/en/capability-matrix.md	32	low	未裁定		未裁定	| `unknown` | unsupported | unsupported | unsupported | unsupported | unsupported |
+X-0108	E19	doc-drift	docs/en/exit-codes.md	1	low	未裁定		未裁定	Generated from `app/cli/declare.rs`, `app/report/exit.rs` and `diskedit_core::fs::catalog` by `docsgen`.
+X-0109	E19	doc-drift	docs/en/exit-codes.md	2	low	未裁定		未裁定	Regenerate with `DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.
+X-0110	E17	platform-stub	docs/en/exit-codes.md	17	low	未裁定		未裁定	| 6 | capability unsupported |
+X-0111	E9	external-read	docs/en/internals.md	29	low	未裁定		未裁定	Writes to a block device rely on opening the whole disk with `O_EXCL`: when any partition is mounted or used as swap, the kernel refuses the open with EBUSY; a second occupancy gat
+X-0112	E9	external-read	docs/en/internals.md	55	low	未裁定		未裁定	A recovery record is a regular file at its location (`<image_state_root>/images/<key-hash>/record` for images, `<state_root>/recovery/<identity-hash>/record` for block devices; the
+X-0113	E9	external-read	docs/en/interop.md	30	low	未裁定		未裁定	- Detach must succeed before the mapping is considered finished. If `qemu-nbd -d` fails, a block device or connection may remain; check `lsblk` and `/sys/block/nbd*` before reusing
+X-0114	E19	doc-drift	docs/en/reference.md	1	low	未裁定		未裁定	Generated from `app/cli/declare.rs`, `app/report/exit.rs` and `diskedit_core::fs::catalog` by `docsgen`.
+X-0115	E19	doc-drift	docs/en/reference.md	2	low	未裁定		未裁定	Regenerate with `DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.
+X-0116	E19	doc-drift	docs/zh/capability-matrix.md	2	low	未裁定		未裁定	重新生成英文原版：`DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`。
+X-0117	E19	doc-drift	docs/zh/exit-codes.md	2	low	未裁定		未裁定	重新生成英文原版：`DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`。
+X-0118	E9	external-read	docs/zh/internals.md	29	low	未裁定		未裁定	对块设备的写入依赖以 `O_EXCL` 打开整块磁盘：只要有分区处于挂载状态或用作 swap，内核就以 EBUSY 拒绝打开；写入前还有第二道占用闸门再检查一次（在块设备上逐个探测分区——纵深防御）。镜像文件没有这种内核语义，因此闸门反向枚举 loop 设备：把已打开的镜像句柄的 `(st_dev, st_ino)` 与 `LOOP_GET_STATUS64
+X-0119	E9	external-read	docs/zh/internals.md	55	low	未裁定		未裁定	恢复记录是其位置上的一类普通文件（镜像为 `<image_state_root>/images/<key-hash>/record`，块设备为 `<state_root>/recovery/<identity-hash>/record`；镜像侧的 `<image>.diskedit/record.lock` 在不存在按用户的状态根时只是锁，其中不含记录）。该
+X-0120	E9	external-read	docs/zh/interop.md	30	low	未裁定		未裁定	- 分离必须成功才算映射结束。`qemu-nbd -d` 失败时可能残留块设备或连接；复用该名字前检查 `lsblk` 与 `/sys/block/nbd*`。
+X-0121	E19	doc-drift	docs/zh/reference.md	1	low	未裁定		未裁定	本文件是 `docs/en/reference.md` 的中文译本，不参与生成物逐字比对；命令集合由 `tests/generated_docs.rs` 核对，新增命令必须同步补这里。
+X-0122	E19	doc-drift	docs/zh/reference.md	2	low	未裁定		未裁定	重新生成英文原版：`DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`。
+X-0123	E2	duplicate-symbol	src/app/cli/declare.rs	3	low	未裁定		未裁定	//! 帮助、用法校验与导出到 `target/command-surface.json` 的命令面都读这同一张表；
+X-0124	E8	surface-source	src/app/cli/declare.rs	3	low	未裁定		未裁定	//! 帮助、用法校验与导出到 `target/command-surface.json` 的命令面都读这同一张表；
+X-0125	E1	caller-guarantee	src/app/cli/mod.rs	151	high	未裁定		未裁定	/// `records list --root`：先证明根是可读目录，再交给判定层。
+X-0126	E17	platform-stub	src/app/cli/mod.rs	214	low	未裁定		未裁定	"unsupported: the target's sector size {bytes} is outside the supported set \
+X-0127	E17	platform-stub	src/app/cli/mod.rs	220	low	未裁定		未裁定	observe::CaptureError::Platform(platform::PlatformError::NotSupported(why)) => {
+X-0128	E17	platform-stub	src/app/cli/mod.rs	221	low	未裁定		未裁定	eprintln!("unsupported: {why}");
+X-0129	E8	surface-source	src/app/cli/mod.rs	328	low	未裁定		未裁定	let code = exit::exit_of_refusal(refusal);
+X-0130	E17	platform-stub	src/app/cli/mod.rs	330	low	未裁定		未裁定	"unsupported"
+X-0131	E3	fallback-generic	src/app/cli/mod.rs	379	medium	未裁定		未裁定	.unwrap_or(path);
+X-0132	E2	duplicate-symbol	src/app/cli/mod.rs	457	low	未裁定		未裁定	let code = exit::exit_of(&outcome);
+X-0133	E8	surface-source	src/app/cli/mod.rs	457	low	未裁定		未裁定	let code = exit::exit_of(&outcome);
+X-0134	E17	platform-stub	src/app/cli/mod.rs	525	low	未裁定		未裁定	eprintln!("unsupported: {message}");
+X-0135	E3	default-fallback	src/app/cli/parse.rs	579	medium	未裁定		未裁定	extras.get(1).cloned().unwrap_or_default(),
+X-0136	E3	default-fallback	src/app/cli/parse.rs	586	medium	未裁定		未裁定	(extras.first().cloned().unwrap_or_default(), String::new())
+X-0137	E3	fallback-generic	src/app/cli/parse.rs	776	medium	未裁定		未裁定	let (int_part, frac_part) = text.split_once('.').unwrap_or((text, ""));
+X-0138	E5	credential-copy	src/app/decide/confirmed.rs	13	high	未裁定		未裁定	#[derive(Clone, Debug, PartialEq, Eq)]
+X-0139	E5	credential-decl	src/app/decide/confirmed.rs	14	medium	未裁定		未裁定	pub struct ConfirmedPlan {
+X-0140	E7	plan-execute-window	src/app/decide/digest.rs	12	low	未裁定		未裁定	pub fn plan_digest(identity: Option<Fingerprint>, steps: &[Step]) -> [u8; 32] {
+X-0141	E4	as-narrowing	src/app/decide/digest.rs	27	medium	未裁定		未裁定	push_bytes(&mut lanes, &(step.regions.len() as u64).to_le_bytes());
+X-0142	E4	as-narrowing	src/app/decide/digest.rs	92	medium	未裁定		未裁定	lane.feed(index as u8);
+X-0143	E7	plan-execute-window	src/app/decide/digest.rs	116	low	未裁定		未裁定	stamp,
+X-0144	E7	plan-execute-window	src/app/decide/digest.rs	122	low	未裁定		未裁定	out.extend_from_slice(stamp);
+X-0145	E4	as-narrowing	src/app/decide/digest.rs	123	medium	未裁定		未裁定	out.extend_from_slice(&(segments.len() as u64).to_le_bytes());
+X-0146	E4	as-narrowing	src/app/decide/digest.rs	127	medium	未裁定		未裁定	out.extend_from_slice(&(segment.bytes.len() as u64).to_le_bytes());
+X-0147	E2	duplicate-symbol	src/app/decide/edit.rs	9	low	未裁定		未裁定	use diskedit_core::fs::{Support, catalog, label_problem, uuid_support};
+X-0148	E4	raw-mul	src/app/decide/edit.rs	64	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0149	E3	fallback-generic	src/app/decide/edit.rs	98	medium	未裁定		未裁定	let shift = i64::try_from(i128::from(new_start) - i128::from(old_start)).unwrap_or(i64::MAX);
+X-0150	E3	fallback-generic	src/app/decide/edit.rs	99	medium	未裁定		未裁定	let chunk = moved.chunk.unwrap_or(DEFAULT_CHUNK);
+X-0151	E4	raw-mul	src/app/decide/edit.rs	120	medium	未裁定		未裁定	vec![region(new_start * sector_size, len * sector_size)],
+X-0152	E4	raw-mul	src/app/decide/edit.rs	122	medium	未裁定		未裁定	let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
+X-0153	E7	plan-execute-window	src/app/decide/edit.rs	122	low	未裁定		未裁定	let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
+X-0154	E4	raw-mul	src/app/decide/edit.rs	164	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0155	E3	fallback-generic	src/app/decide/edit.rs	236	medium	未裁定		未裁定	chunk: copied.chunk.unwrap_or(DEFAULT_CHUNK),
+X-0156	E4	raw-mul	src/app/decide/edit.rs	238	medium	未裁定		未裁定	vec![region(new_start * sector_size, len * sector_size)],
+X-0157	E4	raw-mul	src/app/decide/edit.rs	240	medium	未裁定		未裁定	let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
+X-0158	E7	plan-execute-window	src/app/decide/edit.rs	240	low	未裁定		未裁定	let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
+X-0159	E4	expect	src/app/decide/edit.rs	242	medium	未裁定		未裁定	let number = u32::try_from(slot + 1).expect("条目下标可表示");
+X-0160	E3	fallback-generic	src/app/decide/edit.rs	339	medium	未裁定		未裁定	number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+X-0161	E7	plan-execute-window	src/app/decide/edit.rs	351	low	未裁定		未裁定	stamp: [u8; 32],
+X-0162	E7	plan-execute-window	src/app/decide/edit.rs	365	low	未裁定		未裁定	stamp,
+X-0163	E4	as-narrowing	src/app/decide/edit.rs	406	medium	未裁定		未裁定	let seed = hash.wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+X-0164	E4	raw-mul	src/app/decide/edit.rs	445	medium	未裁定		未裁定	let sectors = add.size.div_ceil(*sector_size);
+X-0165	E4	raw-mul	src/app/decide/edit.rs	454	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0166	E4	raw-mul	src/app/decide/edit.rs	466	medium	未裁定		未裁定	*sector_size,
+X-0167	E3	fallback-generic	src/app/decide/edit.rs	485	medium	未裁定		未裁定	let name = add.name.as_deref().unwrap_or("");
+X-0168	E4	expect	src/app/decide/edit.rs	510	medium	未裁定		未裁定	let number = u32::try_from(index + 1).expect("条目下标可表示");
+X-0169	E4	raw-mul	src/app/decide/edit.rs	516	medium	未裁定		未裁定	*sector_size,
+X-0170	E7	plan-execute-window	src/app/decide/edit.rs	518	low	未裁定		未裁定	snapshot.stamp,
+X-0171	E4	raw-mul	src/app/decide/edit.rs	525	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0172	E3	fallback-generic	src/app/decide/edit.rs	562	medium	未裁定		未裁定	total_lba.saturating_sub(1),
+X-0173	E4	saturating	src/app/decide/edit.rs	562	high	未裁定		未裁定	total_lba.saturating_sub(1),
+X-0174	E4	as-narrowing	src/app/decide/edit.rs	582	medium	未裁定		未裁定	let sector_size = bytes.len() as u64;
+X-0175	E7	plan-execute-window	src/app/decide/edit.rs	594	low	未裁定		未裁定	snapshot.stamp,
+X-0176	E4	raw-mul	src/app/decide/edit.rs	641	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0177	E4	raw-mul	src/app/decide/edit.rs	670	medium	未裁定		未裁定	*sector_size,
+X-0178	E7	plan-execute-window	src/app/decide/edit.rs	672	low	未裁定		未裁定	snapshot.stamp,
+X-0179	E4	as-narrowing	src/app/decide/edit.rs	689	medium	未裁定		未裁定	let sector_size = lba0.len() as u64;
+X-0180	E7	plan-execute-window	src/app/decide/edit.rs	700	low	未裁定		未裁定	snapshot.stamp,
+X-0181	E4	raw-mul	src/app/decide/edit.rs	761	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0182	E7	plan-execute-window	src/app/decide/edit.rs	856	low	未裁定		未裁定	snapshot.stamp,
+X-0183	E4	as-narrowing	src/app/decide/edit.rs	936	medium	未裁定		未裁定	region: region(0, lba0.len() as u64),
+X-0184	E4	as-narrowing	src/app/decide/edit.rs	943	medium	未裁定		未裁定	lba0.len() as u64,
+X-0185	E7	plan-execute-window	src/app/decide/edit.rs	945	low	未裁定		未裁定	snapshot.stamp,
+X-0186	E3	fallback-generic	src/app/decide/edit.rs	1045	medium	未裁定		未裁定	.unwrap_or(value);
+X-0187	E2	duplicate-symbol	src/app/decide/edit.rs	1109	low	未裁定		未裁定	let support = uuid_support(content);
+X-0188	E4	expect	src/app/decide/edit.rs	1172	medium	未裁定		未裁定	snapshot.target.identity.expect("身份在 set 入口已核对"),
+X-0189	E7	plan-execute-window	src/app/decide/edit.rs	1276	low	未裁定		未裁定	if prior.plan_digest != plan.digest() {
+X-0190	E7	plan-execute-window	src/app/decide/edit.rs	1298	low	未裁定		未裁定	stamp: [u8; 32],
+X-0191	E7	plan-execute-window	src/app/decide/edit.rs	1313	low	未裁定		未裁定	stamp,
+X-0192	E4	expect	src/app/decide/edit.rs	1322	medium	未裁定		未裁定	diskedit_core::region::Region::sized(start, len).expect("由当前盘面导出的区间自洽")
+X-0193	E4	expect	src/app/decide/filesystem.rs	67	medium	未裁定		未裁定	Region::sized(partition.base_bytes, partition.bytes).expect("由当前盘面导出的区间自洽")
+X-0194	E7	plan-execute-window	src/app/decide/filesystem.rs	87	low	未裁定		未裁定	PriorState::Present(prior) if prior.pending && prior.plan_digest != plan.digest() => {
+X-0195	E7	plan-execute-window	src/app/decide/new.rs	56	low	未裁定		未裁定	if prior.plan_digest != request_digest {
+X-0196	E7	plan-execute-window	src/app/decide/new.rs	120	low	未裁定		未裁定	stamp: snapshot.stamp,
+X-0197	E7	plan-execute-window	src/app/decide/plan.rs	8	low	未裁定		未裁定	use super::digest::plan_digest;
+X-0198	E7	plan-execute-window	src/app/decide/plan.rs	29	low	未裁定		未裁定	let digest = plan_digest(Some(identity), &steps);
+X-0199	E7	plan-execute-window	src/app/decide/plan.rs	40	low	未裁定		未裁定	let digest = plan_digest(None, &steps);
+X-0200	E7	plan-execute-window	src/app/decide/plan.rs	58	low	未裁定		未裁定	let digest = plan_digest(Some(identity), &steps);
+X-0201	E3	fallback-generic	src/app/decide/plan.rs	83	medium	未裁定		未裁定	self.request.unwrap_or(self.digest)
+X-0202	E7	plan-execute-window	src/app/decide/plan.rs	99	low	未裁定		未裁定	plan_digest(self.identity, &self.steps) == self.digest
+X-0203	E3	default-fallback	src/app/decide/records.rs	53	medium	未裁定		未裁定	let path = snapshot.record.file.clone().unwrap_or_default();
+X-0204	E4	as-narrowing	src/app/decide/records.rs	136	medium	未裁定		未裁定	bytes: bytes.len() as u64,
+X-0205	E7	plan-execute-window	src/app/decide/records.rs	166	low	未裁定		未裁定	decoded.body.geometry_generation,
+X-0206	E7	plan-execute-window	src/app/decide/records.rs	167	low	未裁定		未裁定	hex(&decoded.body.plan_digest)
+X-0207	E7	plan-execute-window	src/app/decide/records.rs	222	low	未裁定		未裁定	decoded.body.geometry_generation,
+X-0208	E7	plan-execute-window	src/app/decide/records.rs	223	low	未裁定		未裁定	hex(&decoded.body.plan_digest)
+X-0209	E4	as-narrowing	src/app/decide/records.rs	230	medium	未裁定		未裁定	bytes: bytes.len() as u64,
+X-0210	E17	platform-stub	src/app/decide/refusal.rs	293	low	未裁定		未裁定	Self::FlagUnknown { why } => format!("unsupported flag: {why}"),
+X-0211	E7	plan-execute-window	src/app/decide/release.rs	146	low	未裁定		未裁定	geometry_generation: 1,
+X-0212	E7	plan-execute-window	src/app/decide/release.rs	147	low	未裁定		未裁定	plan_digest: [0x11; 32],
+X-0213	E4	as-narrowing	src/app/decide/release.rs	163	medium	未裁定		未裁定	len: data.len() as u64,
+X-0214	E3	fallback-generic	src/app/decide/repair.rs	59	medium	未裁定		未裁定	let Ok(region) = Region::sized(0, bytes.len() as u64) else {
+X-0215	E3	let-ok-else	src/app/decide/repair.rs	59	medium	未裁定		未裁定	let Ok(region) = Region::sized(0, bytes.len() as u64) else {
+X-0216	E4	as-narrowing	src/app/decide/repair.rs	59	medium	未裁定		未裁定	let Ok(region) = Region::sized(0, bytes.len() as u64) else {
+X-0217	E3	fallback-generic	src/app/decide/resize.rs	132	medium	未裁定		未裁定	.map_or(last_usable, |end| last_usable.saturating_sub(end));
+X-0218	E4	saturating	src/app/decide/resize.rs	132	high	未裁定		未裁定	.map_or(last_usable, |end| last_usable.saturating_sub(end));
+X-0219	E3	fallback-generic	src/app/decide/resize.rs	207	medium	未裁定		未裁定	new_bytes: (new_end - start + 1).saturating_mul(sector),
+X-0220	E4	saturating	src/app/decide/resize.rs	207	high	未裁定		未裁定	new_bytes: (new_end - start + 1).saturating_mul(sector),
+X-0221	E7	plan-execute-window	src/app/decide/resize.rs	283	low	未裁定		未裁定	let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
+X-0222	E3	fallback-generic	src/app/decide/resize.rs	344	medium	未裁定		未裁定	Self::Mbr { total_lba, .. } => total_lba.saturating_sub(1),
+X-0223	E4	saturating	src/app/decide/resize.rs	344	high	未裁定		未裁定	Self::Mbr { total_lba, .. } => total_lba.saturating_sub(1),
+X-0224	E3	default-fallback	src/app/decide/resize.rs	352	medium	未裁定		未裁定	edit::mbr_used_ranges(lba0, *total_lba).unwrap_or_default()
+X-0225	E4	as-narrowing	src/app/decide/resize.rs	382	medium	未裁定		未裁定	region: region(0, bytes.len() as u64),
+X-0226	E3	fallback-generic	src/app/decide/resize.rs	418	medium	未裁定		未裁定	grow_ceiling.unwrap_or(old_end + free)
+X-0227	E4	as-narrowing	src/app/decide/resize.rs	473	medium	未裁定		未裁定	as u64;
+X-0228	E4	raw-mul	src/app/decide/resize.rs	490	medium	未裁定		未裁定	let Some(bytes) = align.filter(|bytes| *bytes > 1) else {
+X-0229	E4	raw-mul	src/app/decide/resize.rs	539	medium	未裁定		未裁定	Ok(bytes) => *bytes,
+X-0230	E3	fallback-generic	src/app/decide/resize.rs	570	medium	未裁定		未裁定	let delta = geometry.new_bytes.saturating_sub(geometry.old_bytes);
+X-0231	E4	saturating	src/app/decide/resize.rs	570	high	未裁定		未裁定	let delta = geometry.new_bytes.saturating_sub(geometry.old_bytes);
+X-0232	E3	fallback-generic	src/app/decide/resize.rs	806	medium	未裁定		未裁定	next.saturating_sub(old_end)
+X-0233	E4	saturating	src/app/decide/resize.rs	806	high	未裁定		未裁定	next.saturating_sub(old_end)
+X-0234	E7	plan-execute-window	src/app/decide/resize.rs	813	low	未裁定		未裁定	stamp: [u8; 32],
+X-0235	E7	plan-execute-window	src/app/decide/resize.rs	827	low	未裁定		未裁定	stamp,
+X-0236	E3	fallback-generic	src/app/decide/resize.rs	959	medium	未裁定		未裁定	let Ok(region) = diskedit_core::region::Region::sized(0, current) else {
+X-0237	E3	let-ok-else	src/app/decide/resize.rs	959	medium	未裁定		未裁定	let Ok(region) = diskedit_core::region::Region::sized(0, current) else {
+X-0238	E4	raw-mul	src/app/decide/resize.rs	1005	medium	未裁定		未裁定	sector_size: *sector_size,
+X-0239	E3	fallback-generic	src/app/decide/resize.rs	1055	medium	未裁定		未裁定	.unwrap_or(0),
+X-0240	E3	fallback-generic	src/app/decide/resize.rs	1081	medium	未裁定		未裁定	.unwrap_or(0)
+X-0241	E7	plan-execute-window	src/app/decide/resize.rs	1251	low	未裁定		未裁定	let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
+X-0242	E7	plan-execute-window	src/app/decide/resize.rs	1441	low	未裁定		未裁定	let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
+X-0243	E2	duplicate-symbol	src/app/decide/resize.rs	1519	low	未裁定		未裁定	match catalog::online_grow(content) {
+X-0244	E7	plan-execute-window	src/app/decide/resize.rs	1567	low	未裁定		未裁定	PriorState::Present(prior) if prior.pending && prior.plan_digest != plan.digest() => {
+X-0245	E3	fallback-generic	src/app/decide/resize.rs	1629	medium	未裁定		未裁定	.unwrap_or(i64::MAX);
+X-0246	E4	raw-mul	src/app/decide/resize.rs	1638	medium	未裁定		未裁定	vec![region(self.new_start * sector, self.sectors * sector)],
+X-0247	E3	fallback-generic	src/app/decide/resize.rs	1664	medium	未裁定		未裁定	if new_start.saturating_add(sectors - 1) > last_usable {
+X-0248	E4	saturating	src/app/decide/resize.rs	1664	high	未裁定		未裁定	if new_start.saturating_add(sectors - 1) > last_usable {
+X-0249	E3	fallback-generic	src/app/decide/resize.rs	1672	medium	未裁定		未裁定	number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+X-0250	E4	expect	src/app/decide/resize.rs	1684	medium	未裁定		未裁定	diskedit_core::region::Region::sized(start, len).expect("由当前盘面导出的区间自洽")
+X-0251	E4	raw-mul	src/app/decide/resize.rs	1800	medium	未裁定		未裁定	Some(SizeSpec::Absolute(bytes)) => Some(*bytes),
+X-0252	E3	fallback-generic	src/app/decide/resize.rs	1863	medium	未裁定		未裁定	let Ok(identity) = fsops::identity(snapshot) else {
+X-0253	E3	let-ok-else	src/app/decide/resize.rs	1863	medium	未裁定		未裁定	let Ok(identity) = fsops::identity(snapshot) else {
+X-0254	E7	plan-execute-window	src/app/decide/step.rs	58	low	未裁定		未裁定	stamp: [u8; 32],
+X-0255	E4	as-narrowing	src/app/decide/undo.rs	196	medium	未裁定		未裁定	if preimage.data.len() as u64 != preimage.len {
+X-0256	E7	plan-execute-window	src/app/decide/undo.rs	257	low	未裁定		未裁定	geometry_generation: 1,
+X-0257	E7	plan-execute-window	src/app/decide/undo.rs	258	low	未裁定		未裁定	plan_digest: [0x11; 32],
+X-0258	E4	as-narrowing	src/app/decide/undo.rs	274	medium	未裁定		未裁定	len: data.len() as u64,
+X-0259	E3	fallback-generic	src/app/execute/filesystem.rs	429	medium	未裁定		未裁定	let sector_size = target_sector_size(platform, online.disk).unwrap_or(512);
+X-0260	E3	sector-fallback	src/app/execute/filesystem.rs	429	high	未裁定		未裁定	let sector_size = target_sector_size(platform, online.disk).unwrap_or(512);
+X-0261	E2	duplicate-symbol	src/app/execute/filesystem.rs	439	low	未裁定		未裁定	match carrier.online_grow(&request) {
+X-0262	E3	fallback-generic	src/app/execute/filesystem.rs	442	medium	未裁定		未裁定	let total = blocks.saturating_mul(block_size);
+X-0263	E17	platform-stub	src/app/execute/filesystem.rs	461	low	未裁定		未裁定	Err(PlatformError::NotSupported(why)) => Err((ExecError::Unsupported(why), false)),
+X-0264	E3	fallback-generic	src/app/execute/filesystem.rs	814	medium	未裁定		未裁定	Ok(handle.sector_size().unwrap_or(512))
+X-0265	E3	sector-fallback	src/app/execute/filesystem.rs	814	high	未裁定		未裁定	Ok(handle.sector_size().unwrap_or(512))
+X-0266	E3	fallback-generic	src/app/execute/filesystem.rs	889	medium	未裁定		未裁定	let label = &label[..label.iter().position(|byte| *byte == 0).unwrap_or(FIELD)];
+X-0267	E10	tool-outcome	src/app/execute/filesystem.rs	1242	low	未裁定		未裁定	ToolOutcome::Done(run) => Ok(run),
+X-0268	E10	tool-outcome	src/app/execute/filesystem.rs	1244	low	未裁定		未裁定	ToolOutcome::Failed(run) | ToolOutcome::Indeterminate(run) => Err((
+X-0269	E10	tool-outcome	src/app/execute/filesystem.rs	1254	low	未裁定		未裁定	ToolOutcome::NotStarted(error) => Err((ExecError::from(error), false)),
+X-0270	E10	tool-outcome	src/app/execute/filesystem.rs	1262	low	未裁定		未裁定	enum ToolOutcome {
+X-0271	E10	tool-outcome	src/app/execute/filesystem.rs	1268	low	未裁定		未裁定	NotStarted(crate::platform::PlatformError),
+X-0272	E10	tool-outcome	src/app/execute/filesystem.rs	1270	low	未裁定		未裁定	Indeterminate(ToolRun),
+X-0273	E10	tool-outcome	src/app/execute/filesystem.rs	1282	low	未裁定		未裁定	fn run_outcome(program: Program, result: crate::platform::PlatformResult<ToolRun>) -> ToolOutcome {
+X-0274	E10	tool-outcome	src/app/execute/filesystem.rs	1284	low	未裁定		未裁定	Err(error) => ToolOutcome::NotStarted(error),
+X-0275	E10	tool-outcome	src/app/execute/filesystem.rs	1286	low	未裁定		未裁定	Some(code) if exit_is_clean(program, code) => ToolOutcome::Done(run),
+X-0276	E10	tool-outcome	src/app/execute/filesystem.rs	1287	low	未裁定		未裁定	Some(_) => ToolOutcome::Failed(run),
+X-0277	E10	tool-outcome	src/app/execute/filesystem.rs	1288	low	未裁定		未裁定	None => ToolOutcome::Indeterminate(run),
+X-0278	E3	fallback-generic	src/app/execute/filesystem.rs	1462	medium	未裁定		未裁定	let offset = floor_to_unit(part_len.saturating_mul(index) / count, unit);
+X-0279	E3	fallback-generic	src/app/execute/filesystem.rs	1469	medium	未裁定		未裁定	let tail_start = floor_to_unit(part_len.saturating_sub(window), unit);
+X-0280	E3	fallback-generic	src/app/execute/filesystem.rs	1485	medium	未裁定		未裁定	value.div_ceil(unit).saturating_mul(unit)
+X-0281	E4	raw-offset-add	src/app/execute/filesystem.rs	1822	medium	未裁定		未裁定	assert!(offset + len <= 64 << 20);
+X-0282	E10	tool-outcome	src/app/execute/filesystem.rs	1903	low	未裁定		未裁定	ToolOutcome::Done(_)
+X-0283	E10	tool-outcome	src/app/execute/filesystem.rs	1912	low	未裁定		未裁定	ToolOutcome::Failed(_)
+X-0284	E10	tool-outcome	src/app/execute/filesystem.rs	1918	low	未裁定		未裁定	ToolOutcome::Indeterminate(_)
+X-0285	E10	tool-outcome	src/app/execute/filesystem.rs	1926	low	未裁定		未裁定	ToolOutcome::NotStarted(_)
+X-0286	E10	tool-outcome	src/app/execute/filesystem.rs	1941	low	未裁定		未裁定	ToolOutcome::Done(_)
+X-0287	E10	tool-outcome	src/app/execute/filesystem.rs	1951	low	未裁定		未裁定	ToolOutcome::Failed(_)
+X-0288	E17	platform-stub	src/app/execute/filesystem.rs	2079	low	未裁定		未裁定	fn a_block_device_without_the_capability_is_refused_as_unsupported() {
+X-0289	E3	fallback-generic	src/app/execute/lvm.rs	143	medium	未裁定		未裁定	delta_bytes: new_bytes.saturating_sub(*old_bytes),
+X-0290	E3	fallback-generic	src/app/execute/postcondition.rs	18	medium	未裁定		未裁定	bytes = bytes.saturating_add(region.len());
+X-0291	E15	persistence-order	src/app/execute/release.rs	4	low	未裁定		未裁定	//! 不覆盖，目录 `fsync`。锁内现场与错误归档与 `undo` 共用。
+X-0292	E15	persistence-order	src/app/execute/release.rs	69	low	未裁定		未裁定	/// B8 放弃：同目录归档为 `record.<N>.abandoned`，编号顺延不覆盖，目录 `fsync`。
+X-0293	E16	lock-surface	src/app/execute/relocate.rs	21	low	未裁定		未裁定	use crate::platform::{Platform, StateLock, TargetHandle};
+X-0294	E3	fallback-generic	src/app/execute/relocate.rs	261	medium	未裁定		未裁定	let sectors = regions.first().map(|region| region.len()).unwrap_or(0);
+X-0295	E3	fallback-generic	src/app/execute/relocate.rs	436	medium	未裁定		未裁定	usize::try_from(value).unwrap_or(usize::MAX)
+X-0296	E16	lock-surface	src/app/execute/relocate.rs	462	low	未裁定		未裁定	_lock: Box<dyn StateLock>,
+X-0297	E3	fallback-generic	src/app/execute/relocate.rs	621	medium	未裁定		未裁定	seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+X-0298	E3	fallback-generic	src/app/execute/relocate.rs	639	medium	未裁定		未裁定	seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+X-0299	E3	fallback-generic	src/app/execute/relocate.rs	657	medium	未裁定		未裁定	seq: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+X-0300	E17	platform-stub	src/app/execute/table.rs	139	low	未裁定		未裁定	unsupported: ExecError,
+X-0301	E17	platform-stub	src/app/execute/table.rs	143	low	未裁定		未裁定	Ok(None) => return Err((unsupported, false)),
+X-0302	E5	credential-copy	src/app/execute/token.rs	10	high	未裁定		未裁定	#[derive(Clone, Copy, Debug)]
+X-0303	E5	credential-decl	src/app/execute/token.rs	11	medium	未裁定		未裁定	pub struct Recorded {
+X-0304	E16	lock-surface	src/app/execute/transaction.rs	18	low	未裁定		未裁定	use crate::platform::{Platform, StateLock};
+X-0305	E16	lock-surface	src/app/execute/transaction.rs	41	low	未裁定		未裁定	_lock: Box<dyn StateLock>,
+X-0306	E3	fallback-generic	src/app/execute/transaction.rs	78	medium	未裁定		未裁定	.unwrap_or(true);
+X-0307	E6	completed-flag	src/app/execute/transaction.rs	127	medium	未裁定		未裁定	completed: false,
+X-0308	E6	completed-flag	src/app/execute/transaction.rs	135	medium	未裁定		未裁定	completed: true,
+X-0309	E6	completed-flag	src/app/execute/transaction.rs	183	medium	未裁定		未裁定	completed: false,
+X-0310	E6	completed-flag	src/app/execute/transaction.rs	215	medium	未裁定		未裁定	completed: true,
+X-0311	E6	frame-header	src/app/execute/transaction.rs	223	medium	未裁定		未裁定	.append_state_file(&self.file, &encoded)
+X-0312	E15	persistence-order	src/app/execute/undo.rs	7	low	未裁定		未裁定	//! 清理先回读再删除、删除后对目录 `fsync`（B23）。`replay` 复用这里的回放通路，
+X-0313	E3	fallback-generic	src/app/execute/undo.rs	305	medium	未裁定		未裁定	let patch_end = patch_at.saturating_add(patch.len() as u64);
+X-0314	E4	raw-offset-add	src/app/execute/undo.rs	307	medium	未裁定		未裁定	let overlap_end = patch_end.min(offset + len as u64);
+X-0315	E12	write-at-outside-platform	src/app/execute/undo.rs	445	high	未裁定		未裁定	.write_at(offset, &item.data)
+X-0316	E4	raw-offset-add	src/app/execute/undo.rs	470	medium	未裁定		未裁定	let read = handle.read_at(offset + filled as u64, &mut buffer[filled..])?;
+X-0317	E15	persistence-order	src/app/execute/undo.rs	481	low	未裁定		未裁定	/// B23 清理：回读必须仍是同一份记录，才删除并对目录 `fsync`。
+X-0318	E16	lock-surface	src/app/execute/undo/tests.rs	4	low	未裁定		未裁定	use std::sync::{Arc, Mutex};
+X-0319	E16	lock-surface	src/app/execute/undo/tests.rs	13	low	未裁定		未裁定	LoopBinding, Occupancy, PlatformError, PlatformResult, StateLock, TargetHandle, TargetKind,
+X-0320	E16	lock-surface	src/app/execute/undo/tests.rs	22	low	未裁定		未裁定	files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+X-0321	E16	lock-surface	src/app/execute/undo/tests.rs	23	low	未裁定		未裁定	target: Arc<Mutex<Vec<u8>>>,
+X-0322	E16	lock-surface	src/app/execute/undo/tests.rs	29	low	未裁定		未裁定	impl StateLock for Lock {}
+X-0323	E16	lock-surface	src/app/execute/undo/tests.rs	34	low	未裁定		未裁定	files: Mutex::new(BTreeMap::new()),
+X-0324	E16	lock-surface	src/app/execute/undo/tests.rs	35	low	未裁定		未裁定	target: Arc::new(Mutex::new(bytes)),
+X-0325	E16	lock-surface	src/app/execute/undo/tests.rs	41	low	未裁定		未裁定	self.files.lock().unwrap().insert(path.to_path_buf(), bytes);
+X-0326	E16	lock-surface	src/app/execute/undo/tests.rs	45	low	未裁定		未裁定	self.files.lock().unwrap().get(path).cloned()
+X-0327	E16	lock-surface	src/app/execute/undo/tests.rs	51	low	未裁定		未裁定	.lock()
+X-0328	E16	lock-surface	src/app/execute/undo/tests.rs	62	low	未裁定		未裁定	bytes: Arc<Mutex<Vec<u8>>>,
+X-0329	E16	lock-surface	src/app/execute/undo/tests.rs	72	low	未裁定		未裁定	self.bytes.lock().unwrap().len() as u64
+X-0330	E16	lock-surface	src/app/execute/undo/tests.rs	81	low	未裁定		未裁定	let bytes = self.bytes.lock().unwrap();
+X-0331	E4	raw-offset-add	src/app/execute/undo/tests.rs	87	medium	未裁定		未裁定	buf[..len].copy_from_slice(&bytes[start..start + len]);
+X-0332	E16	lock-surface	src/app/execute/undo/tests.rs	98	low	未裁定		未裁定	let mut bytes = self.bytes.lock().unwrap();
+X-0333	E16	lock-surface	src/app/execute/undo/tests.rs	193	low	未裁定		未裁定	self.files.lock().unwrap().remove(path);
+X-0334	E16	lock-surface	src/app/execute/undo/tests.rs	199	low	未裁定		未裁定	fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+X-0335	E16	lock-surface	src/app/execute/undo/tests.rs	311	low	未裁定		未裁定	memory.target.lock().unwrap().as_slice(),
+X-0336	E16	lock-surface	src/app/execute/undo/tests.rs	346	low	未裁定		未裁定	assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+X-0337	E16	lock-surface	src/app/execute/undo/tests.rs	367	low	未裁定		未裁定	memory.target.lock().unwrap().as_slice(),
+X-0338	E16	lock-surface	src/app/execute/undo/tests.rs	393	low	未裁定		未裁定	memory.target.lock().unwrap().as_slice(),
+X-0339	E16	lock-surface	src/app/execute/undo/tests.rs	415	low	未裁定		未裁定	assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x5Au8; SECTOR]);
+X-0340	E16	lock-surface	src/app/execute/undo/tests.rs	468	low	未裁定		未裁定	assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+X-0341	E16	lock-surface	src/app/execute/undo/tests.rs	516	low	未裁定		未裁定	fn cleanup_refuses_when_the_record_changed_under_the_lock() {
+X-0342	E16	lock-surface	src/app/execute/undo/tests.rs	543	low	未裁定		未裁定	assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+X-0343	E16	lock-surface	src/app/execute/undo/tests.rs	626	low	未裁定		未裁定	let target = memory.target.lock().unwrap().clone();
+X-0344	E16	lock-surface	src/app/execute/undo/tests.rs	659	low	未裁定		未裁定	memory.target.lock().unwrap().as_slice(),
+X-0345	E4	raw-offset-add	src/app/execute/write.rs	55	medium	未裁定		未裁定	.read_at(offset + filled as u64, &mut buffer[filled..])
+X-0346	E3	fallback-generic	src/app/lvm.rs	251	medium	未裁定		未裁定	let int_part = token.trim().split('.').next().unwrap_or("");
+X-0347	E4	expect	src/app/lvm.rs	590	medium	未裁定		未裁定	let row = hit.pop().expect("the length check leaves exactly one row");
+X-0348	E3	fallback-generic	src/app/lvm.rs	761	medium	未裁定		未裁定	let free = report.pv_pe_count.saturating_sub(report.pv_pe_alloc_count);
+X-0349	E4	saturating	src/app/lvm.rs	761	high	未裁定		未裁定	let free = report.pv_pe_count.saturating_sub(report.pv_pe_alloc_count);
+X-0350	E1	caller-guarantee	src/app/lvm.rs	810	high	未裁定		未裁定	/// 缩容方向的 PV 链：把 PV 元数据缩到 `bytes` 字节（调用方先证明已分配 extent 都在其内）。
+X-0351	E2	duplicate-symbol	src/app/observe/edit.rs	7	low	未裁定		未裁定	use diskedit_core::fs::{Program, label_program, uuid_program};
+X-0352	E2	duplicate-symbol	src/app/observe/edit.rs	147	low	未裁定		未裁定	SetKey::Uuid => uuid_program(partition.content, set.random || set.value == "random"),
+X-0353	E3	default-fallback	src/app/observe/edit.rs	152	medium	未裁定		未裁定	.unwrap_or_default()
+X-0354	E9	absent-fold	src/app/observe/edit.rs	226	medium	未裁定		未裁定	GptEvidence::Absent => Err(CaptureError::Unreadable {
+X-0355	E3	fallback-generic	src/app/observe/filesystem.rs	68	medium	未裁定		未裁定	let sector_size = handle.sector_size().unwrap_or(target.sector_size);
+X-0356	E9	absent-fold	src/app/observe/filesystem.rs	68	medium	未裁定		未裁定	let sector_size = handle.sector_size().unwrap_or(target.sector_size);
+X-0357	E3	default-fallback	src/app/observe/filesystem.rs	158	medium	未裁定		未裁定	.unwrap_or_default()
+X-0358	E9	absent-fold	src/app/observe/filesystem.rs	186	medium	未裁定		未裁定	.ok()
+X-0359	E3	default-fallback	src/app/observe/filesystem.rs	255	medium	未裁定		未裁定	.unwrap_or_default(),
+X-0360	E3	default-fallback	src/app/observe/filesystem.rs	275	medium	未裁定		未裁定	support.tools().map(<[Program]>::to_vec).unwrap_or_default()
+X-0361	E9	absent-fold	src/app/observe/new.rs	42	medium	未裁定		未裁定	Absent,
+X-0362	E3	fallback-generic	src/app/observe/new.rs	75	medium	未裁定		未裁定	let sector_size = request.sector_size().unwrap_or(target.sector_size);
+X-0363	E9	absent-fold	src/app/observe/new.rs	75	medium	未裁定		未裁定	let sector_size = request.sector_size().unwrap_or(target.sector_size);
+X-0364	E3	fallback-generic	src/app/observe/new.rs	133	medium	未裁定		未裁定	let Ok(layout) = create::gpt_layout(total_bytes, sector_size) else {
+X-0365	E3	let-ok-else	src/app/observe/new.rs	133	medium	未裁定		未裁定	let Ok(layout) = create::gpt_layout(total_bytes, sector_size) else {
+X-0366	E3	fallback-generic	src/app/observe/new.rs	170	medium	未裁定		未裁定	let start = lba.saturating_mul(sector_size);
+X-0367	E3	fallback-generic	src/app/observe/new.rs	171	medium	未裁定		未裁定	let len = sector_size.min(total_bytes.saturating_sub(start));
+X-0368	E3	fallback-generic	src/app/observe/new.rs	184	medium	未裁定		未裁定	let len = 8u64.min(total_bytes.saturating_sub(offset));
+X-0369	E9	absent-fold	src/app/observe/new.rs	251	medium	未裁定		未裁定	return PriorState::Absent;
+X-0370	E3	fallback-generic	src/app/observe/new.rs	259	medium	未裁定		未裁定	.unwrap_or(true);
+X-0371	E9	absent-fold	src/app/observe/new.rs	259	medium	未裁定		未裁定	.unwrap_or(true);
+X-0372	E9	absent-fold	src/app/observe/records.rs	33	medium	未裁定		未裁定	self.bytes.is_none()
+X-0373	E3	fallback-generic	src/app/observe/resize.rs	98	medium	未裁定		未裁定	let sector_size = view.sector_size().unwrap_or(target.sector_size);
+X-0374	E9	absent-fold	src/app/observe/resize.rs	98	medium	未裁定		未裁定	let sector_size = view.sector_size().unwrap_or(target.sector_size);
+X-0375	E3	fallback-generic	src/app/observe/resize.rs	271	medium	未裁定		未裁定	let sector_size = view.sector_size().unwrap_or(target.sector_size);
+X-0376	E9	absent-fold	src/app/observe/resize.rs	271	medium	未裁定		未裁定	let sector_size = view.sector_size().unwrap_or(target.sector_size);
+X-0377	E3	default-fallback	src/app/observe/resize.rs	291	medium	未裁定		未裁定	.unwrap_or_default()
+X-0378	E3	fallback-generic	src/app/observe/resize.rs	362	medium	未裁定		未裁定	let start = partition.first_lba.saturating_mul(target.sector_size);
+X-0379	E3	fallback-generic	src/app/observe/resize.rs	447	medium	未裁定		未裁定	let start = partition.first_lba.saturating_mul(target.sector_size);
+X-0380	E9	absent-fold	src/app/observe/resize.rs	512	medium	未裁定		未裁定	digits.parse().ok()
+X-0381	E3	fallback-generic	src/app/observe/snapshot.rs	100	medium	未裁定		未裁定	self.table.sector_size().unwrap_or(self.target.sector_size)
+X-0382	E9	absent-fold	src/app/observe/snapshot.rs	100	medium	未裁定		未裁定	self.table.sector_size().unwrap_or(self.target.sector_size)
+X-0383	E3	fallback-generic	src/app/observe/snapshot.rs	135	medium	未裁定		未裁定	.unwrap_or(request.sector_size().unwrap_or(512));
+X-0384	E3	sector-fallback	src/app/observe/snapshot.rs	135	high	未裁定		未裁定	.unwrap_or(request.sector_size().unwrap_or(512));
+X-0385	E9	absent-fold	src/app/observe/snapshot.rs	135	medium	未裁定		未裁定	.unwrap_or(request.sector_size().unwrap_or(512));
+X-0386	E9	absent-fold	src/app/observe/snapshot.rs	215	medium	未裁定		未裁定	.ok()
+X-0387	E9	absent-fold	src/app/observe/table.rs	95	medium	未裁定		未裁定	Absent,
+X-0388	E9	absent-fold	src/app/observe/table.rs	110	medium	未裁定		未裁定	GptRead::Absent => {}
+X-0389	E9	absent-fold	src/app/observe/table.rs	169	medium	未裁定		未裁定	return Ok(GptRead::Absent);
+X-0390	E9	absent-fold	src/app/observe/table.rs	175	medium	未裁定		未裁定	Err(TableError::MissingSignature) => return Ok(GptRead::Absent),
+X-0391	E3	fallback-generic	src/app/observe/table.rs	192	medium	未裁定		未裁定	let backup_array_lba = last_lba.saturating_sub(span);
+X-0392	E9	absent-fold	src/app/observe/table.rs	202	medium	未裁定		未裁定	GptEvidence::Absent => Ok(GptRead::Absent),
+X-0393	E3	fallback-generic	src/app/observe/table.rs	240	medium	未裁定		未裁定	.saturating_sub(first_lba)
+X-0394	E3	fallback-generic	src/app/observe/table.rs	241	medium	未裁定		未裁定	.saturating_add(1)
+X-0395	E3	fallback-generic	src/app/observe/table.rs	242	medium	未裁定		未裁定	.saturating_mul(sector_size);
+X-0396	E3	fallback-generic	src/app/observe/table.rs	243	medium	未裁定		未裁定	let base_bytes = first_lba.saturating_mul(sector_size);
+X-0397	E3	fallback-generic	src/app/observe/table.rs	246	medium	未裁定		未裁定	number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+X-0398	E9	absent-fold	src/app/observe/table.rs	246	medium	未裁定		未裁定	number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+X-0399	E3	fallback-generic	src/app/observe/table.rs	264	medium	未裁定		未裁定	if offset.saturating_add(len as u64) > handle.len() {
+X-0400	E3	fallback-generic	src/app/observe/table.rs	291	medium	未裁定		未裁定	u32::try_from(index + 1).unwrap_or(u32::MAX),
+X-0401	E9	absent-fold	src/app/observe/table.rs	291	medium	未裁定		未裁定	u32::try_from(index + 1).unwrap_or(u32::MAX),
+X-0402	E3	fallback-generic	src/app/observe/table.rs	307	medium	未裁定		未裁定	u32::try_from(index + 5).unwrap_or(u32::MAX),
+X-0403	E9	absent-fold	src/app/observe/table.rs	307	medium	未裁定		未裁定	u32::try_from(index + 5).unwrap_or(u32::MAX),
+X-0404	E3	fallback-generic	src/app/observe/table.rs	331	medium	未裁定		未裁定	.saturating_add(u64::from(entry.size_lba))
+X-0405	E3	fallback-generic	src/app/observe/table.rs	332	medium	未裁定		未裁定	.saturating_sub(1),
+X-0406	E2	duplicate-symbol	src/app/report/exit.rs	25	low	未裁定		未裁定	pub fn exit_of(outcome: &Outcome) -> u8 {
+X-0407	E8	surface-source	src/app/report/exit.rs	25	low	未裁定		未裁定	pub fn exit_of(outcome: &Outcome) -> u8 {
+X-0408	E8	surface-source	src/app/report/exit.rs	41	low	未裁定		未裁定	pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
+X-0409	E2	duplicate-symbol	src/app/report/exit.rs	106	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), expected, "{failure:?}");
+X-0410	E8	surface-source	src/app/report/exit.rs	106	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), expected, "{failure:?}");
+X-0411	E2	duplicate-symbol	src/app/report/exit.rs	119	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), expected, "{state:?}");
+X-0412	E8	surface-source	src/app/report/exit.rs	119	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), expected, "{state:?}");
+X-0413	E8	surface-source	src/app/report/exit.rs	125	low	未裁定		未裁定	assert_eq!(exit_of_refusal(&Refusal::ConfirmationRequired), USAGE);
+X-0414	E8	surface-source	src/app/report/exit.rs	126	low	未裁定		未裁定	assert_eq!(exit_of_refusal(&Refusal::PlanDigestMismatch), INTERNAL);
+X-0415	E8	surface-source	src/app/report/exit.rs	128	low	未裁定		未裁定	exit_of_refusal(&Refusal::ToolMissing {
+X-0416	E8	surface-source	src/app/report/exit.rs	134	low	未裁定		未裁定	exit_of_refusal(&Refusal::PartitionMissing { number: 3 }),
+X-0417	E3	fallback-generic	src/app/report/text.rs	87	medium	未裁定		未裁定	let bytes = (preview.end_lba - preview.start_lba + 1).saturating_mul(preview.sector_size);
+X-0418	E19	doc-drift	src/docsgen.rs	3	low	未裁定		未裁定	//! 生成物入库，`tests/generated_docs.rs` 逐字比对；手改生成物或用 `DISKEDIT_WRITE_DOCS=1`
+X-0419	E19	doc-drift	src/docsgen.rs	24	low	未裁定		未裁定	/// 由本函数生成、`tests/generated_docs.rs` 逐字比对——任何一侧增删段都会红。
+X-0420	E19	doc-drift	src/docsgen.rs	78	low	未裁定		未裁定	"{\n  \"generated_by\": \"docsgen\",\n  \"note\": \"Bilingual section ledger: every English section needs a Chinese section in the same order with the same paragraph count. Generat
+X-0421	E19	doc-drift	src/docsgen.rs	164	low	未裁定		未裁定	`diskedit_core::fs::catalog` by `docsgen`.\nRegenerate with \
+X-0422	E19	doc-drift	src/docsgen.rs	165	low	未裁定		未裁定	`DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.\nCI compares the \
+X-0423	E17	platform-stub	src/docsgen.rs	394	low	未裁定		未裁定	Support::Unsupported(_) => "unsupported",
+X-0424	E17	platform-stub	src/docsgen.rs	456	low	未裁定		未裁定	(exit::UNSUPPORTED, "capability unsupported"),
+X-0425	E19	doc-drift	src/lib.rs	7	low	未裁定		未裁定	pub mod docsgen;
+X-0426	E20	panic-boundary	src/lib.rs	13	low	未裁定		未裁定	match platform::worker_entry(&args) {
+X-0427	E13	exit-construction	src/main.rs	6	low	未裁定		未裁定	ExitCode::from(diskedit::entry(std::env::args_os()))
+X-0428	E9	external-read	src/platform/linux/carrier/manifest.rs	36	low	未裁定		未裁定	let text = fs::read_to_string(&manifest)
+X-0429	E20	panic-boundary	src/platform/linux/carrier/manifest.rs	68	low	未裁定		未裁定	let worker_entry = value
+X-0430	E20	panic-boundary	src/platform/linux/carrier/manifest.rs	73	low	未裁定		未裁定	let worker = hex32(field(worker_entry, "sha256")?, "manifest.worker.sha256")?;
+X-0431	E3	fallback-generic	src/platform/linux/carrier/manifest.rs	187	medium	未裁定		未裁定	.unwrap_or(0);
+X-0432	E2	duplicate-symbol	src/platform/linux/carrier/mod.rs	32	low	未裁定		未裁定	fn online_grow(&self, request: &OnlineRequest) -> PlatformResult<OnlineReport> {
+X-0433	E2	duplicate-symbol	src/platform/linux/carrier/mod.rs	36	low	未裁定		未裁定	let report = guest.online_grow(request)?;
+X-0434	E3	fallback-generic	src/platform/linux/carrier/mod.rs	55	medium	未裁定		未裁定	.unwrap_or(0);
+X-0435	E17	platform-stub	src/platform/linux/carrier/protocol.rs	50	low	未裁定		未裁定	"a carrier frame declares an unsupported protocol version",
+X-0436	E2	duplicate-symbol	src/platform/linux/carrier/protocol.rs	85	low	未裁定		未裁定	pub fn online_grow(id: u64, sid: &str, partition: u32, filesystem: FsKind, bytes: u64) -> Value {
+X-0437	E2	duplicate-symbol	src/platform/linux/carrier/protocol.rs	88	low	未裁定		未裁定	"type": "online_grow",
+X-0438	E3	default-fallback	src/platform/linux/carrier/qemu.rs	134	medium	未裁定		未裁定	let path = std::env::var_os("PATH").unwrap_or_default();
+X-0439	E17	platform-stub	src/platform/linux/carrier/qemu.rs	263	low	未裁定		未裁定	fn an_unsupported_sector_size_is_refused_before_launch() {
+X-0440	E3	fallback-generic	src/platform/linux/carrier/session.rs	30	medium	未裁定		未裁定	sector: handle.sector_size().unwrap_or(512),
+X-0441	E3	sector-fallback	src/platform/linux/carrier/session.rs	30	high	未裁定		未裁定	sector: handle.sector_size().unwrap_or(512),
+X-0442	E2	duplicate-symbol	src/platform/linux/carrier/session.rs	86	low	未裁定		未裁定	pub fn online_grow(&mut self, request: &OnlineRequest) -> PlatformResult<OnlineReport> {
+X-0443	E2	duplicate-symbol	src/platform/linux/carrier/session.rs	87	low	未裁定		未裁定	let frame = protocol::online_grow(
+X-0444	E2	duplicate-symbol	src/platform/linux/carrier/worker.rs	115	low	未裁定		未裁定	Some("online_grow") => {
+X-0445	E3	fallback-generic	src/platform/linux/carrier/worker.rs	120	medium	未裁定		未裁定	let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+X-0446	E3	fallback-generic	src/platform/linux/carrier/worker.rs	130	medium	未裁定		未裁定	let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+X-0447	E3	fallback-generic	src/platform/linux/carrier/worker.rs	347	medium	未裁定		未裁定	.unwrap_or(0);
+X-0448	E9	external-read	src/platform/linux/mod.rs	49	low	未裁定		未裁定	match std::fs::metadata(path) {
+X-0449	E3	fallback-generic	src/platform/linux/mod.rs	91	medium	未裁定		未裁定	let Ok(metadata) = std::fs::metadata(path) else {
+X-0450	E3	let-ok-else	src/platform/linux/mod.rs	91	medium	未裁定		未裁定	let Ok(metadata) = std::fs::metadata(path) else {
+X-0451	E9	external-read	src/platform/linux/mod.rs	91	low	未裁定		未裁定	let Ok(metadata) = std::fs::metadata(path) else {
+X-0452	E3	fallback-generic	src/platform/linux/mod.rs	97	medium	未裁定		未裁定	let Ok(resolved) = std::fs::canonicalize(path) else {
+X-0453	E3	let-ok-else	src/platform/linux/mod.rs	97	medium	未裁定		未裁定	let Ok(resolved) = std::fs::canonicalize(path) else {
+X-0454	E9	external-read	src/platform/linux/mod.rs	103	low	未裁定		未裁定	Path::new("/sys/class/block")
+X-0455	E9	external-read	src/platform/linux/mod.rs	110	low	未裁定		未裁定	let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+X-0456	E9	external-read	src/platform/linux/mod.rs	123	low	未裁定		未裁定	let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+X-0457	E9	external-read	src/platform/linux/mod.rs	132	low	未裁定		未裁定	let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+X-0458	E9	external-read	src/platform/linux/mod.rs	240	low	未裁定		未裁定	let left = match std::fs::metadata(target) {
+X-0459	E9	external-read	src/platform/linux/mod.rs	246	low	未裁定		未裁定	let right = match std::fs::metadata(reported) {
+X-0460	E9	external-read	src/platform/linux/mod.rs	522	low	未裁定		未裁定	let mounts = std::fs::read_to_string("/proc/self/mounts")
+X-0461	E9	external-read	src/platform/linux/mod.rs	523	low	未裁定		未裁定	.map_err(|error| PlatformError::io(Path::new("/proc/self/mounts"), error))?;
+X-0462	E3	fallback-generic	src/platform/linux/mod.rs	540	medium	未裁定		未裁定	let device = std::fs::canonicalize(&source).unwrap_or(source);
+X-0463	E9	external-read	src/platform/linux/mod.rs	541	low	未裁定		未裁定	let metadata = match std::fs::metadata(&device) {
+X-0464	E9	external-read	src/platform/linux/mod.rs	557	low	未裁定		未裁定	let node = Path::new("/sys/class/block").join(name);
+X-0465	E9	external-read	src/platform/linux/mod.rs	558	low	未裁定		未裁定	let number = match std::fs::read_to_string(node.join("partition")) {
+X-0466	E9	external-read	src/platform/linux/mod.rs	591	low	未裁定		未裁定	/// `/proc/self/mounts` 把空格、制表、换行与反斜杠写成八进制转义。
+X-0467	E9	external-read	src/platform/linux/mod.rs	619	low	未裁定		未裁定	let metadata = std::fs::metadata(&node).map_err(|error| PlatformError::io(&node, error))?;
+X-0468	E9	external-read	src/platform/linux/mod.rs	632	low	未裁定		未裁定	let text = std::fs::read_to_string(path)?;
+X-0469	E9	external-read	src/platform/linux/mod.rs	656	low	未裁定		未裁定	/// 本命名空间的 `/proc/self/mountinfo`。
+X-0470	E9	external-read	src/platform/linux/mod.rs	658	low	未裁定		未裁定	read_mountinfo(Path::new("/proc/self/mountinfo"))
+X-0471	E9	external-read	src/platform/linux/mod.rs	659	low	未裁定		未裁定	.map_err(|error| PlatformError::io(Path::new("/proc/self/mountinfo"), error))
+X-0472	E3	fallback-generic	src/platform/linux/mod.rs	664	medium	未裁定		未裁定	let Ok(entries) = std::fs::read_dir("/proc") else {
+X-0473	E3	let-ok-else	src/platform/linux/mod.rs	664	medium	未裁定		未裁定	let Ok(entries) = std::fs::read_dir("/proc") else {
+X-0474	E9	external-read	src/platform/linux/mod.rs	664	low	未裁定		未裁定	let Ok(entries) = std::fs::read_dir("/proc") else {
+X-0475	E3	fallback-generic	src/platform/linux/mod.rs	672	medium	未裁定		未裁定	let Ok(pid) = name.parse::<u32>() else {
+X-0476	E3	let-ok-else	src/platform/linux/mod.rs	672	medium	未裁定		未裁定	let Ok(pid) = name.parse::<u32>() else {
+X-0477	E9	external-read	src/platform/linux/mod.rs	714	low	未裁定		未裁定	let text = std::fs::read_to_string("/proc/swaps")
+X-0478	E9	external-read	src/platform/linux/mod.rs	715	low	未裁定		未裁定	.map_err(|error| PlatformError::io(Path::new("/proc/swaps"), error))?;
+X-0479	E9	external-read	src/platform/linux/mod.rs	720	low	未裁定		未裁定	let metadata = std::fs::metadata(source).map_err(|error| {
+X-0480	E9	external-read	src/platform/linux/mod.rs	725	low	未裁定		未裁定	format!("cannot resolve the /proc/swaps entry {source}: {error}"),
+X-0481	E3	fallback-generic	src/platform/linux/mod.rs	810	medium	未裁定		未裁定	let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+X-0482	E3	let-ok-else	src/platform/linux/mod.rs	810	medium	未裁定		未裁定	let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+X-0483	E9	external-read	src/platform/linux/mod.rs	852	low	未裁定		未裁定	let directory = std::fs::canonicalize(Path::new("/sys/class/block").join(name)).ok()?;
+X-0484	E9	external-read	src/platform/linux/mod.rs	871	low	未裁定		未裁定	std::fs::read_to_string(path).ok()?.trim().parse().ok()
+X-0485	E9	external-read	src/platform/linux/mod.rs	875	low	未裁定		未裁定	let text = std::fs::read_to_string(path).ok()?;
+X-0486	E9	external-read	src/platform/linux/mod.rs	882	low	未裁定		未裁定	let base = Path::new("/sys/class/block").join(&topology.disk);
+X-0487	E9	external-read	src/platform/linux/mod.rs	918	low	未裁定		未裁定	let base = Path::new("/sys/class/block").join(&topology.disk);
+X-0488	E3	fallback-generic	src/platform/linux/mod.rs	920	medium	未裁定		未裁定	let offset = sysfs_u64(&base.join("loop/offset")).unwrap_or(0);
+X-0489	E3	fallback-generic	src/platform/linux/mod.rs	921	medium	未裁定		未裁定	let sizelimit = sysfs_u64(&base.join("loop/sizelimit")).unwrap_or(0);
+X-0490	E9	external-read	src/platform/linux/mod.rs	924	low	未裁定		未裁定	let file = std::fs::metadata(Path::new("/").join(&backing)).ok()?;
+X-0491	E3	fallback-generic	src/platform/linux/mod.rs	933	medium	未裁定		未裁定	let (start, size) = topology.partition.unwrap_or((0, 0));
+X-0492	E9	external-read	src/platform/linux/mod.rs	941	low	未裁定		未裁定	let block = match std::fs::read_dir("/sys/block") {
+X-0493	E3	fallback-generic	src/platform/linux/mod.rs	951	medium	未裁定		未裁定	let Ok(text) = std::fs::read_to_string(&backing) else {
+X-0494	E3	let-ok-else	src/platform/linux/mod.rs	951	medium	未裁定		未裁定	let Ok(text) = std::fs::read_to_string(&backing) else {
+X-0495	E9	external-read	src/platform/linux/mod.rs	951	low	未裁定		未裁定	let Ok(text) = std::fs::read_to_string(&backing) else {
+X-0496	E9	external-read	src/platform/linux/mod.rs	978	low	未裁定		未裁定	let block = match std::fs::read_dir("/sys/block") {
+X-0497	E3	fallback-generic	src/platform/linux/mod.rs	988	medium	未裁定		未裁定	let Ok(text) = std::fs::read_to_string(&backing) else {
+X-0498	E3	let-ok-else	src/platform/linux/mod.rs	988	medium	未裁定		未裁定	let Ok(text) = std::fs::read_to_string(&backing) else {
+X-0499	E9	external-read	src/platform/linux/mod.rs	988	low	未裁定		未裁定	let Ok(text) = std::fs::read_to_string(&backing) else {
+X-0500	E9	external-read	src/platform/linux/mod.rs	1002	low	未裁定		未裁定	if let Ok(entries) = std::fs::read_dir(entry.path().join("holders")) {
+X-0501	E9	external-read	src/platform/linux/mod.rs	1024	low	未裁定		未裁定	if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts")
+X-0502	E9	external-read	src/platform/linux/mod.rs	1034	low	未裁定		未裁定	if let Ok(swaps) = std::fs::read_to_string("/proc/swaps")
+X-0503	E9	external-read	src/platform/linux/mod.rs	1099	low	未裁定		未裁定	let entries = match std::fs::read_dir(&directory) {
+X-0504	E9	external-read	src/platform/linux/mod.rs	1146	low	未裁定		未裁定	let entries = std::fs::read_dir(root).map_err(|error| PlatformError::io(root, error))?;
+X-0505	E9	external-read	src/platform/linux/mod.rs	1187	low	未裁定		未裁定	std::fs::metadata(path)
+X-0506	E9	external-read	src/platform/linux/mod.rs	1207	low	未裁定		未裁定	let file_mode = std::fs::metadata(&file)
+X-0507	E9	external-read	src/platform/linux/mod.rs	1214	low	未裁定		未裁定	let leftovers: Vec<String> = std::fs::read_dir(&directory)
+X-0508	E17	platform-stub	src/platform/macos/mod.rs	4	low	未裁定		未裁定	use crate::platform::unsupported_platform;
+X-0509	E17	platform-stub	src/platform/macos/mod.rs	9	low	未裁定		未裁定	unsupported_platform!(MacOsPlatform, "macOS");
+X-0510	E17	platform-stub	src/platform/mod.rs	12	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0511	E17	platform-stub	src/platform/mod.rs	14	low	未裁定		未裁定	#[cfg(target_os = "macos")]
+X-0512	E17	platform-stub	src/platform/mod.rs	16	low	未裁定		未裁定	#[cfg(target_os = "windows")]
+X-0513	E17	platform-stub	src/platform/mod.rs	25	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0514	E17	platform-stub	src/platform/mod.rs	27	low	未裁定		未裁定	#[cfg(target_os = "macos")]
+X-0515	E17	platform-stub	src/platform/mod.rs	29	low	未裁定		未裁定	#[cfg(target_os = "windows")]
+X-0516	E17	platform-stub	src/platform/mod.rs	33	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0517	E17	platform-stub	src/platform/mod.rs	38	low	未裁定		未裁定	#[cfg(target_os = "macos")]
+X-0518	E17	platform-stub	src/platform/mod.rs	43	low	未裁定		未裁定	#[cfg(target_os = "windows")]
+X-0519	E17	platform-stub	src/platform/mod.rs	54	low	未裁定		未裁定	/// 尚未接入的宿主：每个端口都显式返回 [`PlatformError::NotSupported`]，
+X-0520	E17	platform-stub	src/platform/mod.rs	59	low	未裁定		未裁定	macro_rules! unsupported_platform {
+X-0521	E17	platform-stub	src/platform/mod.rs	273	low	未裁定		未裁定	pub(crate) use unsupported_platform;
+X-0522	E17	platform-stub	src/platform/mod.rs	275	low	未裁定		未裁定	unsupported_platform!(UnsupportedPlatform, "当前宿主");
+X-0523	E17	platform-stub	src/platform/mod.rs	283	low	未裁定		未裁定	NotSupported(String),
+X-0524	E17	platform-stub	src/platform/mod.rs	301	low	未裁定		未裁定	Self::NotSupported(why.into())
+X-0525	E17	platform-stub	src/platform/mod.rs	319	low	未裁定		未裁定	Self::NotSupported(why) | Self::Parse(why) | Self::NotApplicable(why) => {
+X-0526	E17	platform-stub	src/platform/mod.rs	388	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0527	E17	platform-stub	src/platform/mod.rs	397	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0528	E20	panic-boundary	src/platform/mod.rs	398	low	未裁定		未裁定	pub fn worker_entry(args: &[std::ffi::OsString]) -> Option<u8> {
+X-0529	E20	panic-boundary	src/platform/mod.rs	403	low	未裁定		未裁定	pub fn worker_entry(_args: &[std::ffi::OsString]) -> Option<u8> {
+X-0530	E2	duplicate-symbol	src/platform/mod.rs	490	low	未裁定		未裁定	fn online_grow(&self, request: &OnlineRequest) -> PlatformResult<OnlineReport>;
+X-0531	E17	platform-stub	src/platform/mod.rs	582	low	未裁定		未裁定	/// 分区增量调整。缺能力时返回 `NotSupported`，调用方据此落"表已写、视图未同步"。
+X-0532	E17	platform-stub	src/platform/windows/mod.rs	4	low	未裁定		未裁定	use crate::platform::unsupported_platform;
+X-0533	E17	platform-stub	src/platform/windows/mod.rs	9	low	未裁定		未裁定	unsupported_platform!(WindowsPlatform, "Windows");
+X-0534	E11	discard-result	tests/carrier.rs	23	medium	未裁定		未裁定	let _ = bundle;
+X-0535	E2	duplicate-symbol	tests/carrier.rs	62	low	未裁定		未裁定	.online_grow(&request)
+X-0536	E11	discard-result	tests/carrier.rs	88	medium	未裁定		未裁定	let _ = bundle;
+X-0537	E17	platform-stub	tests/case_runner.rs	6	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0538	E17	platform-stub	tests/case_runner.rs	8	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0539	E17	platform-stub	tests/case_runner.rs	13	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0540	E17	platform-stub	tests/case_runner.rs	857	low	未裁定		未裁定	assert!(stderr.contains("unsupported:"), "{stderr}");
+X-0541	E17	platform-stub	tests/case_runner.rs	862	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0542	E9	external-read	tests/case_runner.rs	864	low	未裁定		未裁定	let metadata = std::fs::metadata(image).expect("镜像可读");
+X-0543	E17	platform-stub	tests/case_runner.rs	874	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0544	E17	platform-stub	tests/case_runner.rs	884	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0545	E17	platform-stub	tests/case_runner.rs	896	low	未裁定		未裁定	#[cfg(target_os = "linux")]
+X-0546	E17	platform-stub	tests/case_runner.rs	1055	low	未裁定		未裁定	/// 保护 MBR（实测 util-linux 2.39.3：打印 "Activation is unsupported for GPT --
+X-0547	E17	platform-stub	tests/cases/mod.rs	138	low	未裁定		未裁定	name: "mkfs of an LVM physical volume is unsupported",
+X-0548	E17	platform-stub	tests/cases/mod.rs	295	low	未裁定		未裁定	stderr: "unsupported:",
+X-0549	E17	platform-stub	tests/cases/mod.rs	656	low	未裁定		未裁定	name: "set label on unidentified content is unsupported",
+X-0550	E17	platform-stub	tests/cases/mod.rs	666	low	未裁定		未裁定	stderr: "unsupported:",
+X-0551	E2	duplicate-symbol	tests/contract.rs	109	low	未裁定		未裁定	assert_eq!(exit::exit_of(&Outcome::completed()), exit::SUCCESS);
+X-0552	E2	duplicate-symbol	tests/contract.rs	111	low	未裁定		未裁定	exit::exit_of(&Outcome::unwritten(FailureKind::Refused, "no")),
+X-0553	E2	duplicate-symbol	tests/contract.rs	115	low	未裁定		未裁定	exit::exit_of(&Outcome::unwritten(FailureKind::Unsupported, "no")),
+X-0554	E2	duplicate-symbol	tests/contract.rs	119	low	未裁定		未裁定	exit::exit_of(&Outcome::unwritten(FailureKind::FailedBeforeWrite, "no")),
+X-0555	E2	duplicate-symbol	tests/contract.rs	122	low	未裁定		未裁定	assert_eq!(exit::exit_of(&Outcome::needs_recovery("no")), exit::PARTIAL);
+X-0556	E2	duplicate-symbol	tests/contract_surface.rs	1	low	未裁定		未裁定	//! 导出命令面：把声明的形状写到 `target/command-surface.json`，供门禁与旧版对照。
+X-0557	E2	duplicate-symbol	tests/contract_surface.rs	9	low	未裁定		未裁定	std::fs::write(target.join("command-surface.json"), document)
+X-0558	E2	duplicate-symbol	tests/contract_surface.rs	10	low	未裁定		未裁定	.expect("命令面应可写出到 target/command-surface.json");
+X-0559	E3	default-fallback	tests/equivalence.rs	382	medium	未裁定		未裁定	let command = tokens.first().map(String::as_str).unwrap_or_default();
+X-0560	E2	duplicate-symbol	tests/fault_injection.rs	20	low	未裁定		未裁定	use diskedit::app::report::exit::{ENVIRONMENT, PARTIAL, REFUSED, SUCCESS, UNSUPPORTED, exit_of};
+X-0561	E2	duplicate-symbol	tests/fault_injection.rs	344	low	未裁定		未裁定	assert_eq!(exit_of(outcome), PARTIAL, "{what}");
+X-0562	E2	duplicate-symbol	tests/fault_injection.rs	361	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), ENVIRONMENT);
+X-0563	E2	duplicate-symbol	tests/fault_injection.rs	516	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), SUCCESS);
+X-0564	E17	platform-stub	tests/fault_injection.rs	569	low	未裁定		未裁定	fn a_target_with_an_unsupported_sector_size_is_refused_as_unsupported() {
+X-0565	E17	platform-stub	tests/fault_injection.rs	574	low	未裁定		未裁定	assert_eq!(code, UNSUPPORTED, "集合外扇区尺寸应按 unsupported 拒绝");
+X-0566	E17	platform-stub	tests/fault_injection.rs	579	low	未裁定		未裁定	fn a_host_without_a_backend_refuses_with_the_unsupported_code() {
+X-0567	E2	duplicate-symbol	tests/fault_injection.rs	620	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), REFUSED);
+X-0568	E2	duplicate-symbol	tests/fault_injection.rs	631	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), ENVIRONMENT);
+X-0569	E2	duplicate-symbol	tests/fault_injection.rs	644	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), REFUSED);
+X-0570	E2	duplicate-symbol	tests/fault_injection.rs	710	low	未裁定		未裁定	assert_eq!(exit_of(&outcome), REFUSED);
+X-0571	E9	external-read	tests/generated_docs.rs	14	low	未裁定		未裁定	std::fs::read_to_string(&path)
+X-0572	E19	doc-drift	tests/generated_docs.rs	32	low	未裁定		未裁定	fn generated_docs_match_their_sources() {
+X-0573	E19	doc-drift	tests/generated_docs.rs	34	low	未裁定		未裁定	let mut expected = diskedit::docsgen::files();
+X-0574	E19	doc-drift	tests/generated_docs.rs	48	low	未裁定		未裁定	diskedit::docsgen::I18N_CATALOGUE,
+X-0575	E19	doc-drift	tests/generated_docs.rs	49	low	未裁定		未裁定	diskedit::docsgen::i18n_catalogue(&pairs),
+X-0576	E9	external-read	tests/generated_docs.rs	58	low	未裁定		未裁定	let actual = std::fs::read_to_string(&path)
+X-0577	E9	external-read	tests/generated_docs.rs	73	low	未裁定		未裁定	let entries = std::fs::read_dir(&directory)
+X-0578	E19	doc-drift	tests/generated_docs.rs	86	low	未裁定		未裁定	let catalogue = root().join(diskedit::docsgen::I18N_CATALOGUE);
+X-0579	E11	discard-result	tests/invariants.rs	17	medium	未裁定		未裁定	let _ = (row.grow, row.shrink, row.attrs, row.check, row.mkfs);
+X-0580	E9	external-read	tests/layer_direction.rs	60	low	未裁定		未裁定	"/sys/",
+X-0581	E9	external-read	tests/layer_direction.rs	61	low	未裁定		未裁定	"/proc/",
+X-0582	E9	external-read	tests/layer_direction.rs	98	low	未裁定		未裁定	let text = std::fs::read_to_string(&file)
+X-0583	E9	external-read	tests/layer_direction.rs	125	low	未裁定		未裁定	let text = std::fs::read_to_string(&file)
+X-0584	E9	external-read	tests/layer_direction.rs	141	low	未裁定		未裁定	assert!(mentions("std::fs::read(\"/sys/block\")", "/sys/"));
+X-0585	E9	external-read	tests/layer_direction.rs	176	low	未裁定		未裁定	let entries = std::fs::read_dir(dir)
+X-0586	E3	fallback-generic	tests/lvm.rs	35	medium	未裁定		未裁定	output.status.code().unwrap_or(-1),
+X-0587	E3	fallback-generic	tests/lvm.rs	52	medium	未裁定		未裁定	output.status.code().unwrap_or(-1),
+X-0588	E3	fallback-generic	tests/online.rs	127	medium	未裁定		未裁定	.unwrap_or(Call::Exits(Some(0), String::new()));
+X-0589	E2	duplicate-symbol	tests/online.rs	212	low	未裁定		未裁定	fn online_grow(&self, _request: &OnlineRequest) -> PlatformResult<OnlineReport> {
+X-0590	E2	duplicate-symbol	tests/online.rs	251	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+X-0591	E2	duplicate-symbol	tests/online.rs	261	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0592	E2	duplicate-symbol	tests/online.rs	274	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0593	E2	duplicate-symbol	tests/online.rs	287	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0594	E2	duplicate-symbol	tests/online.rs	335	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+X-0595	E2	duplicate-symbol	tests/online.rs	348	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0596	E3	fallback-generic	tests/online.rs	856	medium	未裁定		未裁定	.unwrap_or(Call::Exits(Some(0), String::new()));
+X-0597	E2	duplicate-symbol	tests/online.rs	1012	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+X-0598	E2	duplicate-symbol	tests/online.rs	1029	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0599	E2	duplicate-symbol	tests/online.rs	1092	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+X-0600	E2	duplicate-symbol	tests/online.rs	1105	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0601	E2	duplicate-symbol	tests/online.rs	1127	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0602	E17	platform-stub	tests/online.rs	1179	low	未裁定		未裁定	fn shrinking_a_swap_partition_is_unsupported() {
+X-0603	E2	duplicate-symbol	tests/online.rs	1214	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+X-0604	E2	duplicate-symbol	tests/online.rs	1393	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0605	E2	duplicate-symbol	tests/online.rs	1407	low	未裁定		未裁定	assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+X-0606	E3	fallback-generic	tests/properties.rs	123	medium	未裁定		未裁定	for offset in [region.start(), region.end().saturating_sub(1)] {
+X-0607	E19	doc-drift	tests/properties.rs	155	low	未裁定		未裁定	let files = diskedit::docsgen::files();
+X-0608	E9	external-read	tests/qemu_suite.rs	42	low	未裁定		未裁定	echo 1 >/proc/sys/kernel/sysrq 2>/dev/null
+X-0609	E9	external-read	tests/qemu_suite.rs	43	low	未裁定		未裁定	echo o >/proc/sysrq-trigger 2>/dev/null
+X-0610	E9	external-read	tests/qemu_suite.rs	150	low	未裁定		未裁定	swsize=$(awk 'NR>1{print $3}' /proc/swaps | head -1)
+X-0611	E17	platform-stub	tests/qemu_suite.rs	338	low	未裁定		未裁定	grep -q "unsupported" /tmp/o && ok s17_check_message || no s17_check_message "check 未报 unsupported"
+X-0612	E17	platform-stub	tests/qemu_suite.rs	379	low	未裁定		未裁定	grep -qi "unsupported" /tmp/o && ok s20_message || no s20_message "$(cat /tmp/o)"
+X-0613	E9	external-read	tests/qemu_suite.rs	552	low	未裁定		未裁定	let text = std::fs::read_to_string(&log).expect("读回来宾串口日志");
+X-0614	E9	external-read	tests/qemu_suite.rs	597	low	未裁定		未裁定	let mut candidates: Vec<(String, PathBuf)> = std::fs::read_dir("/boot")
+X-0615	E3	fallback-generic	tests/qemu_suite.rs	760	medium	未裁定		未裁定	all[all.len().saturating_sub(lines)..].join("\n")
+X-0616	E19	doc-drift	tests/residue.rs	8	low	未裁定		未裁定	"src/app/docsgen",
+X-0617	E17	platform-stub	tests/residue.rs	19	low	未裁定		未裁定	"unimplemented!",
+X-0618	E17	platform-stub	tests/residue.rs	20	low	未裁定		未裁定	"todo!",
+X-0619	E9	external-read	tests/residue.rs	63	low	未裁定		未裁定	let text = std::fs::read_to_string(&file)
+X-0620	E3	fallback-generic	tests/residue.rs	84	medium	未裁定		未裁定	.unwrap_or("");
+X-0621	E9	external-read	tests/residue.rs	101	low	未裁定		未裁定	let text = std::fs::read_to_string(&file)
+X-0622	E9	external-read	tests/residue.rs	114	low	未裁定		未裁定	let entries = std::fs::read_dir(dir)
+X-0623	E9	external-read	tests/residue.rs	128	low	未裁定		未裁定	let entries = std::fs::read_dir(dir)

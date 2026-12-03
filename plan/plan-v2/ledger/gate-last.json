@@ -1,0 +1,17 @@
+{
+  "generated_at": "2026-11-28T05:25:38.594225+00:00",
+  "commit": "35cb56fb4fa4f7caa1372fbf48352f87a59a2f85",
+  "dirty": false,
+  "gates_file": "tmp/plan-v2/ledger/gates.tsv",
+  "results": [
+    {
+      "gate": "G0",
+      "desc": "仪器自检",
+      "command": "C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/scan.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/census.py selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/census.py docs --plan tmp/plan-v2 && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/matrix.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/claims.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/freeze.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/mutate.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/universe.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/fixtures.py --selftest && C:\\Users\\Apple\\AppData\\Local\\Programs\\Python\\Python313\\python.exe tmp/plan-v2/instruments/reconcile.py --selftest",
+      "exit": 0,
+      "status": "green",
+      "stdout_tail": "selftest: ok, rules=36, matched=4\n文档一致\n文档不一致 03-架构与契约.md:3 有 3 列，表头 2 列\n文档不一致 1 处\nI: 全集 2，已覆盖 1，缺 1\n  缺 I2\nF: 全集 1，已覆盖 1，缺 0\nT: 全集 1，已覆盖 0，缺 1\n  缺 T1\nH: 全集 1，已覆盖 0，缺 1\n  缺 H1\n覆盖不完整：3 处\nI: 全集 2，已覆盖 2，缺 0\nF: 全集 1，已覆盖 1，缺 0\nT: 全集 1，已覆盖 1，缺 0\nH: 全集 1，已覆盖 1，缺 0\n覆盖完备\nI: 全集 2，已覆盖 2，缺 0\nF: 全集 1，已覆盖 1，缺 0\nT: 全集 1，已覆盖 1，缺 0\nH: 全集 1，已覆盖 1，缺 0\n  引用不存在 I9\n覆盖不完整：1 处\n认领有效\n认领无效 F1: 已闭合但缺 mechanism\n认领无效 F1: 已闭合但缺 test\n认领无效 F1: 已闭合但缺 gate\n认领无效 H1: 02 正文有，matrix.tsv 没有\n认领无效 4 处\n命令面差异 0 条，未登记 0 条，清单问题 0 处\n允许清单问题 首行必须是表头 surface_line<TAB>d_id\n命令面差异 0 条，未登记 0 条，清单问题 1 处\n允许清单问题 第 2 行有 1 列，应为 2 列\n命令面差异 0 条，未登记 0 条，清单问题 1 处\n一致性仪器自检通过\n文档一致\nselftest: ok, rows=34\nselftest: ok\nselftest: ok\nselftest: ok\nselftest: ok\nselftest: ok\nselftest: ok\n",
+      "stderr_tail": ""
+    }
+  ]
+}

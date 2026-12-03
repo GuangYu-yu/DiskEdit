@@ -1,0 +1,6 @@
+file	claim	reality	evidence
+tmp/plan/plan-v5/01-交接现状.md	R3/R5/S2/S5 未完成	R3/R5/S5 已落地；只有 S2 未做	src/app/execute/preflight.rs:110-127; relocate_session.rs:306-316; filesystem.rs:398-459
+tmp/plan/plan-v5/08-与既有计划的接续.md	rebuild 05 仍写 admit_replay	当前符号是 admit_restore	src/app/execute/undo.rs
+交接档案 §4	A-6 块设备写无上界（文件分支）	文件分支已加长度上界	src/platform/linux/mod.rs:474-500
+交接档案 §4	B-2 F2fs 扩容无回读	已显式 Unsupported，不再以退出码冒充	src/app/execute/filesystem.rs:438-459
+交接档案 §4	A-4 free_right 只看起点	used_ranges 仅含已定义分区且区间经校验不重叠	src/app/decide/resize.rs:392; crates/core/src/table/edit.rs:273

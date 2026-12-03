@@ -1,0 +1,23 @@
+root	item	location	mechanism	red_case	mutation	gate	evidence	status
+R-甲	L08/L-01	src/app/decide/filesystem.rs:119-125 + src/app/execute/preflight.rs:198	GeometryPlan 构造期不可空，verify_geometry 凭据缺失即拒绝	geometry_empty_refuses	空表分支改回 Ok(())	G1	v8-R-甲-*.log	pending
+R-甲	L10/O-02	src/app/observe/table.rs:435-440	bytes==0 参与越界核对	geometry_empty_refuses	恢复 bytes==0 跳过	G1	v8-R-甲-*.log	pending
+R-甲	L13/P-03	src/platform/mod.rs:762	删除 content_occupancy_at 默认体	missing_occupancy_is_error	默认体改回 Ok(Idle)	G1	v8-R-甲-*.log	pending
+R-甲	L04/F-02	src/app/execute/filesystem.rs:1550	unwrap_or(1) 改传播错误	zero_sector_refuses	塞回 unwrap_or	G1	v8-R-甲-*.log	pending
+R-甲	L02/L2-05 + L01/F11	decide/step.rs add_slot 与解析出口	零长度条目构造期拒绝	zero_length_entry_refused	放行分支恢复	G1	v8-R-甲-*.log	pending
+R-乙	L05/L3-26	crates/core/src/table/stamp.rs:17	stamp_regions(&plan) 单点派生，采样=被保护	mid_table_drift_refuses	采样退回三扇区	G1	v8-R-乙-*.log	pending
+R-乙	L05/L3-13 + L10/O-05	src/app/execute/preflight.rs:149-157,198	计划凭据构造期强制，preflight 删回退	missing_stamp_refuses	回退路径恢复	G1	v8-R-乙-*.log	pending
+R-丙	L02/L2-04 + L10/O-01	crates/core/src/table/mbr/extended.rs:87-93	链接槽非法类型返回链损坏变体	link_slot_invalid_type_is_damage	current=0 恢复	G1	v8-R-丙-*.log	pending
+R-丙	L03/R4	crates/core/src/record/frame.rs 解码	来源未定义位拒绝	undefined_source_bit_refused	静默忽略恢复	G1	v8-R-丙-*.log	pending
+R-丁	L12 + L13/P-07	src/platform/linux/mod.rs:202-228	ToolOutcome 三态 + run deadline	timeout_kills_and_reports_indeterminate	删除 deadline/退回 Option	G3	v8-R-丁-*.log	pending
+R-丁	L11/F-03（结局）	src/app/lvm.rs:88	Indeterminate 不折成 Failed	indeterminate_is_not_failed	折回 Failed	G3	v8-R-丁-*.log	pending
+R-丁	L12 附带	src/platform/linux/carrier/protocol.rs:413-417	applied 回执缺 blocks/block_size 即协议错误	missing_applied_fields_refused	字段缺失放行恢复	G3	v8-R-丁-*.log	pending
+R-戊	L07/F2 + L05/L3-23	src/app/execute/transaction.rs:208-258 + src/app/lvm.rs	绝对量下发 + 读回核对，恢复器可判定	relative_quantity_refused, postpower_window_is_decidable	退回相对量	G1	v8-R-戊-*.log	pending
+R-戊	L04/F-03	src/app/execute/filesystem.rs f2fs grow	补尺寸探针或登记 residual，二选一	f2fs_either_probe_or_declared	—	declarations	v8-R-戊-*.log	pending
+R-戊	L09/R-01	src/app/decide/resize.rs	btrfs 在线收缩判定层真实下界，与 verify_btrfs_size 单点对齐	btrfs_floor_computed	委托口径恢复	G2	v8-R-戊-*.log	pending
+R-己	L09/U-01	src/app/decide/undo.rs:207-235 vs execute/undo.rs:215-224,279-283	postimage 判据收归 core 谓词，执行层引用	decide_rejects_missing_postimage	粘回复述文本	G2	v8-R-己-*.log	pending
+R-己	X02/2.3	原像校验三层	三层调用同一谓词	decide_rejects_missing_postimage	单层复写	G2	v8-R-己-*.log	pending
+R-己	L07/F1	src/app/execute/transaction.rs:316-325	RecordSession::commit 拆三态（对齐 relocate_session 形状）	commit_reports_record_left	并回单态	G2	v8-R-己-*.log	pending
+R-己	L05/L3-09	crates/core/src/record	Digest 按域 newtype（PhantomData 域标签）	single_construction	改回 [u8;16] 同型	single_construction	v8-R-己-*.log	pending
+登记	错误折叠链（6 提交）	main 7e94a4e..0f88d3f	由 R-甲+R-丙+G1 类闸关闭	立闸即红（5 残例）	G1 变异自证	G1	v8-R-甲-red.log	closed-by-R-甲-R-丙
+登记	O_DIRECT 载体链（4 提交）	main 3c143ca..5fa71e2	5fa71e2 已落根形式，契约测试在位	—	—	—	既有契约测试日志	closed
+登记	格式标识 churn（3 轮）	main 1a527c2 终态	declarations 负向声明：标识更名即外来格式	—	—	declarations	v8-T7-*.log	pending

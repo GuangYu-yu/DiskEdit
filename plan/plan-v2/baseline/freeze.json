@@ -1,0 +1,205 @@
+{
+  "generated_at": "2026-11-27T14:27:11.877897+00:00",
+  "commit": "ef98c15fb22ca51bd3642d762e37191cf36592c4",
+  "tree": "6f7baa296ad71d4865eb6e10f1a7602034d94a47",
+  "dirty": false,
+  "status": "",
+  "command": "cargo test --test contract_surface",
+  "surface": {
+    "path": "tmp/plan-v2/baseline/command-surface.json",
+    "sha256": "0e8f4cd0745c03ae2b6919c3231b98c7b20d89eb92ba0301d4357269876c8ea8",
+    "bytes": 9877
+  },
+  "exit_codes": [
+    {
+      "code": 0,
+      "source": "SUCCESS"
+    },
+    {
+      "code": 1,
+      "source": "INTERNAL"
+    },
+    {
+      "code": 2,
+      "source": "USAGE"
+    },
+    {
+      "code": 3,
+      "source": "REFUSED"
+    },
+    {
+      "code": 4,
+      "source": "ENVIRONMENT"
+    },
+    {
+      "code": 5,
+      "source": "PARTIAL"
+    },
+    {
+      "code": 6,
+      "source": "UNSUPPORTED"
+    }
+  ],
+  "files": [
+    {
+      "path": "Cargo.lock",
+      "sha256": "c70167e0f001c79c282678e6987bc801d995988fe45e6fbb5275a6345d1425a2",
+      "bytes": 9030
+    },
+    {
+      "path": "Cargo.toml",
+      "sha256": "5de173103bb14e8045aba39aba5733bc3f51aa69e5c11e5e050eb450634e4c9e",
+      "bytes": 902
+    },
+    {
+      "path": "docs/en/capability-matrix.md",
+      "sha256": "572d04910acebdd1be99ee5b4204ac28556b1ae2df19d974249719b2ee7b530a",
+      "bytes": 3589
+    },
+    {
+      "path": "docs/en/exit-codes.md",
+      "sha256": "b5bc0b687191b4294cb65ccc335f670a517ad99f08571c14c2b7b54c6513edcc",
+      "bytes": 948
+    },
+    {
+      "path": "docs/en/internals.md",
+      "sha256": "84d921aa98f1d0feae13a5a94c5dec44003d4ac16780e87d2ef0f419b5e3ab42",
+      "bytes": 30721
+    },
+    {
+      "path": "docs/en/interop.md",
+      "sha256": "bb711ec14f12e85846cd6d858e6131322ca2d0e9274fb66c7f36678f037a77ed",
+      "bytes": 11510
+    },
+    {
+      "path": "docs/en/reference.md",
+      "sha256": "7b8ccd53c17d5b7c90a06f4ed76da0345033ce37972dcee1524c9ca24901095f",
+      "bytes": 7228
+    },
+    {
+      "path": "docs/zh/capability-matrix.md",
+      "sha256": "4e7967358cbc25dd866e33a773fe669b8bb16a304462b2260c29f1aad4b7ad9e",
+      "bytes": 3639
+    },
+    {
+      "path": "docs/zh/exit-codes.md",
+      "sha256": "0ac9f1f8a893168176ea8963737a7709d085401e296e0bc6424d60819a49960b",
+      "bytes": 925
+    },
+    {
+      "path": "docs/zh/internals.md",
+      "sha256": "d495a3652aa872a129e52079c31eff8a3c9500c12b00d25f17c232fb9c49a9a5",
+      "bytes": 27060
+    },
+    {
+      "path": "docs/zh/interop.md",
+      "sha256": "105d6bca3c064104d3503efb471ffb751a6a418b1a0fd85e1df5ef86b016a375",
+      "bytes": 10466
+    },
+    {
+      "path": "docs/zh/reference.md",
+      "sha256": "ec3e7135978d02a9e4c8df03e3963f3d48e415cb02ed5b2c22cf2c599f9439e3",
+      "bytes": 7080
+    },
+    {
+      "path": "tests/ascii_output.rs",
+      "sha256": "b0ebf341c13b8124997568529fa2df2eba7ae5b21439d55ba0fd795fc6a5819a",
+      "bytes": 2014
+    },
+    {
+      "path": "tests/carrier.rs",
+      "sha256": "66ce62790ff30c841e47a3db48936365add252758fe03cfcb13968405b80daeb",
+      "bytes": 6586
+    },
+    {
+      "path": "tests/case_runner.rs",
+      "sha256": "dec403af8dbc03c48849eddcdcae85b84a5397dce2166711cd9ca18d2d1e9352",
+      "bytes": 51656
+    },
+    {
+      "path": "tests/contract.rs",
+      "sha256": "9f1de19cbacf11bc28f304c8ee1f22ca8d5859a3eed9e1f8023a52beda91faa0",
+      "bytes": 4519
+    },
+    {
+      "path": "tests/contract_surface.rs",
+      "sha256": "e5b7595c138174a89ef7dae304613d1e1898627bab91a2940dbc3f85579ad261",
+      "bytes": 552
+    },
+    {
+      "path": "tests/equivalence.rs",
+      "sha256": "f66f55b93dd73a1bd25a2bb2472752a0618978b6b71095b81e60be619dfe3930",
+      "bytes": 27646
+    },
+    {
+      "path": "tests/fault_injection.rs",
+      "sha256": "fd63553fadb627333f41dba3606e0d7dd2a293a5a401ede910d1235e1f94de20",
+      "bytes": 25649
+    },
+    {
+      "path": "tests/generated_docs.rs",
+      "sha256": "ae6ccd4117e662b2037d0ac2ab3cdf1aab4d8de24e91cfa12a2df634a0da6089",
+      "bytes": 3539
+    },
+    {
+      "path": "tests/gpt_repair.rs",
+      "sha256": "d9d50080f62ac9a36d74ae249040ac7a9df80b87d68036e53fe01338bda599a9",
+      "bytes": 4151
+    },
+    {
+      "path": "tests/invariants.rs",
+      "sha256": "2485cffabbfce4a05afc2177d05c63675ae95c188ec59340cdb24a97d83747fe",
+      "bytes": 2369
+    },
+    {
+      "path": "tests/inventory.rs",
+      "sha256": "ff3143d5af1c8a72a91b1207ee931ce05c475a0c15ba4bc3f1127ee8d908916d",
+      "bytes": 2731
+    },
+    {
+      "path": "tests/layer_direction.rs",
+      "sha256": "1f29f0070dd5c3240c2cd4d1dc465a6e962e7e48e0ea1fdf8af68f15771f9dac",
+      "bytes": 6334
+    },
+    {
+      "path": "tests/lvm.rs",
+      "sha256": "f95c09f0a44ca5ebfa3eddddf3d1c5fd6ac35bc137b776e222c8d3e91e0a98b5",
+      "bytes": 3581
+    },
+    {
+      "path": "tests/online.rs",
+      "sha256": "0abb20fea2eeb9bcad41cacd9150195758b5a0ca36c38e6c4ff2b01b04fe942a",
+      "bytes": 48845
+    },
+    {
+      "path": "tests/properties.rs",
+      "sha256": "eb5cd0bdd0b68c000a9003ec75a80adb6a0664c807a5c551c373aea97d6562fb",
+      "bytes": 7913
+    },
+    {
+      "path": "tests/qemu_suite.rs",
+      "sha256": "f27d7867a30cc1c104819900cd14845e0564f155ff8d30f227e28c8c79415afc",
+      "bytes": 32351
+    },
+    {
+      "path": "tests/refusal_claims.rs",
+      "sha256": "60b3e278efdaf215177c4c28418d5f7da36eb5b7688a6fa05426512d44c8dda5",
+      "bytes": 15512
+    },
+    {
+      "path": "tests/residue.rs",
+      "sha256": "8fa82543664848bce54e5d6789f76d4d800b0bf90197f85cc3bda88dafa151ce",
+      "bytes": 4610
+    },
+    {
+      "path": "tests/single_construction.rs",
+      "sha256": "8bc6dfb37ef70e65f9e7327257e0925994195d2bfeb4716aeee6e6d8b21b535f",
+      "bytes": 3158
+    },
+    {
+      "path": "tests/ui.rs",
+      "sha256": "ecda9afb676d09ff1bc8b7cb7207275db3143d3d0bdf8fb3a826cce2fd20fe87",
+      "bytes": 219
+    }
+  ]
+}

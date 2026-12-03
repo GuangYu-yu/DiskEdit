@@ -1,0 +1,12 @@
+gate	environment	observed	cause	disposition
+G9	windows-msvc	red	docs/catalogue.json 为 CRLF，生成器输出 LF	平台行尾差异；需 Linux CI 复核，或统一行尾后再判定
+G1	linux/macos/aarch64	not_run	目标未全部安装	未执行
+G4	linux-root	not_run	需要 root 与真实/loop 设备	未执行
+G5	linux-root	not_run	需要故障注入夹具	未执行
+G7	linux	not_run	缺少 DISKEDIT_BASELINE	未执行
+G8	linux-qemu	not_run	缺少 QEMU bundle	未执行
+G10	any	red	claims.tsv 为 0 条	设计上红：尚无证据
+G11	any	red	matrix.tsv 34 行全部未闭合	设计上红：尚未开始修复
+G12	any	red	E1/E14 命中未登记	设计上红：约定尚未裁定
+G13	any	red	静态自检账本为空	设计上红：尚无静态证据
+G14	any	red	438 条命中未裁定	设计上红：普查尚未处置

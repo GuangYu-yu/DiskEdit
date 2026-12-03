@@ -1,0 +1,438 @@
+{
+  "commands": [
+    {
+      "common_options": [
+        "--sector-size"
+      ],
+      "confirmation": "None",
+      "name": "layout",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--json"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET> [--sector-size N] [--json]",
+          "syntax_only_options": [
+            "--sector-size"
+          ],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias"
+      ],
+      "confirmation": "None",
+      "name": "records list",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--root"
+          ],
+          "selectors": [],
+          "syntax": "[TARGET] [--root ROOT]",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias"
+      ],
+      "confirmation": "None",
+      "name": "records verify",
+      "variants": [
+        {
+          "default": true,
+          "options": [],
+          "selectors": [],
+          "syntax": "<TARGET> <ID>",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias"
+      ],
+      "confirmation": "None",
+      "name": "records show",
+      "variants": [
+        {
+          "default": true,
+          "options": [],
+          "selectors": [],
+          "syntax": "<TARGET>",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "undo",
+      "variants": [
+        {
+          "default": true,
+          "options": [],
+          "selectors": [],
+          "syntax": "<TARGET> --yes",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "replay",
+      "variants": [
+        {
+          "default": true,
+          "options": [],
+          "selectors": [],
+          "syntax": "<TARGET> --yes",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "release",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--discard-replay"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET> [--discard-replay] --yes",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--no-fs",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "resize",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--allow-move",
+            "--chunk",
+            "--dry-run",
+            "--grow-lv",
+            "--lv"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET>[:N] <SIZE> [--allow-move] [--chunk N] [--grow-lv] [--lv NAME] [--no-fs] --yes",
+          "syntax_only_options": [
+            "--no-fs"
+          ],
+          "target": "Any"
+        },
+        {
+          "default": false,
+          "options": [
+            "--align",
+            "--dry-run",
+            "--end"
+          ],
+          "selectors": [
+            "flag:--end"
+          ],
+          "syntax": "<TARGET>:N --end LBA [--align A] [--no-fs] --yes",
+          "syntax_only_options": [
+            "--no-fs"
+          ],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [
+            "--align",
+            "--dry-run",
+            "--grow-to-end"
+          ],
+          "selectors": [
+            "flag:--grow-to-end"
+          ],
+          "syntax": "<TARGET>:N --grow-to-end [--align A] [--no-fs] --yes",
+          "syntax_only_options": [
+            "--no-fs"
+          ],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [
+            "--fs-only"
+          ],
+          "selectors": [
+            "flag:--fs-only"
+          ],
+          "syntax": "<TARGET>:N --fs-only --yes",
+          "syntax_only_options": [],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [
+            "--fs-only"
+          ],
+          "selectors": [
+            "flag:--fs-only"
+          ],
+          "syntax": "<MOUNTPOINT> [BYTES] --fs-only --yes",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "move",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--align",
+            "--chunk",
+            "--start"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET>:N --start <LBA|end|align> [--chunk N] --yes [--align A]",
+          "syntax_only_options": [],
+          "target": "Partition"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "copy",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--align",
+            "--chunk",
+            "--keep-partuuid",
+            "--name",
+            "--start"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET>:N --start <LBA|end> [--chunk N] --yes [--align A] [--name S] [--keep-partuuid]",
+          "syntax_only_options": [],
+          "target": "Partition"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "delete",
+      "variants": [
+        {
+          "default": true,
+          "options": [],
+          "selectors": [],
+          "syntax": "<TARGET>:N --yes",
+          "syntax_only_options": [],
+          "target": "Partition"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--random",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "set",
+      "variants": [
+        {
+          "default": false,
+          "options": [],
+          "selectors": [
+            "pos:1=name"
+          ],
+          "syntax": "<TARGET>:N name S --yes",
+          "syntax_only_options": [],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [],
+          "selectors": [
+            "pos:1=label"
+          ],
+          "syntax": "<TARGET>:N label S --yes",
+          "syntax_only_options": [],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [],
+          "selectors": [
+            "pos:1=uuid"
+          ],
+          "syntax": "<TARGET>:N uuid [U] --yes [--random]",
+          "syntax_only_options": [
+            "--random"
+          ],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [],
+          "selectors": [
+            "pos:1=flag"
+          ],
+          "syntax": "<TARGET>:N flag F on|off --yes",
+          "syntax_only_options": [],
+          "target": "Partition"
+        },
+        {
+          "default": false,
+          "options": [],
+          "selectors": [
+            "pos:1=type"
+          ],
+          "syntax": "<TARGET>:N type GUID|0xXX --yes",
+          "syntax_only_options": [],
+          "target": "Partition"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--sector-size"
+      ],
+      "confirmation": "None",
+      "name": "check",
+      "variants": [
+        {
+          "default": true,
+          "options": [],
+          "selectors": [],
+          "syntax": "<TARGET>:N",
+          "syntax_only_options": [],
+          "target": "Partition"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "mkfs",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--label"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET>:N <FS> --yes [--label S]",
+          "syntax_only_options": [],
+          "target": "Partition"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "new",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--overwrite-data",
+            "--table"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET> [--table gpt|mbr] --yes [--overwrite-data]",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    },
+    {
+      "common_options": [
+        "--alias",
+        "--sector-size",
+        "--yes"
+      ],
+      "confirmation": "Required",
+      "name": "add",
+      "variants": [
+        {
+          "default": true,
+          "options": [
+            "--align",
+            "--dry-run",
+            "--name",
+            "--part-number",
+            "--start",
+            "--type-guid"
+          ],
+          "selectors": [],
+          "syntax": "<TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S] [--type-guid G] [--dry-run] --yes",
+          "syntax_only_options": [],
+          "target": "Whole"
+        }
+      ]
+    }
+  ]
+}

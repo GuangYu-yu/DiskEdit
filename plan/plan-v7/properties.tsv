@@ -1,0 +1,18 @@
+id	性质	锚点	推翻方式	证据
+P01	缺失目标不得降级为空列表	tests/contract.rs::a_missing_target_is_not_an_empty_list	把期望退出码改成 0	tmp/evidence/v7-P01.json
+P02	显式根目录缺失在任意宿主都拒绝	tests/contract.rs::a_missing_root_is_refused_everywhere	去掉用例或改期望	tmp/evidence/v7-P02.json
+P03	有意偏差两侧都钉住	tests/equivalence.rs::drift_for	只断言候选一侧	tmp/evidence/v7-P03.json
+P04	基线来自改写前	tests/equivalence.rs::DISKEDIT_BASELINE	把基线换成当前构建	tmp/evidence/v7-P04.json
+P05	发布流程不运行等价对照	tests/plan_contract.rs::release_does_not_gate_on_equivalence	恢复默认运行	tmp/evidence/v7-P05.json
+P06	文件系统场景在 job 内以 root 运行	tests/real_kernel.rs::real_kernel_behaviour_suite	把场景全部留在来宾	tmp/evidence/v7-P06.json
+P07	载体语义必须经 QEMU 载体执行，不得用宿主路径替代	tests/carrier.rs::the_carrier_grows_a_mounted_filesystem_without_the_host_capability	删除载体用例或改走宿主	tmp/evidence/v7-P07.json
+P08	载体使用 KVM 且缺失即失败	tests/carrier.rs::the_carrier_writes_whole_disk_segments_without_the_host_capability	退回软件模拟	tmp/evidence/v7-P08.json
+P09	缺件在对应能力档必须失败	tests/real_kernel.rs::DISKEDIT_REQUIRE_ROOT	把开关判断改成直接返回	tmp/evidence/v7-P09.json
+P10	重档输出不被测试框架吞掉	tests/plan_contract.rs::the_root_job_keeps_scenario_output	去掉 --nocapture	tmp/evidence/v7-P10.json
+P11	载体独立成档并有闸门	tests/plan_contract.rs::the_carrier_has_its_own_gated_job	删除该 job 或去掉开关	tmp/evidence/v7-P11.json
+P12	分区变更后先重读再同步	tests/real_kernel.rs::fn rescan	去掉重读直接断言	tmp/evidence/v7-P12.json
+P13	契约沿用既有守卫登记	tests/refusal_surface.rs::every_refusal_variant_is_constructed_outside_the_declaration	新增变体但不补用例	tmp/evidence/v7-P13.json
+P14	载体会话不接网络	tests/process_surface.rs::the_carrier_never_attaches_a_network_device	恢复默认网卡	tmp/evidence/v7-P14.json
+P15	工作树只含测试、CI 与脚本	tests/plan_contract.rs::only_tests_ci_and_scripts_change	改动产品代码	tmp/evidence/v7-P15.json
+P16	无运行期重装与宿主模块复制的残留	tests/plan_contract.rs::the_runtime_reinstall_entry_is_gone	恢复 debootstrap	tmp/evidence/v7-P16.json
+P17	工具链为最新稳定版	tests/plan_contract.rs::the_toolchain_is_not_pinned	重新锁定旧版本	tmp/evidence/v7-P17.json

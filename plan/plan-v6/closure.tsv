@@ -1,0 +1,50 @@
+id	source	root	disposition	mechanism	gate	test	evidence	status	note
+D1a	review-D1	A	删除 7 个死变体	Refusal 面收敛	M1	tests/refusal_surface.rs	-	open	OverwriteNotConfirmed/MountNotMounted/MountAmbiguous/MountNotPartition/MountNotBlockDevice/MountUnmapped/FlagUnknown 同步 refusal.rs、exit.rs、contract.rs
+D1b	review-D1	A	mkfs 不探测既有内容	负向声明 D-MKFS	M14	-	-	accepted-residual	补闸需新增旗标，违反用法不变
+D2	review-D2	A	ntfs 离线最小尺寸探针	btrfs 由 D3 消解；ntfs 解析 You might resize at	M3	observe/resize 单测	-	open	ext 已有，扩到 Ntfs
+D3	review-D3	A	离线收缩消费 Profile.mount	GrowAndShrink 且未挂载拒绝 MountRequired	M2/M3	decide 单测	-	open	新增 Refusal::MountRequired
+D4	review-D4	C	卷标前导 - 拒绝	label_problem 单入口	M8	attrs 单测	-	open	覆盖 mkfs/set/swap
+D5	review-D5	B	零类型残留 LBA	occupies_range 单一谓词	M6	gpt policy 单测	-	open	解析校验与 policy 上界共用
+D6	review-D6	A	诊断 0 码扫问题标记	0 码命中标记转 Problems	M9b	diagnose 单测	-	open	工具语义进 bounded-unknown
+R1	review-R1	B	写通道须过闸令牌	WriteChannel 私有构造收 GatePass	M5	tests/ui/no_gate.rs	-	open	TOCTOU 窗口类型化
+R2	review-R2	D	记录落盘崩溃一致	临时文件 sync_all renameat 目录 fsync	M13	故障注入	tmp/evidence/R2.log.json	closed-by-instrument	改动手续写入前的崩溃窗口
+R3	review-R3	D	帧解码对称校验	data.len==len、after 摘要、几何区间	M10	core 单测	-	open	undo/replay 消费端
+R4	review-R4	-	在线路径不登记原像	负向声明 D-ONLINE	M14	-	-	accepted-residual	在线工具启动即改字节
+R5	review-R5	-	扇区口径统一核对	4096 镜像端到端	-	-	tmp/evidence/R5.log.json	closed-by-instrument	decide 到 execute 对照
+R6	review-R6	B	挂载判据单一谓词	mount_source_eq 转义解码 + canonicalize	M6	单测	-	open	两处口径合一
+R7	review-R7	B	PV/swap 拒绝接线	delete/set 与纯 LVM 链加成员查询与执行前重探	M6/M7	单测	-	open	vg_of/lvs_on_pv
+R8	review-R8	D	身份判定不走 derive ==	移除 PartialEq；只走 matches	M11	tests/census.rs	-	open	枚举 ==/集合键用法
+R9	review-R9	-	探测失败不折裸 bool	三态或证明消费端只走拒绝	M6	单测 + census	-	open	is_partition_node/directory_exists/tool_available
+R10	review-R10	B	身份不足不得写	Plan::write 要求 Strong	M7	trybuild	-	open	declared/None 到不了 execute
+R11	review-R11	D	CRC32 不抗主动篡改	负向声明 D-CRC	M14	-	-	accepted-residual	威胁模型不含本地主动篡改
+R12	review-R12	-	LVM 单步骤与锁内复核	至多一个 LVM 步骤 + 锁内复核	-	单测	tmp/evidence/R12.log.json	closed-by-instrument	多步骤只取首个
+R13	review-R13	C	工具定位与环境受信	受信目录 + 可执行位 + 非符号链接 + env_clear	M9	单测	-	open	losetup 前缀校验
+R14	review-R14	-	临时残留处置	本地 0700；来宾 umount 成功前不删	-	单测	tmp/evidence/R14.log.json	closed-by-instrument	崩溃面动态
+R15	review-R15	D	归属绑定载体	强指纹纳入稳定要素；None/declared 拒绝恢复	M12	单测	-	open	复制记录到别盘
+P1	review-P1	-	已防护固化	重定位交叠拷贝方向	-	断言指针	-	closed	报告第三节 P1
+P2	review-P2	-	已防护固化	写通道上界与短写循环	-	断言指针	-	closed	报告第三节 P2
+P3	review-P3	-	已防护固化	preflight 四道重验	-	断言指针	-	closed	报告第三节 P3
+P4	review-P4	-	已防护固化	Region::sized 恒失败	-	断言指针	-	closed	报告第三节 P4
+P5	review-P5	-	已防护固化	MBR 容器口径与 PMBR 短缓冲	-	断言指针	-	closed	报告第三节 P5
+P6	review-P6	-	已防护固化	删除槽位整体清零	-	断言指针	-	closed	报告第三节 P6
+P7	review-P7	-	已防护固化	计划构造后不可改写	-	断言指针	-	closed	报告第三节 P7
+P8	review-P8	-	已防护固化	is_supported 未被当可执行闸	-	断言指针	-	closed	报告第三节 P8
+P9	review-P9	-	已防护固化	占用 Unknown 不折空闲	-	断言指针	-	closed	报告第三节 P9
+P10	review-P10	-	已防护固化	读失败与无记录分开	-	断言指针	-	closed	报告第三节 P10
+P11	review-P11	-	已防护固化	令牌不可复制复用	-	断言指针	-	closed	报告第三节 P11
+P12	review-P12	-	已防护固化	撤销回放写前重核	-	断言指针	-	closed	报告第三节 P12
+P13	review-P13	-	已防护固化	短读 EOF 不折零填	-	断言指针	-	closed	报告第三节 P13
+P14	review-P14	-	已防护固化	GPT/MBR 解析越界与算术闸	-	断言指针	-	closed	报告第三节 P14
+P15	review-P15	-	已防护固化	子进程生命周期与通道面	-	断言指针	-	closed	报告第三节 P15
+P16	review-P16	-	已防护固化	帧序号 CRC 解码顺序	-	断言指针	-	closed	报告第三节 P16
+P17	review-P17	-	已防护固化	拒绝/未同步/待恢复均非零	-	断言指针	-	closed	报告第三节 P17
+P18	review-P18	-	已防护固化	身份失败不用 alias 兜底	-	断言指针	-	closed	报告第三节 P18
+P19	review-P19	-	已防护固化	记录目录 0700 与原子写	-	断言指针	-	closed	报告第三节 P19
+P20	review-P20	-	已防护固化	argv 结构化无 shell	-	断言指针	-	closed	报告第三节 P20
+X01	交接-A4	-	free_right 只看起点不成立	used_ranges 只收已定义不重叠分区	-	-	-	stale	报告归为 stale
+X02	交接-A4	B	越界折 0 改显式拒绝	resize.rs grow_ceiling checked_sub	-	decide 单测	-	open	替换 unwrap_or(0)
+X03	交接-A6	B	块设备写做长度上界	写通道按打开时 len 对齐文件分支	-	platform 单测	-	open	文件分支已有上界
+X04	交接-shrink_scope	-	删除无消费者字段	删除 Profile.shrink_scope 与 ShrinkScope	M2	profile 消费闸	-	open	单设备约束由占用闸表达
+X05	plan-v5-S2	-	载体使用已打开句柄	TargetHandle::raw_fd + Disk 持句柄	-	tests/carrier.rs	-	open	qemu 不再按路径重开
+X06	plan-v5-stale	-	改写过期描述	R3/R5/S5 已落地	-	-	-	stale	见 stale-docs.tsv
+X07	交接-B2	C	卷标回读命令各族不同	负向声明 D-LABEL-READBACK	M14	-	-	bounded-unknown	静态不可定

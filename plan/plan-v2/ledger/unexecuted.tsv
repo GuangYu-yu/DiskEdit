@@ -1,0 +1,5 @@
+claim	matrix_row	missing_environment	owner	blocked_claims
+ENV-01	G7	旧版基线二进制（DISKEDIT_BASELINE）未构建/未设置	待定	G7 等价对照
+ENV-02	G8	Linux + root + QEMU 载体夹具	待定	G5/G8 特权与故障注入
+ENV-03	G1	macOS 与 aarch64 目标未全部安装	待定	G1 六目标静态检查
+ENV-04	G10	独立复核人/独立代理	待定	G10/G13 证据签字
