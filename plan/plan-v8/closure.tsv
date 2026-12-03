@@ -1,23 +1,24 @@
+# 锚定于实现分支 HEAD 157d2ba（test 与实现分支共享同一棵树，evidence 列指向该树中的测试名）
 root	item	location	mechanism	red_case	mutation	gate	evidence	status
-R-甲	L08/L-01	src/app/decide/filesystem.rs:119-125 + src/app/execute/preflight.rs:198	GeometryPlan 构造期不可空，verify_geometry 凭据缺失即拒绝	geometry_empty_refuses	空表分支改回 Ok(())	G1	v8-R-甲-*.log	pending
-R-甲	L10/O-02	src/app/observe/table.rs:435-440	bytes==0 参与越界核对	geometry_empty_refuses	恢复 bytes==0 跳过	G1	v8-R-甲-*.log	pending
-R-甲	L13/P-03	src/platform/mod.rs:762	删除 content_occupancy_at 默认体	missing_occupancy_is_error	默认体改回 Ok(Idle)	G1	v8-R-甲-*.log	pending
-R-甲	L04/F-02	src/app/execute/filesystem.rs:1550	unwrap_or(1) 改传播错误	zero_sector_refuses	塞回 unwrap_or	G1	v8-R-甲-*.log	pending
-R-甲	L02/L2-05 + L01/F11	decide/step.rs add_slot 与解析出口	零长度条目构造期拒绝	zero_length_entry_refused	放行分支恢复	G1	v8-R-甲-*.log	pending
-R-乙	L05/L3-26	crates/core/src/table/stamp.rs:17	stamp_regions(&plan) 单点派生，采样=被保护	mid_table_drift_refuses	采样退回三扇区	G1	v8-R-乙-*.log	pending
-R-乙	L05/L3-13 + L10/O-05	src/app/execute/preflight.rs:149-157,198	计划凭据构造期强制，preflight 删回退	missing_stamp_refuses	回退路径恢复	G1	v8-R-乙-*.log	pending
-R-丙	L02/L2-04 + L10/O-01	crates/core/src/table/mbr/extended.rs:87-93	链接槽非法类型返回链损坏变体	link_slot_invalid_type_is_damage	current=0 恢复	G1	v8-R-丙-*.log	pending
-R-丙	L03/R4	crates/core/src/record/frame.rs 解码	来源未定义位拒绝	undefined_source_bit_refused	静默忽略恢复	G1	v8-R-丙-*.log	pending
-R-丁	L12 + L13/P-07	src/platform/linux/mod.rs:202-228	ToolOutcome 三态 + run deadline	timeout_kills_and_reports_indeterminate	删除 deadline/退回 Option	G3	v8-R-丁-*.log	pending
-R-丁	L11/F-03（结局）	src/app/lvm.rs:88	Indeterminate 不折成 Failed	indeterminate_is_not_failed	折回 Failed	G3	v8-R-丁-*.log	pending
-R-丁	L12 附带	src/platform/linux/carrier/protocol.rs:413-417	applied 回执缺 blocks/block_size 即协议错误	missing_applied_fields_refused	字段缺失放行恢复	G3	v8-R-丁-*.log	pending
-R-戊	L07/F2 + L05/L3-23	src/app/execute/transaction.rs:208-258 + src/app/lvm.rs	绝对量下发 + 读回核对，恢复器可判定	relative_quantity_refused, postpower_window_is_decidable	退回相对量	G1	v8-R-戊-*.log	pending
-R-戊	L04/F-03	src/app/execute/filesystem.rs f2fs grow	补尺寸探针或登记 residual，二选一	f2fs_either_probe_or_declared	—	declarations	v8-R-戊-*.log	pending
-R-戊	L09/R-01	src/app/decide/resize.rs	btrfs 在线收缩判定层真实下界，与 verify_btrfs_size 单点对齐	btrfs_floor_computed	委托口径恢复	G2	v8-R-戊-*.log	pending
-R-己	L09/U-01	src/app/decide/undo.rs:207-235 vs execute/undo.rs:215-224,279-283	postimage 判据收归 core 谓词，执行层引用	decide_rejects_missing_postimage	粘回复述文本	G2	v8-R-己-*.log	pending
-R-己	X02/2.3	原像校验三层	三层调用同一谓词	decide_rejects_missing_postimage	单层复写	G2	v8-R-己-*.log	pending
-R-己	L07/F1	src/app/execute/transaction.rs:316-325	RecordSession::commit 拆三态（对齐 relocate_session 形状）	commit_reports_record_left	并回单态	G2	v8-R-己-*.log	pending
-R-己	L05/L3-09	crates/core/src/record	Digest 按域 newtype（PhantomData 域标签）	single_construction	改回 [u8;16] 同型	single_construction	v8-R-己-*.log	pending
-登记	错误折叠链（6 提交）	main 7e94a4e..0f88d3f	由 R-甲+R-丙+G1 类闸关闭	立闸即红（5 残例）	G1 变异自证	G1	v8-R-甲-red.log	closed-by-R-甲-R-丙
-登记	O_DIRECT 载体链（4 提交）	main 3c143ca..5fa71e2	5fa71e2 已落根形式，契约测试在位	—	—	—	既有契约测试日志	closed
-登记	格式标识 churn（3 轮）	main 1a527c2 终态	declarations 负向声明：标识更名即外来格式	—	—	declarations	v8-T7-*.log	pending
+R-甲	L08/L-01	src/app/decide/filesystem.rs:121 + src/app/execute/preflight.rs:180	GeometryPlan 构造期不可空，verify_geometry 凭据缺失即拒绝	geometry_that_changed_since_planning_is_refused_before_writing	空表分支改回 Ok(())	G1	v8-R-甲-*.log	closed
+R-甲	L10/O-02	src/app/observe/table.rs:435-440	bytes==0 参与越界核对	an_mbr_table_too_short_for_entries_is_not_an_empty_table	恢复 bytes==0 跳过	G1	v8-R-甲-*.log	closed
+R-甲	L13/P-03	src/platform/mod.rs:831 + src/platform/linux/mod.rs:157 + src/platform/windows/mod.rs:85	删除 content_occupancy_at 默认体，两个只读宿主显式 not_supported	an_image_partition_with_unknown_content_is_refused	默认体改回 Ok(Idle)	G1	v8-R-甲-*.log	closed
+R-甲	L04/F-02	src/app/execute/filesystem.rs:1550	unwrap_or(1) 改传播错误	a_block_device_without_a_reported_sector_size_is_refused	塞回 unwrap_or	G1	v8-R-甲-*.log	closed
+R-甲	L02/L2-05 + L01/F11	src/app/decide/step.rs add_slot 与解析出口	零长度条目构造期拒绝	an_online_filesystem_step_without_declared_regions_is_refused	放行分支恢复	G1	v8-R-甲-*.log	closed
+R-乙	L05/L3-26	crates/core/src/table/stamp.rs:18-32	stamp_regions 单点派生，首尾完整元数据窗口即被保护区	a_stale_backup_and_protective_mbr_are_reported_before_the_write	采样退回三扇区	G1	v8-R-乙-*.log	closed
+R-乙	L05/L3-13 + L10/O-05	src/app/decide/plan.rs:48 + src/app/execute/preflight.rs:132	Plan::write 构造期强制整表摘要，recover_write 为记录链唯一豁免，preflight 删除步骤级回退	write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption	恢复 with_stamp 或步骤级回退	G1	v8-R-乙-*.log	closed
+R-丙	L02/L2-04 + L10/O-01	crates/core/src/table/mbr/extended.rs:69,89-96	链接槽非法类型返回链损坏变体	rejects_a_link_slot_that_is_not_an_extended_partition	current=0 恢复	G1	v8-R-丙-*.log	closed
+R-丙	L03/R4	crates/core/src/record/frame.rs:173-174	来源未定义位拒绝	unknown_kind_and_reserved_flags_are_rejected	静默忽略恢复	G1	v8-R-丙-*.log	closed
+R-丁	L12 + L13/P-07	src/platform/linux/mod.rs:202-228	ToolOutcome 三态 + run deadline	a_child_that_outlives_its_deadline_is_reported_as_timed_out	删除 deadline/退回 Option	G3	v8-R-丁-*.log	closed
+R-丁	L11/F-03（结局）	src/app/lvm.rs:88	Indeterminate 不折成 Failed	a_tool_without_an_exit_status_is_indeterminate	折回 Failed	G3	v8-R-丁-*.log	closed
+R-丁	L12 附带	src/platform/linux/carrier/protocol.rs:413-417	applied 回执缺 blocks/block_size 即协议错误	an_applied_result_without_a_geometry_field_is_a_protocol_error	字段缺失放行恢复	G3	v8-R-丁-*.log	closed
+R-戊	L07/F2 + L05/L3-23	src/app/execute/transaction.rs:208-258 + src/app/lvm.rs:788-862	绝对量下发与读回判定；中断窗口内"是否已按原计划到位"无落盘记录可独立判定，登记 D-DECIDABLE（01 分册 D4 原文）	a_read_back_below_the_recorded_target_is_not_success	读回判定改回无条件成功	G1	v8-R-戊-*.log; D-DECIDABLE	deferred(residual)
+R-戊	L04/F-03	src/app/execute/filesystem.rs f2fs grow	f2fs 无尺寸读回，成功只凭退出码，登记 D-DECIDABLE（01 分册 D4 原文）	a_family_without_a_probe_is_unsupported_not_success	—	declarations	declarations:D-DECIDABLE	deferred(residual)
+R-戊	L09/R-01	src/app/decide/resize.rs	btrfs 在线收缩真实下界由执行期工具判定，判定层不预判，登记 D-DECIDABLE（01 分册 D4 原文）	a_btrfs_shrink_only_requires_the_filesystem_to_fit	委托口径恢复	G2	v8-R-戊-*.log; D-DECIDABLE	deferred(residual)
+R-己	L09/U-01	src/app/decide/undo.rs:207-235 vs src/app/execute/undo.rs:215-224,279-283	postimage 判据收归 core 谓词，执行层引用	a_preimage_whose_digest_disagrees_with_its_bytes_is_refused	粘回复述文本	G2	v8-R-己-*.log	closed
+R-己	X02/2.3	原像校验三层	三层调用同一谓词	recorded_preimage_integrity_lives_in_one_core_predicate	单层复写	G2	v8-R-己-*.log	closed
+R-己	L07/F1	src/app/execute/transaction.rs:316-325	RecordSession::commit 拆三态（对齐 relocate_session 形状）	a_record_session_commit_reports_record_left_when_cleanup_fails	并回单态	G2	v8-R-己-*.log	closed
+R-己	L05/L3-09	crates/core/src/record	域分离由域标签闸保证；类型化登记 D5 residual，撤回条件：域标签闸失职、或新增摘要域时类型化	each_name_is_registered_at_its_owning_file	改回 [u8;16] 同型	single_construction	v8-R-己-*.log; D5	deferred(residual)
+ledger	错误折叠链（6 提交）	main 7e94a4e..0f88d3f	由 R-甲+R-丙+G1 类闸关闭	—	—	G1	v8-R-甲-red.log	closed-by-R-甲-R-丙
+ledger	O_DIRECT 载体链（4 提交）	main 3c143ca..5fa71e2	5fa71e2 已落根形式，契约测试在位	—	—	—	既有契约测试日志	closed
+ledger	格式标识 churn（3 轮）	main 1a527c2 终态	declarations 负向声明：标识更名即外来格式	—	—	declarations	declarations:D-FORMAT	closed
