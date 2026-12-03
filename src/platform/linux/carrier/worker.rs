@@ -203,14 +203,14 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
     let mounted = match platform.run(
         Program::Mount,
         &[device.display().to_string(), mount.display().to_string()],
+        crate::platform::TOOL_DEADLINE,
     ) {
-        Ok(run) if run.code == Some(0) => run,
+        Ok(run) if run.succeeded() => run,
         Ok(run) => {
             remove_empty_directory_best_effort(platform, &mount);
             return Reply::Failed(format!(
-                "mount exited {}: {}",
-                run.code
-                    .map_or("by a signal".to_owned(), |code| code.to_string()),
+                "mount {}: {}",
+                run.outcome_text(),
                 run.stderr.trim()
             ));
         }
@@ -253,8 +253,9 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
             "{} has no online grow program",
             request.filesystem.as_str()
         )),
-        Some((program, args)) => match platform.run(program, &args) {
-            Ok(run) if run.code == Some(0) => {
+        Some((program, args)) => match platform.run(program, &args, crate::platform::TOOL_DEADLINE)
+        {
+            Ok(run) if run.succeeded() => {
                 if request.filesystem == FsKind::Ext {
                     match read_ext_geometry(platform, &device_text, request.bytes) {
                         Ok(report) => Reply::Applied(report),
@@ -268,10 +269,9 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
                 }
             }
             Ok(run) => Reply::Failed(format!(
-                "{} exited {}: {}",
+                "{} {}: {}",
                 platform.tool_name(program),
-                run.code
-                    .map_or("by a signal".to_owned(), |code| code.to_string()),
+                run.outcome_text(),
                 run.stderr.trim()
             )),
             Err(error) => Reply::Failed(error.to_string()),
@@ -280,15 +280,18 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
 
     // 临时挂载点只在卸载成功后回收：卸载失败、被信号终止或出错都保留目录，
     // 避免文件系统仍挂着时删掉挂载点而留下残留。
-    match platform.run(Program::Umount, &[mount_text]) {
+    match platform.run(
+        Program::Umount,
+        &[mount_text],
+        crate::platform::TOOL_DEADLINE,
+    ) {
         Ok(run) if execution::may_remove_after_umount(&run) => {
             remove_empty_directory_best_effort(platform, &mount);
         }
         Ok(run) => {
             return Reply::Failed(format!(
-                "umount exited {}: {}",
-                run.code
-                    .map_or("by a signal".to_owned(), |code| code.to_string()),
+                "umount {}: {}",
+                run.outcome_text(),
                 run.stderr.trim()
             ));
         }
@@ -304,13 +307,16 @@ fn read_ext_geometry(
     expected: u64,
 ) -> Result<crate::platform::OnlineReport, String> {
     let run = platform
-        .run(Program::Dumpe2fs, &["-h".to_owned(), device.to_owned()])
+        .run(
+            Program::Dumpe2fs,
+            &["-h".to_owned(), device.to_owned()],
+            crate::platform::TOOL_DEADLINE,
+        )
         .map_err(|error| error.to_string())?;
-    if run.code != Some(0) {
+    if !run.succeeded() {
         return Err(format!(
-            "dumpe2fs exited {}: {}",
-            run.code
-                .map_or("by a signal".to_owned(), |code| code.to_string()),
+            "dumpe2fs {}: {}",
+            run.outcome_text(),
             run.stderr.trim()
         ));
     }

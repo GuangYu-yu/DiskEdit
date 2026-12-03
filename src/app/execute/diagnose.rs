@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use crate::app::decide::report::{CheckQuery, CheckTarget};
-use crate::platform::{Platform, PlatformError};
+use crate::platform::{Platform, PlatformError, ToolOutcome};
 
 /// 一次检查的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub fn run(platform: &dyn Platform, query: &CheckQuery) -> DiagnoseResult {
         .map(|flag| (*flag).to_owned())
         .collect();
     args.push(device.device().display().to_string());
-    let run = match platform.run(query.program, &args) {
+    let run = match platform.run(query.program, &args, crate::platform::TOOL_DEADLINE) {
         Ok(run) => run,
         Err(error) => {
             return DiagnoseResult::Refused {
@@ -60,7 +60,7 @@ pub fn run(platform: &dyn Platform, query: &CheckQuery) -> DiagnoseResult {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    match classify(run.code, &output) {
+    match classify(&run.outcome, &output) {
         Verdict::Clean => DiagnoseResult::Clean {
             message: format!(
                 "check done on partition #{} ({})",
@@ -101,13 +101,13 @@ enum Verdict {
     Environment,
 }
 
-fn classify(code: Option<i32>, output: &str) -> Verdict {
-    match code {
-        Some(0) if reports_problem(output) => Verdict::Problems,
-        Some(0) => Verdict::Clean,
-        Some(_) if is_pre_run_refusal(output) => Verdict::Refused,
-        Some(_) => Verdict::Problems,
-        None => Verdict::Environment,
+fn classify(outcome: &ToolOutcome, output: &str) -> Verdict {
+    match outcome {
+        ToolOutcome::Succeeded if reports_problem(output) => Verdict::Problems,
+        ToolOutcome::Succeeded => Verdict::Clean,
+        ToolOutcome::Failed(_) if is_pre_run_refusal(output) => Verdict::Refused,
+        ToolOutcome::Failed(_) => Verdict::Problems,
+        ToolOutcome::Indeterminate(_) => Verdict::Environment,
     }
 }
 
@@ -198,6 +198,7 @@ fn suffix(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Verdict, classify, is_pre_run_refusal, reports_problem};
+    use crate::platform::ToolOutcome;
 
     #[test]
     fn refusal_markers_split_from_reported_problems() {
@@ -221,7 +222,7 @@ mod tests {
         assert!(reports_problem("Pass 1: corrupt filesystem found"));
         assert!(reports_problem("ERROR: checksum mismatch on volume"));
         assert!(matches!(
-            classify(Some(0), "check: corrupt volume found"),
+            classify(&ToolOutcome::Succeeded, "check: corrupt volume found"),
             Verdict::Problems
         ));
     }
@@ -232,7 +233,10 @@ mod tests {
             "Pass 1: Checking inodes, blocks, and sizes\nClean"
         ));
         assert!(matches!(
-            classify(Some(0), "Pass 1: Checking inodes, blocks, and sizes"),
+            classify(
+                &ToolOutcome::Succeeded,
+                "Pass 1: Checking inodes, blocks, and sizes"
+            ),
             Verdict::Clean
         ));
     }
@@ -242,6 +246,9 @@ mod tests {
         // 干净输出里出现 `missing`/`failed` 这类宽泛词不能判成 Problems。
         let clean = "Pass 1: 0 missing blocks; an optional attribute check failed to report";
         assert!(!reports_problem(clean));
-        assert!(matches!(classify(Some(0), clean), Verdict::Clean));
+        assert!(matches!(
+            classify(&ToolOutcome::Succeeded, clean),
+            Verdict::Clean
+        ));
     }
 }

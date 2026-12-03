@@ -64,17 +64,19 @@ pub fn walk_extended(
         }
         if !data.is_empty() {
             ensure_boot(data.boot, current)?;
+            if data.size_lba == 0 {
+                // 有类型却不声明长度：这不是空槽，而是自相矛盾的记录。
+                return Err(TableError::ExtendedEntryZeroLength { lba: current });
+            }
             let start = current.checked_add(u64::from(data.start_lba)).ok_or(
                 TableError::InvalidGeometry("logical partition start overflow"),
             )?;
             // 逻辑分区的绝对起止同样必须在容器内；否则写路径会拿到越界区间。
             ensure_in_container(start, base, end)?;
-            if data.size_lba > 0 {
-                let last = start.checked_add(u64::from(data.size_lba) - 1).ok_or(
-                    TableError::InvalidGeometry("logical partition end overflow"),
-                )?;
-                ensure_in_container(last, base, end)?;
-            }
+            let last = start.checked_add(u64::from(data.size_lba) - 1).ok_or(
+                TableError::InvalidGeometry("logical partition end overflow"),
+            )?;
+            ensure_in_container(last, base, end)?;
             logical.push(MbrEntry {
                 boot: data.boot,
                 part_type: data.part_type,
@@ -88,8 +90,15 @@ pub fn walk_extended(
             current = current
                 .checked_add(u64::from(link.start_lba))
                 .ok_or(TableError::InvalidGeometry("next EBR overflow"))?;
-        } else {
+        } else if link.is_empty() {
             current = 0;
+        } else {
+            // 链接槽有内容却不是扩展类型：链在这里断了，但它不是链尾。继续走会把
+            // 后续扇区当成不存在，按链损坏拒绝而不是替盘面猜一个结束点。
+            return Err(TableError::ExtendedLinkNotExtended {
+                lba: current,
+                part_type: link.part_type,
+            });
         }
     }
     Ok(logical)
@@ -271,6 +280,28 @@ mod tests {
                 lba: 100,
                 boot: 0x42
             })
+        );
+    }
+
+    #[test]
+    fn rejects_a_link_slot_that_is_not_an_extended_partition() {
+        // 链接槽有内容但类型是普通数据分区：链在此断掉，不能当成链尾。
+        let image = ebr(Some((0x83, 10, 0)), Some((0x83, 1, 10)));
+        assert_eq!(
+            walk_extended(100, WIDE, |_| Ok(image.clone())),
+            Err(TableError::ExtendedLinkNotExtended {
+                lba: 100,
+                part_type: 0x83
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_logical_entry_that_declares_no_sectors() {
+        let image = ebr(None, Some((0x83, 1, 0)));
+        assert_eq!(
+            walk_extended(100, WIDE, |_| Ok(image.clone())),
+            Err(TableError::ExtendedEntryZeroLength { lba: 100 })
         );
     }
 

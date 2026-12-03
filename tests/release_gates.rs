@@ -60,7 +60,7 @@ fn preimage_frame(seq: u32, data: &[u8]) -> Frame {
         regions: vec![Preimage {
             offset: 512,
             len: data.len() as u64,
-            digest: [0x33; 16],
+            digest: diskedit_core::record::seal::content_digest16(data),
             data: data.to_vec(),
             after: Vec::new(),
         }],
@@ -280,7 +280,7 @@ mod cli {
             regions: vec![Preimage {
                 offset: 512,
                 len: data.len() as u64,
-                digest: [0x33; 16],
+                digest: diskedit_core::record::seal::content_digest16(data),
                 data: data.to_vec(),
                 after: Vec::new(),
             }],

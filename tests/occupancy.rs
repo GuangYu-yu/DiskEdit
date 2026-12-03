@@ -200,6 +200,7 @@ impl Platform for Memory {
         &self,
         _program: diskedit_core::fs::Program,
         _args: &[String],
+        _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         Err(PlatformError::not_supported("no tools"))
     }
@@ -267,9 +268,13 @@ fn table_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::deci
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"))
-        .expect("写计划需要强身份")
-        .with_occupancy(occupancy);
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp_of(bytes),
+    )
+    .expect("写计划需要强身份")
+    .with_occupancy(occupancy);
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("确认应成立")
 }
@@ -339,9 +344,13 @@ fn move_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::decid
         },
         vec![table_region],
     );
-    let plan = Plan::write(vec![data, table], IDENTITY.try_strong().expect("强身份"))
-        .expect("写计划需要强身份")
-        .with_occupancy(occupancy);
+    let plan = Plan::write(
+        vec![data, table],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp_of(bytes),
+    )
+    .expect("写计划需要强身份")
+    .with_occupancy(occupancy);
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("确认应成立")
 }

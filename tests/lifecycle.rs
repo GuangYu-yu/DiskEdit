@@ -12,7 +12,7 @@ use diskedit::app::observe::table::{TableView, guid_text, observe};
 use diskedit::app::report::exit;
 use diskedit::platform::{
     LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry, StateLock,
-    TargetHandle, TargetKind, ToolRun,
+    TargetHandle, TargetKind, ToolOutcome, ToolRun,
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
@@ -21,6 +21,7 @@ use diskedit_core::record::{self, FrameKind};
 use diskedit_core::region::Region;
 use diskedit_core::table::Guid;
 use diskedit_core::table::create::gpt_content;
+use diskedit_core::table::stamp::{stamp_regions, table_stamp};
 
 const IDENTITY: Fingerprint = Fingerprint::strong([0x11; 32]);
 
@@ -146,6 +147,9 @@ impl Platform for Memory {
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(Occupancy::Idle)
     }
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
 
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
@@ -197,10 +201,19 @@ impl Platform for Memory {
         Ok(())
     }
 
-    fn run(&self, program: Program, _args: &[String]) -> PlatformResult<ToolRun> {
+    fn run(
+        &self,
+        program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
         self.calls.lock().unwrap().push(program);
         Ok(ToolRun {
-            code: Some(self.exit_code),
+            outcome: if self.exit_code == 0 {
+                ToolOutcome::Succeeded
+            } else {
+                ToolOutcome::Failed(self.exit_code)
+            },
             stdout: String::new(),
             stderr: "injected tool failure".to_owned(),
         })
@@ -252,7 +265,7 @@ impl Platform for Memory {
 }
 
 /// 整盘上的 swap 分区：`start_bytes` 起的分区按 `bytes` 重建。
-fn swap_plan(start_bytes: u64, bytes: u64) -> ConfirmedPlan {
+fn swap_plan(start_bytes: u64, bytes: u64, stamp: [u8; 32]) -> ConfirmedPlan {
     let region = Region::sized(start_bytes, bytes).expect("swap 区间可构造");
     let step = Step::new(
         StepKind::RebuildSwap {
@@ -262,10 +275,19 @@ fn swap_plan(start_bytes: u64, bytes: u64) -> ConfirmedPlan {
         },
         vec![region],
     );
-    let plan =
-        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("swap 计划可构造");
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), stamp)
+        .expect("swap 计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
+}
+
+fn image_stamp(bytes: &[u8]) -> [u8; 32] {
+    let parts: Vec<Vec<u8>> = stamp_regions(bytes.len() as u64, 512)
+        .into_iter()
+        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
+        .collect();
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    table_stamp(&refs)
 }
 
 #[test]
@@ -274,9 +296,10 @@ fn a_failed_swap_rebuild_is_not_success_and_leaves_no_completed_marker() {
     let mut image = vec![0u8; usize::try_from(DISK_BYTES).expect("镜像尺寸可表示")];
     image[1036..1052].copy_from_slice(&[0x22; 16]);
     image[1052..1056].copy_from_slice(b"SWAP");
+    let plan = swap_plan(0, DISK_BYTES, image_stamp(&image));
     let platform = Memory::new(image, 1);
 
-    let outcome = filesystem::run(&platform, Path::new("/dev/sda"), &swap_plan(0, DISK_BYTES));
+    let outcome = filesystem::run(&platform, Path::new("/dev/sda"), &plan);
 
     assert!(!outcome.succeeded(), "工具失败不得报成功：{outcome:?}");
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);

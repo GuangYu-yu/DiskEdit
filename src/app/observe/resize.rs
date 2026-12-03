@@ -542,12 +542,13 @@ fn probe_min_bytes(
         .run(
             Program::Resize2fs,
             &["-P".to_owned(), device.path().to_owned()],
+            crate::platform::TOOL_DEADLINE,
         )
         .map_err(|error| error.to_string())?;
-    if run.code != Some(0) {
+    if !run.succeeded() {
         return Err(format!(
-            "the minimum-size probe (-P) exited {:?}: {}",
-            run.code,
+            "the minimum-size probe (-P) {}: {}",
+            run.outcome_text(),
             run.stderr.trim()
         ));
     }
@@ -563,12 +564,13 @@ fn probe_min_bytes(
         .run(
             Program::Dumpe2fs,
             &["-h".to_owned(), device.path().to_owned()],
+            crate::platform::TOOL_DEADLINE,
         )
         .map_err(|error| error.to_string())?;
-    if run.code != Some(0) {
+    if !run.succeeded() {
         return Err(format!(
-            "the superblock probe (-h) exited {:?}: {}",
-            run.code,
+            "the superblock probe (-h) {}: {}",
+            run.outcome_text(),
             run.stderr.trim()
         ));
     }
@@ -596,12 +598,13 @@ fn probe_ntfs_min_bytes(
                 "--force".to_owned(),
                 device.path().to_owned(),
             ],
+            crate::platform::TOOL_DEADLINE,
         )
         .map_err(|error| error.to_string())?;
-    if run.code != Some(0) {
+    if !run.succeeded() {
         return Err(format!(
-            "the ntfs minimum-size probe (--info) exited {:?}: {}",
-            run.code,
+            "the ntfs minimum-size probe (--info) {}: {}",
+            run.outcome_text(),
             run.stderr.trim()
         ));
     }

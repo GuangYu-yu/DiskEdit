@@ -98,6 +98,25 @@ pub struct Preimage {
     pub after: Vec<u8>,
 }
 
+impl Preimage {
+    /// 原像与写后字节必须与区间长度、摘要彼此自洽。
+    ///
+    /// 这是记录内一段区间是否可回放/可完成的唯一判据：编码、解码与两层恢复
+    /// 都引用它，任何一层都不再各写一份长度与摘要比较。
+    pub fn verify(&self) -> Result<(), FrameError> {
+        if !self.data.is_empty() && self.data.len() as u64 != self.len {
+            return Err(FrameError::PreimageLengthMismatch);
+        }
+        if !self.after.is_empty() && self.after.len() != self.data.len() {
+            return Err(FrameError::PostimageLengthMismatch);
+        }
+        if seal::content_digest16(&self.data) != self.digest {
+            return Err(FrameError::RegionDigestMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// 一帧记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -123,12 +142,7 @@ impl Frame {
         out.push(flags_of(self));
         out.extend_from_slice(&region_count.to_le_bytes());
         for region in &self.regions {
-            if !region.data.is_empty() && region.data.len() as u64 != region.len {
-                return Err(FrameError::PreimageLengthMismatch);
-            }
-            if !region.after.is_empty() && region.after.len() != region.data.len() {
-                return Err(FrameError::PostimageLengthMismatch);
-            }
+            region.verify()?;
             let data_len =
                 u32::try_from(region.data.len()).map_err(|_| FrameError::PreimageTooLarge)?;
             let after_len =
@@ -201,24 +215,17 @@ impl Frame {
                 return Err(FrameError::Incomplete);
             }
             let after = bytes[after_at..after_end].to_vec();
-            if !after.is_empty() && after.len() != data_len {
-                return Err(FrameError::PostimageLengthMismatch);
-            }
             let data = bytes[header_end..data_end].to_vec();
-            if !data.is_empty() && data.len() as u64 != len {
-                return Err(FrameError::PreimageLengthMismatch);
-            }
             Region::sized(offset, len).map_err(|_| FrameError::RegionGeometry { offset, len })?;
-            if seal::content_digest16(&data) != digest {
-                return Err(FrameError::RegionDigestMismatch);
-            }
-            regions.push(Preimage {
+            let region = Preimage {
                 offset,
                 len,
                 digest,
                 data,
                 after,
-            });
+            };
+            region.verify()?;
+            regions.push(region);
             cursor = after_end;
         }
         let intent_at = cursor;
@@ -410,9 +417,12 @@ mod tests {
         let mut original = frame(0, FrameKind::Preimage, false);
         original.regions[0].len = 64;
         original.regions[0].data = vec![0xab; 64];
-        original.regions[0].digest = [0xff; PREIMAGE_DIGEST_BYTES];
+        original.regions[0].digest = seal::content_digest16(&original.regions[0].data);
         let mut bytes = Vec::new();
         original.encode_into(&mut bytes).expect("编码应成立");
+        // 篡改登记摘要：原像字节仍与长度自洽，只有摘要不符。
+        let digest_at = FRAME_PREFIX_BYTES + 16;
+        bytes[digest_at..digest_at + PREIMAGE_DIGEST_BYTES].fill(0xff);
         assert!(matches!(
             Frame::parse(&bytes),
             Err(FrameError::RegionDigestMismatch)

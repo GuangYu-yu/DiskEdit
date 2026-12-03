@@ -13,7 +13,7 @@ use diskedit_core::record::{
 };
 use diskedit_core::region::Region;
 
-use super::{LOCK_FILE, Mint, preimage};
+use super::{Commit, LOCK_FILE, Mint, preimage};
 use crate::app::execute::token::SessionId;
 use crate::app::execute::{ExecError, Recorded};
 use crate::app::observe::records::{RECORD_FILE, hex16};
@@ -24,20 +24,6 @@ type ResumePoint = (u64, [u8; 16]);
 
 /// 执行失败与"目标是否可能已被写过"的成对结果。
 type ExecFailure = (ExecError, bool);
-
-/// 提交结果。
-///
-/// 提交由两步组成：先写终态帧，再删除记录。两步各自会失败，失败后的盘面状态
-/// 不同，因此结果不能折叠成一个布尔；走到提交时目标字节必然已经写过（本次或
-/// 上一次运行），任何一步失败都要按"已写、待恢复"报告，不能报"未写"。
-pub(crate) enum Commit {
-    /// 终态帧已落盘且记录已清理。
-    Clean,
-    /// 终态帧已落盘，记录未清理：事务已提交，只剩清理。
-    RecordLeft(ExecError),
-    /// 终态帧未落盘：事务未收尾，盘上仍是不带终态帧的记录。
-    Unfinished(ExecError),
-}
 
 /// 一次搬移/复制的记录现场。
 pub(crate) struct Session<'a> {

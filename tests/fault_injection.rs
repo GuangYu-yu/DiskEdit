@@ -265,6 +265,9 @@ impl Platform for Memory {
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(self.occupancy.lock().unwrap().clone())
     }
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
@@ -287,6 +290,7 @@ impl Platform for Memory {
         &self,
         _program: diskedit_core::fs::Program,
         _args: &[String],
+        _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         Err(PlatformError::not_supported("no tools"))
     }
@@ -413,8 +417,12 @@ fn move_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
         vec![table_region],
     );
 
-    let plan = Plan::write(vec![data, table], IDENTITY.try_strong().expect("强身份"))
-        .expect("写计划需要强身份");
+    let plan = Plan::write(
+        vec![data, table],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp,
+    )
+    .expect("写计划需要强身份");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("确认应成立")
 }
@@ -457,9 +465,9 @@ fn a_step_cannot_mint_a_second_write_token() {
 
 #[test]
 fn a_failed_source_read_changes_nothing_and_reports_no_mutation() {
-    // 前三次读取用于写前表戳（首/次/末扇区），第四次是数据步的源读。
+    // 写前表戳在 8 KiB 目标上只需一次读；第二次读就是数据步的第一个源块。
     let (outcome, memory) = run(Faults {
-        fail_read: Some(4),
+        fail_read: Some(2),
         ..Faults::default()
     });
     assert_eq!(
@@ -706,7 +714,12 @@ fn table_plan(bytes: &[u8]) -> Plan {
         },
         vec![region],
     );
-    Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("表计划可构造")
+    Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp_of(bytes),
+    )
+    .expect("表计划可构造")
 }
 
 /// 只含一次表写的已确认计划；表区就是 LBA0。
@@ -801,14 +814,8 @@ fn geometry_that_changed_since_planning_is_refused_before_writing() {
     let mut bytes = mbr_bytes();
     bytes[446 + 8..446 + 12].copy_from_slice(&9u32.to_le_bytes());
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
-    let plan = confirm(
-        table_plan(&bytes)
-            .with_stamp(stamp_of(&bytes))
-            .with_geometry(geometry()),
-        true,
-        &current,
-    )
-    .expect("计划可确认");
+    let plan =
+        confirm(table_plan(&bytes).with_geometry(geometry()), true, &current).expect("计划可确认");
     let memory = Memory::new(bytes.clone(), Faults::default());
     let outcome = table::run(&memory, Path::new("memory"), &plan);
     assert_eq!(outcome.state(), ExecutionState::Unwritten);
@@ -828,7 +835,6 @@ fn unchanged_evidence_lets_the_table_write_commit() {
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     let plan = confirm(
         table_plan(&bytes)
-            .with_stamp(stamp_of(&bytes))
             .with_occupancy(idle_occupancy())
             .with_geometry(geometry()),
         true,
@@ -862,7 +868,7 @@ fn a_target_smaller_than_one_sector_is_refused_before_writing() {
 #[test]
 fn a_plan_without_a_table_write_step_never_touches_the_target() {
     let step = Step::new(StepKind::Inspect, Vec::new());
-    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"))
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), [0; 32])
         .expect("只读步骤也可装入写计划");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     let plan = confirm(plan, true, &current).expect("计划可确认");
@@ -914,7 +920,8 @@ fn a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid() {
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("计划可构造");
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), [0; 32])
+        .expect("计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     let plan = confirm(plan, true, &current).expect("计划可确认");
     let outcome = diskedit::app::execute::lvm::run(

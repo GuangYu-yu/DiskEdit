@@ -152,6 +152,9 @@ impl Platform for Memory {
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(Occupancy::Idle)
     }
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
@@ -171,6 +174,7 @@ impl Platform for Memory {
         &self,
         _program: diskedit_core::fs::Program,
         _args: &[String],
+        _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         Err(PlatformError::not_supported("no tools"))
     }
@@ -285,8 +289,8 @@ fn intent_frame() -> Frame {
 
 fn confirmed(mode: RecoverMode, regions: Vec<Region>) -> ConfirmedPlan {
     let step = Step::new(StepKind::RecoverRecords { mode }, regions);
-    let plan =
-        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("写计划需要强身份");
+    let plan = Plan::recover_write(vec![step], IDENTITY.try_strong().expect("强身份"))
+        .expect("写计划需要强身份");
     let current = diskedit_core::evidence::Observation::known(
         IDENTITY,
         diskedit_core::evidence::Source::new("test"),

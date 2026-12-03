@@ -104,7 +104,7 @@ pub(super) fn execute_plan(
     super::postcondition::verify(&channel).map_err(|error| (error, wrote))?;
     drop(channel);
 
-    session.commit().map_err(|error| (error, wrote))?;
+    session.commit().into_exec(wrote)?;
     // 记录已提交；内核视图同步失败属于"持久状态已达成但视图未同步"。
     if !refresh {
         return Ok(None);
@@ -176,7 +176,7 @@ fn execute_via_carrier(
         .map(|segment| (segment.region, digest(&segment.bytes)))
         .collect();
     super::write::verify_digests(handle.as_ref(), &expected).map_err(|error| (error, true))?;
-    session.commit().map_err(|error| (error, true))?;
+    session.commit().into_exec(true)?;
     match handle.refresh_partitions() {
         Ok(()) => Ok(Some(
             "the table is committed through the VM carrier; the host kernel view was refreshed"

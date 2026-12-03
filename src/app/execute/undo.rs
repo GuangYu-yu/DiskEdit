@@ -13,7 +13,6 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover};
 use diskedit_core::region::Region;
 
-use super::digest::Hasher;
 use super::transaction::LOCK_FILE;
 use super::{ExecError, FailureKind, Outcome};
 use crate::app::decide::{ConfirmedPlan, StepKind};
@@ -253,7 +252,7 @@ struct Preimage {
     after: Vec<u8>,
 }
 
-/// 从记录帧里取出携带原像字节的区间，并核对登记摘要与字节一致。
+/// 从记录帧里取出携带原像字节的区间；合法性由 core 的同一条谓词判定。
 fn preimages(frames: &[Frame]) -> Result<Vec<Preimage>, ExecError> {
     let mut out = Vec::new();
     for frame in frames {
@@ -261,26 +260,12 @@ fn preimages(frames: &[Frame]) -> Result<Vec<Preimage>, ExecError> {
             if region.data.is_empty() {
                 continue;
             }
-            if region.data.len() as u64 != region.len {
-                return Err(ExecError::Record(
-                    "the recorded preimage length and region length disagree".to_owned(),
-                ));
-            }
+            region.verify().map_err(|error| {
+                ExecError::Record(format!("the recorded preimage is not replayable: {error}"))
+            })?;
             let span = Region::sized(region.offset, region.len).map_err(|_| {
                 ExecError::Record("the recorded preimage region is out of range".to_owned())
             })?;
-            let mut hasher = Hasher::new();
-            hasher.update(&region.data);
-            if hasher.finish() != region.digest {
-                return Err(ExecError::Record(
-                    "the recorded preimage content and digest disagree".to_owned(),
-                ));
-            }
-            if !region.after.is_empty() && region.after.len() != region.data.len() {
-                return Err(ExecError::Record(
-                    "the recorded preimage and postimage lengths disagree".to_owned(),
-                ));
-            }
             out.push(Preimage {
                 region: span,
                 data: region.data.clone(),

@@ -83,6 +83,8 @@ These behaviours are deliberately not promised today. The prose below states the
 - **Online grow/shrink records the intent, not a pre-image.** Online grow/shrink goes through external tools: the tool changes bytes as soon as it starts, and the record keeps only the intent, not a pre-image. If the online path crashes, the `started` flag leaves the record awaiting recovery, which asks for manual review.
 <!-- accepted-residual: D-CRC -->
 - **Record checksums detect accidental flips only.** The three record checksums are CRC32; they do not resist a deliberate rewrite followed by recomputation. The checks detect accidental bit flips only; deliberate tampering is outside the promise.
+<!-- accepted-residual: D-DECIDABLE -->
+- **Some irreversible actions leave no on-disk progress record.** LV growth is issued as extents derived from this run's partition delta, and `pvs`/`lvs` are read back afterwards for the PV and LV sizes; but within the interruption window there is no on-disk record from which the recovery path can independently decide whether the LV already reached the planned size. When the LV already carries the new size while free extents remain, the run asks for manual confirmation instead of extending again. f2fs growth has no size read-back, so success rests on the tool's exit code; a btrfs online shrink floor is decided by the tool at execution time, not by the decision layer. Withdrawal: restart this item when a `lvresize` program identity or a recovery-time read-back protocol lands.
 
 ## Resume boundary
 

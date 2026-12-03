@@ -42,9 +42,33 @@ pub struct Plan {
 
 impl Plan {
     /// 构造会写目标的计划；身份必须是可写计划身份（设备事实或受控声明名）。
+    ///
+    /// 整表摘要由判定层在构造期一并给出，执行端据此在首个写步骤前拒绝已被改写的
+    /// 目标。没有摘要的写计划只有 [`Self::recover_write`] 一个出口（D6）。
     pub fn write(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
+        stamp: [u8; 32],
+    ) -> Result<Self, super::Refusal> {
+        Self::build(steps, identity, Some(stamp))
+    }
+
+    /// 构造以恢复记录为凭据的写计划（D6 豁免）。
+    ///
+    /// 回滚与表区回放的写入凭据是记录链本身：帧摘要与前像核对已在写入路径完成，
+    /// 再要求一份计划期整表摘要就是第二份表示。除此之外的写计划必须走
+    /// [`Self::write`] 携带摘要。
+    pub fn recover_write(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+    ) -> Result<Self, super::Refusal> {
+        Self::build(steps, identity, None)
+    }
+
+    fn build(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+        stamp: Option<[u8; 32]>,
     ) -> Result<Self, super::Refusal> {
         validate_steps(&steps)?;
         let identity = identity.into().inner();
@@ -55,7 +79,7 @@ impl Plan {
             identity: Some(identity),
             request: None,
             occupancy: None,
-            stamp: None,
+            stamp,
             geometry: Vec::new(),
         })
     }
@@ -94,12 +118,6 @@ impl Plan {
             stamp: None,
             geometry: Vec::new(),
         })
-    }
-
-    /// 绑定计划期的整表摘要；执行端在首个写步骤前据此拒绝已被改写的目标。
-    pub fn with_stamp(mut self, stamp: [u8; 32]) -> Self {
-        self.stamp = Some(stamp);
-        self
     }
 
     /// 绑定跨次稳定的请求摘要；记录用它判断能否续跑。
@@ -231,7 +249,7 @@ mod tests {
     #[test]
     fn an_empty_plan_is_refused_before_it_can_be_confirmed() {
         assert!(matches!(
-            Plan::write(Vec::new(), identity()),
+            Plan::write(Vec::new(), identity(), [0; 32]),
             Err(Refusal::PlanDigestMismatch)
         ));
         assert!(matches!(
@@ -244,7 +262,7 @@ mod tests {
     fn a_repeated_step_is_refused() {
         let step = write_step();
         assert!(matches!(
-            Plan::write(vec![step.clone(), step], identity()),
+            Plan::write(vec![step.clone(), step], identity(), [0; 32]),
             Err(Refusal::PlanDigestMismatch)
         ));
     }
@@ -275,7 +293,7 @@ mod tests {
             vec![region],
         );
         assert!(matches!(
-            Plan::write(vec![lvm_shrink_step(region), grow], identity()),
+            Plan::write(vec![lvm_shrink_step(region), grow], identity(), [0; 32]),
             Err(Refusal::PlanDigestMismatch)
         ));
     }
@@ -284,7 +302,19 @@ mod tests {
     fn a_distinct_step_set_is_accepted() {
         let first = write_step();
         let second = Step::new(StepKind::Inspect, Vec::new());
-        let plan = Plan::write(vec![first, second], identity()).expect("互不相同的步骤可成计划");
+        let plan = Plan::write(vec![first, second], identity(), [0x5a; 32])
+            .expect("互不相同的步骤可成计划");
+        assert_eq!(plan.stamp(), Some([0x5a; 32]));
         assert_eq!(plan.steps().len(), 2);
+    }
+
+    #[test]
+    fn only_the_record_chain_constructor_omits_the_table_stamp() {
+        // D6：写计划默认携带整表摘要；恢复写计划是唯一豁免，凭据在记录链。
+        let step = write_step();
+        let planned = Plan::write(vec![step.clone()], identity(), [0x11; 32]).expect("写计划");
+        assert_eq!(planned.stamp(), Some([0x11; 32]));
+        let recovered = Plan::recover_write(vec![step], identity()).expect("恢复写计划");
+        assert_eq!(recovered.stamp(), None);
     }
 }

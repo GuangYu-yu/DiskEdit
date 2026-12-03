@@ -141,11 +141,10 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    match Plan::write(vec![step], strong) {
+    match Plan::write(vec![step], strong, snapshot.stamp) {
         Ok(plan) => Decision::Execute {
             plan: plan
                 .with_request_digest(request_digest)
-                .with_stamp(snapshot.stamp)
                 .with_occupancy(OccupancySnapshot {
                     scope: OccupancyScope::Target,
                     occupancy: snapshot.occupancy.clone(),

@@ -19,9 +19,9 @@ use diskedit::app::observe::{
 };
 use diskedit::app::report::exit;
 use diskedit::platform::{
-    Carrier, LoopBinding, MountFacts, Occupancy, OnlineReport, OnlineRequest, PartitionMount,
-    Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind,
-    ToolRun,
+    Carrier, IndeterminateReason, LoopBinding, MountFacts, Occupancy, OnlineReport, OnlineRequest,
+    PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle,
+    TargetKind, ToolOutcome, ToolRun,
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
@@ -38,6 +38,15 @@ impl StateLock for Lock {}
 #[derive(Clone)]
 enum Call {
     Exits(Option<i32>, String),
+}
+
+/// 把测试里的旧式"退出码或缺失"整理成平台三态结局。
+fn tool_outcome(code: Option<i32>) -> ToolOutcome {
+    match code {
+        Some(0) => ToolOutcome::Succeeded,
+        Some(code) => ToolOutcome::Failed(code),
+        None => ToolOutcome::Indeterminate(IndeterminateReason::Signaled),
+    }
 }
 
 struct Fake {
@@ -105,6 +114,10 @@ impl Platform for Fake {
         Ok(Occupancy::Idle)
     }
 
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+
     fn state_root(&self) -> Option<PathBuf> {
         None
     }
@@ -121,7 +134,12 @@ impl Platform for Fake {
         Ok(RecordEntry::Absent)
     }
 
-    fn run(&self, program: Program, _args: &[String]) -> PlatformResult<ToolRun> {
+    fn run(
+        &self,
+        program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
         self.calls.lock().unwrap().push(program);
         let reply = self
             .replies
@@ -131,7 +149,7 @@ impl Platform for Fake {
             .unwrap_or(Call::Exits(Some(0), String::new()));
         match reply {
             Call::Exits(code, stdout) => Ok(ToolRun {
-                code,
+                outcome: tool_outcome(code),
                 stdout,
                 stderr: String::new(),
             }),
@@ -241,8 +259,12 @@ fn plan_for(filesystem: FsKind) -> diskedit::app::decide::ConfirmedPlan {
         },
         vec![Region::sized(0, 64 << 20).expect("在线区间可构造")],
     );
-    let plan =
-        Plan::external(vec![step], IDENTITY.try_strong().expect("强身份")).expect("在线计划可构造");
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        image_stamp(&[]),
+    )
+    .expect("在线计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -269,7 +291,7 @@ fn an_online_filesystem_step_without_declared_regions_is_refused() {
         Err(Refusal::PlanDigestMismatch)
     ));
     assert!(matches!(
-        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")),
+        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), [0; 32]),
         Err(Refusal::PlanDigestMismatch)
     ));
 }
@@ -1089,6 +1111,9 @@ impl Platform for LivePlatform {
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(Occupancy::Idle)
     }
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
@@ -1113,7 +1138,12 @@ impl Platform for LivePlatform {
             None => RecordEntry::Absent,
         })
     }
-    fn run(&self, program: Program, _args: &[String]) -> PlatformResult<ToolRun> {
+    fn run(
+        &self,
+        program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
         self.calls.lock().unwrap().push(program);
         self.arg_calls
             .lock()
@@ -1127,7 +1157,7 @@ impl Platform for LivePlatform {
             .unwrap_or(Call::Exits(Some(0), String::new()));
         match reply {
             Call::Exits(code, stdout) => Ok(ToolRun {
-                code,
+                outcome: tool_outcome(code),
                 stdout,
                 stderr: String::new(),
             }),
@@ -1276,6 +1306,7 @@ fn online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let plan = Plan::write(
         vec![table, refresh, grow],
         IDENTITY.try_strong().expect("强身份"),
+        image_stamp(bytes),
     )
     .expect("在线计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
@@ -1358,6 +1389,7 @@ fn online_shrink_execution_plan(bytes: &[u8]) -> diskedit::app::decide::Confirme
     let plan = Plan::write(
         vec![shrink, table, refresh],
         IDENTITY.try_strong().expect("强身份"),
+        image_stamp(bytes),
     )
     .expect("在线计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
@@ -1471,7 +1503,7 @@ fn shrinking_a_swap_partition_is_unsupported() {
     assert_eq!(exit::exit_of_refusal(&refusal), exit::UNSUPPORTED);
 }
 
-fn swap_rebuild_plan() -> diskedit::app::decide::ConfirmedPlan {
+fn swap_rebuild_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let region = Region::sized(0, DISK_BYTES).expect("整盘区间可构造");
     let step = Step::new(
         StepKind::RebuildSwap {
@@ -1481,8 +1513,12 @@ fn swap_rebuild_plan() -> diskedit::app::decide::ConfirmedPlan {
         },
         vec![region],
     );
-    let plan =
-        Plan::write(vec![step], IDENTITY.try_strong().expect("强身份")).expect("swap 计划可构造");
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        image_stamp(bytes),
+    )
+    .expect("swap 计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -1492,8 +1528,9 @@ fn a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device() {
     let mut image = vec![0u8; DISK_BYTES as usize];
     image[1036..1052].copy_from_slice(&[0x11; 16]);
     image[1052..1056].copy_from_slice(b"SWAP");
+    let plan = swap_rebuild_plan(&image);
     let platform = LivePlatform::new(image, vec![Call::Exits(Some(0), String::new())]);
-    let outcome = filesystem::run(&platform, Path::new("/dev/sda"), &swap_rebuild_plan());
+    let outcome = filesystem::run(&platform, Path::new("/dev/sda"), &plan);
     assert_eq!(outcome.state(), ExecutionState::Committed);
     assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
     assert_eq!(
@@ -1518,8 +1555,9 @@ fn a_swap_rebuild_that_fails_keeps_the_identity_it_passed_and_needs_recovery() {
     let mut image = vec![0u8; DISK_BYTES as usize];
     image[1036..1052].copy_from_slice(&[0x22; 16]);
     image[1052..1056].copy_from_slice(b"SWAP");
+    let plan = swap_rebuild_plan(&image);
     let platform = LivePlatform::new(image, vec![Call::Exits(Some(1), String::new())]);
-    let outcome = filesystem::run(&platform, Path::new("/dev/sda"), &swap_rebuild_plan());
+    let outcome = filesystem::run(&platform, Path::new("/dev/sda"), &plan);
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
     let args = platform.arg_calls();
@@ -1561,8 +1599,12 @@ fn swap_resize_plan(bytes: &[u8], start_bytes: u64) -> diskedit::app::decide::Co
         },
         vec![swap_region],
     );
-    let plan = Plan::write(vec![table, swap], IDENTITY.try_strong().expect("强身份"))
-        .expect("换区计划可构造");
+    let plan = Plan::write(
+        vec![table, swap],
+        IDENTITY.try_strong().expect("强身份"),
+        image_stamp(bytes),
+    )
+    .expect("换区计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(plan, true, &current).expect("计划可确认")
 }
@@ -1734,6 +1776,7 @@ fn pv_online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPla
     let plan = Plan::write(
         vec![table, refresh, lvm],
         IDENTITY.try_strong().expect("强身份"),
+        image_stamp(bytes),
     )
     .expect("在线 PV 计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);

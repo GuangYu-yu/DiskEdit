@@ -3,12 +3,17 @@
 //! 本模块只经 [`Platform`] 的端口运行外部程序，不出现可执行名或系统路径。报表解析
 //! 与执行分离：解析是纯函数（可单测），执行只组装程序身份与参数。设备身份按
 //! [`DeviceMatch`] 三态判定——"无法证明相同"不等于"不同"，按拒绝处理。
+//!
+//! accepted-residual: D-DECIDABLE — LV 扩容仍以本次增量折算 extent 下发，中断窗口内
+//! "LV 是否已按原计划到位"没有落盘记录可独立判定；已带新尺寸但仍有空闲 extent 时
+//! 只报需人工确认。f2fs 扩容没有尺寸读回、btrfs 在线收缩下界由执行期工具判定，
+//! 同属这一类。撤回条件：新增 `lvresize` 程序身份或恢复期读回协议落地时重启。
 
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fs::Program;
 
-use crate::platform::{DeviceMatch, Platform, PlatformError};
+use crate::platform::{DeviceMatch, Platform, PlatformError, ToolOutcome};
 
 /// LVM 链失败的四态。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,11 +88,17 @@ fn tool_stdout(
         )));
     }
     let run = platform
-        .run(program, args)
+        .run(program, args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| LvmError::Failed(format!("{name} failed: {}", describe(&error))))?;
-    match run.code {
-        Some(0) => Ok(run.stdout),
-        _ => Err(LvmError::Failed(format!(
+    match run.outcome {
+        ToolOutcome::Succeeded => Ok(run.stdout),
+        // 结局不可知不知道外部动作是否已发生：文案与普通非零退出分开，上层据此
+        // 不重试、也不宣称目标未变。
+        ToolOutcome::Indeterminate(_) => Err(LvmError::Failed(format!(
+            "{name}: {}; whether it changed anything is unknown",
+            run.outcome_text()
+        ))),
+        ToolOutcome::Failed(_) => Err(LvmError::Failed(format!(
             "{name} failed: {}",
             run.stderr.trim()
         ))),
@@ -737,6 +748,48 @@ pub struct GrowChain<'a> {
     pub want_lv: Option<&'a str>,
 }
 
+/// 扩展量折算的拒绝原因；文案由调用点补上设备与路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrowthRefusal {
+    /// 已带新尺寸但仍有空闲 extent：中断窗口没有落盘依据可判断原计划量。
+    AlreadyCarriesSize { free: u64 },
+    /// 增量不足一个 extent。
+    BelowOneExtent { delta: u64, extent: u64 },
+    /// 需要的 extent 超过 PV 的空闲数。
+    ExceedsFree { want: u64, free: u64 },
+}
+
+/// 本次增量折算出的 extent 数；`Ok(None)` 表示不需要再扩。
+fn growth_extents(
+    delta_bytes: u64,
+    extent_bytes: u64,
+    free: u64,
+) -> Result<Option<u64>, GrowthRefusal> {
+    if delta_bytes == 0 {
+        return if free == 0 {
+            Ok(None)
+        } else {
+            Err(GrowthRefusal::AlreadyCarriesSize { free })
+        };
+    }
+    let want = delta_bytes / extent_bytes;
+    if want == 0 {
+        return Err(GrowthRefusal::BelowOneExtent {
+            delta: delta_bytes,
+            extent: extent_bytes,
+        });
+    }
+    if want > free {
+        return Err(GrowthRefusal::ExceedsFree { want, free });
+    }
+    Ok(Some(want))
+}
+
+/// 读回判定：LV 读到的尺寸必须达到计划目标，低于目标即未成功。
+fn growth_reached(after: u64, target: u64) -> bool {
+    after >= target
+}
+
 /// 执行 PV 链；`grow_lv` 为真时按本次增量折算 extent 并扩 LV。
 pub fn grow_chain(platform: &dyn Platform, chain: &GrowChain<'_>) -> Result<(), LvmError> {
     let dev = chain.part_dev.to_str().ok_or_else(|| {
@@ -766,28 +819,27 @@ pub fn grow_chain(platform: &dyn Platform, chain: &GrowChain<'_>) -> Result<(), 
             report.pv_pe_alloc_count, report.pv_pe_count
         ))
     })?;
-    if chain.delta_bytes == 0 {
-        if free == 0 {
-            return Ok(());
+    let want = match growth_extents(chain.delta_bytes, selection.extent_bytes, free) {
+        Ok(Some(want)) => want,
+        Ok(None) => return Ok(()),
+        Err(GrowthRefusal::AlreadyCarriesSize { free }) => {
+            return Err(LvmError::Failed(format!(
+                "{dev} already carries its new size, so this run has no amount to add, while {free} extent(s) on it are unallocated — the amount an interrupted resize meant for {} is not recorded on disk, and extending by whatever is free would also take space nobody asked for. If the LV is already the size you want, nothing is missing; otherwise extend it explicitly (lvextend -l +<N> -r {}) and rerun to confirm",
+                selection.path, selection.path
+            )));
         }
-        return Err(LvmError::Failed(format!(
-            "{dev} already carries its new size, so this run has no amount to add, while {free} extent(s) on it are unallocated — the amount an interrupted resize meant for {} is not recorded on disk, and extending by whatever is free would also take space nobody asked for. If the LV is already the size you want, nothing is missing; otherwise extend it explicitly (lvextend -l +<N> -r {}) and rerun to confirm",
-            selection.path, selection.path
-        )));
-    }
-    let want = chain.delta_bytes / selection.extent_bytes;
-    if want == 0 {
-        return Err(LvmError::Failed(format!(
-            "added {} bytes, less than one extent ({} bytes) — LV left unchanged",
-            chain.delta_bytes, selection.extent_bytes
-        )));
-    }
-    if want > free {
-        return Err(LvmError::Failed(format!(
-            "added {} bytes = {want} extents of {} bytes, but {dev} has only {free} unallocated extent(s) — {} left unchanged",
-            chain.delta_bytes, selection.extent_bytes, selection.path
-        )));
-    }
+        Err(GrowthRefusal::BelowOneExtent { delta, extent }) => {
+            return Err(LvmError::Failed(format!(
+                "added {delta} bytes, less than one extent ({extent} bytes) — LV left unchanged"
+            )));
+        }
+        Err(GrowthRefusal::ExceedsFree { want, free }) => {
+            return Err(LvmError::Failed(format!(
+                "added {} bytes = {want} extents of {} bytes, but {dev} has only {free} unallocated extent(s) — {} left unchanged",
+                chain.delta_bytes, selection.extent_bytes, selection.path
+            )));
+        }
+    };
     tool_stdout(
         platform,
         Program::Lvextend,
@@ -805,7 +857,7 @@ pub fn grow_chain(platform: &dyn Platform, chain: &GrowChain<'_>) -> Result<(), 
     let target = selection.size.checked_add(grown).ok_or_else(|| {
         LvmError::Failed("the recorded LV target size overflows the address space".to_string())
     })?;
-    if after.size < target {
+    if !growth_reached(after.size, target) {
         return Err(LvmError::Failed(format!(
             "lvextend -l +{want} reported success, but {} is {} bytes (expected at least {target})",
             selection.path, after.size
@@ -884,6 +936,38 @@ mod tests {
         {"lv_name":"[pool0]","lv_path":"","devices":"dev/sda3(256)"}
       ] } ]
     }"#;
+
+    #[test]
+    fn growth_extent_plan_separates_the_guards_from_the_messages() {
+        // 已带新尺寸且没有空闲 extent：没有要补的量，正常结束。
+        assert_eq!(growth_extents(0, 4 << 20, 0), Ok(None));
+        // 已带新尺寸但仍有空闲 extent：不自动再扩，交人工确认。
+        assert_eq!(
+            growth_extents(0, 4 << 20, 3),
+            Err(GrowthRefusal::AlreadyCarriesSize { free: 3 })
+        );
+        // 增量不足一个 extent 与超过空闲数各自拒绝。
+        assert_eq!(
+            growth_extents(1, 4 << 20, 10),
+            Err(GrowthRefusal::BelowOneExtent {
+                delta: 1,
+                extent: 4 << 20
+            })
+        );
+        assert_eq!(
+            growth_extents(9 << 20, 4 << 20, 1),
+            Err(GrowthRefusal::ExceedsFree { want: 2, free: 1 })
+        );
+        assert_eq!(growth_extents(8 << 20, 4 << 20, 2), Ok(Some(2)));
+    }
+
+    #[test]
+    fn a_read_back_below_the_recorded_target_is_not_success() {
+        // lvextend 报成功但读回尺寸低于计划目标：不能当成功，必须按未达成拒绝。
+        assert!(!growth_reached(1023, 1024));
+        assert!(growth_reached(1024, 1024));
+        assert!(growth_reached(2048, 1024));
+    }
 
     fn exact(target: &str) -> impl Fn(&str) -> DeviceMatch + '_ {
         move |reported| {

@@ -104,6 +104,11 @@ const MINT_POINTS: &[Registration] = &[
         kind: Kind::Enum,
     },
     Registration {
+        name: "content_digest16",
+        path: "crates/core/src/record/mod.rs",
+        kind: Kind::FreeFunction,
+    },
+    Registration {
         name: "occupies_range",
         path: "crates/core/src/table/gpt/entries.rs",
         kind: Kind::FreeFunction,
@@ -116,6 +121,11 @@ const MINT_POINTS: &[Registration] = &[
     Registration {
         name: "mint",
         path: "src/app/execute/token.rs",
+        kind: Kind::MintPoint,
+    },
+    Registration {
+        name: "recover_write",
+        path: "src/app/decide/plan.rs",
         kind: Kind::MintPoint,
     },
     Registration {

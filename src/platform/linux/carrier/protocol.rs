@@ -358,6 +358,7 @@ fn digit(byte: u8) -> Option<u8> {
 }
 
 /// 来宾对一次请求的结论。
+#[derive(Debug)]
 pub enum Reply {
     /// 操作完成；几何是可选的回读事实。
     Applied(OnlineReport),
@@ -411,10 +412,20 @@ pub fn decode_result(frame: &Value, id: u64, sid: &str) -> PlatformResult<Reply>
         ));
     }
     match frame.get("outcome").and_then(Value::as_str) {
-        Some("applied") => Ok(Reply::Applied(OnlineReport {
-            blocks: frame.get("blocks").and_then(Value::as_u64),
-            block_size: frame.get("block_size").and_then(Value::as_u64),
-        })),
+        Some("applied") => {
+            // 两个几何字段必须出现；值可以是 null（该家族没有几何回读），但缺键意味着
+            // 回执不是本协议写出的，按协议错误拒绝而不是补默认值。
+            let blocks = frame.get("blocks").ok_or_else(|| {
+                PlatformError::parse("an applied carrier result has no blocks field")
+            })?;
+            let block_size = frame.get("block_size").ok_or_else(|| {
+                PlatformError::parse("an applied carrier result has no block_size field")
+            })?;
+            Ok(Reply::Applied(OnlineReport {
+                blocks: blocks.as_u64(),
+                block_size: block_size.as_u64(),
+            }))
+        }
         Some("failed") => {
             let cause = frame
                 .get("cause")
@@ -492,6 +503,27 @@ mod tests {
         let error = read_frame(&mut stream).expect_err("超限帧必须拒绝");
         assert!(error.to_string().contains("size limit"), "{error}");
         assert_eq!(stream.position(), MAX_FRAME as u64 + 1);
+    }
+
+    #[test]
+    fn an_applied_result_without_a_geometry_field_is_a_protocol_error() {
+        let complete = result(
+            9,
+            "sid",
+            &Reply::Applied(OnlineReport {
+                blocks: None,
+                block_size: None,
+            }),
+        );
+        assert!(
+            decode_result(&complete, 9, "sid").is_ok(),
+            "null 几何是合法回执"
+        );
+
+        let mut missing = complete.clone();
+        missing.as_object_mut().expect("对象").remove("block_size");
+        let error = decode_result(&missing, 9, "sid").expect_err("缺字段必须拒绝");
+        assert!(error.to_string().contains("block_size"), "{error}");
     }
 
     #[test]

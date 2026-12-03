@@ -20,7 +20,31 @@ use crate::platform::{Platform, StateLock};
 
 mod relocate_session;
 
-pub(crate) use relocate_session::{Commit, Session as RelocateSession};
+pub(crate) use relocate_session::Session as RelocateSession;
+
+/// 提交结果。
+///
+/// 提交由两步组成：先写终态帧，再删除记录。两步各自会失败，失败后的盘面状态
+/// 不同，因此结果不能折叠成一个布尔；走到提交时目标字节必然已经写过（本次或
+/// 上一次运行），任何一步失败都要按"已写、待恢复"报告，不能报"未写"。
+pub(crate) enum Commit {
+    /// 终态帧已落盘且记录已清理。
+    Clean,
+    /// 终态帧已落盘，记录未清理：事务已提交，只剩清理。
+    RecordLeft(ExecError),
+    /// 终态帧未落盘：事务未收尾，盘上仍是不带终态帧的记录。
+    Unfinished(ExecError),
+}
+
+impl Commit {
+    /// 折叠成执行器的失败形：两种未收尾都按 `wrote` 报告，绝不报"未写"。
+    pub(crate) fn into_exec(self, wrote: bool) -> Result<(), (ExecError, bool)> {
+        match self {
+            Self::Clean => Ok(()),
+            Self::RecordLeft(error) | Self::Unfinished(error) => Err((error, wrote)),
+        }
+    }
+}
 
 /// 记录目录里的锁文件名。
 pub const LOCK_FILE: &str = "record.lock";
@@ -312,16 +336,19 @@ impl<'a> RecordSession<'a> {
     /// 追加提交帧、落盘并删除记录。
     ///
     /// 终态帧追加在记录末尾并同步；删除记录前崩溃时，盘上仍是一条带终态帧的
-    /// 完整前缀，恢复器据此报已提交并只需清理。
-    pub fn commit(&mut self) -> Result<(), ExecError> {
+    /// 完整前缀，恢复器据此报已提交并只需清理。终态帧与清理各自失败，返回三态
+    /// 而不是布尔：调用方据此区分"未收尾"与"已提交但记录未清理"。
+    pub(crate) fn commit(&mut self) -> Commit {
         if !self.registered {
-            return Err(ExecError::Record("no preimage was registered".to_owned()));
+            return Commit::Unfinished(ExecError::Record("no preimage was registered".to_owned()));
         }
-        self.append_frame(FrameKind::Committed, true, false, Vec::new())?;
-        self.platform
-            .remove_record(&self.file)
-            .map_err(ExecError::from)?;
-        Ok(())
+        if let Err(error) = self.append_frame(FrameKind::Committed, true, false, Vec::new()) {
+            return Commit::Unfinished(error);
+        }
+        match self.platform.remove_record(&self.file) {
+            Ok(()) => Commit::Clean,
+            Err(error) => Commit::RecordLeft(ExecError::from(error)),
+        }
     }
 
     fn identity(&self) -> Fingerprint {
@@ -425,6 +452,9 @@ mod tests {
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
         }
+        fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+            Ok(Occupancy::Idle)
+        }
         fn state_root(&self) -> Option<PathBuf> {
             Some(PathBuf::from("/state"))
         }
@@ -479,6 +509,7 @@ mod tests {
             &self,
             _program: diskedit_core::fs::Program,
             _args: &[String],
+            _deadline: std::time::Duration,
         ) -> PlatformResult<ToolRun> {
             Err(PlatformError::not_supported("no tools"))
         }
@@ -742,6 +773,76 @@ mod tests {
         assert_eq!(left.offset, 512);
         assert_eq!(left.len, 4);
         assert_eq!(left.after, vec![9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn a_record_session_commit_reports_record_left_when_cleanup_fails() {
+        let memory = Memory::default();
+        let region = Region::sized(0, 512).expect("区间");
+        let mut session =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        session
+            .register(
+                [0x11u8; 32],
+                &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
+            )
+            .expect("登记应成立");
+        memory.fail_next_remove.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(session.commit(), Commit::RecordLeft(_)),
+            "终态帧已落盘、记录未清理是第三种结果"
+        );
+        assert_eq!(
+            recover(
+                &memory.bytes(),
+                RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)
+            ),
+            RecoveryPlan::Committed,
+            "记录未清理时盘上必须已经是完整的已提交记录"
+        );
+    }
+
+    #[test]
+    fn a_record_session_commit_without_a_terminal_frame_is_unfinished() {
+        let memory = Memory::default();
+        let region = Region::sized(0, 512).expect("区间");
+        let mut session =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        session
+            .register(
+                [0x11u8; 32],
+                &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
+            )
+            .expect("登记应成立");
+        memory.fail_next_append.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(session.commit(), Commit::Unfinished(_)),
+            "终态帧没落盘时不能报成已提交"
+        );
+        let decoded = record::decode(&memory.bytes()).expect("记录应可解码");
+        assert!(
+            decoded
+                .frames
+                .last()
+                .is_some_and(|frame| frame.kind != FrameKind::Committed),
+            "盘上不应出现终态帧"
+        );
+    }
+
+    #[test]
+    fn a_record_session_commit_that_clears_the_record_is_clean() {
+        let memory = Memory::default();
+        let region = Region::sized(0, 512).expect("区间");
+        let mut session =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        session
+            .register(
+                [0x11u8; 32],
+                &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
+            )
+            .expect("登记应成立");
+        assert!(matches!(session.commit(), Commit::Clean));
+        assert!(!memory.has_record(), "提交成功后记录应被清理");
     }
 
     #[test]

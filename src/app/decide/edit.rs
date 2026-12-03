@@ -142,7 +142,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let plan = Plan::write(vec![data, table_step], identity).map(|plan| {
+    let plan = Plan::write(vec![data, table_step], identity, snapshot.stamp).map(|plan| {
         plan.with_geometry(vec![PartitionGeometry {
             number,
             start_lba: old_start,
@@ -277,7 +277,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let plan = Plan::write(vec![data, table_step], identity).map(|plan| {
+    let plan = Plan::write(vec![data, table_step], identity, snapshot.stamp).map(|plan| {
         plan.with_geometry(vec![PartitionGeometry {
             number,
             start_lba: entry.starting_lba,
@@ -473,9 +473,7 @@ fn table_step(
 /// `copy` 不接受续跑：目标上已有未收尾记录一律拒绝。
 fn finish_copy(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: String) -> Decision {
     let plan = match plan {
-        Ok(plan) => plan
-            .with_occupancy(occupancy_snapshot(snapshot))
-            .with_stamp(snapshot.stamp),
+        Ok(plan) => plan.with_occupancy(occupancy_snapshot(snapshot)),
         Err(refusal) => return Decision::Refuse(refusal),
     };
     let path = record_path(snapshot);
@@ -1327,7 +1325,7 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
     };
     finish(
         snapshot,
-        Plan::write(vec![step], identity),
+        Plan::write(vec![step], identity, snapshot.stamp),
         format!(
             "set {} on partition #{number} ({})",
             set.key.as_str(),
@@ -1426,9 +1424,7 @@ fn conclude_add(
 /// 组装执行计划，并处理未收尾记录的同计划续跑/异计划冲突。
 fn finish(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: String) -> Decision {
     let plan = match plan {
-        Ok(plan) => plan
-            .with_occupancy(occupancy_snapshot(snapshot))
-            .with_stamp(snapshot.stamp),
+        Ok(plan) => plan.with_occupancy(occupancy_snapshot(snapshot)),
         Err(refusal) => return Decision::Refuse(refusal),
     };
     let path = record_path(snapshot);
@@ -1490,7 +1486,7 @@ fn table_plan(
         },
         regions,
     );
-    Plan::write(vec![step], super::write_identity(identity)?)
+    Plan::write(vec![step], super::write_identity(identity)?, stamp)
 }
 
 #[cfg(test)]

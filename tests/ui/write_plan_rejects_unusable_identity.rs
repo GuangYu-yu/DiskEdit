@@ -3,5 +3,5 @@ use diskedit::app::decide::Plan;
 use diskedit_core::fingerprint::Fingerprint;
 
 fn main() {
-    let _plan = Plan::write(Vec::new(), Fingerprint::unusable([0x11; 32]));
+    let _plan = Plan::write(Vec::new(), Fingerprint::unusable([0x11; 32]), [0; 32]);
 }
