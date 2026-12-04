@@ -77,6 +77,7 @@ pub fn records(report: &RecordsReport) -> String {
     json!({
         "root": report.root.as_ref().map(|root| root.display().to_string()),
         "scanned": report.scanned.as_ref().map(|root| root.display().to_string()),
+        // report-contract: RC-SCAN-COMPLETE
         "complete": report.complete,
         "records": records,
     })

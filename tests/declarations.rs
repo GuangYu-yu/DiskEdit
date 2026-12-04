@@ -9,6 +9,62 @@ use std::path::{Path, PathBuf};
 
 mod support;
 
+/// 报告契约：ID、源码锚点文件与中英文文档必须同时存在。
+const REPORT_CONTRACTS: &[(&str, &str)] = &[
+    ("RC-ROLLBACK-SUCCESS", "src/app/report/exit.rs"),
+    ("RC-SCAN-COMPLETE", "src/app/report/json.rs"),
+    (
+        "RC-POSTCONDITION-WRITTEN",
+        "src/app/execute/postcondition.rs",
+    ),
+    ("RC-DIAGNOSE-BOUNDED-UNKNOWN", "src/app/execute/diagnose.rs"),
+];
+
+#[test]
+fn reporting_contracts_are_declared_on_all_three_sides() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let en = read_internals(base, "docs/en/internals.md");
+    let zh = read_internals(base, "docs/zh/internals.md");
+    for (id, anchor) in REPORT_CONTRACTS {
+        let source = std::fs::read_to_string(base.join(anchor))
+            .unwrap_or_else(|error| panic!("读取 {anchor} 失败: {error}"));
+        assert!(
+            source.contains(&format!("report-contract: {id}")),
+            "{anchor} 缺少报告契约记号 {id}"
+        );
+        assert!(
+            en.contains(&format!("<!-- report-contract: {id} -->")),
+            "英文 internals 缺少 {id}"
+        );
+        assert!(
+            zh.contains(&format!("<!-- report-contract: {id} -->")),
+            "中文 internals 缺少 {id}"
+        );
+    }
+
+    let source_ids: BTreeSet<String> = support::collect_text(
+        &support::root_src_and_crates(base),
+        &support::WalkOptions::rust_text(),
+    )
+    .expect("源码读取失败")
+    .iter()
+    .flat_map(|(_, text)| report_contract_ids(text))
+    .collect();
+    let registered: BTreeSet<String> = REPORT_CONTRACTS
+        .iter()
+        .map(|(id, _)| (*id).to_owned())
+        .collect();
+    assert_eq!(source_ids, registered, "报告契约登记与源码记号必须一一对应");
+}
+
+fn report_contract_ids(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| line.split("report-contract: ").nth(1))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn code_markers_match_the_residual_declarations() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));

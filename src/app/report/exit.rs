@@ -24,6 +24,7 @@ pub const UNSUPPORTED: u8 = 6;
 /// 一次执行结果对应的退出码。
 pub fn exit_of(outcome: &Outcome) -> u8 {
     match outcome.state() {
+        // report-contract: RC-ROLLBACK-SUCCESS
         ExecutionState::Committed | ExecutionState::RolledBack => SUCCESS,
         ExecutionState::CommittedUnsynced | ExecutionState::NeedsRecovery => PARTIAL,
         ExecutionState::Armed => PARTIAL,

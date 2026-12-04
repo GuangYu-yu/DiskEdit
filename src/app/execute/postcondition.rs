@@ -14,6 +14,7 @@ pub struct Summary {
 /// 统计已写分段。
 pub fn summary(channel: &WriteChannel<'_>) -> Summary {
     let mut bytes = 0u64;
+    // report-contract: RC-POSTCONDITION-WRITTEN
     for (region, _) in channel.written() {
         bytes = bytes.saturating_add(region.len());
     }

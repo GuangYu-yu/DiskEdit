@@ -113,6 +113,7 @@ fn classify(outcome: &ToolOutcome, output: &str) -> Verdict {
 
 /// 退出码 0 时也要扫的问题措辞：个别检查工具发现问题仍以 0 退出，命中这些标记按
 /// 有问题处理。工具自身的退出码与措辞语义仍属 bounded-unknown，这里不声称已证实。
+// report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN
 fn reports_problem(output: &str) -> bool {
     const PROBLEM_MARKERS: &[&str] = &[
         "corrupt",

@@ -83,6 +83,14 @@ bundle 目录包含 `manifest.json`、`kernel` 与 `initramfs`。清单声明 `s
 - **在线扩缩只记意图，不记原像。** 在线扩缩经由外部工具：工具一开始就改字节，记录只保存意图、不登记原像。若在线路径崩溃，`started` 标志使记录停在等待恢复的状态，需要人工复核。
 <!-- accepted-residual: D-CRC -->
 - **记录校验只检出偶然翻转。** 记录的三段校验和为 CRC32，不抵抗刻意改写后重算。这些校验只检出偶然位翻转；刻意篡改不在承诺范围内。
+<!-- report-contract: RC-ROLLBACK-SUCCESS -->
+- **完整回滚以成功退出。** `RolledBack` 与 `Committed` 映射到同一退出码；必须区分“改动生效”与“已撤销”的调用方读取 JSON 终态字段，而不是退出码。撤回条件：调用方必须区分二者且定义了 JSON 终态字段契约时重开 D5。
+<!-- report-contract: RC-SCAN-COMPLETE -->
+- **记录扫描不完整仍是成功的只读运行。** JSON 的 `complete` 字段为 false，退出码仍为成功；机器消费方依据该字段决策。撤回条件：该字段不足以支撑消费方决策时重开 D6。
+<!-- report-contract: RC-POSTCONDITION-WRITTEN -->
+- **后置核对覆盖实际写入的分段。** 写通道未接受的段不进入回读摘要；对计划声明区间的覆盖由写循环的区间/长度对账另行保证。
+<!-- report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN -->
+- **诊断措辞识别属于 bounded-unknown。** 工具退出 0 时，除登记表中的问题片段外按干净处理；未识别的措辞或本地化输出可能漏报问题。这里不声称词表已经完备。
 <!-- accepted-residual: D-IDLE-CONTENT -->
 - **非写入宿主的内容占用不被报告为空闲。** Windows 显式报告无法检查镜像内的内容元数据；其他未接入宿主由生成桩返回同样的“不支持”。任何后端都不再继承返回 `Idle` 的肯定默认体。撤回条件：`WRITING_HOSTS` 向该宿主开放写入，或出现 Unknown/Idle 误导决策的实证。
 <!-- accepted-residual: D-DECIDABLE -->

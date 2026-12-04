@@ -83,6 +83,14 @@ These behaviours are deliberately not promised today. The prose below states the
 - **Online grow/shrink records the intent, not a pre-image.** Online grow/shrink goes through external tools: the tool changes bytes as soon as it starts, and the record keeps only the intent, not a pre-image. If the online path crashes, the `started` flag leaves the record awaiting recovery, which asks for manual review.
 <!-- accepted-residual: D-CRC -->
 - **Record checksums detect accidental flips only.** The three record checksums are CRC32; they do not resist a deliberate rewrite followed by recomputation. The checks detect accidental bit flips only; deliberate tampering is outside the promise.
+<!-- report-contract: RC-ROLLBACK-SUCCESS -->
+- **A full rollback exits successfully.** `RolledBack` maps to the same status as `Committed`; callers that must distinguish an effective change from an undone one read the terminal JSON state rather than the exit code. Withdrawal: reopen D5 when a caller must distinguish them and a JSON terminal-state contract is defined.
+<!-- report-contract: RC-SCAN-COMPLETE -->
+- **An incomplete record scan stays a successful read-only run.** The JSON `complete` field is false while the exit status remains success; machine consumers decide from that field. Withdrawal: reopen D6 when that field is insufficient for a consumer decision.
+<!-- report-contract: RC-POSTCONDITION-WRITTEN -->
+- **Postcondition verification covers the segments actually written.** A segment the write channel never accepted is outside the read-back digest; coverage against the declared plan is enforced separately by the write loop's region/length reconciliation.
+<!-- report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN -->
+- **Diagnostic wording recognition is bounded-unknown.** A zero tool exit is treated as clean except for the registered problem markers; unrecognized wording or localized output can therefore leave a problem unreported. This is not a claim that the marker list is complete.
 <!-- accepted-residual: D-IDLE-CONTENT -->
 - **Content occupancy outside the writing hosts is not reported as idle.** Windows explicitly reports that it cannot inspect content metadata inside an image; other unsupported hosts return the same `NotSupported` through their generated stub. No backend inherits a positive `Idle` default. The withdrawal condition is that `WRITING_HOSTS` opens writing to that host or evidence appears that an unknown or idle conclusion misleads a decision.
 <!-- accepted-residual: D-DECIDABLE -->
