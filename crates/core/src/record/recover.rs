@@ -3,6 +3,9 @@
 //! 写目标字节前，该步的原像帧必须已完整落盘并携带 CRC；因此序列在第一个
 //! 不完整或 CRC 不符的帧之前停止是安全的：该帧对应的写入尚未发生。
 //! 恢复器不看时钟、不读目标，结果只由记录字节与当前指纹决定。
+//!
+//! 已知残区：长度字段被向上改大与尾部撕裂在字节上不可区分，后者一律按截断
+//! 处理；中段 CRC 损坏有帧边界依据，转人工。
 
 use super::codec::decode_body;
 use super::frame::{Frame, FrameError, FrameKind};
@@ -172,8 +175,18 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
                 frames.push(frame);
                 offset += used;
             }
-            // 尾部截断与末帧 CRC 损坏才在最后一个完整帧处停下；其余结构、几何或
-            // 摘要缺陷都是记录损坏，不能静默丢帧后照常回放。
+            // 三分处理：
+            // 1. `Incomplete`：长度字段超出可用字节。它既可能是尾部撕裂，也可能是
+            //    前缀帧的长度字段被改大——两者在字节上不可区分，按下述已知残区处理；
+            // 2. 帧边界已算出且 CRC 损坏只落在最后一帧：与截断同义，停在最后一个
+            //    完整帧；
+            // 3. CRC 损坏之后仍有字节：中段帧坏了，其后可能还有完整帧，转人工。
+            //
+            // 已知残区（DS-1 residual）：前缀帧的长度字段被向上改大时，`Frame::parse`
+            // 返回 `Incomplete`，本函数按尾部截断停下，其后的完整帧会被丢弃，恢复
+            // 结论可能退回 `RollBack`。没有独立帧边界就无法与真实的尾部撕裂区分；
+            // 该形态由 `a_corrupt_*_prefix_frame_is_a_known_residual` 钉住，不按
+            // closed 表述。
             Err(FrameError::Incomplete) => break,
             // 帧边界已由 parse 算出：损坏只落在最后一帧时与截断同义，停在最后一个
             // 完整帧；损坏之后还有字节说明中段帧坏了，其后可能仍有完整帧，不能静默
@@ -555,5 +568,54 @@ mod tests {
                 why: ManualReason::DifferentTarget
             }
         ));
+    }
+
+    /// 一帧的原始字节，供前缀破坏测试定位字段。
+    fn payload_of_all_frames() -> Vec<u8> {
+        let bytes = encode(&body(), &all_frames()).expect("编码应成立");
+        bytes[HEADER_LEN..].to_vec()
+    }
+
+    /// 把第一个帧（后面还有完整帧）的某个长度字段向上改大。
+    fn corrupt_first_frame(payload: &mut [u8], offset: usize, value: &[u8]) {
+        let at = BODY_LEN + offset;
+        payload[at..at + value.len()].copy_from_slice(value);
+    }
+
+    // 已知残区（DS-1 residual）：这些长度字段上翻与“尾部撕裂”在字节上不可区分，
+    // `Frame::parse` 返回 `Incomplete`，`parse_frames` 按截断停下，后续完整帧被
+    // 丢弃。测试钉住的是现状，不是正确结论；修复需要独立帧边界，届时这些用例
+    // 应改为断言 `NeedsManual`。
+    #[test]
+    fn a_corrupt_region_count_prefix_frame_is_a_known_residual() {
+        let mut payload = payload_of_all_frames();
+        corrupt_first_frame(&mut payload, 6, &[0xFF, 0xFF]);
+        let frames = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
+        assert!(
+            frames.is_empty(),
+            "已知残区：首个长度字段损坏时后面的完整帧被丢弃"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_data_len_prefix_frame_is_a_known_residual() {
+        let mut payload = payload_of_all_frames();
+        corrupt_first_frame(&mut payload, 40, &[0xFF, 0xFF, 0xFF, 0xFF]);
+        let frames = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
+        assert!(
+            frames.is_empty(),
+            "已知残区：区域 data_len 上翻后后面的完整帧被丢弃"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_intent_len_prefix_frame_is_a_known_residual() {
+        let mut payload = payload_of_all_frames();
+        corrupt_first_frame(&mut payload, 48, &[0xFF, 0xFF]);
+        let frames = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
+        assert!(
+            frames.is_empty(),
+            "已知残区：意图长度上翻后后面的完整帧被丢弃"
+        );
     }
 }

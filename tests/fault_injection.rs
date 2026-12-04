@@ -473,6 +473,8 @@ impl diskedit::platform::CarrierHost for Memory {
     }
 }
 
+impl diskedit::platform::PlatformRole for Memory {}
+
 impl Platform for Memory {}
 
 fn initial_bytes() -> Vec<u8> {

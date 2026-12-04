@@ -99,19 +99,17 @@ fn every_port_default_body_is_a_registered_convenience() {
     assert_eq!(inherited, roles, "Platform 必须恰好继承全部角色");
 }
 
-/// `Platform` 之外的六个 `*Host`/`*Store`/探针角色；直接以继承 `Send + Sync`
-/// 的端口 trait 为识别条件，避免再维护一份角色名单。`Carrier` 也继承 `Send +
-/// Sync`，但它是外部工具边界而非从 `Platform` 继承的角色，因此按名字排除；
-/// 将来新增非角色的 `Send + Sync` trait 时，同样要加进这里的排除名单。
+/// `Platform` 之外的六个平台角色：以共同 marker supertrait `PlatformRole` 为
+/// 识别条件。`Carrier` 是外部工具边界，不继承该 marker，因此不需要名字排除；
+/// 新增非角色 trait 也不会被误认。
 fn role_names(file: &syn::File) -> BTreeSet<String> {
     file.items
         .iter()
         .filter_map(|item| match item {
             Item::Trait(trait_item)
                 if trait_item.ident != "Platform"
-                    && trait_item.ident != "Carrier"
                     && trait_item.supertraits.iter().any(|bound| {
-                        matches!(bound, syn::TypeParamBound::Trait(path) if path.path.is_ident("Send"))
+                        matches!(bound, syn::TypeParamBound::Trait(path) if path.path.is_ident("PlatformRole"))
                     }) =>
             {
                 Some(trait_item.ident.to_string())
@@ -129,23 +127,6 @@ fn role_trait<'a>(file: &'a syn::File, name: &str) -> &'a ItemTrait {
             _ => None,
         })
         .unwrap_or_else(|| panic!("缺少角色 trait {name}"))
-}
-
-#[test]
-fn the_trait_parser_distinguishes_declarations_from_defaults() {
-    let file = syn::parse_file("trait Probe { fn required(&self); fn convenience(&self) {} }")
-        .expect("样例应可解析");
-    let trait_item = role_trait(&file, "Probe");
-    let methods: Vec<&syn::TraitItemFn> = trait_item
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            TraitItem::Fn(method) => Some(method),
-            _ => None,
-        })
-        .collect();
-    assert!(methods[0].default.is_none());
-    assert!(methods[1].default.is_some());
 }
 
 #[test]

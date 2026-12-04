@@ -26,6 +26,8 @@ pub mod carrier;
 #[derive(Debug, Default)]
 pub struct LinuxPlatform;
 
+impl crate::platform::PlatformRole for LinuxPlatform {}
+
 impl crate::platform::Platform for LinuxPlatform {}
 
 /// 小写十六进制，用于给临时目录取不冲突的后缀与展示 UUID。

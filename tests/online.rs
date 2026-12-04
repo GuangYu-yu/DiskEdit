@@ -312,6 +312,8 @@ impl diskedit::platform::CarrierHost for Fake {
     }
 }
 
+impl diskedit::platform::PlatformRole for Fake {}
+
 impl Platform for Fake {}
 
 struct ReportCarrier {
@@ -1432,6 +1434,8 @@ impl diskedit::platform::CarrierHost for LivePlatform {
         Ok(())
     }
 }
+
+impl diskedit::platform::PlatformRole for LivePlatform {}
 
 impl Platform for LivePlatform {}
 

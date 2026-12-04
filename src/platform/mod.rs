@@ -409,6 +409,8 @@ macro_rules! unsupported_platform {
             }
         }
 
+        impl $crate::platform::PlatformRole for $ty {}
+
         impl $crate::platform::Platform for $ty {
             // accepted-residual: D-4 — 未接入宿主显式返回不支持；
             // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
@@ -753,6 +755,12 @@ pub struct DiskWriteRequest {
     pub writes: Vec<CarrierWrite>,
 }
 
+/// 平台角色的共同标记：六个组合角色都继承它，[`Carrier`] 不继承。
+///
+/// 它让消费侧与结构测试按类型系统识别角色，而不是靠 `Send` 启发或名字排除；
+/// 新增非角色 trait 时不会再被误认成角色。
+pub trait PlatformRole: Send + Sync {}
+
 /// 虚拟机载体端口：把宿主做不了的在线操作交给来宾。
 pub trait Carrier: Send + Sync {
     /// 在来宾里把 `request.device` 上的文件系统撑满分区。
@@ -830,7 +838,7 @@ pub trait TargetHandle {
 pub trait StateLock {}
 
 /// 恢复记录与状态锁的存储端口。
-pub trait RecordStore: Send + Sync {
+pub trait RecordStore: PlatformRole {
     /// 记录根目录；宿主没有可写状态目录时返回 `None`。
     fn state_root(&self) -> Option<PathBuf>;
 
@@ -866,7 +874,7 @@ pub trait RecordStore: Send + Sync {
 }
 
 /// ToolRunner 角色端口。
-pub trait ToolRunner: Send + Sync {
+pub trait ToolRunner: PlatformRole {
     /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
     ///
     /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
@@ -892,7 +900,7 @@ pub trait ToolRunner: Send + Sync {
 }
 
 /// TargetIo 角色端口。
-pub trait TargetIo: Send + Sync {
+pub trait TargetIo: PlatformRole {
     /// 以读写方式打开目标。
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
 
@@ -930,7 +938,7 @@ pub trait TargetIo: Send + Sync {
 }
 
 /// OccupancyProbe 角色端口。
-pub trait OccupancyProbe: Send + Sync {
+pub trait OccupancyProbe: PlatformRole {
     /// 目标的占用结论。
     fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy>;
 
@@ -955,7 +963,7 @@ pub trait OccupancyProbe: Send + Sync {
 }
 
 /// MountControl 角色端口。
-pub trait MountControl: Send + Sync {
+pub trait MountControl: PlatformRole {
     /// 本宿主能否对目标所在的块设备执行分区表与视图操作（BLKPG/BLKRRPART、挂载）。
     ///
     /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
@@ -996,7 +1004,7 @@ pub trait MountControl: Send + Sync {
 }
 
 /// CarrierHost 角色端口。
-pub trait CarrierHost: Send + Sync {
+pub trait CarrierHost: PlatformRole {
     /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 

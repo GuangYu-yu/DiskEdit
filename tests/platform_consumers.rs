@@ -6,6 +6,13 @@
 //!
 //! 不覆盖的形态（`macro_rules!` 生成的代码、trait 默认方法体、闭包形参、
 //! `Box<dyn Platform>` 与类型别名、`impl Platform` 形参）；命中拒侧样例前先补这里。
+//!
+//! 判定规则：
+//! - 直接调用某个角色的方法，包括 UFCS `TargetIo::identity(platform, ..)`，计为该
+//!   角色的使用；
+//! - 把端口作为方法实参交给别的对象（例如 `x.attach(platform)`）不构成向另一个
+//!   函数转发，仍按使用计；
+//! - 只有把端口作为参数继续传给另一个自由函数，才算转发并豁免收窄。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -26,11 +33,11 @@ fn role_methods() -> BTreeMap<String, String> {
             continue;
         };
         let name = trait_item.ident.to_string();
-        if name == "Platform" || name == "Carrier" {
+        if name == "Platform" {
             continue;
         }
         if !trait_item.supertraits.iter().any(
-            |bound| matches!(bound, TypeParamBound::Trait(bound) if bound.path.is_ident("Send")),
+            |bound| matches!(bound, TypeParamBound::Trait(bound) if bound.path.is_ident("PlatformRole")),
         ) {
             continue;
         }

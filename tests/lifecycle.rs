@@ -358,6 +358,8 @@ impl diskedit::platform::CarrierHost for Memory {
     }
 }
 
+impl diskedit::platform::PlatformRole for Memory {}
+
 impl Platform for Memory {}
 
 /// 整盘上的 swap 分区：`start_bytes` 起的分区按 `bytes` 重建。

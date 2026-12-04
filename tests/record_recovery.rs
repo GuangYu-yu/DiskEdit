@@ -361,6 +361,8 @@ impl diskedit::platform::CarrierHost for Memory {
     }
 }
 
+impl diskedit::platform::PlatformRole for Memory {}
+
 impl Platform for Memory {}
 
 fn stamp_of(bytes: &[u8]) -> [u8; 32] {

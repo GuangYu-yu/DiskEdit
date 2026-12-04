@@ -378,6 +378,8 @@ impl crate::platform::CarrierHost for FakePlatform {
     }
 }
 
+impl crate::platform::PlatformRole for FakePlatform {}
+
 impl Platform for FakePlatform {}
 
 /// 内存目标句柄：读写直接落在共享字节上。

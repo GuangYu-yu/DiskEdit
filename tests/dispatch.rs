@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use diskedit::app::cli::dispatch_with;
 use diskedit::app::report::exit;
 use diskedit::platform::{
-    LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry, StateLock,
-    TargetHandle, TargetKind, ToolRun,
+    LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, PlatformRole, RecordEntry,
+    StateLock, TargetHandle, TargetKind, ToolRun,
 };
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
@@ -266,6 +266,8 @@ impl diskedit::platform::CarrierHost for ReadOnlyHost {
         Ok(())
     }
 }
+
+impl PlatformRole for ReadOnlyHost {}
 
 impl Platform for ReadOnlyHost {}
 

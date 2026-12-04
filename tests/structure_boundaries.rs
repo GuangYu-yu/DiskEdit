@@ -116,3 +116,40 @@ fn every_filesystem_registers_a_size_probe() {
         );
     }
 }
+
+#[test]
+fn the_resize_dispatcher_has_no_filesystem_literals() {
+    let path = manifest_dir().join("src/app/decide/command/resize/mod.rs");
+    let source = std::fs::read_to_string(&path).expect("读取 resize 调度器");
+    let production = source
+        .split("#[cfg(test)]")
+        .next()
+        .expect("调度器有生产代码");
+    for literal in ["FsKind::", "Program::", "ContentKind::Filesystem"] {
+        assert!(
+            !production.contains(literal),
+            "resize 调度器不得出现 {literal}；表/文件系统/PV/搬迁判定应在各自文件"
+        );
+    }
+}
+
+#[test]
+fn the_decide_root_holds_only_the_module_and_report_value() {
+    let directory = manifest_dir().join("src/app/decide");
+    let mut files: Vec<String> = std::fs::read_dir(&directory)
+        .expect("decide 目录可读")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if !path.is_file() {
+                return None;
+            }
+            path.file_name()?.to_str().map(str::to_owned)
+        })
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["mod.rs", "report_value.rs"],
+        "decide 根只允许 mod.rs 与 report_value.rs；新的判定域必须落成子目录，不能回到扁平文件"
+    );
+}
