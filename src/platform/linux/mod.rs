@@ -21,7 +21,7 @@ use crate::platform::{
     Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind,
     ToolOutcome, ToolRun, execution, unix,
 };
-use crate::platform::{TargetIo, ToolRunner};
+use crate::platform::{MountControl, TargetIo, ToolRunner};
 
 mod record;
 mod tools;
@@ -305,7 +305,7 @@ impl crate::platform::OccupancyProbe for LinuxPlatform {
     }
 }
 
-impl Platform for LinuxPlatform {
+impl crate::platform::MountControl for LinuxPlatform {
     fn filesystem_ready(&self, path: &Path) -> bool {
         match self.path_kind(path) {
             TargetKind::File => true,
@@ -335,10 +335,6 @@ impl Platform for LinuxPlatform {
         expected: Fingerprint,
     ) -> PlatformResult<()> {
         resize_partition_live(disk, partition, start_bytes, len_bytes, expected)
-    }
-
-    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
-        carrier::from_environment()
     }
 
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
@@ -392,6 +388,12 @@ impl Platform for LinuxPlatform {
                 disk.display()
             )))
         }
+    }
+}
+
+impl Platform for LinuxPlatform {
+    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
+        carrier::from_environment()
     }
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {

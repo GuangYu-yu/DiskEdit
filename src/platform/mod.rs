@@ -73,14 +73,7 @@ pub struct UnsupportedPlatform;
 #[macro_export]
 macro_rules! platform_unsupported_probes {
     () => {
-        $crate::platform_probe_methods!(
-            filesystem_ready,
-            mount_facts,
-            partition_mount,
-            swap_active,
-            resize_partition_live,
-            carrier,
-        );
+        $crate::platform_probe_methods!(carrier,);
     };
 }
 
@@ -95,57 +88,6 @@ macro_rules! platform_probe_methods {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! platform_probe_method {
-    (filesystem_ready) => {
-        fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
-            false
-        }
-    };
-    (mount_facts) => {
-        fn mount_facts(
-            &self,
-            _path: &std::path::Path,
-        ) -> $crate::platform::PlatformResult<$crate::platform::MountFacts> {
-            Err($crate::platform::PlatformError::not_supported(
-                "this host does not resolve mount points",
-            ))
-        }
-    };
-    (partition_mount) => {
-        fn partition_mount(
-            &self,
-            _disk: &std::path::Path,
-            _partition: u32,
-        ) -> $crate::platform::PlatformResult<$crate::platform::PartitionMount> {
-            Err($crate::platform::PlatformError::not_supported(
-                "this host does not resolve partition mounts",
-            ))
-        }
-    };
-    (swap_active) => {
-        fn swap_active(
-            &self,
-            _disk: &std::path::Path,
-            _partition: u32,
-        ) -> $crate::platform::PlatformResult<bool> {
-            Err($crate::platform::PlatformError::not_supported(
-                "this host does not report active swap",
-            ))
-        }
-    };
-    (resize_partition_live) => {
-        fn resize_partition_live(
-            &self,
-            _disk: &std::path::Path,
-            _partition: u32,
-            _start_bytes: u64,
-            _len_bytes: u64,
-            _expected: diskedit_core::fingerprint::Fingerprint,
-        ) -> $crate::platform::PlatformResult<()> {
-            Err($crate::platform::PlatformError::not_supported(
-                "this host cannot resize a partition in the kernel view",
-            ))
-        }
-    };
     (carrier) => {
         fn carrier(
             &self,
@@ -367,7 +309,7 @@ macro_rules! unsupported_platform {
             }
         }
 
-        impl $crate::platform::Platform for $ty {
+        impl $crate::platform::MountControl for $ty {
             fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
                 false
             }
@@ -414,15 +356,6 @@ macro_rules! unsupported_platform {
                 ))
             }
 
-            fn carrier(
-                &self,
-            ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
-                Ok(None)
-            }
-
-            // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
-            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
-
             fn bind_loop(
                 &self,
                 _path: &std::path::Path,
@@ -445,6 +378,17 @@ macro_rules! unsupported_platform {
                     " has no partition-device backend in this build"
                 )))
             }
+        }
+
+        impl $crate::platform::Platform for $ty {
+            fn carrier(
+                &self,
+            ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
+                Ok(None)
+            }
+
+            // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
+            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
 
             fn create_directory_all(
                 &self,
@@ -964,7 +908,18 @@ pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
             "content_occupancy_at",
         ],
     ),
-    ("MountControl", &[]),
+    (
+        "MountControl",
+        &[
+            "filesystem_ready",
+            "mount_facts",
+            "partition_mount",
+            "swap_active",
+            "resize_partition_live",
+            "bind_loop",
+            "partition_device",
+        ],
+    ),
     ("CarrierHost", &[]),
 ];
 
@@ -1091,7 +1046,8 @@ pub trait OccupancyProbe: Send + Sync {
     fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
 }
 
-pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe {
+/// MountControl 角色端口。
+pub trait MountControl: Send + Sync {
     /// 本宿主能否对目标所在的块设备执行分区表与视图操作（BLKPG/BLKRRPART、挂载）。
     ///
     /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
@@ -1124,14 +1080,16 @@ pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe {
         _expected: Fingerprint,
     ) -> PlatformResult<()>;
 
-    /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
-    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
-
     /// 把文件的字节区间绑定为块设备视图。
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding>;
 
     /// 整盘块设备上第 N 个分区的设备节点。
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf>;
+}
+
+pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl {
+    /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
+    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 
     /// 递归建立目录。
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()>;

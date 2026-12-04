@@ -2199,11 +2199,11 @@ mod tests {
         }
     }
 
-    impl Platform for Probe {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::MountControl for Probe {
         fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
             Err(PlatformError::not_supported("no loop in this test"))
         }
+
         fn partition_device(
             &self,
             _disk: &Path,
@@ -2211,6 +2211,56 @@ mod tests {
         ) -> PlatformResult<std::path::PathBuf> {
             Err(PlatformError::not_supported("no partitions in this test"))
         }
+
+        fn filesystem_ready(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn mount_facts(
+            &self,
+            _path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host does not resolve mount points",
+            ))
+        }
+
+        fn partition_mount(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+        ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host does not resolve partition mounts",
+            ))
+        }
+
+        fn swap_active(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+        ) -> crate::platform::PlatformResult<bool> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host does not report active swap",
+            ))
+        }
+
+        fn resize_partition_live(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+            _start_bytes: u64,
+            _len_bytes: u64,
+            _expected: diskedit_core::fingerprint::Fingerprint,
+        ) -> crate::platform::PlatformResult<()> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host cannot resize a partition in the kernel view",
+            ))
+        }
+    }
+
+    impl Platform for Probe {
+        crate::platform_unsupported_probes!();
         fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())
         }
@@ -3291,14 +3341,64 @@ mod tests {
         }
     }
 
-    impl Platform for MountDir {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::MountControl for MountDir {
         fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
             self.inner.bind_loop(path, offset, len)
         }
+
         fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
             self.inner.partition_device(disk, number)
         }
+
+        fn filesystem_ready(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn mount_facts(
+            &self,
+            _path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host does not resolve mount points",
+            ))
+        }
+
+        fn partition_mount(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+        ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host does not resolve partition mounts",
+            ))
+        }
+
+        fn swap_active(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+        ) -> crate::platform::PlatformResult<bool> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host does not report active swap",
+            ))
+        }
+
+        fn resize_partition_live(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+            _start_bytes: u64,
+            _len_bytes: u64,
+            _expected: diskedit_core::fingerprint::Fingerprint,
+        ) -> crate::platform::PlatformResult<()> {
+            Err(crate::platform::PlatformError::not_supported(
+                "this host cannot resize a partition in the kernel view",
+            ))
+        }
+    }
+
+    impl Platform for MountDir {
+        crate::platform_unsupported_probes!();
         fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
             self.inner.create_directory_all(path)
         }

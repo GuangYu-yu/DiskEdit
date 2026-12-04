@@ -182,7 +182,7 @@ impl diskedit::platform::OccupancyProbe for ReadOnlyHost {
     }
 }
 
-impl Platform for ReadOnlyHost {
+impl diskedit::platform::MountControl for ReadOnlyHost {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -229,18 +229,20 @@ impl Platform for ReadOnlyHost {
         ))
     }
 
-    fn carrier(
-        &self,
-    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
-        Ok(None)
-    }
-
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(unwired())
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Err(unwired())
+    }
+}
+
+impl Platform for ReadOnlyHost {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {

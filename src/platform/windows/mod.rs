@@ -198,7 +198,7 @@ impl crate::platform::OccupancyProbe for WindowsPlatform {
     }
 }
 
-impl Platform for WindowsPlatform {
+impl crate::platform::MountControl for WindowsPlatform {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -245,15 +245,6 @@ impl Platform for WindowsPlatform {
         ))
     }
 
-    fn carrier(
-        &self,
-    ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
-        Ok(None)
-    }
-
-    // accepted-residual: D-IDLE-CONTENT — 显式保持“不支持”，不继承 Idle 默认体；
-    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
-
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported(
             "this host has no loop devices",
@@ -265,6 +256,17 @@ impl Platform for WindowsPlatform {
             "this host has no partition device nodes",
         ))
     }
+}
+
+impl Platform for WindowsPlatform {
+    fn carrier(
+        &self,
+    ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    // accepted-residual: D-IDLE-CONTENT — 显式保持“不支持”，不继承 Idle 默认体；
+    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
         std::fs::create_dir_all(path).map_err(|error| PlatformError::io(path, error))

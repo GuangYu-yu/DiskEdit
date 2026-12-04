@@ -225,9 +225,18 @@ impl diskedit::platform::OccupancyProbe for Fake {
     }
 }
 
-impl Platform for Fake {
+impl diskedit::platform::MountControl for Fake {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
+    }
+
+    fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
+        Ok(MountFacts::Mounted {
+            mount_point: PathBuf::from("/mnt"),
+            device: PathBuf::from("/dev/sda1"),
+            disk: PathBuf::from("/dev/sda"),
+            partition: 1,
+        })
     }
 
     fn partition_mount(
@@ -270,7 +279,9 @@ impl Platform for Fake {
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no partitions in this test"))
     }
+}
 
+impl Platform for Fake {
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -289,15 +300,6 @@ impl Platform for Fake {
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // 内存替身不落盘，没有目录位可收敛。
         Ok(())
-    }
-
-    fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
-        Ok(MountFacts::Mounted {
-            mount_point: PathBuf::from("/mnt"),
-            device: PathBuf::from("/dev/sda1"),
-            disk: PathBuf::from("/dev/sda"),
-            partition: 1,
-        })
     }
 
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
@@ -1348,38 +1350,11 @@ impl diskedit::platform::OccupancyProbe for LivePlatform {
     }
 }
 
-impl Platform for LivePlatform {
-    fn carrier(
-        &self,
-    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
-        Ok(None)
-    }
-
+impl diskedit::platform::MountControl for LivePlatform {
     fn filesystem_ready(&self, _path: &Path) -> bool {
         self.ready
     }
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop device in this test"))
-    }
-    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from("/dev/sda1"))
-    }
-    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from("/tmp"))
-    }
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
-    }
+
     fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
         Ok(MountFacts::Mounted {
             mount_point: PathBuf::from("/mnt"),
@@ -1388,14 +1363,17 @@ impl Platform for LivePlatform {
             partition: 1,
         })
     }
+
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
         Ok(PartitionMount::Here {
             mount_point: PathBuf::from("/mnt"),
         })
     }
+
     fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
         Ok(false)
     }
+
     fn resize_partition_live(
         &self,
         _disk: &Path,
@@ -1412,6 +1390,39 @@ impl Platform for LivePlatform {
             Ok(()) => Ok(()),
             Err(why) => Err(PlatformError::not_supported(why)),
         }
+    }
+
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
+    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from("/dev/sda1"))
+    }
+}
+
+impl Platform for LivePlatform {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from("/tmp"))
+    }
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
     }
 }
 

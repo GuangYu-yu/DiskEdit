@@ -268,7 +268,7 @@ impl diskedit::platform::OccupancyProbe for Memory {
     }
 }
 
-impl Platform for Memory {
+impl diskedit::platform::MountControl for Memory {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -280,6 +280,14 @@ impl Platform for Memory {
         Err(diskedit::platform::PlatformError::not_supported(
             "this host does not resolve mount points",
         ))
+    }
+
+    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
+        Ok(self.mount.lock().unwrap().clone())
+    }
+
+    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+        Ok(self.swap_active.load(Ordering::SeqCst))
     }
 
     fn resize_partition_live(
@@ -295,24 +303,22 @@ impl Platform for Memory {
         ))
     }
 
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(PlatformError::not_supported("no loop"))
+    }
+
+    fn partition_device(&self, _disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from(format!("/dev/partition{number}")))
+    }
+}
+
+impl Platform for Memory {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
         Ok(None)
     }
 
-    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
-        Ok(self.mount.lock().unwrap().clone())
-    }
-    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-        Ok(self.swap_active.load(Ordering::SeqCst))
-    }
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
-    }
-    fn partition_device(&self, _disk: &Path, number: u32) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from(format!("/dev/partition{number}")))
-    }
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
