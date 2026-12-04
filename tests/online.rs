@@ -281,7 +281,15 @@ impl diskedit::platform::MountControl for Fake {
     }
 }
 
-impl Platform for Fake {
+impl diskedit::platform::CarrierHost for Fake {
+    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
+        let Some(report) = self.carrier.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        *self.carrier_calls.lock().unwrap() += 1;
+        Ok(Some(Box::new(ReportCarrier { report })))
+    }
+
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -289,6 +297,7 @@ impl Platform for Fake {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -301,15 +310,9 @@ impl Platform for Fake {
         // 内存替身不落盘，没有目录位可收敛。
         Ok(())
     }
-
-    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
-        let Some(report) = self.carrier.lock().unwrap().clone() else {
-            return Ok(None);
-        };
-        *self.carrier_calls.lock().unwrap() += 1;
-        Ok(Some(Box::new(ReportCarrier { report })))
-    }
 }
+
+impl Platform for Fake {}
 
 struct ReportCarrier {
     report: OnlineReport,
@@ -1401,7 +1404,7 @@ impl diskedit::platform::MountControl for LivePlatform {
     }
 }
 
-impl Platform for LivePlatform {
+impl diskedit::platform::CarrierHost for LivePlatform {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -1411,20 +1414,26 @@ impl Platform for LivePlatform {
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/tmp"))
     }
+
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // 内存替身不落盘，没有目录位可收敛。
         Ok(())
     }
 }
+
+impl Platform for LivePlatform {}
 
 fn image_stamp(bytes: &[u8]) -> [u8; 32] {
     let regions = stamp_regions(bytes.len() as u64, 512);

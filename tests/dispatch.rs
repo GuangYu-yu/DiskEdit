@@ -238,7 +238,7 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
     }
 }
 
-impl Platform for ReadOnlyHost {
+impl diskedit::platform::CarrierHost for ReadOnlyHost {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -252,6 +252,7 @@ impl Platform for ReadOnlyHost {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Err(unwired())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Err(unwired())
     }
@@ -265,6 +266,8 @@ impl Platform for ReadOnlyHost {
         Ok(())
     }
 }
+
+impl Platform for ReadOnlyHost {}
 
 /// 以给定宿主跑一条命令，返回退出码与进入端口的次数。
 fn dispatch_on(host: &ReadOnlyHost, argv: &[&str]) -> (u8, usize) {

@@ -332,7 +332,7 @@ impl diskedit::platform::MountControl for Memory {
     }
 }
 
-impl Platform for Memory {
+impl diskedit::platform::CarrierHost for Memory {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -346,6 +346,7 @@ impl Platform for Memory {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -359,6 +360,8 @@ impl Platform for Memory {
         Ok(())
     }
 }
+
+impl Platform for Memory {}
 
 fn stamp_of(bytes: &[u8]) -> [u8; 32] {
     let parts: Vec<Vec<u8>> = stamp_regions(TOTAL, SECTOR)

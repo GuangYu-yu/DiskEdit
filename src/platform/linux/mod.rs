@@ -17,11 +17,13 @@ use diskedit_core::fs::Program;
 use sha2::{Digest, Sha256};
 
 use crate::platform::{
-    Carrier, DeviceMatch, IndeterminateReason, LoopBinding, MountFacts, Occupancy, PartitionMount,
-    Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind,
-    ToolOutcome, ToolRun, execution, unix,
+    Carrier, DeviceMatch, IndeterminateReason, LoopBinding, MountControl, MountFacts, Occupancy,
+    PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle,
+    TargetIo, TargetKind, ToolOutcome, ToolRun, ToolRunner, execution, unix,
 };
-use crate::platform::{MountControl, TargetIo, ToolRunner};
+
+#[cfg(test)]
+use crate::platform::CarrierHost;
 
 mod record;
 mod tools;
@@ -391,7 +393,7 @@ impl crate::platform::MountControl for LinuxPlatform {
     }
 }
 
-impl Platform for LinuxPlatform {
+impl crate::platform::CarrierHost for LinuxPlatform {
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
         carrier::from_environment()
     }
@@ -451,6 +453,8 @@ impl Platform for LinuxPlatform {
             .map_err(|error| PlatformError::io(path, error))
     }
 }
+
+impl Platform for LinuxPlatform {}
 
 /// 等待子进程退出，超过时限返回 `None`（调用方负责终止）。
 fn await_exit(child: &mut Child, deadline: Duration) -> io::Result<Option<ExitStatus>> {
@@ -1607,9 +1611,7 @@ mod tests {
         drop(std::fs::remove_dir_all(&base));
         std::fs::create_dir_all(&base).expect("临时根可建立");
         let directory = base.join("images").join("abcdef");
-        platform
-            .create_directory_all(&directory)
-            .expect("记录目录可建立");
+        CarrierHost::create_directory_all(&platform, &directory).expect("记录目录可建立");
         let mode_of = |path: &Path| {
             std::fs::metadata(path)
                 .expect("目录元数据")
@@ -1657,7 +1659,7 @@ mod tests {
     #[test]
     fn restricted_directory_is_owner_only() {
         let root = temporary_root("r14");
-        LinuxPlatform.restrict_directory(&root).expect("目录可收敛");
+        CarrierHost::restrict_directory(&LinuxPlatform, &root).expect("目录可收敛");
         let mode = std::fs::metadata(&root)
             .expect("目录可读")
             .permissions()

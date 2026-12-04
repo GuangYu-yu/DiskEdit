@@ -329,7 +329,7 @@ impl diskedit::platform::MountControl for Memory {
     }
 }
 
-impl Platform for Memory {
+impl diskedit::platform::CarrierHost for Memory {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -343,6 +343,7 @@ impl Platform for Memory {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -356,6 +357,8 @@ impl Platform for Memory {
         Ok(())
     }
 }
+
+impl Platform for Memory {}
 
 /// 整盘上的 swap 分区：`start_bytes` 起的分区按 `bytes` 重建。
 fn swap_plan(start_bytes: u64, bytes: u64, stamp: [u8; 32]) -> ConfirmedPlan {

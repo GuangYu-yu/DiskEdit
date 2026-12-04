@@ -72,9 +72,7 @@ pub struct UnsupportedPlatform;
 /// 不会无声获得这些返回值。
 #[macro_export]
 macro_rules! platform_unsupported_probes {
-    () => {
-        $crate::platform_probe_methods!(carrier,);
-    };
+    () => {};
 }
 
 /// 按需展开单个显式能力实现。
@@ -88,12 +86,8 @@ macro_rules! platform_probe_methods {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! platform_probe_method {
-    (carrier) => {
-        fn carrier(
-            &self,
-        ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
-            Ok(None)
-        }
+    ($name:ident) => {
+        compile_error!(concat!("unknown platform probe: ", stringify!($name)));
     };
 }
 
@@ -380,15 +374,12 @@ macro_rules! unsupported_platform {
             }
         }
 
-        impl $crate::platform::Platform for $ty {
+        impl $crate::platform::CarrierHost for $ty {
             fn carrier(
                 &self,
             ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
                 Ok(None)
             }
-
-            // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
-            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
 
             fn create_directory_all(
                 &self,
@@ -439,6 +430,11 @@ macro_rules! unsupported_platform {
                     " has no directory-permission backend in this build"
                 )))
             }
+        }
+
+        impl $crate::platform::Platform for $ty {
+            // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
+            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
         }
     };
 }
@@ -920,7 +916,17 @@ pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
             "partition_device",
         ],
     ),
-    ("CarrierHost", &[]),
+    (
+        "CarrierHost",
+        &[
+            "carrier",
+            "create_directory_all",
+            "remove_directory",
+            "remove_directory_tree",
+            "temporary_directory",
+            "restrict_directory",
+        ],
+    ),
 ];
 
 pub trait RecordStore: Send + Sync {
@@ -1087,7 +1093,8 @@ pub trait MountControl: Send + Sync {
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf>;
 }
 
-pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl {
+/// CarrierHost 角色端口。
+pub trait CarrierHost: Send + Sync {
     /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 
@@ -1110,6 +1117,11 @@ pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe + Mount
     /// 平台收敛到位权；没有同一套语义的平台写明保持平台默认 ACL。静默默认成功会
     /// 让临时目录的属主隔离承诺在新平台上无声退化。
     fn restrict_directory(&self, path: &Path) -> PlatformResult<()>;
+}
+
+pub trait Platform:
+    RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl + CarrierHost
+{
 }
 
 // 尽力删除遗留临时目录的两个入口，共享同一约定：

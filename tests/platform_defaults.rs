@@ -17,7 +17,7 @@ fn platform_trait_has_no_positive_host_defaults() {
     let source = std::fs::read_to_string(&path).expect("读取 platform/mod.rs");
     let code = support::code_only(&source);
     let start = code
-        .find("pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl {")
+        .find("pub trait Platform:")
         .expect("Platform trait 应存在");
     let body = support::block_body(&code[start..]);
 
@@ -69,7 +69,7 @@ fn signature_has_body(after_name: &str) -> bool {
 
 #[test]
 fn the_scanner_detects_a_new_default_body() {
-    let sample = "pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl { fn occupancy(&self) -> u8 { 1 } }";
+    let sample = "pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl + CarrierHost { fn occupancy(&self) -> u8 { 1 } }";
     let start = sample.find("pub trait Platform").expect("样例 trait");
     let body = support::block_body(&sample[start..]);
     let methods = method_signatures(body);

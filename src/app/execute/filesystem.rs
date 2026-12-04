@@ -2259,24 +2259,37 @@ mod tests {
         }
     }
 
-    impl Platform for Probe {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::CarrierHost for Probe {
         fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())
         }
+
         fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())
         }
+
         fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())
         }
+
         fn temporary_directory(&self, _tag: &str) -> PlatformResult<std::path::PathBuf> {
             Err(PlatformError::not_supported("no temp in this test"))
         }
+
         fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
             // 测试替身不落盘，没有目录位可收敛。
             Ok(())
         }
+
+        fn carrier(
+            &self,
+        ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+            Ok(None)
+        }
+    }
+
+    impl Platform for Probe {
+        crate::platform_unsupported_probes!();
     }
 
     fn geometry(blocks: u64, size: u64) -> String {
@@ -3397,25 +3410,38 @@ mod tests {
         }
     }
 
-    impl Platform for MountDir {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::CarrierHost for MountDir {
         fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
             self.inner.create_directory_all(path)
         }
+
         fn remove_directory(&self, path: &Path) -> PlatformResult<()> {
             self.removed.lock().unwrap().push(path.to_owned());
             Ok(())
         }
+
         fn remove_directory_tree(&self, path: &Path) -> PlatformResult<()> {
             self.removed.lock().unwrap().push(path.to_owned());
             Ok(())
         }
+
         fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
             Ok(self.temp.clone())
         }
+
         fn restrict_directory(&self, path: &Path) -> PlatformResult<()> {
             self.inner.restrict_directory(path)
         }
+
+        fn carrier(
+            &self,
+        ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+            Ok(None)
+        }
+    }
+
+    impl Platform for MountDir {
+        crate::platform_unsupported_probes!();
     }
 
     fn ok_run() -> ToolRun {

@@ -258,15 +258,12 @@ impl crate::platform::MountControl for WindowsPlatform {
     }
 }
 
-impl Platform for WindowsPlatform {
+impl crate::platform::CarrierHost for WindowsPlatform {
     fn carrier(
         &self,
     ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
         Ok(None)
     }
-
-    // accepted-residual: D-IDLE-CONTENT — 显式保持“不支持”，不继承 Idle 默认体；
-    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
         std::fs::create_dir_all(path).map_err(|error| PlatformError::io(path, error))
@@ -303,6 +300,11 @@ impl Platform for WindowsPlatform {
         // Windows 没有同一套属主/组/其他位语义；默认 ACL 即当前行为，不做位收敛。
         Ok(())
     }
+}
+
+impl Platform for WindowsPlatform {
+    // accepted-residual: D-IDLE-CONTENT — 显式保持“不支持”，不继承 Idle 默认体；
+    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
 }
 
 /// 句柄关闭即释放整文件锁。
