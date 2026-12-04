@@ -3,9 +3,7 @@ use diskedit::platform::{RecordStore, TargetHandle};
 use std::path::Path;
 
 fn read_only(store: &dyn RecordStore, path: &Path) {
-    let _: Option<Vec<u8>> = match store.read_record(path) {
-        _ => None,
-    };
+    let _ = store.read_record(path);
     let _: Option<Box<dyn TargetHandle>> = store.open_target(path).ok();
 }
 

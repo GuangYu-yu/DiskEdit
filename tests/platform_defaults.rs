@@ -100,7 +100,9 @@ fn every_port_default_body_is_a_registered_convenience() {
 }
 
 /// `Platform` 之外的六个 `*Host`/`*Store`/探针角色；直接以继承 `Send + Sync`
-/// 的端口 trait 为识别条件，避免再维护一份角色名单。
+/// 的端口 trait 为识别条件，避免再维护一份角色名单。`Carrier` 也继承 `Send +
+/// Sync`，但它是外部工具边界而非从 `Platform` 继承的角色，因此按名字排除；
+/// 将来新增非角色的 `Send + Sync` trait 时，同样要加进这里的排除名单。
 fn role_names(file: &syn::File) -> BTreeSet<String> {
     file.items
         .iter()

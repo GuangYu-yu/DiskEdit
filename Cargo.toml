@@ -22,6 +22,12 @@ default-run = "DiskEdit"
 name = "diskedit"
 path = "src/lib.rs"
 
+# 文档生成器随产品一起构建：`tests/generated_docs.rs` 通过该二进制核对文档与源码
+# 是否一致，因此它是一个显式声明的测试辅助入口，而不是示例。
+[[bin]]
+name = "docsgen"
+path = "src/bin/docsgen.rs"
+
 [[bin]]
 name = "DiskEdit"
 path = "src/main.rs"

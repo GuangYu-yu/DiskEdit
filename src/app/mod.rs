@@ -1,4 +1,4 @@
-//! 应用层：命令行、观察、判定、执行与报告。
+//! 应用层：命令行、观察、判定、执行、报告，以及共享的 LVM 与恢复领域。
 //!
 //! 层间不是一条线性链，而是有方向的 DAG；唯一允许的跨层依赖清单见
 //! [`ALLOWED_APP_EDGES`]，由 `tests/layer_direction.rs` 逐条核对。未列出的
@@ -9,6 +9,7 @@
 ///
 /// 这是层间方向的唯一清单；文档、结构守卫与新增模块都以它为准。`lvm` 与
 /// `recovery` 是共享领域模块，不属于 observe/decide/execute 的任何一层。
+/// 它不属于公开 API，只供 `tests/layer_direction.rs` 与结构守卫读取。
 #[doc(hidden)]
 pub const ALLOWED_APP_EDGES: &[(&str, &[&str])] = &[
     ("cli", &["report", "execute", "decide", "observe"]),
