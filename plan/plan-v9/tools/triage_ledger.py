@@ -22,6 +22,34 @@ DISPOSITIONS = {"covered", "excluded", "new-item", "contract", "runtime-only"}
 def ledger_rows() -> list[int]:
     rows: list[int] = []
     in_main_table = False
+    header_pending = False
+    for lineno, line in enumerate(LEDGER.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.startswith("|"):
+            # 表头与首行数据之间允许空行（ledger.md 的 M 路就是这样排的）；
+            # 只有已经出现数据行之后，非表格行才结束该表。
+            if header_pending:
+                continue
+            in_main_table = False
+            continue
+        if ("位置" in line or "Location" in line) and ("保证" in line or "Guarantee" in line):
+            in_main_table = True
+            header_pending = True
+            continue
+        if not in_main_table:
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if all(set(cell) <= {"-", ":"} and cell for cell in cells):
+            continue
+        if cells and cells[0]:
+            header_pending = False
+            rows.append(lineno)
+    return rows
+
+
+def path_like_rows() -> list[int]:
+    """所有位于主表（表头含 位置+保证）内的源码位置行；这些行必须被解析器收下。"""
+    rows: list[int] = []
+    in_main_table = False
     for lineno, line in enumerate(LEDGER.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.startswith("|"):
             in_main_table = False
@@ -31,10 +59,8 @@ def ledger_rows() -> list[int]:
             continue
         if not in_main_table:
             continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if all(set(cell) <= {"-", ":"} and cell for cell in cells):
-            continue
-        if cells and cells[0]:
+        first = line.strip().strip("|").split("|")[0].strip().replace("\\", "/")
+        if first.startswith("src/") or first.startswith("crates/"):
             rows.append(lineno)
     return rows
 
@@ -45,6 +71,16 @@ def main() -> int:
     args = parser.parse_args()
 
     expected = ledger_rows()
+    # 自检：首列是源码位置的每一行都必须落在主表解析结果里；否则表头识别或
+    # 空行处理漏行，后续“逐行分流”会静默少算。
+    uncaptured = sorted(set(path_like_rows()) - set(expected))
+    if uncaptured:
+        print(
+            f"FAIL: {len(uncaptured)} source-row(s) outside the parsed main tables: "
+            + ", ".join(f"L{lineno}" for lineno in uncaptured),
+            file=sys.stderr,
+        )
+        return 1
     if args.init:
         with TRIAGE.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle, delimiter="\t", lineterminator="\n")

@@ -3,6 +3,9 @@
 //! 组合 trait 把六个角色重新交给调用方，收窄过的叶子函数一旦被改回 `&dyn Platform`，
 //! 边界就在类型上消失。这里用语法树核对：函数体只直接调用一个角色的方法、又不把
 //! 端口继续传给别的函数时，参数就必须收窄到那个角色。
+//!
+//! 不覆盖的形态（`macro_rules!` 生成的代码、trait 默认方法体、闭包形参、
+//! `Box<dyn Platform>` 与类型别名、`impl Platform` 形参）；命中拒侧样例前先补这里。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -93,6 +96,33 @@ fn the_detector_separates_narrow_use_from_orchestration() {
     )
     .expect("样例应可解析");
     assert!(violations_in(&forwards, &methods, "sample.rs").is_empty());
+
+    // UFCS 是角色使用，不能被当作“转发”豁免。
+    let ufcs = syn::parse_file(
+        "fn probe(platform: &dyn crate::platform::Platform, path: &std::path::Path) { \
+             let _ = crate::platform::TargetIo::identity(platform, path); }",
+    )
+    .expect("样例应可解析");
+    assert_eq!(violations_in(&ufcs, &methods, "sample.rs").len(), 1);
+
+    // 把端口当方法实参交给别的对象，不构成向另一个函数转发。
+    let method_argument = syn::parse_file(
+        "fn probe(platform: &dyn crate::platform::Platform, path: &std::path::Path) { \
+             let _ = platform.identity(path); sink.attach(platform); }",
+    )
+    .expect("样例应可解析");
+    assert_eq!(
+        violations_in(&method_argument, &methods, "sample.rs").len(),
+        1
+    );
+
+    // 解引用接收者与本地别名都要计入角色。
+    let deref_and_alias = syn::parse_file(
+        "fn probe(platform: &dyn crate::platform::Platform, path: &std::path::Path) { \
+             (*platform).identity(path); let p = platform; p.occupancy(path); }",
+    )
+    .expect("样例应可解析");
+    assert!(violations_in(&deref_and_alias, &methods, "sample.rs").is_empty());
 }
 
 fn violations_in(
@@ -103,7 +133,6 @@ fn violations_in(
     struct Scan<'a> {
         methods: &'a BTreeMap<String, String>,
         origin: &'a str,
-        in_tests: usize,
         violations: Vec<String>,
     }
 
@@ -116,18 +145,14 @@ fn violations_in(
         }
 
         fn visit_item_fn(&mut self, function: &'ast ItemFn) {
-            if self.in_tests == 0
-                && let Some(violation) = self.check(&function.sig, &function.block, self.origin)
-            {
+            if let Some(violation) = self.check(&function.sig, &function.block, self.origin) {
                 self.violations.push(violation);
             }
             visit::visit_item_fn(self, function);
         }
 
         fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
-            if self.in_tests == 0
-                && let Some(violation) = self.check(&function.sig, &function.block, self.origin)
-            {
+            if let Some(violation) = self.check(&function.sig, &function.block, self.origin) {
                 self.violations.push(violation);
             }
             visit::visit_impl_item_fn(self, function);
@@ -153,7 +178,7 @@ fn violations_in(
                     continue;
                 }
                 let mut usage = Usage {
-                    port: ident.ident.to_string(),
+                    aliases: BTreeSet::from([ident.ident.to_string()]),
                     methods: self.methods,
                     roles: BTreeSet::new(),
                     forwarded: false,
@@ -182,7 +207,6 @@ fn violations_in(
     let mut scan = Scan {
         methods,
         origin,
-        in_tests: 0,
         violations: Vec::new(),
     };
     scan.visit_file(file);
@@ -203,16 +227,26 @@ fn is_composite_port(ty: &Type) -> bool {
 }
 
 struct Usage<'a> {
-    port: String,
+    /// 端口在函数体内的本地别名（含参数名本身）。
+    aliases: BTreeSet<String>,
     methods: &'a BTreeMap<String, String>,
     roles: BTreeSet<String>,
     forwarded: bool,
 }
 
 impl<'ast> Visit<'ast> for Usage<'_> {
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if let Pat::Ident(ident) = &local.pat
+            && let Some(init) = &local.init
+            && self.is_port_value(&init.expr)
+        {
+            self.aliases.insert(ident.ident.to_string());
+        }
+        visit::visit_local(self, local);
+    }
+
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if let Expr::Path(receiver) = &*call.receiver
-            && receiver.path.is_ident(&self.port)
+        if self.is_port_value(&call.receiver)
             && let Some(role) = self.methods.get(&call.method.to_string())
         {
             self.roles.insert(role.clone());
@@ -221,10 +255,26 @@ impl<'ast> Visit<'ast> for Usage<'_> {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        // UFCS `TargetIo::identity(platform, ..)` 是角色使用，不是转发。
+        if let Expr::Path(function) = &*call.func
+            && let Some(role) = function.path.segments.iter().find_map(|segment| {
+                self.methods
+                    .values()
+                    .find(|role| **role == segment.ident.to_string())
+            })
+            && call
+                .args
+                .iter()
+                .any(|argument| self.is_port_value(argument))
+        {
+            self.roles.insert(role.clone());
+            visit::visit_expr_call(self, call);
+            return;
+        }
         if call
             .args
             .iter()
-            .any(|argument| is_port_value(argument, &self.port))
+            .any(|argument| self.is_port_value(argument))
         {
             self.forwarded = true;
         }
@@ -232,12 +282,19 @@ impl<'ast> Visit<'ast> for Usage<'_> {
     }
 }
 
-/// 实参是不是端口本身（`platform` 或 `&platform`）。
-fn is_port_value(expression: &Expr, port: &str) -> bool {
-    match expression {
-        Expr::Path(path) => path.path.is_ident(port),
-        Expr::Reference(reference) => is_port_value(&reference.expr, port),
-        Expr::Paren(paren) => is_port_value(&paren.expr, port),
-        _ => false,
+impl Usage<'_> {
+    fn is_port_value(&self, expression: &Expr) -> bool {
+        match expression {
+            Expr::Path(path) => path
+                .path
+                .get_ident()
+                .is_some_and(|ident| self.aliases.contains(&ident.to_string())),
+            Expr::Reference(reference) => self.is_port_value(&reference.expr),
+            Expr::Paren(paren) => self.is_port_value(&paren.expr),
+            Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+                self.is_port_value(&unary.expr)
+            }
+            _ => false,
+        }
     }
 }

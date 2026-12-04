@@ -22,6 +22,18 @@ ACCEPTED_FINAL = {"closed", "deferred(residual)", "ledger"}
 PLACEHOLDERS = {"", "—", "-", "T6 锚定填真实测试名", "锚定后填"}
 
 
+def red_case_exists(name: str) -> bool:
+    """`closed` 行的红用例必须真存在：要么 `cmd:` 命令，要么仓库里有 `fn name`。"""
+    if name.startswith("cmd:"):
+        return True
+    pattern = re.compile(rf"\bfn\s+{re.escape(name)}\b")
+    for base in ("src", "tests", "crates"):
+        for path in (ROOT.parent.parent / base).rglob("*.rs"):
+            if pattern.search(path.read_text(encoding="utf-8", errors="ignore")):
+                return True
+    return False
+
+
 def decision_withdrawals() -> dict[str, str]:
     result: dict[str, str] = {}
     for line in DECISIONS.read_text(encoding="utf-8").splitlines():
@@ -89,6 +101,11 @@ def main() -> int:
         if status == "closed":
             if row["red_case"] in PLACEHOLDERS:
                 errors.append(f"L{lineno}: closed without a real red test name")
+            elif not red_case_exists(row["red_case"]):
+                errors.append(
+                    f"L{lineno}: closed red_case is neither a real `fn {row['red_case']}` "
+                    "nor a `cmd:` command"
+                )
             evidence = row["evidence"]
             if evidence in PLACEHOLDERS:
                 errors.append(f"L{lineno}: closed without evidence path")

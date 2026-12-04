@@ -175,7 +175,18 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
             // 尾部截断与末帧 CRC 损坏才在最后一个完整帧处停下；其余结构、几何或
             // 摘要缺陷都是记录损坏，不能静默丢帧后照常回放。
             Err(FrameError::Incomplete) => break,
-            Err(FrameError::CrcMismatch { .. }) => break,
+            // 帧边界已由 parse 算出：损坏只落在最后一帧时与截断同义，停在最后一个
+            // 完整帧；损坏之后还有字节说明中段帧坏了，其后可能仍有完整帧，不能静默
+            // 丢帧后照常回放。
+            Err(FrameError::CrcMismatch { used, .. }) => {
+                if offset + used == payload.len() {
+                    break;
+                }
+                return Err(format!(
+                    "frame at offset {offset} has a bad CRC but {} byte(s) follow it",
+                    payload.len() - (offset + used)
+                ));
+            }
             Err(FrameError::UnknownKind(byte)) => {
                 return Err(format!("unknown frame kind {byte} with a valid frame CRC"));
             }
@@ -358,6 +369,49 @@ mod tests {
         let mut tail = Vec::new();
         frame::Frame::encode_into(&all[2], &mut tail).expect("编码应成立");
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
+        let plan = recover(&bytes, expectation(TARGET));
+        let RecoveryPlan::RollBack { frames } = plan else {
+            panic!("expected rollback, got {plan:?}");
+        };
+        assert_eq!(frames, all[..1].to_vec());
+    }
+
+    #[test]
+    fn a_corrupt_appended_frame_with_complete_frames_after_it_needs_manual() {
+        // 前缀之后的追加帧中段损坏，其后仍有完整帧：不能当前缀回放/回滚，否则
+        // 后续步骤的写入会失去依据。恢复必须交人工处理并保留记录。
+        let all = all_frames();
+        let mut bytes = bytes_with(&all[..1]);
+        let mut first = Vec::new();
+        frame::Frame::encode_into(&all[1], &mut first).expect("编码应成立");
+        let mut second = Vec::new();
+        frame::Frame::encode_into(&all[2], &mut second).expect("编码应成立");
+        let corrupt_at = bytes.len() + 8;
+        bytes.extend_from_slice(&first);
+        bytes.extend_from_slice(&second);
+        bytes[corrupt_at] ^= 0xFF;
+        let plan = recover(&bytes, expectation(TARGET));
+        assert!(
+            matches!(
+                plan,
+                RecoveryPlan::NeedsManual {
+                    why: ManualReason::Frames(_)
+                }
+            ),
+            "中段损坏必须交人工，实际：{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_tail_frame_is_ignored_like_a_truncated_one() {
+        // 损坏落在最后一帧（后面没有字节）时仍按截断处理：停在前一条完整帧。
+        let all = all_frames();
+        let mut bytes = bytes_with(&all[..1]);
+        let mut tail = Vec::new();
+        frame::Frame::encode_into(&all[2], &mut tail).expect("编码应成立");
+        let start = bytes.len();
+        bytes.extend_from_slice(&tail);
+        bytes[start + 8] ^= 0xFF;
         let plan = recover(&bytes, expectation(TARGET));
         let RecoveryPlan::RollBack { frames } = plan else {
             panic!("expected rollback, got {plan:?}");

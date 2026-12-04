@@ -440,27 +440,16 @@ pub fn new_entry(
 }
 
 /// 首末 LBA 已按 `start <= end` 排好的闭区间。
+///
+/// 只能由本模块在算出有序端点后构造；外部没有构造入口，`first_fit` 与
+/// `fixed_start` 的 `checked_add` 已保证 `start <= end`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LbaExtent {
     start: u64,
     end: u64,
 }
 
-/// 区间的起点大于终点。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvertedExtent {
-    pub start: u64,
-    pub end: u64,
-}
-
 impl LbaExtent {
-    pub fn new(start: u64, end: u64) -> Result<Self, InvertedExtent> {
-        if start > end {
-            return Err(InvertedExtent { start, end });
-        }
-        Ok(Self { start, end })
-    }
-
     pub const fn start(self) -> u64 {
         self.start
     }

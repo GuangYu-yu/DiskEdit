@@ -276,3 +276,14 @@ fn hex(bytes: &[u8]) -> String {
     }
     text
 }
+
+#[cfg(test)]
+mod tests {
+    use super::record_id;
+
+    #[test]
+    fn record_id_is_the_sha256_prefix_of_the_record_bytes() {
+        assert_eq!(record_id(b"abc"), "ba7816bf8f01cfea414140de5dae2223");
+        assert_eq!(record_id(b""), "e3b0c44298fc1c149afbf4c8996fb924");
+    }
+}

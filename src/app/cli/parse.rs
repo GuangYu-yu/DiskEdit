@@ -972,6 +972,48 @@ mod tests {
     }
 
     #[test]
+    fn fs_only_rejects_every_geometry_flag() {
+        // 拒绝循环里的每个旗标都要真的被拒绝，否则 `--fs-only` 会带着几何参数
+        // 静默走文件系统分支。
+        let flags: &[(&str, Option<&str>)] = &[
+            ("--align", Some("1")),
+            ("--allow-move", None),
+            ("--chunk", Some("1")),
+            ("--dry-run", None),
+            ("--end", Some("1")),
+            ("--grow-lv", None),
+            ("--grow-to-end", None),
+            ("--lv", Some("vg/lv")),
+        ];
+        for (flag, value) in flags {
+            let mut words = vec!["resize", "disk.img:1", "--fs-only", "--yes", flag];
+            if let Some(value) = value {
+                words.push(value);
+            }
+            let error = parse_words(&words)
+                .err()
+                .unwrap_or_else(|| panic!("`{flag}` 应被 `--fs-only` 拒绝"));
+            assert!(
+                error.message.contains(flag),
+                "`{flag}` 的拒绝文案应点名该旗标：{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn fs_only_accepts_no_fs_and_keeps_it_false() {
+        // DS-2 既有结论：`--no-fs` 在 fs-only 形态被收下但恒为 false，不改变行为。
+        let request =
+            parse_words(&["resize", "disk.img:1", "--fs-only", "--no-fs", "--yes"]).expect("合法");
+        let Command::Resize(resize) = request.command() else {
+            panic!("应走 resize");
+        };
+        assert!(resize.fs_only);
+        assert!(!resize.no_fs);
+    }
+
+    #[test]
     fn layout_accepts_whole_target_and_sector_size() {
         let request = parse_words(&["layout", "disk.img", "--sector-size", "4096"]).expect("合法");
         assert_eq!(request.sector_size(), Some(4096));

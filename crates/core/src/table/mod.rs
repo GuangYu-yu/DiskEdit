@@ -14,9 +14,7 @@ pub use create::{
     gpt_layout, new_mbr_lba0, pmbr_size_state, protective_mbr_content, regions_blank,
     signature_sites,
 };
-pub use edit::{
-    EditError, GptFlag, GptTable, InvertedExtent, LbaExtent, MbrFlag, first_fit, fixed_start,
-};
+pub use edit::{EditError, GptFlag, GptTable, LbaExtent, MbrFlag, first_fit, fixed_start};
 pub use error::TableError;
 pub use gpt::entries::{PartitionEntry, PartitionName};
 pub use gpt::header::GptHeader;
