@@ -216,7 +216,10 @@ fn single_online_step(steps: &[Step]) -> Result<&Step, ExecError> {
 }
 
 /// 挂载点必须仍指向计划确认时的同一个分区。
-fn confirm_mount<P: MountControl + ?Sized>(platform: &P, online: &Online<'_>) -> Result<(), ExecError> {
+fn confirm_mount<P: MountControl + ?Sized>(
+    platform: &P,
+    online: &Online<'_>,
+) -> Result<(), ExecError> {
     use crate::platform::MountFacts;
     match platform
         .mount_facts(online.mount_point)

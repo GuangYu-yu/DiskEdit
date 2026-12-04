@@ -26,9 +26,9 @@ fn role_methods() -> BTreeMap<String, String> {
         if name == "Platform" || name == "Carrier" {
             continue;
         }
-        if !trait_item.supertraits.iter().any(|bound| {
-            matches!(bound, TypeParamBound::Trait(bound) if bound.path.is_ident("Send"))
-        }) {
+        if !trait_item.supertraits.iter().any(
+            |bound| matches!(bound, TypeParamBound::Trait(bound) if bound.path.is_ident("Send")),
+        ) {
             continue;
         }
         for item in &trait_item.items {
@@ -43,18 +43,19 @@ fn role_methods() -> BTreeMap<String, String> {
 #[test]
 fn functions_taking_the_composite_port_use_more_than_one_role() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = support::collect_text(
-        &[root.join("src/app")],
-        &support::WalkOptions::rust_text(),
-    )
-    .expect("遍历 app 源码失败");
+    let files = support::collect_text(&[root.join("src/app")], &support::WalkOptions::rust_text())
+        .expect("遍历 app 源码失败");
     let methods = role_methods();
     let mut violations = Vec::new();
     for (path, text) in files {
         let syntax = syn::parse_file(&text)
             .unwrap_or_else(|error| panic!("{} 不是合法 Rust：{error}", path.display()));
         let relative = path.strip_prefix(root).expect("源码位于仓库根下");
-        violations.extend(violations_in(&syntax, &methods, &relative.to_string_lossy()));
+        violations.extend(violations_in(
+            &syntax,
+            &methods,
+            &relative.to_string_lossy(),
+        ));
     }
     assert!(
         violations.is_empty(),
@@ -164,7 +165,10 @@ fn violations_in(
                 let roles = if usage.roles.is_empty() {
                     "没有直接使用任何角色方法".to_owned()
                 } else {
-                    format!("只用到 {}", usage.roles.iter().cloned().collect::<Vec<_>>().join("、"))
+                    format!(
+                        "只用到 {}",
+                        usage.roles.iter().cloned().collect::<Vec<_>>().join("、")
+                    )
                 };
                 return Some(format!(
                     "{origin}: fn {} 收了 &dyn Platform，{roles}；应把参数收窄到该角色",
@@ -217,7 +221,11 @@ impl<'ast> Visit<'ast> for Usage<'_> {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if call.args.iter().any(|argument| is_port_value(argument, &self.port)) {
+        if call
+            .args
+            .iter()
+            .any(|argument| is_port_value(argument, &self.port))
+        {
             self.forwarded = true;
         }
         visit::visit_expr_call(self, call);
