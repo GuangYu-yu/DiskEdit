@@ -5,8 +5,8 @@
 //! 文件系统能力读 `diskedit_core::fs::catalog`，退出码读
 //! [`exit`](crate::app::report::exit)；本文件只负责排版，不新增事实。
 
-use crate::app::cli::declare::{self, Effect, Group, TargetSuffix};
-use crate::app::report::exit;
+use diskedit::app::cli::declare::{self, Effect, Group, TargetSuffix};
+use diskedit::app::report::exit;
 use diskedit_core::fs::{ContentKind, Program, Support, Verb, catalog};
 
 /// 生成物：相对仓库根的路径与完整内容。
@@ -389,7 +389,7 @@ fn capability_matrix() -> String {
         .map(|program| format!("`{program:?}`"))
         .collect();
     out.push_str(&programs.join(", "));
-    let writable = crate::platform::WRITING_HOSTS.join(", ");
+    let writable = diskedit::platform::WRITING_HOSTS.join(", ");
     out.push_str(&format!(
         "\n\n## Runtime gate\n\nWriting is supported on {writable} only. Elsewhere the dispatch \
          gate refuses\nany command whose effect is to write; read-only entries are admitted and run\nwhere the \
@@ -449,12 +449,32 @@ fn exit_codes() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_mentions_every_declared_syntax() {
+        let reference = files()
+            .into_iter()
+            .find(|(path, _)| *path == "docs/en/reference.md")
+            .expect("参考文档应由生成器产出")
+            .1;
+        for command in declare::COMMANDS {
+            for variant in command.variants {
+                let syntax = format!("{PROGRAM} {} {}", command.name, variant.syntax);
+                assert!(
+                    reference.contains(&syntax),
+                    "参考文档缺少声明过的调用形态 {syntax}"
+                );
+            }
+        }
+    }
+
     /// 手写文档里引用的记录布局必须与代码常量逐字一致：改了常量却漏改文档，
     /// 或文档描述了实现里没有的路径，都会在这里红。
     #[test]
     fn the_documented_record_layout_matches_the_code() {
-        use crate::app::execute::transaction::LOCK_FILE;
-        use crate::app::observe::records::{IMAGE_DIR, RECORD_FILE};
+        use diskedit::app::execute::transaction::LOCK_FILE;
+        use diskedit::app::observe::records::{IMAGE_DIR, RECORD_FILE};
 
         let layout = format!("<state_root>/{IMAGE_DIR}/<key>/{RECORD_FILE}");
         for path in ["docs/en/internals.md", "docs/zh/internals.md"] {
@@ -468,5 +488,35 @@ mod tests {
                 "{path} 没有写出实现使用的锁文件名 {LOCK_FILE}"
             );
         }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--dump") => {
+            let json = serde_json::to_string(&files()).expect("序列化生成文件");
+            print!("{json}");
+        }
+        Some("--i18n") => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).expect("读入对照对");
+            let pairs: Vec<(String, String, String, String)> =
+                serde_json::from_str(&input).expect("对照对应为四元组数组");
+            let refs: Vec<(&str, &str, &str, &str)> = pairs
+                .iter()
+                .map(|(en, en_text, zh, zh_text)| {
+                    (en.as_str(), en_text.as_str(), zh.as_str(), zh_text.as_str())
+                })
+                .collect();
+            print!("{}", i18n_catalogue(&refs));
+        }
+        _ if std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1") => {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            for (relative, text) in files() {
+                std::fs::write(root.join(relative), text).expect("写生成文档");
+            }
+        }
+        _ => {}
     }
 }

@@ -24,6 +24,7 @@ const ALL_FILES: support::WalkOptions = support::WalkOptions {
 const RETIRED: &[&str] = &[
     "src/app/carrier",
     "src/app/docsgen",
+    "src/docsgen.rs",
     "src/app/execute/steps",
     "src/app/execute/online",
     "src/app/decide/common",
