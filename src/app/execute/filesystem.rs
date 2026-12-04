@@ -2288,9 +2288,7 @@ mod tests {
         }
     }
 
-    impl Platform for Probe {
-        crate::platform_unsupported_probes!();
-    }
+    impl Platform for Probe {}
 
     fn geometry(blocks: u64, size: u64) -> String {
         format!("Block count: {blocks}\nBlock size: {size}\n")
@@ -3440,9 +3438,7 @@ mod tests {
         }
     }
 
-    impl Platform for MountDir {
-        crate::platform_unsupported_probes!();
-    }
+    impl Platform for MountDir {}
 
     fn ok_run() -> ToolRun {
         ToolRun {

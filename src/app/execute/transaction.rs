@@ -665,9 +665,7 @@ mod tests {
         }
     }
 
-    impl Platform for Memory {
-        crate::platform_unsupported_probes!();
-    }
+    impl Platform for Memory {}
 
     fn segments(
         region: Region,

@@ -66,31 +66,6 @@ pub fn host() -> UnsupportedPlatform {
 /// 不返回空事实、不假装成功。接入某个能力时在对应平台子树里实现它。
 pub struct UnsupportedPlatform;
 
-/// 为测试替身生成与宿主默认值一致的显式能力实现。
-///
-/// 各实现自行列出要生成的方法；它不是 `Platform` trait 的默认体，因此新增后端
-/// 不会无声获得这些返回值。
-#[macro_export]
-macro_rules! platform_unsupported_probes {
-    () => {};
-}
-
-/// 按需展开单个显式能力实现。
-#[macro_export]
-macro_rules! platform_probe_methods {
-    ($($name:ident),* $(,)?) => {
-        $($crate::platform_probe_method!($name);)*
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! platform_probe_method {
-    ($name:ident) => {
-        compile_error!(concat!("unknown platform probe: ", stringify!($name)));
-    };
-}
-
 /// 为尚未接入的宿主生成显式"不支持"实现。
 macro_rules! unsupported_platform {
     ($ty:ty, $os:literal) => {
