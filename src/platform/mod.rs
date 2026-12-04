@@ -196,6 +196,90 @@ macro_rules! platform_probe_method {
 /// 为尚未接入的宿主生成显式"不支持"实现。
 macro_rules! unsupported_platform {
     ($ty:ty, $os:literal) => {
+        impl $crate::platform::RecordStore for $ty {
+            fn state_root(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+
+            fn is_directory(&self, _path: &std::path::Path) -> bool {
+                false
+            }
+
+            fn list_record_entries(
+                &self,
+                _root: &std::path::Path,
+                _name: &str,
+            ) -> $crate::platform::PlatformResult<Vec<std::path::PathBuf>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-directory backend in this build"
+                )))
+            }
+
+            fn read_record(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<$crate::platform::RecordEntry> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-reading backend in this build"
+                )))
+            }
+
+            fn write_record(
+                &self,
+                _path: &std::path::Path,
+                _bytes: &[u8],
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-writing backend in this build"
+                )))
+            }
+
+            fn append_record(
+                &self,
+                _path: &std::path::Path,
+                _bytes: &[u8],
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-appending backend in this build"
+                )))
+            }
+
+            fn remove_record(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-removal backend in this build"
+                )))
+            }
+
+            fn rename_record(
+                &self,
+                _from: &std::path::Path,
+                _to: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-rename backend in this build"
+                )))
+            }
+
+            fn lock_state(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::StateLock>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no state-lock backend in this build"
+                )))
+            }
+        }
+
         impl $crate::platform::Platform for $ty {
             fn open_target(
                 &self,
@@ -343,78 +427,6 @@ macro_rules! unsupported_platform {
                 )))
             }
 
-            fn state_root(&self) -> Option<std::path::PathBuf> {
-                None
-            }
-
-            fn is_directory(&self, _path: &std::path::Path) -> bool {
-                false
-            }
-
-            fn list_record_entries(
-                &self,
-                _root: &std::path::Path,
-                _name: &str,
-            ) -> $crate::platform::PlatformResult<Vec<std::path::PathBuf>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-directory backend in this build"
-                )))
-            }
-
-            fn read_record(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<$crate::platform::RecordEntry> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-reading backend in this build"
-                )))
-            }
-
-            fn write_record(
-                &self,
-                _path: &std::path::Path,
-                _bytes: &[u8],
-            ) -> $crate::platform::PlatformResult<()> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-writing backend in this build"
-                )))
-            }
-
-            fn append_record(
-                &self,
-                _path: &std::path::Path,
-                _bytes: &[u8],
-            ) -> $crate::platform::PlatformResult<()> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-appending backend in this build"
-                )))
-            }
-
-            fn remove_record(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<()> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-removal backend in this build"
-                )))
-            }
-
-            fn rename_record(
-                &self,
-                _from: &std::path::Path,
-                _to: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<()> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-rename backend in this build"
-                )))
-            }
-
             fn run(
                 &self,
                 _program: diskedit_core::fs::Program,
@@ -512,16 +524,6 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no directory-permission backend in this build"
-                )))
-            }
-
-            fn lock_state(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::StateLock>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no state-lock backend in this build"
                 )))
             }
         }
@@ -942,7 +944,68 @@ pub trait TargetHandle {
 pub trait StateLock {}
 
 /// 宿主端口。
-pub trait Platform: Send + Sync {
+/// 恢复记录与状态锁的存储端口。
+/// 方法归属表：每个 `Platform` 方法恰好属于一个角色。
+///
+/// 组合 trait 只继承角色，不重复声明方法；测试会对照本注释中的名单与 trait 定义。
+pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
+    (
+        "RecordStore",
+        &[
+            "state_root",
+            "is_directory",
+            "list_record_entries",
+            "read_record",
+            "write_record",
+            "append_record",
+            "remove_record",
+            "rename_record",
+            "lock_state",
+        ],
+    ),
+    ("ToolRunner", &[]),
+    ("TargetIo", &[]),
+    ("OccupancyProbe", &[]),
+    ("MountControl", &[]),
+    ("CarrierHost", &[]),
+];
+
+pub trait RecordStore: Send + Sync {
+    /// 记录根目录；宿主没有可写状态目录时返回 `None`。
+    fn state_root(&self) -> Option<PathBuf>;
+
+    /// 路径是否为目录。
+    fn is_directory(&self, path: &Path) -> bool;
+
+    /// 递归列出记录目录里指定文件名的条目，不进入符号链接目录。
+    ///
+    /// 根不存在或不可读时返回错误。这是记录位置的唯一目录入口；不存在通用的
+    /// "列目录"端口，记录扫描无法改走跟随链接的路径。
+    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>>;
+
+    /// 读取记录位置。文件不存在返回 [`RecordEntry::Absent`]，不是普通文件返回
+    /// [`RecordEntry::NotARecoveryFile`]；只有真的读不到才是 `Err`。
+    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry>;
+
+    /// 以覆盖方式写记录位置：父目录 fd 锚定，同目录临时名落盘后原子改名。
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
+
+    /// 以追加方式把一段帧写到已存在的记录位置，并同步文件。
+    ///
+    /// 记录的前缀由 [`Self::write_record`] 一次写下，之后的帧只追加，不重写头部。
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
+
+    /// 删除记录位置：父目录 fd 锚定，删除后同步目录；不存在视为成功。
+    fn remove_record(&self, path: &Path) -> PlatformResult<()>;
+
+    /// 在同一目录内改名：两个父目录 fd 锚定，改名后同步目录。
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()>;
+
+    /// 对状态文件取独占锁；离开作用域即释放。
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>>;
+}
+
+pub trait Platform: RecordStore {
     /// 以读写方式打开目标。
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
 
@@ -1029,36 +1092,6 @@ pub trait Platform: Send + Sync {
     /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
     fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
 
-    /// 记录根目录；宿主没有可写状态目录时返回 `None`。
-    fn state_root(&self) -> Option<PathBuf>;
-
-    /// 路径是否为目录。
-    fn is_directory(&self, path: &Path) -> bool;
-
-    /// 递归列出记录目录里指定文件名的条目，不进入符号链接目录。
-    ///
-    /// 根不存在或不可读时返回错误。这是记录位置的唯一目录入口；不存在通用的
-    /// "列目录"端口，记录扫描无法改走跟随链接的路径。
-    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>>;
-
-    /// 读取记录位置。文件不存在返回 [`RecordEntry::Absent`]，不是普通文件返回
-    /// [`RecordEntry::NotARecoveryFile`]；只有真的读不到才是 `Err`。
-    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry>;
-
-    /// 以覆盖方式写记录位置：父目录 fd 锚定，同目录临时名落盘后原子改名。
-    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
-
-    /// 以追加方式把一段帧写到已存在的记录位置，并同步文件。
-    ///
-    /// 记录的前缀由 [`Self::write_record`] 一次写下，之后的帧只追加，不重写头部。
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
-
-    /// 删除记录位置：父目录 fd 锚定，删除后同步目录；不存在视为成功。
-    fn remove_record(&self, path: &Path) -> PlatformResult<()>;
-
-    /// 在同一目录内改名：两个父目录 fd 锚定，改名后同步目录。
-    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()>;
-
     /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
     ///
     /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
@@ -1112,9 +1145,6 @@ pub trait Platform: Send + Sync {
     /// 平台收敛到位权；没有同一套语义的平台写明保持平台默认 ACL。静默默认成功会
     /// 让临时目录的属主隔离承诺在新平台上无声退化。
     fn restrict_directory(&self, path: &Path) -> PlatformResult<()>;
-
-    /// 对状态文件取独占锁；离开作用域即释放。
-    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>>;
 }
 
 // 尽力删除遗留临时目录的两个入口，共享同一约定：

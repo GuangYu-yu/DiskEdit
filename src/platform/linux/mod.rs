@@ -31,6 +31,58 @@ pub mod carrier;
 #[derive(Debug, Default)]
 pub struct LinuxPlatform;
 
+impl crate::platform::RecordStore for LinuxPlatform {
+    fn state_root(&self) -> Option<PathBuf> {
+        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
+            return Some(PathBuf::from(root).join("diskedit"));
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/diskedit"))
+    }
+
+    fn is_directory(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+        record::list(root, name)
+    }
+
+    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+        record::read(path)
+    }
+
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::write(path, bytes)
+    }
+
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::append(path, bytes)
+    }
+
+    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        record::remove(path)
+    }
+
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+        record::rename(from, to)
+    }
+
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result != 0 {
+            return Err(PlatformError::io(path, io::Error::last_os_error()));
+        }
+        Ok(Box::new(ExclusiveLock { _file: file }))
+    }
+}
+
 impl Platform for LinuxPlatform {
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         let file = OpenOptions::new()
@@ -156,41 +208,6 @@ impl Platform for LinuxPlatform {
 
     fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
         btrfs_occupancy(path, offset, "no btrfs member at this offset")
-    }
-
-    fn state_root(&self) -> Option<PathBuf> {
-        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
-            return Some(PathBuf::from(root).join("diskedit"));
-        }
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/diskedit"))
-    }
-
-    fn is_directory(&self, path: &Path) -> bool {
-        path.is_dir()
-    }
-
-    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
-        record::list(root, name)
-    }
-
-    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-        record::read(path)
-    }
-
-    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        record::write(path, bytes)
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        record::append(path, bytes)
-    }
-
-    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-        record::remove(path)
-    }
-
-    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-        record::rename(from, to)
     }
 
     fn run(
@@ -423,21 +440,6 @@ impl Platform for LinuxPlatform {
     fn restrict_directory(&self, path: &Path) -> PlatformResult<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| PlatformError::io(path, error))
-    }
-
-    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if result != 0 {
-            return Err(PlatformError::io(path, io::Error::last_os_error()));
-        }
-        Ok(Box::new(ExclusiveLock { _file: file }))
     }
 }
 
@@ -1617,7 +1619,8 @@ mod tests {
         assert_eq!(mode_of(&directory), 0o700, "记录目录只对属主开放");
 
         let file = directory.join("record");
-        platform.write_record(&file, b"record").expect("写记录文件");
+        crate::platform::RecordStore::write_record(&platform, &file, b"record")
+            .expect("写记录文件");
         let file_mode = std::fs::metadata(&file)
             .expect("文件元数据")
             .permissions()

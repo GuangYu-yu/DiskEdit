@@ -17,7 +17,7 @@ fn platform_trait_has_no_positive_host_defaults() {
     let source = std::fs::read_to_string(&path).expect("读取 platform/mod.rs");
     let code = support::code_only(&source);
     let start = code
-        .find("pub trait Platform: Send + Sync {")
+        .find("pub trait Platform: RecordStore {")
         .expect("Platform trait 应存在");
     let body = support::block_body(&code[start..]);
 
@@ -69,10 +69,37 @@ fn signature_has_body(after_name: &str) -> bool {
 
 #[test]
 fn the_scanner_detects_a_new_default_body() {
-    let sample = "pub trait Platform: Send + Sync { fn occupancy(&self) -> u8 { 1 } }";
+    let sample = "pub trait Platform: RecordStore { fn occupancy(&self) -> u8 { 1 } }";
     let start = sample.find("pub trait Platform").expect("样例 trait");
     let body = support::block_body(&sample[start..]);
     let methods = method_signatures(body);
     assert_eq!(methods.len(), 1);
     assert!(signature_has_body(methods[0].1), "扫描器应识别带体方法");
+}
+
+#[test]
+fn every_record_store_method_is_registered_once() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
+    let source = std::fs::read_to_string(&path).expect("读取 platform/mod.rs");
+    let code = support::code_only(&source);
+    let start = code
+        .find("pub trait RecordStore: Send + Sync {")
+        .expect("RecordStore");
+    let body = support::block_body(&code[start..]);
+    let mut methods: Vec<&str> = method_signatures(body)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    methods.sort();
+    let registered: Vec<&str> = diskedit::platform::PLATFORM_ROLES
+        .iter()
+        .find(|(role, _)| *role == "RecordStore")
+        .expect("角色表应登记 RecordStore")
+        .1
+        .iter()
+        .copied()
+        .collect();
+    let mut registered = registered;
+    registered.sort();
+    assert_eq!(methods, registered, "RecordStore 方法与归属表必须一一对应");
 }

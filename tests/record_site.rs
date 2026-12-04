@@ -49,7 +49,7 @@ fn records_never_go_through_generic_state_file_io() {
 mod linux {
     use std::path::PathBuf;
 
-    use diskedit::platform::{Platform, RecordEntry, host};
+    use diskedit::platform::{RecordEntry, RecordStore, host};
 
     fn fixture(name: &str) -> PathBuf {
         let directory = PathBuf::from("target/fixtures/record-site").join(name);

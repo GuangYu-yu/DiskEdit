@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::platform::{
     DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry,
-    StateLock, TargetHandle, TargetKind, ToolRun,
+    RecordStore, StateLock, TargetHandle, TargetKind, ToolRun,
 };
 
 mod identity;
@@ -25,6 +25,64 @@ mod record;
 /// Windows 宿主端口。
 #[derive(Debug, Default)]
 pub struct WindowsPlatform;
+
+impl crate::platform::RecordStore for WindowsPlatform {
+    fn state_root(&self) -> Option<PathBuf> {
+        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
+            return Some(PathBuf::from(root).join("diskedit"));
+        }
+        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("diskedit"))
+    }
+
+    fn is_directory(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+        record::list(root, name)
+    }
+
+    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+        record::read(path)
+    }
+
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::write(path, bytes)
+    }
+
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::append(path, bytes)
+    }
+
+    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        record::remove(path)
+    }
+
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+        record::rename(from, to)
+    }
+
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        file.try_lock().map_err(|error| {
+            let kind = match error {
+                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock,
+                std::fs::TryLockError::Error(_) => io::ErrorKind::Other,
+            };
+            PlatformError::io(
+                path,
+                io::Error::new(kind, format!("another run holds the lock: {error}")),
+            )
+        })?;
+        Ok(Box::new(ExclusiveLock { _file: file }))
+    }
+}
 
 impl Platform for WindowsPlatform {
     fn open_target_direct(
@@ -162,41 +220,6 @@ impl Platform for WindowsPlatform {
         ))
     }
 
-    fn state_root(&self) -> Option<PathBuf> {
-        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
-            return Some(PathBuf::from(root).join("diskedit"));
-        }
-        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("diskedit"))
-    }
-
-    fn is_directory(&self, path: &Path) -> bool {
-        path.is_dir()
-    }
-
-    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
-        record::list(root, name)
-    }
-
-    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-        record::read(path)
-    }
-
-    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        record::write(path, bytes)
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        record::append(path, bytes)
-    }
-
-    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-        record::remove(path)
-    }
-
-    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-        record::rename(from, to)
-    }
-
     fn run(
         &self,
         _program: Program,
@@ -270,27 +293,6 @@ impl Platform for WindowsPlatform {
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // Windows 没有同一套属主/组/其他位语义；默认 ACL 即当前行为，不做位收敛。
         Ok(())
-    }
-
-    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        file.try_lock().map_err(|error| {
-            let kind = match error {
-                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock,
-                std::fs::TryLockError::Error(_) => io::ErrorKind::Other,
-            };
-            PlatformError::io(
-                path,
-                io::Error::new(kind, format!("another run holds the lock: {error}")),
-            )
-        })?;
-        Ok(Box::new(ExclusiveLock { _file: file }))
     }
 }
 

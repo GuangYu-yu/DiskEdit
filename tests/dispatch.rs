@@ -51,6 +51,44 @@ fn unwired() -> PlatformError {
     PlatformError::not_supported("the backend is not wired in this test host")
 }
 
+impl diskedit::platform::RecordStore for ReadOnlyHost {
+    fn state_root(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn is_directory(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
+        Err(unwired())
+    }
+
+    fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
+        Err(unwired())
+    }
+
+    fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
+    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
+    fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
+    fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Err(unwired())
+    }
+}
+
 impl Platform for ReadOnlyHost {
     fn open_target_direct(
         &self,
@@ -166,38 +204,6 @@ impl Platform for ReadOnlyHost {
         Err(unwired())
     }
 
-    fn state_root(&self) -> Option<PathBuf> {
-        None
-    }
-
-    fn is_directory(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Err(unwired())
-    }
-
-    fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
-        Err(unwired())
-    }
-
-    fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-        Err(unwired())
-    }
-
-    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-        Err(unwired())
-    }
-
-    fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
-        Err(unwired())
-    }
-
-    fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
-        Err(unwired())
-    }
-
     fn run(
         &self,
         _program: Program,
@@ -245,10 +251,6 @@ impl Platform for ReadOnlyHost {
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // 测试替身不落盘，没有目录位可收敛。
         Ok(())
-    }
-
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Err(unwired())
     }
 
     fn supports_writes(&self) -> bool {

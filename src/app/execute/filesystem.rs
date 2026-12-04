@@ -2061,6 +2061,48 @@ mod tests {
         }
     }
 
+    impl crate::platform::RecordStore for Probe {
+        fn state_root(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn is_directory(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn list_record_entries(
+            &self,
+            _root: &Path,
+            _name: &str,
+        ) -> PlatformResult<Vec<std::path::PathBuf>> {
+            Ok(Vec::new())
+        }
+
+        fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
+            Ok(RecordEntry::Absent)
+        }
+
+        fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+            Err(PlatformError::not_supported("no lock in this test"))
+        }
+    }
+
     impl Platform for Probe {
         crate::platform_unsupported_probes!();
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
@@ -2091,34 +2133,6 @@ mod tests {
         }
         fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
-        }
-        fn state_root(&self) -> Option<std::path::PathBuf> {
-            None
-        }
-        fn is_directory(&self, _path: &Path) -> bool {
-            false
-        }
-        fn list_record_entries(
-            &self,
-            _root: &Path,
-            _name: &str,
-        ) -> PlatformResult<Vec<std::path::PathBuf>> {
-            Ok(Vec::new())
-        }
-        fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
-            Ok(RecordEntry::Absent)
-        }
-        fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-            Ok(())
-        }
-        fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-            Ok(())
-        }
-        fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-        fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
-            Ok(())
         }
         fn run(
             &self,
@@ -2167,9 +2181,6 @@ mod tests {
         fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
             // 测试替身不落盘，没有目录位可收敛。
             Ok(())
-        }
-        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-            Err(PlatformError::not_supported("no lock in this test"))
         }
     }
 
@@ -3105,6 +3116,44 @@ mod tests {
         }
     }
 
+    impl crate::platform::RecordStore for MountDir {
+        fn state_root(&self) -> Option<PathBuf> {
+            self.inner.state_root()
+        }
+
+        fn is_directory(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+            self.inner.list_record_entries(root, name)
+        }
+
+        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+            self.inner.read_record(path)
+        }
+
+        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            self.inner.write_record(path, bytes)
+        }
+
+        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            self.inner.append_record(path, bytes)
+        }
+
+        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+            self.inner.remove_record(path)
+        }
+
+        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+            self.inner.rename_record(from, to)
+        }
+
+        fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+            self.inner.lock_state(path)
+        }
+    }
+
     impl Platform for MountDir {
         crate::platform_unsupported_probes!();
         fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
@@ -3127,30 +3176,6 @@ mod tests {
         }
         fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
             self.inner.content_occupancy_at(path, offset)
-        }
-        fn state_root(&self) -> Option<PathBuf> {
-            self.inner.state_root()
-        }
-        fn is_directory(&self, _path: &Path) -> bool {
-            false
-        }
-        fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
-            self.inner.list_record_entries(root, name)
-        }
-        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-            self.inner.read_record(path)
-        }
-        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            self.inner.write_record(path, bytes)
-        }
-        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            self.inner.append_record(path, bytes)
-        }
-        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-            self.inner.remove_record(path)
-        }
-        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-            self.inner.rename_record(from, to)
         }
         fn run(
             &self,
@@ -3200,9 +3225,6 @@ mod tests {
         }
         fn restrict_directory(&self, path: &Path) -> PlatformResult<()> {
             self.inner.restrict_directory(path)
-        }
-        fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-            self.inner.lock_state(path)
         }
     }
 

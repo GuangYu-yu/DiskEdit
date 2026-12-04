@@ -433,6 +433,70 @@ mod tests {
         }
     }
 
+    impl crate::platform::RecordStore for Memory {
+        fn state_root(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/state"))
+        }
+
+        fn is_directory(&self, _path: &Path) -> bool {
+            true
+        }
+
+        fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+
+        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+            Ok(match self.files.lock().unwrap().get(path).cloned() {
+                Some(bytes) => RecordEntry::Contents(bytes),
+                None => RecordEntry::Absent,
+            })
+        }
+
+        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), bytes.to_vec());
+            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+            if self.fail_next_append.swap(false, Ordering::SeqCst) {
+                return Err(PlatformError::parse("injected record append failure"));
+            }
+            self.files
+                .lock()
+                .unwrap()
+                .entry(path.to_path_buf())
+                .or_default()
+                .extend_from_slice(bytes);
+            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+            if self.fail_next_remove.swap(false, Ordering::SeqCst) {
+                return Err(PlatformError::parse("injected record removal failure"));
+            }
+            self.files.lock().unwrap().remove(path);
+            Ok(())
+        }
+
+        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+            let mut files = self.files.lock().unwrap();
+            if let Some(bytes) = files.remove(from) {
+                files.insert(to.to_path_buf(), bytes);
+            }
+            Ok(())
+        }
+
+        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+            Ok(Box::new(Lock))
+        }
+    }
+
     impl Platform for Memory {
         crate::platform_unsupported_probes!();
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
@@ -455,56 +519,6 @@ mod tests {
         }
         fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
-        }
-        fn state_root(&self) -> Option<PathBuf> {
-            Some(PathBuf::from("/state"))
-        }
-        fn is_directory(&self, _path: &Path) -> bool {
-            true
-        }
-        fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-            Ok(Vec::new())
-        }
-        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-            Ok(match self.files.lock().unwrap().get(path).cloned() {
-                Some(bytes) => RecordEntry::Contents(bytes),
-                None => RecordEntry::Absent,
-            })
-        }
-        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            self.files
-                .lock()
-                .unwrap()
-                .insert(path.to_path_buf(), bytes.to_vec());
-            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            if self.fail_next_append.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record append failure"));
-            }
-            self.files
-                .lock()
-                .unwrap()
-                .entry(path.to_path_buf())
-                .or_default()
-                .extend_from_slice(bytes);
-            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-            if self.fail_next_remove.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record removal failure"));
-            }
-            self.files.lock().unwrap().remove(path);
-            Ok(())
-        }
-        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-            let mut files = self.files.lock().unwrap();
-            if let Some(bytes) = files.remove(from) {
-                files.insert(to.to_path_buf(), bytes);
-            }
-            Ok(())
         }
         fn run(
             &self,
@@ -544,9 +558,6 @@ mod tests {
         fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
             // 内存替身不落盘，没有目录位可收敛。
             Ok(())
-        }
-        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-            Ok(Box::new(Lock))
         }
     }
 
@@ -865,8 +876,7 @@ mod tests {
             regions: Vec::new(),
         };
         let bytes = record::encode(&stale, &[intent]).expect("编码应成立");
-        memory
-            .write_record(&record_path(), &bytes)
+        crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
             .expect("写入应成立");
         let result = RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES);
         assert!(result.is_err(), "另一长度载体的未终结记录不得续跑");
@@ -891,8 +901,7 @@ mod tests {
             regions: Vec::new(),
         };
         let bytes = record::encode(&stale, &[intent]).expect("编码应成立");
-        memory
-            .write_record(&record_path(), &bytes)
+        crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
             .expect("写入应成立");
         let result = RelocateSession::prepare(&memory, IDENTITY, plan, spec);
         assert!(result.is_err(), "另一长度载体的搬移记录不得续跑");

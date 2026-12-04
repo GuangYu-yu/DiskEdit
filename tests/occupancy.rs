@@ -121,6 +121,62 @@ impl Memory {
     }
 }
 
+impl diskedit::platform::RecordStore for Memory {
+    fn state_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/state"))
+    }
+
+    fn is_directory(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+        Ok(match self.files.lock().unwrap().get(path).cloned() {
+            Some(bytes) => RecordEntry::Contents(bytes),
+            None => RecordEntry::Absent,
+        })
+    }
+
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+        let mut files = self.files.lock().unwrap();
+        if let Some(bytes) = files.remove(from) {
+            files.insert(to.to_path_buf(), bytes);
+        }
+        Ok(())
+    }
+
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Ok(Box::new(Lock))
+    }
+}
+
 impl Platform for Memory {
     fn open_target_direct(
         &self,
@@ -216,48 +272,6 @@ impl Platform for Memory {
     fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
         Ok(self.swap_active.load(Ordering::SeqCst))
     }
-    fn state_root(&self) -> Option<PathBuf> {
-        Some(PathBuf::from("/state"))
-    }
-    fn is_directory(&self, _path: &Path) -> bool {
-        false
-    }
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(Vec::new())
-    }
-    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-        Ok(match self.files.lock().unwrap().get(path).cloned() {
-            Some(bytes) => RecordEntry::Contents(bytes),
-            None => RecordEntry::Absent,
-        })
-    }
-    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), bytes.to_vec());
-        Ok(())
-    }
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
-        Ok(())
-    }
-    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-        self.files.lock().unwrap().remove(path);
-        Ok(())
-    }
-    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-        let mut files = self.files.lock().unwrap();
-        if let Some(bytes) = files.remove(from) {
-            files.insert(to.to_path_buf(), bytes);
-        }
-        Ok(())
-    }
     fn run(
         &self,
         _program: diskedit_core::fs::Program,
@@ -296,9 +310,6 @@ impl Platform for Memory {
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // 内存替身不落盘，没有目录位可收敛。
         Ok(())
-    }
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Ok(Box::new(Lock))
     }
 }
 
