@@ -254,6 +254,23 @@ impl crate::platform::TargetIo for Memory {
     }
 }
 
+impl crate::platform::OccupancyProbe for Memory {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+}
+
 impl Platform for Memory {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
@@ -307,19 +324,6 @@ impl Platform for Memory {
         Ok(None)
     }
 
-    fn minimum_content_bytes(
-        &self,
-        _path: &std::path::Path,
-    ) -> crate::platform::PlatformResult<Option<u64>> {
-        Ok(None)
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))
     }

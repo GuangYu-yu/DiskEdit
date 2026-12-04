@@ -278,6 +278,33 @@ impl crate::platform::TargetIo for LinuxPlatform {
     }
 }
 
+impl crate::platform::OccupancyProbe for LinuxPlatform {
+    fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        if metadata.file_type().is_block_device() {
+            block_occupancy(path, &metadata)
+        } else {
+            image_occupancy(path)
+        }
+    }
+
+    fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        if metadata.file_type().is_block_device() {
+            return block_occupancy(path, &metadata);
+        }
+        image_occupancy_allow_dm(path)
+    }
+
+    fn minimum_content_bytes(&self, path: &Path) -> PlatformResult<Option<u64>> {
+        btrfs_minimum_content_bytes(path)
+    }
+
+    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
+        btrfs_occupancy(path, offset, "no btrfs member at this offset")
+    }
+}
+
 impl Platform for LinuxPlatform {
     fn filesystem_ready(&self, path: &Path) -> bool {
         match self.path_kind(path) {
@@ -312,31 +339,6 @@ impl Platform for LinuxPlatform {
 
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
         carrier::from_environment()
-    }
-
-    fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
-        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if metadata.file_type().is_block_device() {
-            block_occupancy(path, &metadata)
-        } else {
-            image_occupancy(path)
-        }
-    }
-
-    fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
-        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if metadata.file_type().is_block_device() {
-            return block_occupancy(path, &metadata);
-        }
-        image_occupancy_allow_dm(path)
-    }
-
-    fn minimum_content_bytes(&self, path: &Path) -> PlatformResult<Option<u64>> {
-        btrfs_minimum_content_bytes(path)
-    }
-
-    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
-        btrfs_occupancy(path, offset, "no btrfs member at this offset")
     }
 
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {

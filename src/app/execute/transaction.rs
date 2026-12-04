@@ -563,14 +563,25 @@ mod tests {
         }
     }
 
-    impl Platform for Memory {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::OccupancyProbe for Memory {
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
         }
+
         fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
         }
+
+        fn minimum_content_bytes(
+            &self,
+            _path: &Path,
+        ) -> crate::platform::PlatformResult<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    impl Platform for Memory {
+        crate::platform_unsupported_probes!();
         fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
             Err(PlatformError::not_supported("no loop"))
         }

@@ -2177,8 +2177,7 @@ mod tests {
         }
     }
 
-    impl Platform for Probe {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::OccupancyProbe for Probe {
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
             Ok(self
                 .occupancy
@@ -2187,9 +2186,21 @@ mod tests {
                 .clone()
                 .unwrap_or(Occupancy::Idle))
         }
+
         fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
         }
+
+        fn minimum_content_bytes(
+            &self,
+            _path: &Path,
+        ) -> crate::platform::PlatformResult<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    impl Platform for Probe {
+        crate::platform_unsupported_probes!();
         fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
             Err(PlatformError::not_supported("no loop in this test"))
         }
@@ -3263,14 +3274,25 @@ mod tests {
         }
     }
 
-    impl Platform for MountDir {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::OccupancyProbe for MountDir {
         fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
             self.inner.occupancy(path)
         }
+
         fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy> {
             self.inner.content_occupancy_at(path, offset)
         }
+
+        fn minimum_content_bytes(
+            &self,
+            _path: &Path,
+        ) -> crate::platform::PlatformResult<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    impl Platform for MountDir {
+        crate::platform_unsupported_probes!();
         fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
             self.inner.bind_loop(path, offset, len)
         }

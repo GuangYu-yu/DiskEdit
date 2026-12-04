@@ -377,6 +377,23 @@ impl diskedit::platform::TargetIo for Memory {
     }
 }
 
+impl diskedit::platform::OccupancyProbe for Memory {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(self.occupancy.lock().unwrap().clone())
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+}
+
 impl Platform for Memory {
     fn mount_facts(
         &self,
@@ -406,13 +423,6 @@ impl Platform for Memory {
         Ok(None)
     }
 
-    fn minimum_content_bytes(
-        &self,
-        _path: &std::path::Path,
-    ) -> diskedit::platform::PlatformResult<Option<u64>> {
-        Ok(None)
-    }
-
     fn filesystem_ready(&self, _path: &Path) -> bool {
         self.kind == TargetKind::BlockDevice
     }
@@ -421,12 +431,6 @@ impl Platform for Memory {
     }
     fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
         Ok(false)
-    }
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(self.occupancy.lock().unwrap().clone())
-    }
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
     }
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))

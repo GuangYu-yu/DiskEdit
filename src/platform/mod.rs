@@ -80,7 +80,6 @@ macro_rules! platform_unsupported_probes {
             swap_active,
             resize_partition_live,
             carrier,
-            minimum_content_bytes,
         );
     };
 }
@@ -151,14 +150,6 @@ macro_rules! platform_probe_method {
         fn carrier(
             &self,
         ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
-            Ok(None)
-        }
-    };
-    (minimum_content_bytes) => {
-        fn minimum_content_bytes(
-            &self,
-            _path: &std::path::Path,
-        ) -> $crate::platform::PlatformResult<Option<u64>> {
             Ok(None)
         }
     };
@@ -346,6 +337,36 @@ macro_rules! unsupported_platform {
             }
         }
 
+        impl $crate::platform::OccupancyProbe for $ty {
+            fn occupancy(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no occupancy backend in this build"
+                )))
+            }
+
+            fn minimum_content_bytes(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Option<u64>> {
+                Ok(None)
+            }
+
+            fn content_occupancy_at(
+                &self,
+                _path: &std::path::Path,
+                _offset: u64,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no content-occupancy backend in this build"
+                )))
+            }
+        }
+
         impl $crate::platform::Platform for $ty {
             fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
                 false
@@ -399,35 +420,8 @@ macro_rules! unsupported_platform {
                 Ok(None)
             }
 
-            fn minimum_content_bytes(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<Option<u64>> {
-                Ok(None)
-            }
-
-            fn occupancy(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no occupancy backend in this build"
-                )))
-            }
-
             // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
             // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
-            fn content_occupancy_at(
-                &self,
-                _path: &std::path::Path,
-                _offset: u64,
-            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no content-occupancy backend in this build"
-                )))
-            }
 
             fn bind_loop(
                 &self,
@@ -961,7 +955,15 @@ pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
             "compare_devices",
         ],
     ),
-    ("OccupancyProbe", &[]),
+    (
+        "OccupancyProbe",
+        &[
+            "occupancy",
+            "occupancy_for_lvm",
+            "minimum_content_bytes",
+            "content_occupancy_at",
+        ],
+    ),
     ("MountControl", &[]),
     ("CarrierHost", &[]),
 ];
@@ -1064,7 +1066,32 @@ pub trait TargetIo: Send + Sync {
     fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
 }
 
-pub trait Platform: RecordStore + ToolRunner + TargetIo {
+/// OccupancyProbe 角色端口。
+pub trait OccupancyProbe: Send + Sync {
+    /// 目标的占用结论。
+    fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy>;
+
+    /// LVM2 PV 收尾可接受的占用：DM 栈持有镜像的 loop 不算冲突（pvresize 只改 PV
+    /// 元数据，持有它的 dm 栈不解析这部分字节）。默认与 [`Self::occupancy`] 相同。
+    fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
+        self.occupancy(path)
+    }
+
+    /// 只读探针：内容在只读元数据里声明的可收缩下限（字节）。
+    ///
+    /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
+    /// 调用方按探针失败拒绝，不折成"没有下限"。
+    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>>;
+
+    /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
+    ///
+    /// 供镜像里的分区使用：按字节偏移直接读内容元数据，不建立块设备视图、不受
+    /// loop 工具影响。没有默认实现：每个宿主必须显式表态，读不了内容元数据的宿主
+    /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
+    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
+}
+
+pub trait Platform: RecordStore + ToolRunner + TargetIo + OccupancyProbe {
     /// 本宿主能否对目标所在的块设备执行分区表与视图操作（BLKPG/BLKRRPART、挂载）。
     ///
     /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
@@ -1099,28 +1126,6 @@ pub trait Platform: RecordStore + ToolRunner + TargetIo {
 
     /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
-
-    /// 目标的占用结论。
-    fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy>;
-
-    /// LVM2 PV 收尾可接受的占用：DM 栈持有镜像的 loop 不算冲突（pvresize 只改 PV
-    /// 元数据，持有它的 dm 栈不解析这部分字节）。默认与 [`Self::occupancy`] 相同。
-    fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
-        self.occupancy(path)
-    }
-
-    /// 只读探针：内容在只读元数据里声明的可收缩下限（字节）。
-    ///
-    /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
-    /// 调用方按探针失败拒绝，不折成"没有下限"。
-    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>>;
-
-    /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
-    ///
-    /// 供镜像里的分区使用：按字节偏移直接读内容元数据，不建立块设备视图、不受
-    /// loop 工具影响。没有默认实现：每个宿主必须显式表态，读不了内容元数据的宿主
-    /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
-    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
 
     /// 把文件的字节区间绑定为块设备视图。
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding>;

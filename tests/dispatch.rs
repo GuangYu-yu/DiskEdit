@@ -165,6 +165,23 @@ impl diskedit::platform::TargetIo for ReadOnlyHost {
     }
 }
 
+impl diskedit::platform::OccupancyProbe for ReadOnlyHost {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Err(unwired())
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Err(unwired())
+    }
+}
+
 impl Platform for ReadOnlyHost {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
@@ -216,21 +233,6 @@ impl Platform for ReadOnlyHost {
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
         Ok(None)
-    }
-
-    fn minimum_content_bytes(
-        &self,
-        _path: &std::path::Path,
-    ) -> diskedit::platform::PlatformResult<Option<u64>> {
-        Ok(None)
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Err(unwired())
-    }
-
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Err(unwired())
     }
 
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {

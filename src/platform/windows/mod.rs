@@ -175,6 +175,29 @@ impl crate::platform::TargetIo for WindowsPlatform {
     }
 }
 
+impl crate::platform::OccupancyProbe for WindowsPlatform {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        // 本宿主没有 loop 设备，也没有可枚举的持有者视图：镜像被别的进程打开时
+        // 无从判定。返回未知而不是空闲，写路径据此拒绝而不是当作可以写。
+        Ok(Occupancy::Unknown {
+            why: "this host cannot enumerate the holders of an image file".to_owned(),
+        })
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Err(PlatformError::not_supported(
+            "this host cannot inspect content metadata inside an image",
+        ))
+    }
+}
+
 impl Platform for WindowsPlatform {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
@@ -228,28 +251,8 @@ impl Platform for WindowsPlatform {
         Ok(None)
     }
 
-    fn minimum_content_bytes(
-        &self,
-        _path: &std::path::Path,
-    ) -> crate::platform::PlatformResult<Option<u64>> {
-        Ok(None)
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        // 本宿主没有 loop 设备，也没有可枚举的持有者视图：镜像被别的进程打开时
-        // 无从判定。返回未知而不是空闲，写路径据此拒绝而不是当作可以写。
-        Ok(Occupancy::Unknown {
-            why: "this host cannot enumerate the holders of an image file".to_owned(),
-        })
-    }
-
     // accepted-residual: D-IDLE-CONTENT — 显式保持“不支持”，不继承 Idle 默认体；
     // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Err(PlatformError::not_supported(
-            "this host cannot inspect content metadata inside an image",
-        ))
-    }
 
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported(
