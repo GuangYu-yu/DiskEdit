@@ -434,6 +434,7 @@ mod tests {
     }
 
     impl Platform for Memory {
+        crate::platform_unsupported_probes!();
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             Err(PlatformError::not_supported("no target handle"))
         }

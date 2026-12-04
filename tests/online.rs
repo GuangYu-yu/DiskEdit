@@ -87,6 +87,73 @@ impl Fake {
 }
 
 impl Platform for Fake {
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::PartitionMount> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<bool> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         Err(PlatformError::not_supported("no target in this test"))
     }
@@ -1104,6 +1171,42 @@ impl LivePlatform {
 }
 
 impl Platform for LivePlatform {
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         Ok(Box::new(MemHandle {
             bytes: Arc::new(Mutex::new(self.image.lock().unwrap().clone())),

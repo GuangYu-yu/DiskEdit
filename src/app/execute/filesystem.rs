@@ -2062,6 +2062,7 @@ mod tests {
     }
 
     impl Platform for Probe {
+        crate::platform_unsupported_probes!();
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             Err(PlatformError::not_supported("no target in this test"))
         }
@@ -3105,6 +3106,7 @@ mod tests {
     }
 
     impl Platform for MountDir {
+        crate::platform_unsupported_probes!();
         fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             self.inner.open_target(path)
         }

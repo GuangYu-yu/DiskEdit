@@ -126,6 +126,88 @@ impl TargetHandle for MemoryTarget {
 }
 
 impl Platform for Memory {
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> crate::platform::PlatformResult<bool> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> crate::platform::PlatformResult<()> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
+    fn carrier(
+        &self,
+    ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> crate::platform::DeviceMatch {
+        crate::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         Ok(Box::new(MemoryTarget {
             bytes: Arc::clone(&self.target),

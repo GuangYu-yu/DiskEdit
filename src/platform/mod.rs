@@ -66,6 +66,133 @@ pub fn host() -> UnsupportedPlatform {
 /// 不返回空事实、不假装成功。接入某个能力时在对应平台子树里实现它。
 pub struct UnsupportedPlatform;
 
+/// 为测试替身生成与宿主默认值一致的显式能力实现。
+///
+/// 各实现自行列出要生成的方法；它不是 `Platform` trait 的默认体，因此新增后端
+/// 不会无声获得这些返回值。
+#[macro_export]
+macro_rules! platform_unsupported_probes {
+    () => {
+        $crate::platform_probe_methods!(
+            open_target_direct,
+            filesystem_ready,
+            mount_facts,
+            partition_mount,
+            swap_active,
+            resize_partition_live,
+            carrier,
+            minimum_content_bytes,
+            compare_devices,
+            check_arguments,
+        );
+    };
+}
+
+/// 按需展开单个显式能力实现。
+#[macro_export]
+macro_rules! platform_probe_methods {
+    ($($name:ident),* $(,)?) => {
+        $($crate::platform_probe_method!($name);)*
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! platform_probe_method {
+    (open_target_direct) => {
+        fn open_target_direct(
+            &self,
+            _path: &std::path::Path,
+        ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
+            Err($crate::platform::PlatformError::not_supported(
+                "this platform has no direct-I/O target backend",
+            ))
+        }
+    };
+    (filesystem_ready) => {
+        fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+    };
+    (mount_facts) => {
+        fn mount_facts(
+            &self,
+            _path: &std::path::Path,
+        ) -> $crate::platform::PlatformResult<$crate::platform::MountFacts> {
+            Err($crate::platform::PlatformError::not_supported(
+                "this host does not resolve mount points",
+            ))
+        }
+    };
+    (partition_mount) => {
+        fn partition_mount(
+            &self,
+            _disk: &std::path::Path,
+            _partition: u32,
+        ) -> $crate::platform::PlatformResult<$crate::platform::PartitionMount> {
+            Err($crate::platform::PlatformError::not_supported(
+                "this host does not resolve partition mounts",
+            ))
+        }
+    };
+    (swap_active) => {
+        fn swap_active(
+            &self,
+            _disk: &std::path::Path,
+            _partition: u32,
+        ) -> $crate::platform::PlatformResult<bool> {
+            Err($crate::platform::PlatformError::not_supported(
+                "this host does not report active swap",
+            ))
+        }
+    };
+    (resize_partition_live) => {
+        fn resize_partition_live(
+            &self,
+            _disk: &std::path::Path,
+            _partition: u32,
+            _start_bytes: u64,
+            _len_bytes: u64,
+            _expected: diskedit_core::fingerprint::Fingerprint,
+        ) -> $crate::platform::PlatformResult<()> {
+            Err($crate::platform::PlatformError::not_supported(
+                "this host cannot resize a partition in the kernel view",
+            ))
+        }
+    };
+    (carrier) => {
+        fn carrier(
+            &self,
+        ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
+            Ok(None)
+        }
+    };
+    (minimum_content_bytes) => {
+        fn minimum_content_bytes(
+            &self,
+            _path: &std::path::Path,
+        ) -> $crate::platform::PlatformResult<Option<u64>> {
+            Ok(None)
+        }
+    };
+    (compare_devices) => {
+        fn compare_devices(
+            &self,
+            _target: &std::path::Path,
+            _reported: &std::path::Path,
+        ) -> $crate::platform::DeviceMatch {
+            $crate::platform::DeviceMatch::Unknown(
+                "this host cannot compare device identities".to_owned(),
+            )
+        }
+    };
+    (check_arguments) => {
+        fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+            &[]
+        }
+    };
+}
+
 /// 为尚未接入的宿主生成显式"不支持"实现。
 macro_rules! unsupported_platform {
     ($ty:ty, $os:literal) => {
@@ -88,6 +215,91 @@ macro_rules! unsupported_platform {
                     $os,
                     " has no target-opening backend in this build"
                 )))
+            }
+
+            fn open_target_direct(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this platform has no direct-I/O target backend",
+                ))
+            }
+
+            fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+                false
+            }
+
+            fn mount_facts(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<$crate::platform::MountFacts> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not resolve mount points",
+                ))
+            }
+
+            fn partition_mount(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+            ) -> $crate::platform::PlatformResult<$crate::platform::PartitionMount> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not resolve partition mounts",
+                ))
+            }
+
+            fn swap_active(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+            ) -> $crate::platform::PlatformResult<bool> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not report active swap",
+                ))
+            }
+
+            fn resize_partition_live(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+                _start_bytes: u64,
+                _len_bytes: u64,
+                _expected: diskedit_core::fingerprint::Fingerprint,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host cannot resize a partition in the kernel view",
+                ))
+            }
+
+            fn carrier(
+                &self,
+            ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
+                Ok(None)
+            }
+
+            fn minimum_content_bytes(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Option<u64>> {
+                Ok(None)
+            }
+
+            fn check_arguments(
+                &self,
+                _program: diskedit_core::fs::Program,
+            ) -> &'static [&'static str] {
+                &[]
+            }
+
+            fn compare_devices(
+                &self,
+                _target: &std::path::Path,
+                _reported: &std::path::Path,
+            ) -> $crate::platform::DeviceMatch {
+                $crate::platform::DeviceMatch::Unknown(
+                    "this host cannot compare device identities".to_owned(),
+                )
             }
 
             fn path_kind(&self, _path: &std::path::Path) -> $crate::platform::TargetKind {
@@ -118,6 +330,8 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
+            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
             fn content_occupancy_at(
                 &self,
                 _path: &std::path::Path,
@@ -739,12 +953,7 @@ pub trait Platform: Send + Sync {
     ///
     /// 载体把这个句柄继承给来宾；来宾的写入与宿主的读取不能靠同一份页缓存粘连，
     /// 否则边界处的字节可能看见旧内容。宿主不需要直接 I/O 的路径不走这里。
-    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let _ = path;
-        Err(PlatformError::not_supported(
-            "this platform has no direct-I/O target backend",
-        ))
-    }
+    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
 
     /// 目标的宿主形态；只读元数据，不打开文件。
     fn path_kind(&self, path: &Path) -> TargetKind;
@@ -761,34 +970,18 @@ pub trait Platform: Send + Sync {
     ///
     /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
     /// 没有可用载体时上层据此按"不支持"拒绝，而不是照常执行再得到内核 `EPERM`。
-    fn filesystem_ready(&self, path: &Path) -> bool {
-        let _ = path;
-        false
-    }
+    fn filesystem_ready(&self, path: &Path) -> bool;
 
     /// 把一个挂载点反查成挂载事实；本平台不做反查时按"不支持"返回。
-    fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts> {
-        let _ = path;
-        Err(PlatformError::not_supported(
-            "this host does not resolve mount points",
-        ))
-    }
+    fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts>;
 
     /// 整盘上第 N 个分区当前的挂载情况，取全部可读挂载命名空间。
     ///
     /// 不能返回空事实猜测"未挂载"：读不出来就是 `Err`，由调用方按未知处理。
-    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
-        Err(PlatformError::not_supported(
-            "this host does not resolve partition mounts",
-        ))
-    }
+    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount>;
 
     /// 整盘上第 N 个分区是否是活动 swap 区域。
-    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-        Err(PlatformError::not_supported(
-            "this host does not report active swap",
-        ))
-    }
+    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool>;
 
     /// 让内核把已存在分区的几何改成给定的起点与长度（`BLKPG_RESIZE_PARTITION`）。
     ///
@@ -803,16 +996,10 @@ pub trait Platform: Send + Sync {
         _start_bytes: u64,
         _len_bytes: u64,
         _expected: Fingerprint,
-    ) -> PlatformResult<()> {
-        Err(PlatformError::not_supported(
-            "this host cannot resize a partition in the kernel view",
-        ))
-    }
+    ) -> PlatformResult<()>;
 
     /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
-    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
-        Ok(None)
-    }
+    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 
     /// 目标本身是不是块设备上的分区节点（`/dev/sda1`），而不是整盘。
     fn is_partition_node(&self, path: &Path) -> bool;
@@ -833,9 +1020,7 @@ pub trait Platform: Send + Sync {
     ///
     /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
     /// 调用方按探针失败拒绝，不折成"没有下限"。
-    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
-        Ok(None)
-    }
+    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>>;
 
     /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
     ///
@@ -886,9 +1071,7 @@ pub trait Platform: Send + Sync {
     ) -> PlatformResult<ToolRun>;
 
     /// 只读检查类程序必须带上的固定旗标（例如 `e2fsck -f -n`）；其他调用为空。
-    fn check_arguments(&self, _program: Program) -> &'static [&'static str] {
-        &[]
-    }
+    fn check_arguments(&self, _program: Program) -> &'static [&'static str];
 
     /// 仅当 `program` 在宿主上可执行时返回真。
     fn tool_available(&self, program: Program) -> bool;
@@ -905,9 +1088,7 @@ pub trait Platform: Send + Sync {
     /// LVM 报表里报出的设备与目标设备是不是同一段存储。
     ///
     /// 默认按"无法证明"返回：没有该能力的宿主不能让调用方把不确定当成不同。
-    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
-        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
-    }
+    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
 
     /// 宿主随机字节，用于新表的 GUID。
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;

@@ -27,6 +27,78 @@ mod record;
 pub struct WindowsPlatform;
 
 impl Platform for WindowsPlatform {
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> crate::platform::PlatformResult<bool> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> crate::platform::PlatformResult<()> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
+    fn carrier(
+        &self,
+    ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         let file = OpenOptions::new()
             .read(true)
@@ -82,6 +154,8 @@ impl Platform for WindowsPlatform {
         })
     }
 
+    // accepted-residual: D-IDLE-CONTENT — 显式保持“不支持”，不继承 Idle 默认体；
+    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
     fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
         Err(PlatformError::not_supported(
             "this host cannot inspect content metadata inside an image",
