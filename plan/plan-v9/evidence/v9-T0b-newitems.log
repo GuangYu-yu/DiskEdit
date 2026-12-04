@@ -1,0 +1,23 @@
+# v9-T0b 新增项取证：记录标识与 CLI 参数
+
+实现树：`trae/agent-hGDpbA` @ `a7e0e43`。
+
+## 记录标识双表示：已收敛为单一来源
+
+```
+$ grep -rn "fn id_of\|fn record_id" src crates
+src/app/decide/plan/records.rs:250:pub fn record_id(bytes: &[u8]) -> String
+```
+
+- 结论：`id_of` 已不存在；`record_id` 只有一处定义。`record_id_has_single_source`
+  成立，无需合并或删死代码。
+
+## CLI 静默失败：`--fs-only` 与几何旗标互斥
+
+- `src/app/cli/parse.rs:250` 的 `resize` 解析在 `--fs-only` 时转入
+  `parse_resize_fs_only`；后者在 `:330-347` 对 `--align --allow-move --chunk
+  --dry-run --end --grow-lv --grow-to-end --lv` 逐项显式报用法错误，因此几何旗标
+  不会被 `no_fs: false`（`:380`）静默覆盖。
+- 未列入该拒绝清单的 `--no-fs` 本身在 `--fs-only` 分支没有读取点；`fs_only: true`
+  已决定“只动文件系统”，`no_fs` 的值不影响该分支行为，不构成“后值覆盖前值”。
+- 结论：未发现需要新增拒绝的静默覆盖。**静态成立**；未对每个旗标跑端到端命令。

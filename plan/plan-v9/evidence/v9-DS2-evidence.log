@@ -1,0 +1,24 @@
+# v9-DS2 取证：`--fs-only` 与 `--no-fs`
+
+实现树：`trae/agent-hGDpbA` @ `a7e0e43`。
+
+## 两个 `no_fs` 赋值点
+
+```
+$ grep -n "no_fs" src/app/cli/parse.rs
+318:        no_fs: tokens.has("--no-fs"),      // resize 几何形态
+380:        no_fs: false,                       // resize --fs-only 形态
+```
+
+- 两处都在 `ResizeRequest`（`src/app/observe/mod.rs:257`）上，但由
+  `parse_resize` 的互斥分支产生：`parse.rs:250-252` 先判 `--fs-only` 转
+  `parse_resize_fs_only`，否则走几何形态。
+- `parse_resize_fs_only` 在 `parse.rs:330-347` 对几何旗标逐项报用法错误；该分支不读
+  `--no-fs`，`no_fs` 恒为 `false`。因此二者不能同时生效，也不存在“后值静默覆盖前值”。
+
+## 结论
+
+- DS-2 的关闭条件之一成立：两者分属不同形态（fs-only 与几何），且 fs-only 对冲突旗标
+  已有显式拒绝。记 `stale`，不需要新增互斥拒绝。
+- 未验证：`resize --fs-only --no-fs` 的端到端输出未逐条执行；静态上 `--no-fs` 在
+  fs-only 分支无读取点，不改变行为。

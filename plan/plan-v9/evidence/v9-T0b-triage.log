@@ -1,0 +1,30 @@
+# v9-T0b 账本全量分流：机器计数与未完成状态
+
+实现树：`trae/agent-hGDpbA` @ `a7e0e43`。
+
+## 机器校准
+
+```
+$ python3 tools/triage_ledger.py --init
+wrote 403 skeleton rows to ledger-triage.tsv
+$ wc -l ledger-triage.tsv
+404 ledger-triage.tsv
+$ python3 tools/triage_ledger.py
+- L74: invalid disposition ''
+...（403 行均为空处置）
+```
+
+- `review-input/ledger.md` 当前 624 行；主表按 `tools/triage_ledger.py` 的解析规则得到
+  **403** 行数据行，与 README 报告的“424 条/558 行”不一致。差异需按 T0b 第 0 步人工
+  校准（表头异名、缺前导 `|`、续行、汇总表误计），本记录不擅自认定哪一方正确。
+- 已生成 `ledger-triage.tsv` 骨架 403 行，处置列**全部为空**。
+
+## 状态：未完成（open）
+
+- 全量分流要求逐行给出 covered/excluded/new-item/contract/runtime-only，且
+  new-item/excluded 需回源核实；本轮**未完成**，脚本按设计以“invalid disposition”拒绝。
+- 未完成原因不是缺工具，而是 403 行需要逐条判断与回源；用机械映射填满会制造
+  “看起来已完成”的假账，按 `references/discipline.md` 不这样做。
+- 因此 G0「账本全量分流」保持 `open`，`audit_closure.py --accept` 必然报红。
+- 补完所需：按 T0b 的计数校准 → 逐行处置 → 对 new-item/excluded 回源 →
+  另一会话冷读复核这两类全部行。

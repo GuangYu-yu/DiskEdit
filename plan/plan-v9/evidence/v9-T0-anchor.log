@@ -1,0 +1,38 @@
+# v9-T0 锚定记录
+
+日期：2026-12-04。实现树：`/workspace`，分支 `trae/agent-hGDpbA`。
+
+## 命令与输出（未筛选）
+
+```
+$ git rev-parse HEAD
+a7e0e43d70ab77bd14436e14a7d8810c731918c4
+$ git rev-parse --abbrev-ref HEAD
+trae/agent-hGDpbA
+$ git cat-file -e be7d012^{commit} && echo reachable
+reachable
+$ git show origin/test:plan/plan-v8/closure.tsv | awk -F'\t' 'NR>1{print $NF}' | sort | uniq -c
+     17 closed
+      1 closed-by-R-甲-R-丙
+      4 deferred(residual)
+      1 status
+```
+
+## 关键文件 blob（本实现树）
+
+```
+e24482ad4ae0b8691715bb4f86292f1f65b10352 src/app/execute/transaction.rs
+96bd9e84ae3cd177b9901a46c7340039cf0ab9bd src/app/execute/transaction/relocate_session.rs
+0c757ae60d5700ecb58ef88839fc5fc4d02fe362 src/app/execute/undo.rs
+4fd2836310f5b610cfb3e688e8de31a7cc785164 src/platform/mod.rs
+f01bad6ba40e2a06fdeb05f54edff7d10cbeff09 crates/core/src/record/recover.rs
+```
+
+## 结论与范围
+
+- v8 实现树不在本克隆的 `main` 可达历史里；`plan-v8/closure.tsv` 的 17 closed / 4 deferred
+  来自 `origin/test` 的冻结副本，只能作为“v8 账面”，不能作为本实现树的验证结论。
+- 本实现树基于 `origin/main`（`be7d012`）加 v9 结构提交；不存在与 v8 双树同时改
+  `decide/`、`platform/` 的第二个工作区（`git worktree list` 仅 `/workspace`）。
+- 未验证：v8 的 17 条 closed 的**实现**是否与 v9 结构提交冲突——本树没有 v8 代码，
+  无法逐条回源。该缺口不阻塞 v9 结构项，但意味着 v8 账面不能直接沿用。

@@ -1,0 +1,43 @@
+# v9-DS1 取证：坏帧截尾与后续完整帧
+
+实现树：`trae/agent-hGDpbA` @ `a7e0e43`。本记录只取证，不改 `parse_frames` 或 CLI。
+
+## 静态：三层校验的位置
+
+- `crates/core/src/record/recover.rs:138-142`：当读取长度达到头部声明的前缀长度时，
+  先核对 `payload_crc`；不一致直接 `NeedsManual(PayloadCrc)`，不进入逐帧解析。
+- `recover.rs:143` 之后才 `parse_frames`；`:177-178` 在 `Incomplete` 与
+  `CrcMismatch` 处 `break`，返回此前完整帧。
+- 声明前缀**之后**追加的帧不受 `payload_crc` 覆盖，各自带帧 CRC
+  （`codec.rs:158` 的 `encode_frame`）。
+
+## E1 实验（临时集成测试，运行后删除，未入库）
+
+命令：
+
+```
+$ CARGO_HOME=/tmp/cargo-io cargo test -p diskedit-core --test tmp_ds1 -- --nocapture
+```
+
+构造：`encode(body, [Intent(seq0), Preimage(seq1)])` 作为声明前缀，随后追加
+`Progress(seq2)`、`Progress(seq3)` 两帧；翻转第一枚追加帧内部一字节。
+
+实际输出（未筛选）：
+
+```
+declared_len=201 total=309 corrupt_at=209
+decode=Err("record frame 2 CRC does not match")
+plan=Replay { frames: [Intent(seq0), Preimage(seq1)] }
+```
+
+## 结论
+
+- `decode` 拒绝该记录；但 `recover` 返回 `Replay { prefix }`，**静默丢弃 seq2 之后的
+  完整帧**，既不是 `NeedsManual`，也没有报告“尾部之后还有完整帧”。
+- 因此 DS-1 的反方（“中段损坏只能是尾帧”）不成立：声明前缀之后的追加帧被损坏时，
+  其后完整帧确实存在且被丢弃。是否造成“失去原像”取决于这些帧对应的目标写是否已发生，
+  这正是 `data-safety-backlog.md` 要求裁决的部分。
+- 按 `05-执行手册.md`「证实缺陷：停工，转数据面修复」，本项**不并入 v9 结构施工**，
+  需另立 D 条目在“前缀回滚/Replay”与“NeedsManual 并保留记录”之间裁决。
+- 未验证：端到端 `undo` 的实际回滚区间、记录删除与目标残留（E1 只到恢复计划选择层）。
+  补验需要构造带真实目标字节的记录并在镜像文件与临时记录目录上执行 undo。

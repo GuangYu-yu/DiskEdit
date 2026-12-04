@@ -1,0 +1,45 @@
+# v9-T0c 四个高风险前提冷读
+
+实现树：`trae/agent-hGDpbA` @ `a7e0e43`。以下结论均来自当前源码，不是推测；每条给出
+`文件:行`。
+
+## 前提 1：原像帧落盘成功先于目标写
+
+- 写表路径：`src/app/execute/table.rs:66` 取记录会话，`:78-80` 调 `register`（把
+  intent+preimage 两帧一次性 `write_record` 写入，见 `transaction.rs:215-219`），
+  `:83-85` 才铸造 `token`，`:86` 建写通道，`:97` 起写目标。
+- 文件系统路径：`filesystem.rs:631-633` 先 `begin_irreversible`（意图帧
+  `write_record` 落盘，`transaction.rs:259-263`），`:656` 才取令牌。
+- 结论：**现有生产调用点满足顺序**。但 `RecordSession::token`（`transaction.rs:316-324`）
+  不检查 `registered`/`pending`，顺序由调用点约定而非类型状态机强制；新增调用点若先
+  `token` 后 `register`，编译器不会拒绝。未发现现有越序调用（`grep -rn "\.token("`
+  只有 `table.rs:84`、`filesystem.rs:657`、`relocate.rs:208/266`，均先登记）。
+- 判定：现有代码未证实缺陷；类型强制缺失，属残余风险，未在 v9 内改动。
+
+## 前提 2：`token()` 与 `registered` 的状态约束
+
+- `token()` 只查“同一步骤未重复铸造”（`transaction.rs:317-321`），不要求记录已登记。
+- `WriteChannel::new`（`write.rs:37` 起）校验令牌的会话、步骤号、区间摘要与闸凭据，
+  同样不校验记录已落盘。
+- 结论：同前提 1——**约束在调用顺序，不在类型**。未证实现有缺陷。
+
+## 前提 3：`compact` 后原像覆盖完整性
+
+- `compact_frames`（`relocate_session.rs:348-374`）保留首帧 Intent、最新 Preimage、
+  最新 Progress，并重排序号；`compact` 以 `write_record` 整条替换（`:330-343`），
+  替换前记录已存在，失败返回 `ExecError` 而不是静默继续。
+- 结论：原像只保留“最新”，被丢弃的是更早的中间进度帧；回滚只需最新原像覆盖的区间。
+  未发现“丢弃的原像仍被回滚引用”的路径。**静态成立**；未做运行时注入。
+
+## 前提 4：`for_recovery` 的逐帧准入
+
+- `undo.rs:504` 用 `WriteChannel::for_recovery`，授权来自记录原像而非令牌；写入前
+  每帧重新按 `RecordedWrite::of`（`:522`）核对当前字节仍是原像、写后值或单断点撕裂值，
+  否则拒绝并保留记录（`:523-530`）。
+- 结论：逐帧准入存在且失败不静默。**静态成立**；未做运行时注入。
+
+## 停止判据
+
+DS-1 的 E1 实验（见 `v9-DS1-evidence.log`）证实：声明前缀之后追加的帧中段损坏时，
+`recover` 丢弃其后仍完整的帧且不报 `NeedsManual`。这与 `05-执行手册.md` 的“证实缺陷
+→ 停工转数据面”判据相符；v9 未修改 `parse_frames`。

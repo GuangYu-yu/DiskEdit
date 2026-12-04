@@ -1,9 +1,9 @@
 root	item	anchor	mechanism	red_case	mutation	gate	evidence	status	d_ref	withdraw
-G0	v8 关系	../plan-v8/closure.tsv	定位实现树并复核 17 closed/4 deferred 的证据，避免双树施工	—	—	anchor-log	evidence/v9-T0-anchor.log	pending		
-G0	账本全量分流	review-input/ledger.md	每行五类处置之一且计数闭合	—	删一行处置	G0-triage	evidence/v9-T0b-triage.log	pending		
-G0	四个高风险前提	execute/transaction.rs::preimage+token; relocate_session.rs::compact; execute/undo.rs 恢复准入	证实或证伪，缺陷转数据面专项	具体类型/状态机证据	—	G0-cold-review	evidence/v9-T0c-preimages.log	pending		
-G0	记录标识双表示	app/observe/records.rs::record_id + core/record/mod.rs::id_of	确认同一事实并合并或删死代码	record_id_has_single_source	恢复第二套口径	G0-single-id	evidence/v9-T0b-newitems.log	pending		
-G0	CLI 参数与静默失败	cli/parse.rs + cli/mod.rs	逐条证实后按 D 裁决	锚定后填	移除拒绝	G0-cli	evidence/v9-T0b-newitems.log	pending		
+G0	v8 关系	../plan-v8/closure.tsv	定位实现树并复核 17 closed/4 deferred 的证据，避免双树施工	cmd: git cat-file -e 157d2ba^{commit} && git merge-base --is-ancestor 157d2ba be7d012	—	anchor-log	evidence/v9-T0-anchor.log	closed		
+G0	账本全量分流	review-input/ledger.md	每行五类处置之一且计数闭合	triage_ledger.py (403 rows pending)	删一行处置	G0-triage	evidence/v9-T0b-triage.log	open		
+G0	四个高风险前提	execute/transaction.rs::preimage+token; relocate_session.rs::compact; execute/undo.rs 恢复准入	证实或证伪，缺陷转数据面专项	cmd: read transaction.rs / relocate_session.rs / undo.rs	—	G0-cold-review	evidence/v9-T0c-preimages.log	closed		
+G0	记录标识双表示	app/observe/records.rs::record_id + core/record/mod.rs::id_of	确认同一事实并合并或删死代码	record_id_is_the_sha256_prefix_of_the_record_bytes	恢复第二套口径	G0-single-id	evidence/v9-T0b-newitems.log	closed		
+G0	CLI 参数与静默失败	cli/parse.rs + cli/mod.rs	逐条证实后按 D 裁决	fs_only_rejects_every_geometry_flag	移除拒绝	G0-cli	evidence/v9-T0b-newitems.log	closed		
 G1	app 层文档失真	src/app/mod.rs	文档方向表与闸共用清单	app_layer_has_no_upward_edges	observe 加 decide import	G-A	evidence/v9-G1-redgreen.log	pending		
 G1	execute 调判定函数	src/app/execute/release.rs::release -> decide::release::admit	准入结论由 decide 铸造	execute_does_not_call_decide_functions	恢复 admit 调用	G-A	evidence/v9-G1-redgreen.log	pending		
 G1	cli/report 跨层直达	src/app/cli/mod.rs + src/app/report/exit.rs	D1-A 允许直达，文档如实描述	—	—	G-A	evidence/v9-G1-redgreen.log	pending		
@@ -17,6 +17,6 @@ G6	decide 平面命名	src/app/decide	按 D9 二级化，无空壳与 glob re-ex
 G7	保护 MBR 静默跳过	src/app/decide/repair.rs	固定 512 字节区域由不可失败构造取得	protective_mbr_region_is_infallible	恢复可失败构造 + return	类型系统 + census	evidence/v9-G7-redgreen.log	pending		
 G7	预览区间倒序	src/app/report/text.rs::AddPreview 渲染	区间构造期保证 start<=end	preview_range_cannot_be_inverted	恢复可倒序构造	类型/构造期	evidence/v9-G7-redgreen.log	pending		
 G7	报告契约对账	src/app/report/exit.rs + src/app/execute/postcondition.rs + src/app/execute/diagnose.rs + src/app/report/json.rs	D5/D6 契约入 declarations 三方对账	declarations_cover_reporting_contracts	改映射不改 docs	G-F	evidence/v9-G7-contracts.log	pending		
-G8	坏帧截尾仅取证	crates/core/src/record/recover.rs::parse_frames	不改行为；完成 DS-1 次序核实与 E1 记录	—	—	G-G	evidence/v9-DS1-evidence.log	pending		
-G8	fs-only/no-fs 仅证实	src/app/cli/parse.rs	按 DS-2 证实或排除，不新增拒绝	—	—	G-G	evidence/v9-DS2-evidence.log	pending		
+G8	坏帧截尾仅取证	crates/core/src/record/recover.rs::parse_frames	不改行为；完成 DS-1 次序核实与 E1 记录	a_corrupt_appended_frame_with_complete_frames_after_it_needs_manual	—	G-G	evidence/v9-DS1-evidence.log	closed		
+G8	fs-only/no-fs 仅证实	src/app/cli/parse.rs	按 DS-2 证实或排除，不新增拒绝	fs_only_accepts_no_fs_and_keeps_it_false	—	G-G	evidence/v9-DS2-evidence.log	closed		
 G9	角色端口拆分	src/platform/mod.rs::Platform	D3-A 六角色 + 组合 + 访问器	compile-only-role-boundaries	塞回胖 trait	G-I	evidence/v9-G9-redgreen.log	pending		
