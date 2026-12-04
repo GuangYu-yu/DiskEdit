@@ -177,6 +177,42 @@ impl diskedit::platform::RecordStore for Memory {
     }
 }
 
+impl diskedit::platform::ToolRunner for Memory {
+    fn run(
+        &self,
+        program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
+        self.calls.lock().unwrap().push(program);
+        Ok(ToolRun {
+            outcome: if self.exit_code == 0 {
+                ToolOutcome::Succeeded
+            } else {
+                ToolOutcome::Failed(self.exit_code)
+            },
+            stdout: String::new(),
+            stderr: "injected tool failure".to_owned(),
+        })
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn tool_available(&self, _program: Program) -> bool {
+        true
+    }
+
+    fn tool_name(&self, _program: Program) -> &'static str {
+        "mkswap"
+    }
+
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        Ok(vec![0u8; len])
+    }
+}
+
 impl Platform for Memory {
     fn open_target_direct(
         &self,
@@ -246,10 +282,6 @@ impl Platform for Memory {
         Ok(None)
     }
 
-    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-        &[]
-    }
-
     fn compare_devices(
         &self,
         _target: &std::path::Path,
@@ -289,42 +321,12 @@ impl Platform for Memory {
         Ok(Occupancy::Idle)
     }
 
-    fn run(
-        &self,
-        program: Program,
-        _args: &[String],
-        _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        self.calls.lock().unwrap().push(program);
-        Ok(ToolRun {
-            outcome: if self.exit_code == 0 {
-                ToolOutcome::Succeeded
-            } else {
-                ToolOutcome::Failed(self.exit_code)
-            },
-            stdout: String::new(),
-            stderr: "injected tool failure".to_owned(),
-        })
-    }
-
-    fn tool_available(&self, _program: Program) -> bool {
-        true
-    }
-
-    fn tool_name(&self, _program: Program) -> &'static str {
-        "mkswap"
-    }
-
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop device in this test"))
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no partitions in this test"))
-    }
-
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        Ok(vec![0u8; len])
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {

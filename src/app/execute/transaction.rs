@@ -497,6 +497,33 @@ mod tests {
         }
     }
 
+    impl crate::platform::ToolRunner for Memory {
+        fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn run(
+            &self,
+            _program: diskedit_core::fs::Program,
+            _args: &[String],
+            _deadline: std::time::Duration,
+        ) -> PlatformResult<ToolRun> {
+            Err(PlatformError::not_supported("no tools"))
+        }
+
+        fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
+            false
+        }
+
+        fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
+            "unavailable"
+        }
+
+        fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+            Ok(vec![0u8; len])
+        }
+    }
+
     impl Platform for Memory {
         crate::platform_unsupported_probes!();
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
@@ -520,28 +547,11 @@ mod tests {
         fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
         }
-        fn run(
-            &self,
-            _program: diskedit_core::fs::Program,
-            _args: &[String],
-            _deadline: std::time::Duration,
-        ) -> PlatformResult<ToolRun> {
-            Err(PlatformError::not_supported("no tools"))
-        }
-        fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-            false
-        }
-        fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
-            "unavailable"
-        }
         fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
             Err(PlatformError::not_supported("no loop"))
         }
         fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
             Err(PlatformError::not_supported("no partitions"))
-        }
-        fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-            Ok(vec![0u8; len])
         }
         fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
             Ok(())

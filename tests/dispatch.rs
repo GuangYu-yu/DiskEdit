@@ -89,6 +89,33 @@ impl diskedit::platform::RecordStore for ReadOnlyHost {
     }
 }
 
+impl diskedit::platform::ToolRunner for ReadOnlyHost {
+    fn run(
+        &self,
+        _program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
+        Err(unwired())
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn tool_available(&self, _program: Program) -> bool {
+        false
+    }
+
+    fn tool_name(&self, _program: Program) -> &'static str {
+        "unavailable"
+    }
+
+    fn entropy(&self, _len: usize) -> PlatformResult<Vec<u8>> {
+        Err(unwired())
+    }
+}
+
 impl Platform for ReadOnlyHost {
     fn open_target_direct(
         &self,
@@ -158,10 +185,6 @@ impl Platform for ReadOnlyHost {
         Ok(None)
     }
 
-    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-        &[]
-    }
-
     fn compare_devices(
         &self,
         _target: &std::path::Path,
@@ -204,32 +227,11 @@ impl Platform for ReadOnlyHost {
         Err(unwired())
     }
 
-    fn run(
-        &self,
-        _program: Program,
-        _args: &[String],
-        _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        Err(unwired())
-    }
-
-    fn tool_available(&self, _program: Program) -> bool {
-        false
-    }
-
-    fn tool_name(&self, _program: Program) -> &'static str {
-        "unavailable"
-    }
-
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(unwired())
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Err(unwired())
-    }
-
-    fn entropy(&self, _len: usize) -> PlatformResult<Vec<u8>> {
         Err(unwired())
     }
 

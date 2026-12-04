@@ -16,6 +16,7 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
 use sha2::{Digest, Sha256};
 
+use crate::platform::ToolRunner;
 use crate::platform::{
     Carrier, DeviceMatch, IndeterminateReason, LoopBinding, MountFacts, Occupancy, PartitionMount,
     Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind,
@@ -80,6 +81,100 @@ impl crate::platform::RecordStore for LinuxPlatform {
             return Err(PlatformError::io(path, io::Error::last_os_error()));
         }
         Ok(Box::new(ExclusiveLock { _file: file }))
+    }
+}
+
+impl crate::platform::ToolRunner for LinuxPlatform {
+    fn run(
+        &self,
+        program: Program,
+        args: &[String],
+        deadline: Duration,
+    ) -> PlatformResult<ToolRun> {
+        let executable = tools::locate(program)
+            .ok_or_else(|| PlatformError::not_applicable(tools::locate_failure(program)))?;
+        // `Err` 只表示"程序没启动"；启动之后等不到退出状态属于结局不可知，用
+        // `Indeterminate` 回答，不能让调用方以为目标一个字节都没动。
+        let mut command = Command::new(&executable);
+        command.args(args);
+        unix::process::lock_environment(&mut command);
+        let mut child = command
+            // 采集输出而不让它继承到本进程的终端：调用方按 ToolRun 判断结局。
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| PlatformError::io(&executable, error))?;
+        // 两个管道的读取放到独立线程：主线程只管等待与超时，管道写满时子进程
+        // 不会因为无人读而卡住。
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+        let status = match await_exit(&mut child, deadline) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Ok(indeterminate(
+                    IndeterminateReason::TimedOut,
+                    stdout,
+                    stderr,
+                    executable.as_path(),
+                ));
+            }
+            Err(error) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Ok(indeterminate(
+                    IndeterminateReason::WaitFailed(error.to_string()),
+                    stdout,
+                    stderr,
+                    executable.as_path(),
+                ));
+            }
+        };
+        let out = stdout
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let err = stderr
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let outcome = match status.code() {
+            Some(0) => ToolOutcome::Succeeded,
+            Some(code) => ToolOutcome::Failed(code),
+            None => ToolOutcome::Indeterminate(IndeterminateReason::Signaled),
+        };
+        // 成功时调用方不会复读输出，把原样字节转写到本进程 stderr，
+        // 保留工具的进度与诊断可见性；失败时由错误文案引用 stderr。
+        if matches!(outcome, ToolOutcome::Succeeded) {
+            let mut terminal = io::stderr().lock();
+            drop(terminal.write_all(&out));
+            drop(terminal.write_all(&err));
+        }
+        Ok(ToolRun {
+            outcome,
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+        })
+    }
+
+    fn check_arguments(&self, program: Program) -> &'static [&'static str] {
+        tools::check_arguments(program)
+    }
+
+    fn tool_available(&self, program: Program) -> bool {
+        tools::locate(program).is_some()
+    }
+
+    fn tool_name(&self, program: Program) -> &'static str {
+        tools::executable(program)
+    }
+
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        let path = Path::new("/dev/urandom");
+        let mut file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes)
+            .map_err(|error| PlatformError::io(path, error))?;
+        Ok(bytes)
     }
 }
 
@@ -210,89 +305,6 @@ impl Platform for LinuxPlatform {
         btrfs_occupancy(path, offset, "no btrfs member at this offset")
     }
 
-    fn run(
-        &self,
-        program: Program,
-        args: &[String],
-        deadline: Duration,
-    ) -> PlatformResult<ToolRun> {
-        let executable = tools::locate(program)
-            .ok_or_else(|| PlatformError::not_applicable(tools::locate_failure(program)))?;
-        // `Err` 只表示"程序没启动"；启动之后等不到退出状态属于结局不可知，用
-        // `Indeterminate` 回答，不能让调用方以为目标一个字节都没动。
-        let mut command = Command::new(&executable);
-        command.args(args);
-        unix::process::lock_environment(&mut command);
-        let mut child = command
-            // 采集输出而不让它继承到本进程的终端：调用方按 ToolRun 判断结局。
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| PlatformError::io(&executable, error))?;
-        // 两个管道的读取放到独立线程：主线程只管等待与超时，管道写满时子进程
-        // 不会因为无人读而卡住。
-        let stdout = child.stdout.take().map(drain);
-        let stderr = child.stderr.take().map(drain);
-        let status = match await_exit(&mut child, deadline) {
-            Ok(Some(status)) => status,
-            Ok(None) => {
-                drop(child.kill());
-                drop(child.wait());
-                return Ok(indeterminate(
-                    IndeterminateReason::TimedOut,
-                    stdout,
-                    stderr,
-                    executable.as_path(),
-                ));
-            }
-            Err(error) => {
-                drop(child.kill());
-                drop(child.wait());
-                return Ok(indeterminate(
-                    IndeterminateReason::WaitFailed(error.to_string()),
-                    stdout,
-                    stderr,
-                    executable.as_path(),
-                ));
-            }
-        };
-        let out = stdout
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
-        let err = stderr
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
-        let outcome = match status.code() {
-            Some(0) => ToolOutcome::Succeeded,
-            Some(code) => ToolOutcome::Failed(code),
-            None => ToolOutcome::Indeterminate(IndeterminateReason::Signaled),
-        };
-        // 成功时调用方不会复读输出，把原样字节转写到本进程 stderr，
-        // 保留工具的进度与诊断可见性；失败时由错误文案引用 stderr。
-        if matches!(outcome, ToolOutcome::Succeeded) {
-            let mut terminal = io::stderr().lock();
-            drop(terminal.write_all(&out));
-            drop(terminal.write_all(&err));
-        }
-        Ok(ToolRun {
-            outcome,
-            stdout: String::from_utf8_lossy(&out).into_owned(),
-            stderr: String::from_utf8_lossy(&err).into_owned(),
-        })
-    }
-
-    fn check_arguments(&self, program: Program) -> &'static [&'static str] {
-        tools::check_arguments(program)
-    }
-
-    fn tool_available(&self, program: Program) -> bool {
-        tools::locate(program).is_some()
-    }
-
-    fn tool_name(&self, program: Program) -> &'static str {
-        tools::executable(program)
-    }
-
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
         let executable = tools::locate(Program::Losetup).ok_or_else(|| {
             PlatformError::not_applicable(tools::locate_failure(Program::Losetup))
@@ -376,15 +388,6 @@ impl Platform for LinuxPlatform {
         } else {
             DeviceMatch::Different
         }
-    }
-
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        let path = Path::new("/dev/urandom");
-        let mut file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
-        let mut bytes = vec![0u8; len];
-        file.read_exact(&mut bytes)
-            .map_err(|error| PlatformError::io(path, error))?;
-        Ok(bytes)
     }
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {

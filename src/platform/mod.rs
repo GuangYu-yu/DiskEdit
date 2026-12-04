@@ -83,7 +83,6 @@ macro_rules! platform_unsupported_probes {
             carrier,
             minimum_content_bytes,
             compare_devices,
-            check_arguments,
         );
     };
 }
@@ -186,11 +185,6 @@ macro_rules! platform_probe_method {
             )
         }
     };
-    (check_arguments) => {
-        fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-            &[]
-        }
-    };
 }
 
 /// 为尚未接入的宿主生成显式"不支持"实现。
@@ -276,6 +270,42 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no state-lock backend in this build"
+                )))
+            }
+        }
+
+        impl crate::platform::ToolRunner for $ty {
+            fn check_arguments(
+                &self,
+                _program: diskedit_core::fs::Program,
+            ) -> &'static [&'static str] {
+                &[]
+            }
+
+            fn run(
+                &self,
+                _program: diskedit_core::fs::Program,
+                _args: &[String],
+                _deadline: std::time::Duration,
+            ) -> $crate::platform::PlatformResult<$crate::platform::ToolRun> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no external-tool backend"
+                )))
+            }
+
+            fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
+                false
+            }
+
+            fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
+                "unavailable"
+            }
+
+            fn entropy(&self, _len: usize) -> $crate::platform::PlatformResult<Vec<u8>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no entropy backend in this build"
                 )))
             }
         }
@@ -369,13 +399,6 @@ macro_rules! unsupported_platform {
                 Ok(None)
             }
 
-            fn check_arguments(
-                &self,
-                _program: diskedit_core::fs::Program,
-            ) -> &'static [&'static str] {
-                &[]
-            }
-
             fn compare_devices(
                 &self,
                 _target: &std::path::Path,
@@ -427,26 +450,6 @@ macro_rules! unsupported_platform {
                 )))
             }
 
-            fn run(
-                &self,
-                _program: diskedit_core::fs::Program,
-                _args: &[String],
-                _deadline: std::time::Duration,
-            ) -> $crate::platform::PlatformResult<$crate::platform::ToolRun> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no external-tool backend"
-                )))
-            }
-
-            fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-                false
-            }
-
-            fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
-                "unavailable"
-            }
-
             fn bind_loop(
                 &self,
                 _path: &std::path::Path,
@@ -467,13 +470,6 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no partition-device backend in this build"
-                )))
-            }
-
-            fn entropy(&self, _len: usize) -> $crate::platform::PlatformResult<Vec<u8>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no entropy backend in this build"
                 )))
             }
 
@@ -963,7 +959,16 @@ pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
             "lock_state",
         ],
     ),
-    ("ToolRunner", &[]),
+    (
+        "ToolRunner",
+        &[
+            "run",
+            "check_arguments",
+            "tool_available",
+            "tool_name",
+            "entropy",
+        ],
+    ),
     ("TargetIo", &[]),
     ("OccupancyProbe", &[]),
     ("MountControl", &[]),
@@ -1005,7 +1010,33 @@ pub trait RecordStore: Send + Sync {
     fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>>;
 }
 
-pub trait Platform: RecordStore {
+/// ToolRunner 角色端口。
+pub trait ToolRunner: Send + Sync {
+    /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
+    ///
+    /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
+    /// 子进程并返回 [`ToolOutcome::Indeterminate`]，而不是无限等待。
+    fn run(
+        &self,
+        program: Program,
+        args: &[String],
+        deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun>;
+
+    /// 只读检查类程序必须带上的固定旗标（例如 `e2fsck -f -n`）；其他调用为空。
+    fn check_arguments(&self, _program: Program) -> &'static [&'static str];
+
+    /// 仅当 `program` 在宿主上可执行时返回真。
+    fn tool_available(&self, program: Program) -> bool;
+
+    /// 程序在宿主上的可执行名，用于提示文案。
+    fn tool_name(&self, program: Program) -> &'static str;
+
+    /// 宿主随机字节，用于新表的 GUID。
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;
+}
+
+pub trait Platform: RecordStore + ToolRunner {
     /// 以读写方式打开目标。
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
 
@@ -1092,26 +1123,6 @@ pub trait Platform: RecordStore {
     /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
     fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
 
-    /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
-    ///
-    /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
-    /// 子进程并返回 [`ToolOutcome::Indeterminate`]，而不是无限等待。
-    fn run(
-        &self,
-        program: Program,
-        args: &[String],
-        deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun>;
-
-    /// 只读检查类程序必须带上的固定旗标（例如 `e2fsck -f -n`）；其他调用为空。
-    fn check_arguments(&self, _program: Program) -> &'static [&'static str];
-
-    /// 仅当 `program` 在宿主上可执行时返回真。
-    fn tool_available(&self, program: Program) -> bool;
-
-    /// 程序在宿主上的可执行名，用于提示文案。
-    fn tool_name(&self, program: Program) -> &'static str;
-
     /// 把文件的字节区间绑定为块设备视图。
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding>;
 
@@ -1122,9 +1133,6 @@ pub trait Platform: RecordStore {
     ///
     /// 默认按"无法证明"返回：没有该能力的宿主不能让调用方把不确定当成不同。
     fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
-
-    /// 宿主随机字节，用于新表的 GUID。
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;
 
     /// 递归建立目录。
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()>;

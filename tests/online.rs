@@ -124,6 +124,46 @@ impl diskedit::platform::RecordStore for Fake {
     }
 }
 
+impl diskedit::platform::ToolRunner for Fake {
+    fn run(
+        &self,
+        program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
+        self.calls.lock().unwrap().push(program);
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Call::Exits(Some(0), String::new()));
+        match reply {
+            Call::Exits(code, stdout) => Ok(ToolRun {
+                outcome: tool_outcome(code),
+                stdout,
+                stderr: String::new(),
+            }),
+        }
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn tool_available(&self, _program: Program) -> bool {
+        self.native
+    }
+
+    fn tool_name(&self, _program: Program) -> &'static str {
+        "tool"
+    }
+
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        Ok(vec![0u8; len])
+    }
+}
+
 impl Platform for Fake {
     fn open_target_direct(
         &self,
@@ -178,10 +218,6 @@ impl Platform for Fake {
         Ok(None)
     }
 
-    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-        &[]
-    }
-
     fn compare_devices(
         &self,
         _target: &std::path::Path,
@@ -223,46 +259,12 @@ impl Platform for Fake {
         Ok(Occupancy::Idle)
     }
 
-    fn run(
-        &self,
-        program: Program,
-        _args: &[String],
-        _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        self.calls.lock().unwrap().push(program);
-        let reply = self
-            .replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(Call::Exits(Some(0), String::new()));
-        match reply {
-            Call::Exits(code, stdout) => Ok(ToolRun {
-                outcome: tool_outcome(code),
-                stdout,
-                stderr: String::new(),
-            }),
-        }
-    }
-
-    fn tool_available(&self, _program: Program) -> bool {
-        self.native
-    }
-
-    fn tool_name(&self, _program: Program) -> &'static str {
-        "tool"
-    }
-
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop device in this test"))
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no partitions in this test"))
-    }
-
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        Ok(vec![0u8; len])
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
@@ -1238,6 +1240,50 @@ impl diskedit::platform::RecordStore for LivePlatform {
     }
 }
 
+impl diskedit::platform::ToolRunner for LivePlatform {
+    fn run(
+        &self,
+        program: Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
+        self.calls.lock().unwrap().push(program);
+        self.arg_calls
+            .lock()
+            .unwrap()
+            .push((program, _args.to_vec()));
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Call::Exits(Some(0), String::new()));
+        match reply {
+            Call::Exits(code, stdout) => Ok(ToolRun {
+                outcome: tool_outcome(code),
+                stdout,
+                stderr: String::new(),
+            }),
+        }
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn tool_available(&self, _program: Program) -> bool {
+        true
+    }
+
+    fn tool_name(&self, _program: Program) -> &'static str {
+        "tool"
+    }
+
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        Ok(vec![0u8; len])
+    }
+}
+
 impl Platform for LivePlatform {
     fn open_target_direct(
         &self,
@@ -1259,10 +1305,6 @@ impl Platform for LivePlatform {
         _path: &std::path::Path,
     ) -> diskedit::platform::PlatformResult<Option<u64>> {
         Ok(None)
-    }
-
-    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-        &[]
     }
 
     fn compare_devices(
@@ -1301,45 +1343,11 @@ impl Platform for LivePlatform {
     fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
         Ok(Occupancy::Idle)
     }
-    fn run(
-        &self,
-        program: Program,
-        _args: &[String],
-        _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        self.calls.lock().unwrap().push(program);
-        self.arg_calls
-            .lock()
-            .unwrap()
-            .push((program, _args.to_vec()));
-        let reply = self
-            .replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(Call::Exits(Some(0), String::new()));
-        match reply {
-            Call::Exits(code, stdout) => Ok(ToolRun {
-                outcome: tool_outcome(code),
-                stdout,
-                stderr: String::new(),
-            }),
-        }
-    }
-    fn tool_available(&self, _program: Program) -> bool {
-        true
-    }
-    fn tool_name(&self, _program: Program) -> &'static str {
-        "tool"
-    }
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop device in this test"))
     }
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/dev/sda1"))
-    }
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        Ok(vec![0u8; len])
     }
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
