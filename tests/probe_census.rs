@@ -88,7 +88,7 @@ const SITES: &[Site] = &[
     },
     // tool_available —— 匹配守卫：真走原生，否则降级载体/不支持
     Site {
-        path: "src/app/execute/filesystem.rs",
+        path: "src/app/execute/filesystem/online.rs",
         probe: Probe::ToolAvailable,
         form: Form::MatchGuard,
         anchor: "if platform.tool_available(program)",
@@ -132,7 +132,7 @@ const SITES: &[Site] = &[
     },
     // filesystem_ready —— 只作 capability_refusal 入参
     Site {
-        path: "src/app/execute/filesystem.rs",
+        path: "src/app/execute/filesystem/mod.rs",
         probe: Probe::FilesystemReady,
         form: Form::CapabilityArgument,
         anchor: "platform.filesystem_ready(target)",
@@ -221,13 +221,13 @@ const SITES: &[Site] = &[
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/command/resize.rs",
+        path: "src/app/decide/command/resize/mod.rs",
         probe: Probe::IsPartitionNode,
         form: Form::DecisionGuard,
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/command/resize.rs",
+        path: "src/app/decide/command/resize/pv.rs",
         probe: Probe::IsPartitionNode,
         form: Form::EligibilityGuard,
         anchor: "snapshot.is_partition_node",

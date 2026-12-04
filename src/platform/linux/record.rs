@@ -16,7 +16,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::platform::{PlatformError, PlatformResult, RecordEntry};
+use super::LinuxPlatform;
+use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore, StateLock};
 
 /// 读取记录位置；符号链接、目录、设备、FIFO 按"不是恢复记录"回答。
 pub fn read(path: &Path) -> PlatformResult<RecordEntry> {
@@ -52,6 +53,65 @@ pub fn list(root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
     found.sort();
     Ok(found)
 }
+
+impl RecordStore for LinuxPlatform {
+    fn state_root(&self) -> Option<PathBuf> {
+        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
+            return Some(PathBuf::from(root).join("diskedit"));
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/diskedit"))
+    }
+
+    fn is_directory(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+        list(root, name)
+    }
+
+    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+        read(path)
+    }
+
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        write(path, bytes)
+    }
+
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        append(path, bytes)
+    }
+
+    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        remove(path)
+    }
+
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+        rename(from, to)
+    }
+
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result != 0 {
+            return Err(PlatformError::io(path, io::Error::last_os_error()));
+        }
+        Ok(Box::new(ExclusiveLock { _file: file }))
+    }
+}
+
+/// 文件描述符关闭即释放 `flock`；字段只为持有生命周期。
+struct ExclusiveLock {
+    _file: std::fs::File,
+}
+
+impl StateLock for ExclusiveLock {}
 
 fn walk(directory: &Path, name: &str, found: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(directory)? {

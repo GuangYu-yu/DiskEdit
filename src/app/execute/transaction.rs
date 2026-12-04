@@ -373,20 +373,13 @@ fn preimage(region: Region, before: &[u8], after: &[u8]) -> Preimage {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::Path;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     use diskedit_core::record::{RecoveryExpectation, RecoveryPlan, recover};
 
     use super::*;
-    use crate::platform::{
-        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock,
-        TargetHandle, TargetKind, ToolRun,
-    };
+    use crate::platform::testing::{FakePlatform, IDENTITY};
 
-    const IDENTITY: Fingerprint = Fingerprint::strong([0x42; 32]);
     /// 测试里记录会话看到的目标总字节数。
     const TOTAL_BYTES: u64 = 1 << 20;
 
@@ -398,23 +391,17 @@ mod tests {
             .join(RECORD_FILE)
     }
 
-    struct Lock;
+    /// 记录存储替身；其余角色由共享 fake 提供。
+    type Memory = FakePlatform;
 
-    impl StateLock for Lock {}
-
-    /// 只实现记录位置读写的宿主；其余端口显式失败，不假装成功。
-    #[derive(Default)]
-    struct Memory {
-        files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-        /// 置位后下一次记录追加失败，随后自动复位。
-        fail_next_append: AtomicBool,
-        /// 置位后下一次记录删除失败，随后自动复位。
-        fail_next_remove: AtomicBool,
-        /// 记录位置累计写入的字节数（覆盖写与追加都计入）。
-        state_bytes: std::sync::atomic::AtomicUsize,
+    /// 事务测试只关心记录位置上的字节与写入计数。
+    trait MemoryExt {
+        fn bytes(&self) -> Vec<u8>;
+        fn has_record(&self) -> bool;
+        fn state_bytes(&self) -> usize;
     }
 
-    impl Memory {
+    impl MemoryExt for Memory {
         fn bytes(&self) -> Vec<u8> {
             self.files
                 .lock()
@@ -432,240 +419,6 @@ mod tests {
             self.state_bytes.load(Ordering::SeqCst)
         }
     }
-
-    impl crate::platform::RecordStore for Memory {
-        fn state_root(&self) -> Option<PathBuf> {
-            Some(PathBuf::from("/state"))
-        }
-
-        fn is_directory(&self, _path: &Path) -> bool {
-            true
-        }
-
-        fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-            Ok(Vec::new())
-        }
-
-        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-            Ok(match self.files.lock().unwrap().get(path).cloned() {
-                Some(bytes) => RecordEntry::Contents(bytes),
-                None => RecordEntry::Absent,
-            })
-        }
-
-        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            self.files
-                .lock()
-                .unwrap()
-                .insert(path.to_path_buf(), bytes.to_vec());
-            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            if self.fail_next_append.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record append failure"));
-            }
-            self.files
-                .lock()
-                .unwrap()
-                .entry(path.to_path_buf())
-                .or_default()
-                .extend_from_slice(bytes);
-            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-            if self.fail_next_remove.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record removal failure"));
-            }
-            self.files.lock().unwrap().remove(path);
-            Ok(())
-        }
-
-        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-            let mut files = self.files.lock().unwrap();
-            if let Some(bytes) = files.remove(from) {
-                files.insert(to.to_path_buf(), bytes);
-            }
-            Ok(())
-        }
-
-        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-            Ok(Box::new(Lock))
-        }
-    }
-
-    impl crate::platform::ToolRunner for Memory {
-        fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-            &[]
-        }
-
-        fn run(
-            &self,
-            _program: diskedit_core::fs::Program,
-            _args: &[String],
-            _deadline: std::time::Duration,
-        ) -> PlatformResult<ToolRun> {
-            Err(PlatformError::not_supported("no tools"))
-        }
-
-        fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-            false
-        }
-
-        fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
-            "unavailable"
-        }
-
-        fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-            Ok(vec![0u8; len])
-        }
-    }
-
-    impl crate::platform::TargetIo for Memory {
-        fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-            Err(PlatformError::not_supported("no target handle"))
-        }
-
-        fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-            Err(PlatformError::not_supported("no target handle"))
-        }
-
-        fn path_kind(&self, _path: &Path) -> TargetKind {
-            TargetKind::Other
-        }
-
-        fn is_partition_node(&self, _path: &Path) -> bool {
-            false
-        }
-
-        fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-            Ok(IDENTITY)
-        }
-
-        fn open_target_direct(
-            &self,
-            path: &Path,
-        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
-            self.open_target(path)
-        }
-
-        fn compare_devices(
-            &self,
-            _target: &Path,
-            _reported: &Path,
-        ) -> crate::platform::DeviceMatch {
-            crate::platform::DeviceMatch::Unknown(
-                "this host cannot compare device identities".to_owned(),
-            )
-        }
-    }
-
-    impl crate::platform::OccupancyProbe for Memory {
-        fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-            Ok(Occupancy::Idle)
-        }
-
-        fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-            Ok(Occupancy::Idle)
-        }
-
-        fn minimum_content_bytes(
-            &self,
-            _path: &Path,
-        ) -> crate::platform::PlatformResult<Option<u64>> {
-            Ok(None)
-        }
-    }
-
-    impl crate::platform::MountControl for Memory {
-        fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-            Err(PlatformError::not_supported("no loop"))
-        }
-
-        fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-            Err(PlatformError::not_supported("no partitions"))
-        }
-
-        fn filesystem_ready(&self, _path: &Path) -> bool {
-            false
-        }
-
-        fn mount_facts(
-            &self,
-            _path: &Path,
-        ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
-            Err(crate::platform::PlatformError::not_supported(
-                "this host does not resolve mount points",
-            ))
-        }
-
-        fn partition_mount(
-            &self,
-            _disk: &Path,
-            _partition: u32,
-        ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
-            Err(crate::platform::PlatformError::not_supported(
-                "this host does not resolve partition mounts",
-            ))
-        }
-
-        fn swap_active(
-            &self,
-            _disk: &Path,
-            _partition: u32,
-        ) -> crate::platform::PlatformResult<bool> {
-            Err(crate::platform::PlatformError::not_supported(
-                "this host does not report active swap",
-            ))
-        }
-
-        fn resize_partition_live(
-            &self,
-            _disk: &Path,
-            _partition: u32,
-            _start_bytes: u64,
-            _len_bytes: u64,
-            _expected: diskedit_core::fingerprint::Fingerprint,
-        ) -> crate::platform::PlatformResult<()> {
-            Err(crate::platform::PlatformError::not_supported(
-                "this host cannot resize a partition in the kernel view",
-            ))
-        }
-    }
-
-    impl crate::platform::CarrierHost for Memory {
-        fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-
-        fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-
-        fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-
-        fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-            Err(PlatformError::not_supported("no temp"))
-        }
-
-        fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-            // 内存替身不落盘，没有目录位可收敛。
-            Ok(())
-        }
-
-        fn carrier(
-            &self,
-        ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
-            Ok(None)
-        }
-    }
-
-    impl Platform for Memory {}
 
     fn segments(
         region: Region,

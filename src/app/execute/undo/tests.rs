@@ -1,7 +1,5 @@
-//! 恢复执行器的最小宿主：只实现恢复用到的那几件事，其余端口显式失败。
-use std::collections::BTreeMap;
+//! 恢复执行器的最小宿主：记录与目标由共享 fake 提供，其余端口显式失败。
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use diskedit_core::record::{Frame, FrameKind, Preimage as RecordPreimage, RecordBody, encode};
 
@@ -9,37 +7,21 @@ use super::*;
 use crate::app::decide::{Plan, Step, confirm};
 use crate::app::execute::digest::Hasher;
 use crate::app::execute::{ExecutionState, Outcome};
-use crate::platform::{
-    LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle,
-    TargetKind, ToolRun,
-};
+use crate::platform::testing::{FakePlatform, IDENTITY, SECTOR};
 
-const IDENTITY: Fingerprint = Fingerprint::strong([0x42; 32]);
-const SECTOR: usize = 512;
+/// 记录与目标替身；其余角色由共享 fake 提供。
+type Memory = FakePlatform;
 
-#[derive(Default)]
-struct Memory {
-    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-    target: Arc<Mutex<Vec<u8>>>,
-    fail_writes: Arc<std::sync::atomic::AtomicUsize>,
-    /// 目标现在给出的身份；`None` 表示仍是计划绑定的那个。
-    identity: Option<Fingerprint>,
+/// 恢复测试只关心记录位置与目标字节。
+trait MemoryExt {
+    fn put(&self, path: &Path, bytes: Vec<u8>);
+    fn get(&self, path: &Path) -> Option<Vec<u8>>;
+    /// 目标当前总字节数对应的长度代次下编码的记录。
+    fn record_bytes(&self, frames: &[Frame]) -> Vec<u8>;
+    fn names(&self) -> Vec<String>;
 }
 
-struct Lock;
-
-impl StateLock for Lock {}
-
-impl Memory {
-    fn with_target(bytes: Vec<u8>) -> Self {
-        Self {
-            files: Mutex::new(BTreeMap::new()),
-            target: Arc::new(Mutex::new(bytes)),
-            fail_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            identity: None,
-        }
-    }
-
+impl MemoryExt for Memory {
     fn put(&self, path: &Path, bytes: Vec<u8>) {
         self.files.lock().unwrap().insert(path.to_path_buf(), bytes);
     }
@@ -48,9 +30,8 @@ impl Memory {
         self.files.lock().unwrap().get(path).cloned()
     }
 
-    /// 目标当前总字节数对应的长度代次下编码的记录。
     fn record_bytes(&self, frames: &[Frame]) -> Vec<u8> {
-        let total_bytes = self.target.lock().unwrap().len() as u64;
+        let total_bytes = self.target_bytes().len() as u64;
         encode(&body(total_bytes), frames).expect("记录可编码")
     }
 
@@ -66,297 +47,6 @@ impl Memory {
         names
     }
 }
-
-struct MemoryTarget {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    fail_writes: Arc<std::sync::atomic::AtomicUsize>,
-    writes: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl TargetHandle for MemoryTarget {
-    fn path(&self) -> &Path {
-        Path::new("memory")
-    }
-    fn len(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
-    }
-    fn kind(&self) -> TargetKind {
-        TargetKind::File
-    }
-    fn sector_size(&self) -> Option<u64> {
-        Some(SECTOR as u64)
-    }
-    fn raw_fd(&self) -> Option<i32> {
-        // 内存测试句柄不持有宿主描述符，不能被载体按继承方式转交。
-        None
-    }
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
-        let bytes = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        if start >= bytes.len() {
-            return Ok(0);
-        }
-        let len = buf.len().min(bytes.len() - start);
-        buf[..len].copy_from_slice(&bytes[start..start + len]);
-        Ok(len)
-    }
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> PlatformResult<usize> {
-        let call = self
-            .writes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) == call {
-            return Err(PlatformError::parse("injected rollback write failure"));
-        }
-        let mut bytes = self.bytes.lock().unwrap();
-        let start = offset as usize;
-        let end = start + buf.len();
-        if end > bytes.len() {
-            return Err(PlatformError::parse("write past the target"));
-        }
-        bytes[start..end].copy_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn barrier(&mut self) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn refresh_partitions(&mut self) -> PlatformResult<()> {
-        Ok(())
-    }
-}
-
-impl crate::platform::RecordStore for Memory {
-    fn state_root(&self) -> Option<PathBuf> {
-        Some(PathBuf::from("/state"))
-    }
-
-    fn is_directory(&self, _path: &Path) -> bool {
-        true
-    }
-
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(Vec::new())
-    }
-
-    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-        Ok(match self.get(path) {
-            Some(bytes) => RecordEntry::Contents(bytes),
-            None => RecordEntry::Absent,
-        })
-    }
-
-    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.put(path, bytes.to_vec());
-        Ok(())
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-        self.files.lock().unwrap().remove(path);
-        Ok(())
-    }
-
-    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-        let mut files = self.files.lock().unwrap();
-        if let Some(bytes) = files.remove(from) {
-            files.insert(to.to_path_buf(), bytes);
-        }
-        Ok(())
-    }
-
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Ok(Box::new(Lock))
-    }
-}
-
-impl crate::platform::ToolRunner for Memory {
-    fn run(
-        &self,
-        _program: diskedit_core::fs::Program,
-        _args: &[String],
-        _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        Err(PlatformError::not_supported("no tools"))
-    }
-
-    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-        false
-    }
-
-    fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
-        "unavailable"
-    }
-
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        Ok(vec![0u8; len])
-    }
-}
-
-impl crate::platform::TargetIo for Memory {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemoryTarget {
-            bytes: Arc::clone(&self.target),
-            fail_writes: Arc::clone(&self.fail_writes),
-            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }))
-    }
-
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemoryTarget {
-            bytes: Arc::clone(&self.target),
-            fail_writes: Arc::clone(&self.fail_writes),
-            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }))
-    }
-
-    fn open_target_direct(
-        &self,
-        _path: &std::path::Path,
-    ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
-        Err(crate::platform::PlatformError::not_supported(
-            "this platform has no direct-I/O target backend",
-        ))
-    }
-
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        TargetKind::File
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(self.identity.unwrap_or(IDENTITY))
-    }
-
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> crate::platform::DeviceMatch {
-        crate::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-}
-
-impl crate::platform::OccupancyProbe for Memory {
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-
-    fn minimum_content_bytes(
-        &self,
-        _path: &std::path::Path,
-    ) -> crate::platform::PlatformResult<Option<u64>> {
-        Ok(None)
-    }
-
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-}
-
-impl crate::platform::MountControl for Memory {
-    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
-        false
-    }
-
-    fn mount_facts(
-        &self,
-        _path: &std::path::Path,
-    ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
-        Err(crate::platform::PlatformError::not_supported(
-            "this host does not resolve mount points",
-        ))
-    }
-
-    fn partition_mount(
-        &self,
-        _disk: &std::path::Path,
-        _partition: u32,
-    ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
-        Err(crate::platform::PlatformError::not_supported(
-            "this host does not resolve partition mounts",
-        ))
-    }
-
-    fn swap_active(
-        &self,
-        _disk: &std::path::Path,
-        _partition: u32,
-    ) -> crate::platform::PlatformResult<bool> {
-        Err(crate::platform::PlatformError::not_supported(
-            "this host does not report active swap",
-        ))
-    }
-
-    fn resize_partition_live(
-        &self,
-        _disk: &std::path::Path,
-        _partition: u32,
-        _start_bytes: u64,
-        _len_bytes: u64,
-        _expected: diskedit_core::fingerprint::Fingerprint,
-    ) -> crate::platform::PlatformResult<()> {
-        Err(crate::platform::PlatformError::not_supported(
-            "this host cannot resize a partition in the kernel view",
-        ))
-    }
-
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
-    }
-
-    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Err(PlatformError::not_supported("no partitions"))
-    }
-}
-
-impl crate::platform::CarrierHost for Memory {
-    fn carrier(
-        &self,
-    ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
-        Ok(None)
-    }
-
-    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-
-    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-
-    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-
-    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-        Err(PlatformError::not_supported("no temp"))
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
-    }
-}
-
-impl Platform for Memory {}
 
 fn record_path() -> PathBuf {
     PathBuf::from("/state")
@@ -460,10 +150,7 @@ fn rollback_verifies_the_preimage_and_cleans_the_record() {
     );
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
-    assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
-        original.as_slice()
-    );
+    assert_eq!(memory.target_bytes().as_slice(), original.as_slice());
     assert!(memory.get(&record_path()).is_none(), "清理后记录不应存在");
 }
 
@@ -495,7 +182,7 @@ fn a_mismatched_region_is_refused_and_kept() {
         "盘面偏离原像应拒绝：{:?}",
         outcome.reason()
     );
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
     assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
 }
 
@@ -515,7 +202,7 @@ fn a_recorded_table_write_is_completed_to_the_postimage() {
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         after.as_slice(),
         "replay 补完记录里的表区写入，落到写后字节"
     );
@@ -541,7 +228,7 @@ fn a_torn_record_prefix_is_decided_without_consulting_the_target() {
         outcome.reason()
     );
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         foreign.as_slice(),
         "外部改动不得被当成写了一半的字节覆盖"
     );
@@ -569,7 +256,7 @@ fn two_writes_to_one_region_roll_back_to_the_first_preimage() {
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         a.as_slice(),
         "回滚必须落到第一次写入之前的字节，而不是第二次写入之前的字节"
     );
@@ -600,7 +287,7 @@ fn a_target_that_no_longer_proves_its_identity_is_not_rolled_back() {
         outcome.reason()
     );
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         after.as_slice(),
         "写前重读归属不符时不得写目标"
     );
@@ -624,7 +311,7 @@ fn a_torn_table_write_is_completed_to_the_postimage() {
     );
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
-    assert_eq!(memory.target.lock().unwrap().as_slice(), after.as_slice());
+    assert_eq!(memory.target_bytes().as_slice(), after.as_slice());
     assert!(memory.get(&record_path()).is_none());
 }
 
@@ -649,7 +336,7 @@ fn a_partial_move_without_a_table_write_is_refused_by_replay() {
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(!recovered(&outcome), "{:?}", outcome.reason());
     assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0xAAu8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0xAAu8; SECTOR]);
 }
 
 #[test]
@@ -670,7 +357,7 @@ fn replay_writes_the_postimage_when_the_table_is_still_the_preimage() {
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         after.as_slice(),
         "向前完成必须落写后字节"
     );
@@ -692,7 +379,7 @@ fn bytes_that_match_neither_side_are_refused_before_any_write() {
     );
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(!recovered(&outcome), "{:?}", outcome.reason());
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x5Au8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0x5Au8; SECTOR]);
     assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
 }
 
@@ -744,7 +431,7 @@ fn release_archives_instead_of_touching_the_target() {
         },
     );
     assert!(recovered(&outcome));
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
     assert!(memory.get(&record_path()).is_none());
     assert!(
         memory.names().contains(&"record.1.abandoned".to_owned()),
@@ -817,7 +504,7 @@ fn cleanup_refuses_when_the_record_changed_under_the_lock() {
     let outcome = run_mode(&memory, RecoverMode::Undo);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert!(memory.get(&record_path()).is_none());
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
 }
 
 #[test]
@@ -885,7 +572,7 @@ fn a_failed_rollback_write_keeps_the_rest_of_the_record_and_reports_partial() {
         memory.record_bytes(&[intent_frame(), frame]),
     );
     memory
-        .fail_writes
+        .fail_write_at
         .store(2, std::sync::atomic::Ordering::SeqCst);
     let plan = confirmed(
         RecoverMode::Undo,
@@ -901,7 +588,7 @@ fn a_failed_rollback_write_keeps_the_rest_of_the_record_and_reports_partial() {
         "{:?}",
         outcome.reason()
     );
-    let target = memory.target.lock().unwrap().clone();
+    let target = memory.target_bytes();
     let first_restored = target[..SECTOR] == before[..SECTOR];
     let second_restored = target[SECTOR..] == before[SECTOR..];
     assert!(
@@ -936,7 +623,7 @@ fn a_record_with_non_monotonic_frames_is_refused_before_writing() {
         outcome.reason()
     );
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         bytes.as_slice(),
         "记录自相矛盾时不得写目标"
     );
@@ -968,7 +655,7 @@ fn a_compacted_record_still_replays_to_the_postimage() {
     let outcome = run(&memory, Path::new("memory"), &plan);
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
+        memory.target_bytes().as_slice(),
         after.as_slice(),
         "压实后的记录续跑仍须落到写后字节"
     );
@@ -1002,7 +689,7 @@ fn an_unfinished_irreversible_record_is_not_reported_as_rollback() {
         memory.get(&record_path()).is_some(),
         "未完成的不可逆记录必须保留，不得当作已回滚清理"
     );
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
 }
 
 #[test]
@@ -1039,5 +726,5 @@ fn a_completed_irreversible_step_is_not_undone() {
         outcome.reason()
     );
     assert!(memory.get(&record_path()).is_some(), "记录必须保留");
-    assert_eq!(memory.target.lock().unwrap().as_slice(), &[0x55u8; SECTOR]);
+    assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
 }

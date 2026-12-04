@@ -1,0 +1,118 @@
+//! 结构边界的机器闸：角色与文件一一对应、调度器不含能力字面量、
+//! 文件系统尺寸回读登记完整。
+//!
+//! 这些约束指向"下一次变更的落点"，不是文件长度。新增一种文件系统时，
+//! 尺寸回读必须落在 `verify.rs`；新增一个平台角色时，实现必须落在同名文件；
+//! 调度器只允许调用能力模块，不允许自己长出具体工具或文件系统分支。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// 六个平台角色及其唯一实现文件；路径相对 `src/platform/linux`。
+const ROLE_FILES: &[(&str, &str)] = &[
+    ("TargetIo", "target.rs"),
+    ("OccupancyProbe", "occupancy.rs"),
+    ("MountControl", "mount.rs"),
+    ("ToolRunner", "tools.rs"),
+    ("RecordStore", "record.rs"),
+    ("CarrierHost", "carrier/mod.rs"),
+];
+
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+/// 收集目录下（含子目录）所有 `.rs` 文件。
+fn rust_sources(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("目录可读") {
+            let path = entry.expect("目录项可读").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn every_linux_role_lives_in_exactly_one_named_file() {
+    let directory = manifest_dir().join("src/platform/linux");
+    let expected: BTreeMap<&str, &str> = ROLE_FILES.iter().copied().collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_file: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+
+    for path in rust_sources(&directory) {
+        let text = std::fs::read_to_string(&path).expect("源文件可读");
+        for (role, _) in ROLE_FILES {
+            let needle = format!("impl {role} for LinuxPlatform");
+            let count = text.matches(&needle).count();
+            if count > 0 {
+                *counts.entry((*role).to_owned()).or_default() += count;
+                by_file
+                    .entry(path.clone())
+                    .or_default()
+                    .extend(std::iter::repeat_n((*role).to_owned(), count));
+            }
+        }
+    }
+
+    for (role, file) in &expected {
+        assert_eq!(
+            counts.get(*role).copied().unwrap_or(0),
+            1,
+            "角色 {role} 必须恰好有一个 `impl {role} for LinuxPlatform`"
+        );
+        let owner = rust_sources(&directory)
+            .into_iter()
+            .find(|path| {
+                by_file
+                    .get(path)
+                    .is_some_and(|roles| roles.iter().any(|found| found == role))
+            })
+            .expect("角色有实现文件");
+        let relative = owner
+            .strip_prefix(&directory)
+            .expect("实现文件在 linux 子树内");
+        assert_eq!(
+            relative,
+            Path::new(file),
+            "角色 {role} 的实现必须在 {file}，实际在 {}",
+            relative.display()
+        );
+    }
+}
+
+#[test]
+fn the_filesystem_dispatcher_has_no_capability_literals() {
+    let path = manifest_dir().join("src/app/execute/filesystem/mod.rs");
+    let source = std::fs::read_to_string(&path).expect("读取文件系统调度器");
+    let production = source
+        .split("#[cfg(test)]")
+        .next()
+        .expect("调度器有生产代码");
+    for literal in ["FsKind::", "Program::"] {
+        assert!(
+            !production.contains(literal),
+            "文件系统调度器不得出现 {literal}；具体工具与族分支应落在能力模块"
+        );
+    }
+}
+
+#[test]
+fn every_filesystem_registers_a_size_probe() {
+    let path = manifest_dir().join("src/app/execute/filesystem/verify.rs");
+    let source = std::fs::read_to_string(&path).expect("读取尺寸回读模块");
+    for kind in diskedit_core::fs::FsKind::ALL {
+        let needle = format!("FsKind::{kind:?}");
+        assert!(
+            source.contains(&needle),
+            "新增文件系统 {kind:?} 必须在 verify.rs 登记尺寸回读，否则扩容/收缩无法核对结果"
+        );
+    }
+}

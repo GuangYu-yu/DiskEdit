@@ -115,7 +115,7 @@ const MINT_POINTS: &[Registration] = &[
     },
     Registration {
         name: "mount_source_eq",
-        path: "src/platform/linux/mod.rs",
+        path: "src/platform/linux/procfs.rs",
         kind: Kind::FreeFunction,
     },
     Registration {

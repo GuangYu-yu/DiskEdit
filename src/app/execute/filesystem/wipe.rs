@@ -1,0 +1,59 @@
+//! 残留签名的擦除：按分区几何算出擦除区间并经唯一写通道清零。
+
+use diskedit_core::region::Region;
+
+use super::*;
+
+/// 经唯一写通道把擦除区间的字节清零并落盘。
+pub(super) fn wipe(channel: &mut WriteChannel<'_>, ranges: &[(u64, u64)]) -> Result<(), ExecError> {
+    let zeros = vec![0u8; WIPE_CHUNK];
+    for &(offset, len) in ranges {
+        let mut at = 0;
+        while at < len {
+            let take = (len - at).min(WIPE_CHUNK as u64);
+            let region = Region::sized(offset + at, take).map_err(|_| {
+                ExecError::InvalidPlan("an erase range does not fit the partition".to_owned())
+            })?;
+            channel.write(region, &zeros[..take as usize])?;
+            at += take;
+        }
+        channel.barrier()?;
+    }
+    Ok(())
+}
+
+/// 建卷前要擦掉的残留签名区间；起点与长度按扇区对齐，末点保护分区末尾。
+pub(super) fn erase_ranges(part_len: u64, sector_size: u64) -> Result<Vec<(u64, u64)>, String> {
+    if part_len == 0 {
+        return Err("the partition holds no bytes to format".to_owned());
+    }
+    let unit = sector_size.max(1);
+    let count = ERASE_COUNT.min(part_len / ERASE_RADIUS);
+    let site = ceil_to_unit(SIGNATURE_SITE_BYTES, unit).min(part_len);
+    let mut ranges = Vec::new();
+    for index in 0..count {
+        let offset = floor_to_unit(part_len.saturating_mul(index) / count, unit);
+        let len = site.min(part_len - offset);
+        if len > 0 {
+            ranges.push((offset, len));
+        }
+    }
+    let window = ceil_to_unit(ERASE_WINDOW_BYTES, unit);
+    let tail_start = floor_to_unit(part_len.saturating_sub(window), unit);
+    let tail_len = part_len - tail_start;
+    if !ranges
+        .iter()
+        .any(|&(offset, len)| offset == tail_start && len == tail_len)
+    {
+        ranges.push((tail_start, tail_len));
+    }
+    Ok(ranges)
+}
+
+pub(super) fn floor_to_unit(value: u64, unit: u64) -> u64 {
+    value / unit * unit
+}
+
+pub(super) fn ceil_to_unit(value: u64, unit: u64) -> u64 {
+    value.div_ceil(unit).saturating_mul(unit)
+}

@@ -13,6 +13,8 @@
 
 pub mod execution;
 pub mod probe;
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
 

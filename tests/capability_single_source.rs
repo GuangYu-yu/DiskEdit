@@ -11,7 +11,7 @@ use diskedit_core::fs::{ContentKind, Verb, catalog};
 mod support;
 
 /// 判定层允许保留的族名引用：仅用于跟随元数据，不参与能力判断。
-const METADATA_ONLY: &[(&str, &str)] = &[("edit.rs", "Ntfs"), ("resize.rs", "Ntfs")];
+const METADATA_ONLY: &[(&str, &str)] = &[("edit.rs", "Ntfs"), ("table.rs", "Ntfs")];
 
 #[test]
 fn decide_does_not_hardcode_family_capability() {
