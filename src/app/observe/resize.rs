@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use diskedit_core::fs::{ContentKind, FsKind, Program, Support, Verb, catalog};
 
 use crate::app::lvm::{self, LvSelection, LvmError};
-use crate::platform::{LoopBinding, MountFacts, Occupancy, PartitionMount, Platform, TargetKind};
+use crate::platform::{
+    LoopBinding, MountControl, MountFacts, Occupancy, OccupancyProbe, PartitionMount, RecordStore,
+    TargetIo, TargetKind, ToolRunner,
+};
 
 use super::edit::{self, TableFacts};
 use super::new::{PriorState, prior_state, stamp_of};
@@ -83,8 +86,10 @@ pub struct LvmFacts {
 }
 
 /// 采集一次 `resize` 现场。
-pub fn capture_resize(
-    platform: &dyn Platform,
+pub fn capture_resize<
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+>(
+    platform: &P,
     request: &Request,
 ) -> Result<ResizeSnapshot, CaptureError> {
     let Command::Resize(resize) = request.command() else {
@@ -231,8 +236,10 @@ pub fn capture_resize(
 }
 
 /// 挂载点形态：先反查挂载事实，再以所在整盘为现场；判定层按在线几何调整处理。
-fn capture_mounted(
-    platform: &dyn Platform,
+fn capture_mounted<
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+>(
+    platform: &P,
     request: &Request,
     path: &std::path::Path,
 ) -> Result<ResizeSnapshot, CaptureError> {
@@ -356,8 +363,8 @@ fn lvm_programs(grow_lv: bool, kind: TargetKind) -> Vec<Program> {
 }
 
 /// 采集 PV 的只读现场；工具缺失时如实记录，不尝试调用。
-fn capture_lvm(
-    platform: &dyn Platform,
+fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
     grow_lv: bool,
@@ -419,8 +426,8 @@ fn capture_lvm(
 /// 其余情形返回 `None`；在线形态不在此处采（在线收缩只允许 btrfs）。需要下限却
 /// 没取到时区分两种原因：程序缺失是 [`MinimumSizeError::ToolMissing`]，探针失败是
 /// [`MinimumSizeError::Probe`]，两者都不折成"可收缩"。
-fn offline_min_bytes(
-    platform: &dyn Platform,
+fn offline_min_bytes<P: ToolRunner + MountControl + OccupancyProbe + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     selected: Option<&PartitionView>,
     resize: &ResizeRequest,
@@ -497,8 +504,8 @@ impl ProbeDevice {
 }
 
 /// 定位分区设备节点；镜像同时拿到保持到探针结束的临时绑定。
-fn probe_device(
-    platform: &dyn Platform,
+fn probe_device<P: MountControl + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
 ) -> Result<ProbeDevice, String> {
@@ -532,8 +539,8 @@ fn probe_device(
 }
 
 /// ext 只读探针：最小块数 × 超级块块大小。
-fn probe_min_bytes(
-    platform: &dyn Platform,
+fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
 ) -> Result<u64, String> {
@@ -584,8 +591,8 @@ fn probe_min_bytes(
 /// ntfs 只读探针：info 输出里的 "You might resize at … bytes"。
 ///
 /// 退出码非零、无退出状态或输出里取不到该数字都按探针失败处理，不折成"可收缩"。
-fn probe_ntfs_min_bytes(
-    platform: &dyn Platform,
+fn probe_ntfs_min_bytes<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
 ) -> Result<u64, String> {
@@ -621,8 +628,8 @@ fn probe_ntfs_min_bytes(
 ///
 /// 超级块里没有可用尺寸、或是多设备成员时平台返回 `None`，这里按探针失败处理，
 /// 不折成"可收缩"。
-fn probe_btrfs_min_bytes(
-    platform: &dyn Platform,
+fn probe_btrfs_min_bytes<P: MountControl + OccupancyProbe + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
 ) -> Result<u64, String> {

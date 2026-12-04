@@ -3,8 +3,7 @@
 //!
 //! 编号只活在源码记号与文档注释两处；正文散文不出现编号。
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 mod support;
@@ -65,54 +64,72 @@ fn report_contract_ids(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// 已接受的 residual 与必须留下实现记号的源码锚点。
+///
+/// 新增 residual 时同时登记这里、源码与中英文 internals；只做三边集合相等会让
+/// 三处一起删除同一条也变绿，因此现有承诺由这张表另行固定。
+const RESIDUALS: &[(&str, &[&str])] = &[
+    ("D-MKFS", &["src/app/decide/command/mkfs.rs"]),
+    ("D-ONLINE", &["src/app/execute/resize.rs"]),
+    ("D-CRC", &["crates/core/src/record/codec.rs"]),
+    (
+        "D-4",
+        &["src/platform/mod.rs", "src/platform/windows/mod.rs"],
+    ),
+    ("D-DECIDABLE", &["src/app/lvm/mod.rs"]),
+];
+
 #[test]
 fn code_markers_match_the_residual_declarations() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let registered: BTreeSet<String> = RESIDUALS.iter().map(|(id, _)| (*id).to_owned()).collect();
+    assert_eq!(registered.len(), RESIDUALS.len(), "residual 登记有重复编号");
 
     let sources = support::collect_text(
         &support::root_src_and_crates(base),
         &support::WalkOptions::rust_text(),
     )
     .expect("源码读取失败");
-    let marked = support::marked_residual_ids(&sources);
-
-    // 记号出处：编号 -> 留下记号的源码文件。
-    let mut site: BTreeMap<String, &PathBuf> = BTreeMap::new();
+    let mut site: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     for (path, text) in &sources {
-        for id in support::residual_ids_in_text(text) {
-            site.entry(id).or_insert(path);
+        for token in support::residual_marker_tokens(text) {
+            let id = support::residual_ids_in_text(&format!("accepted-residual: {token}"))
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{} 的 residual 记号 `{token}` 无效", path.display()));
+            site.entry(id).or_default().insert(path.clone());
+        }
+    }
+    let marked: BTreeSet<String> = site.keys().cloned().collect();
+    assert_eq!(
+        marked, registered,
+        "源码 residual 与 RESIDUALS 必须一一对应"
+    );
+
+    for (id, anchors) in RESIDUALS {
+        let actual = site.get(*id).expect("已登记 residual 的源码记号");
+        for anchor in *anchors {
+            let path = base.join(anchor);
+            assert!(path.is_file(), "{id} 的锚点不存在: {anchor}");
+            assert!(
+                actual.contains(&path),
+                "{id} 缺少锚点 {anchor} 的 accepted-residual 记号"
+            );
         }
     }
 
     let en_text = read_internals(base, "docs/en/internals.md");
     let zh_text = read_internals(base, "docs/zh/internals.md");
-    let en_ids = support::documented_residual_ids(&en_text);
-    let zh_ids = support::documented_residual_ids(&zh_text);
-
-    compare(&marked, &en_ids, "源码记号", "英文 internals 注释");
-    compare(&marked, &zh_ids, "源码记号", "中文 internals 注释");
-
-    // 每个记号的出处文件必须真实存在。
-    for id in &marked {
-        let path = site
-            .get(id.as_str())
-            .unwrap_or_else(|| panic!("编号 {id} 缺少记号出处"));
-        assert!(
-            path.is_file(),
-            "记号 {id} 的出处文件不存在: {}",
-            path.display()
-        );
+    for (name, text) in [("英文 internals", &en_text), ("中文 internals", &zh_text)] {
+        for token in support::residual_marker_tokens(text) {
+            assert!(
+                !support::residual_ids_in_text(&format!("accepted-residual: {token}")).is_empty(),
+                "{name} 的 residual 记号 `{token}` 无效"
+            );
+        }
+        let documented = support::documented_residual_ids(text);
+        assert_eq!(documented, registered, "{name} residual 与登记表不一致");
     }
-}
-
-/// 两边集合必须 1:1：多、少都红。
-fn compare(left: &BTreeSet<String>, right: &BTreeSet<String>, left_name: &str, right_name: &str) {
-    let missing: Vec<&String> = left.difference(right).collect();
-    let unknown: Vec<&String> = right.difference(left).collect();
-    assert!(
-        missing.is_empty() && unknown.is_empty(),
-        "{left_name} 与 {right_name} 不一致：缺 {missing:?}，未登记 {unknown:?}"
-    );
 }
 
 fn read_internals(base: &Path, relative: &str) -> String {

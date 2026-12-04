@@ -13,7 +13,9 @@ use diskedit_core::table::gpt::parse::entry_array_span;
 use diskedit_core::table::gpt::parse::{self, GptEvidence, GptState};
 use diskedit_core::table::{PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA};
 
-use crate::platform::{Occupancy, Platform, TargetHandle};
+use crate::platform::{
+    MountControl, Occupancy, OccupancyProbe, RecordStore, TargetHandle, TargetIo, ToolRunner,
+};
 
 use super::new::{PriorState, prior_state, read_region, stamp_of};
 use super::records::RecordState;
@@ -67,8 +69,10 @@ pub struct EditSnapshot {
 }
 
 /// 采集一次编辑现场。
-pub fn capture_edit(
-    platform: &dyn Platform,
+pub fn capture_edit<
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+>(
+    platform: &P,
     request: &Request,
 ) -> Result<EditSnapshot, CaptureError> {
     if !matches!(
@@ -145,8 +149,8 @@ pub fn capture_edit(
 ///
 /// 设备分区按节点逐项采集挂载、swap 与 holders；镜像分区按文件偏移读内容。
 /// `Other` 形态或分区在视图里不存在时没有可采集的对象，返回 `None`。
-fn affected_partition_usage(
-    platform: &dyn Platform,
+fn affected_partition_usage<P: MountControl + OccupancyProbe + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     view: &TableView,
     request: &Request,
@@ -177,7 +181,11 @@ fn affected_partition_usage(
 }
 
 /// `set` 的内容属性所需程序；表属性、缺失分区或不支持的内容都没有程序。
-fn set_tools(view: &TableView, set: &SetRequest, platform: &dyn Platform) -> Vec<(Program, bool)> {
+fn set_tools<P: ToolRunner + ?Sized>(
+    view: &TableView,
+    set: &SetRequest,
+    platform: &P,
+) -> Vec<(Program, bool)> {
     let partition = match set.partition {
         PartitionSelector::Number(number) => view.find(number),
         PartitionSelector::Last => view.last(),

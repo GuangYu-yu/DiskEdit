@@ -113,16 +113,22 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub(crate) fn new(
-        state: ExecutionState,
-        failure: Option<FailureKind>,
-        reason: Option<String>,
-    ) -> Self {
+    fn new(state: ExecutionState, failure: Option<FailureKind>, reason: Option<String>) -> Self {
         Self {
             state,
             failure,
             reason,
         }
+    }
+
+    /// 退出码映射的测试可以构造状态组合；生产入口只能使用下方的具名构造器。
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        state: ExecutionState,
+        failure: Option<FailureKind>,
+        reason: Option<String>,
+    ) -> Self {
+        Self::new(state, failure, reason)
     }
 
     /// 完成且无保留。

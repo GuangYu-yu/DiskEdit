@@ -408,7 +408,7 @@ macro_rules! unsupported_platform {
         }
 
         impl $crate::platform::Platform for $ty {
-            // accepted-residual: D4 — 未接入宿主显式返回不支持；
+            // accepted-residual: D-4 — 未接入宿主显式返回不支持；
             // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
         }
     };
@@ -827,83 +827,7 @@ pub trait TargetHandle {
 /// 记录目录上的独占锁；销毁时释放。
 pub trait StateLock {}
 
-/// 宿主端口。
 /// 恢复记录与状态锁的存储端口。
-/// 方法归属表：每个 `Platform` 方法恰好属于一个角色。
-///
-/// 组合 trait 只继承角色，不重复声明方法；测试会对照本注释中的名单与 trait 定义。
-pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
-    (
-        "RecordStore",
-        &[
-            "state_root",
-            "is_directory",
-            "list_record_entries",
-            "read_record",
-            "write_record",
-            "append_record",
-            "remove_record",
-            "rename_record",
-            "lock_state",
-        ],
-    ),
-    (
-        "ToolRunner",
-        &[
-            "run",
-            "check_arguments",
-            "tool_available",
-            "tool_name",
-            "entropy",
-        ],
-    ),
-    (
-        "TargetIo",
-        &[
-            "open_target",
-            "open_target_read_only",
-            "open_target_direct",
-            "path_kind",
-            "supports_writes",
-            "is_partition_node",
-            "identity",
-            "compare_devices",
-        ],
-    ),
-    (
-        "OccupancyProbe",
-        &[
-            "occupancy",
-            "occupancy_for_lvm",
-            "minimum_content_bytes",
-            "content_occupancy_at",
-        ],
-    ),
-    (
-        "MountControl",
-        &[
-            "filesystem_ready",
-            "mount_facts",
-            "partition_mount",
-            "swap_active",
-            "resize_partition_live",
-            "bind_loop",
-            "partition_device",
-        ],
-    ),
-    (
-        "CarrierHost",
-        &[
-            "carrier",
-            "create_directory_all",
-            "remove_directory",
-            "remove_directory_tree",
-            "temporary_directory",
-            "restrict_directory",
-        ],
-    ),
-];
-
 pub trait RecordStore: Send + Sync {
     /// 记录根目录；宿主没有可写状态目录时返回 `None`。
     fn state_root(&self) -> Option<PathBuf>;
@@ -998,7 +922,8 @@ pub trait TargetIo: Send + Sync {
 
     /// LVM 报表里报出的设备与目标设备是不是同一段存储。
     ///
-    /// 默认按"无法证明"返回：没有该能力的宿主不能让调用方把不确定当成不同。
+    /// 每个宿主必须显式表态；证明不了时返回 [`DeviceMatch::Unknown`]，不能把不确定
+    /// 当成不同。
     fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
 }
 
@@ -1094,6 +1019,7 @@ pub trait CarrierHost: Send + Sync {
     fn restrict_directory(&self, path: &Path) -> PlatformResult<()>;
 }
 
+/// 完整宿主端口；需要同时驱动多种平台能力的入口使用它，其他调用方按角色收窄。
 pub trait Platform:
     RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl + CarrierHost
 {
@@ -1108,13 +1034,13 @@ pub trait Platform:
 //    结果的调用点仍直接走端口方法。
 
 /// 尽力删除一个空临时目录；经端口 [`Platform::remove_directory`] 删除。
-pub fn remove_empty_directory_best_effort(platform: &dyn Platform, path: &Path) {
+pub fn remove_empty_directory_best_effort(platform: &dyn CarrierHost, path: &Path) {
     drop(platform.remove_directory(path));
 }
 
 /// 尽力删除一棵临时目录树；经端口 [`Platform::remove_directory_tree`] 删除，用于整棵
 /// 自有临时根的清理。
-pub fn remove_tree_best_effort(platform: &dyn Platform, path: &Path) {
+pub fn remove_tree_best_effort(platform: &dyn CarrierHost, path: &Path) {
     drop(platform.remove_directory_tree(path));
 }
 

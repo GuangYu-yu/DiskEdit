@@ -600,16 +600,16 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
             if let Err(refusal) = check_name(name) {
                 return Decision::Refuse(refusal);
             }
-            let index = match table.add_slot(add.part_number, placed.0, placed.1) {
+            let index = match table.add_slot(add.part_number, placed.start(), placed.end()) {
                 Ok(index) => index,
                 Err(error) => return refuse_edit(&error.to_string()),
             };
             let mut entries = table.entries.clone();
             entries[index] = edit::new_entry(
-                placed.0,
-                placed.1,
+                placed.start(),
+                placed.end(),
                 type_guid,
-                derive_unique(identity, placed.0, placed.1),
+                derive_unique(identity, placed.start(), placed.end()),
                 name,
             );
             let mut segments = match table.segments(&entries) {
@@ -632,8 +632,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                     snapshot.stamp,
                     identity,
                 ),
-                AddPreview::new(number, placed.0, placed.1, *sector_size)
-                    .expect("放置结果的首 LBA 不大于末 LBA"),
+                AddPreview::new(number, placed, *sector_size),
                 format!(
                     "added partition #{number} (verify with: diskedit layout {})",
                     snapshot.target.display
@@ -696,8 +695,8 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
             let (bytes, number) = match edit::add_mbr(
                 lba0,
                 add.part_number,
-                placed.0,
-                placed.1,
+                placed.start(),
+                placed.end(),
                 os_type,
                 *total_lba,
             ) {
@@ -723,8 +722,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                     snapshot.stamp,
                     identity,
                 ),
-                AddPreview::new(number, placed.0, placed.1, sector_size)
-                    .expect("放置结果的首 LBA 不大于末 LBA"),
+                AddPreview::new(number, placed, sector_size),
                 format!(
                     "added partition #{number} (verify with: diskedit layout {})",
                     snapshot.target.display
@@ -1092,7 +1090,7 @@ fn place(
     sector_size: u64,
     sectors: u64,
     start: Option<StartSpec>,
-) -> Result<(u64, u64), EditError> {
+) -> Result<edit::LbaExtent, EditError> {
     if sector_size == 0 {
         return Err(EditError::UnusableTable("the logical sector size is zero"));
     }

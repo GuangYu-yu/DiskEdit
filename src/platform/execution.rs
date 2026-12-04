@@ -1,3 +1,5 @@
+//! 平台中立的执行判据：写入边界与卸载后的临时目录回收。
+
 use crate::platform::ToolRun;
 
 /// 写入区间 `[offset, offset + buf_len)` 是否落在目标长度之内。

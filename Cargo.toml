@@ -39,6 +39,7 @@ workspace = true
 libc = "0.2"
 sha2 = "0.10"
 trybuild = "1"
+syn = { version = "2", features = ["full", "visit"] }
 
 [profile.release]
 opt-level = 3

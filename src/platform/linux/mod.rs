@@ -617,7 +617,7 @@ impl TargetHandle for LinuxHandle {
         // 内核保留范围首尾的部分页，因此必须扩到整页才会真的丢弃；空读取跳过——
         // fadvise 的 len=0 表示"到文件尾"，会丢掉整个设备的缓存。
         if self.kind.is_block_device() && !buf.is_empty() {
-            let (start, end) = page_aligned_span(offset, buf.len(), page_size())?;
+            let (start, end) = page_aligned_span(offset, buf.len(), unix::page_size())?;
             let length = end - start;
             let start = libc::off_t::try_from(start)
                 .map_err(|_| PlatformError::parse("block device read offset exceeds off_t"))?;
@@ -709,13 +709,6 @@ fn block_sector_size(file: &File) -> Option<u64> {
     } else {
         None
     }
-}
-
-/// 本机页大小；`sysconf` 读不到时退回 4 KiB。arm64 可能是 16 KiB 或 64 KiB。
-fn page_size() -> u64 {
-    // SAFETY: sysconf 只读系统常量，无写回。
-    let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if value > 0 { value as u64 } else { 4096 }
 }
 
 /// 把 `[offset, offset+len)` 向外扩到整页。内核丢弃 DONTNEED 范围时会保留首尾的

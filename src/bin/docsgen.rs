@@ -1,9 +1,9 @@
 //! 文档生成器：参考、能力矩阵、退出码与程序清单的唯一来源。
 //!
 //! 生成物入库，`tests/generated_docs.rs` 逐字比对；手改生成物或用 `DISKEDIT_WRITE_DOCS=1`
-//! 重新生成后未提交，都会让守卫用例失败。命令面读 [`declare`](crate::app::cli::declare)，
-//! 文件系统能力读 `diskedit_core::fs::catalog`，退出码读
-//! [`exit`](crate::app::report::exit)；本文件只负责排版，不新增事实。
+//! 重新生成后未提交，都会让守卫用例失败。命令面读
+//! `diskedit::app::cli::declare`，文件系统能力读 `diskedit_core::fs::catalog`，
+//! 退出码读 `diskedit::app::report::exit`；本文件只负责排版，不新增事实。
 
 use diskedit::app::cli::declare::{self, Effect, Group, TargetSuffix};
 use diskedit::app::report::exit;

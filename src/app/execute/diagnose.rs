@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use crate::app::decide::report_value::{CheckQuery, CheckTarget};
-use crate::platform::{Platform, PlatformError, ToolOutcome};
+use crate::platform::{MountControl, PlatformError, ToolOutcome, ToolRunner};
 
 /// 一次检查的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +24,10 @@ pub enum DiagnoseResult {
 }
 
 /// 运行一次 `check`。
-pub fn run(platform: &dyn Platform, query: &CheckQuery) -> DiagnoseResult {
+pub fn run<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
+    query: &CheckQuery,
+) -> DiagnoseResult {
     if !platform.tool_available(query.program) {
         return DiagnoseResult::Missing {
             message: format!(
@@ -175,7 +178,10 @@ impl Device {
     }
 }
 
-fn resolve(platform: &dyn Platform, target: &CheckTarget) -> Result<Device, PlatformError> {
+fn resolve<P: MountControl + ?Sized>(
+    platform: &P,
+    target: &CheckTarget,
+) -> Result<Device, PlatformError> {
     match target {
         CheckTarget::PartitionDevice { disk, number } => Ok(Device {
             path: platform.partition_device(disk, *number)?,

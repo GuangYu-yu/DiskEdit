@@ -39,12 +39,6 @@ impl Region {
         Self::new(start, end)
     }
 
-    /// 从起点与已经成立的末端构造区间，供调用点已持有单调边界的场景使用。
-    pub const fn bounded(start: u64, end: u64) -> Self {
-        assert!(start <= end, "region start must not exceed its end");
-        Self { start, end }
-    }
-
     /// 从固定长度的字节切片构造起点为 0 的区间。
     ///
     /// 长度由类型保证能放进 `u64`；切片长度不可能为负，因此不存在失败分支。

@@ -10,7 +10,8 @@ use diskedit_core::fingerprint::{Fingerprint, Strength};
 use diskedit_core::geometry::SectorSize;
 
 use crate::platform::{
-    Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, TargetKind,
+    MountControl, Occupancy, OccupancyProbe, PartitionMount, PlatformError, PlatformResult,
+    RecordStore, TargetIo, TargetKind,
 };
 
 use super::records::{self, RecordState};
@@ -103,8 +104,8 @@ impl PartitionUsageFacts {
 }
 
 /// 采集一个分区的使用事实；任何一项读不到都留下 `Unknown`，不折成"没有"。
-pub fn capture_partition_usage(
-    platform: &dyn Platform,
+pub fn capture_partition_usage<P: MountControl + OccupancyProbe + ?Sized>(
+    platform: &P,
     disk: &std::path::Path,
     number: u32,
 ) -> PartitionUsageFacts {
@@ -134,8 +135,8 @@ pub fn capture_partition_usage(
 ///
 /// 镜像里的分区要被挂载或作为 swap 使用，必须先把镜像绑成 loop；整镜像的占用
 /// 判定覆盖了这条路径，所以这里不产生挂载与 swap 事实。
-pub fn capture_partition_content(
-    platform: &dyn Platform,
+pub fn capture_partition_content<P: OccupancyProbe + ?Sized>(
+    platform: &P,
     image: &std::path::Path,
     number: u32,
     offset: u64,
@@ -155,8 +156,8 @@ pub fn capture_partition_content(
 ///
 /// 镜像按内容类型分流由平台决定：当前只有 btrfs 分区会被真正识别，其余按 `Idle`
 /// 记录——即"没有核过内容"，不是"核过且空闲"。`TargetKind::Other` 没有分区级事实。
-pub fn capture_affected_partition(
-    platform: &dyn Platform,
+pub fn capture_affected_partition<P: MountControl + OccupancyProbe + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
     number: u32,
     base_bytes: u64,
@@ -291,7 +292,10 @@ pub struct RecoverSnapshot {
 }
 
 /// 采集完整快照（`layout`、`check`）。
-pub fn capture(platform: &dyn Platform, request: &Request) -> Result<Snapshot, CaptureError> {
+pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
+    platform: &P,
+    request: &Request,
+) -> Result<Snapshot, CaptureError> {
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
     let sector_size = handle
@@ -321,8 +325,8 @@ pub fn capture(platform: &dyn Platform, request: &Request) -> Result<Snapshot, C
 }
 
 /// 采集 `records show` 的现场：目标、记录与占用。
-pub fn capture_record_site(
-    platform: &dyn Platform,
+pub fn capture_record_site<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
+    platform: &P,
     request: &Request,
 ) -> Result<RecordSiteSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
@@ -336,8 +340,8 @@ pub fn capture_record_site(
 }
 
 /// 采集 `records *` 的现场：目标与记录。
-pub fn capture_records(
-    platform: &dyn Platform,
+pub fn capture_records<P: TargetIo + RecordStore + ?Sized>(
+    platform: &P,
     request: &Request,
 ) -> Result<RecordSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
@@ -346,8 +350,8 @@ pub fn capture_records(
 }
 
 /// 采集恢复命令的现场：先定位记录，再探测占用。
-pub fn capture_recover(
-    platform: &dyn Platform,
+pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
+    platform: &P,
     request: &Request,
 ) -> Result<RecoverSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
@@ -363,8 +367,8 @@ pub fn capture_recover(
 }
 
 /// 打开目标并解析身份；`--alias` 的适用性在这里判定一次。
-pub(crate) fn open_target(
-    platform: &dyn Platform,
+pub(crate) fn open_target<P: TargetIo + ?Sized>(
+    platform: &P,
     request: &Request,
 ) -> Result<TargetFacts, CaptureError> {
     let spec = request.target_spec().ok_or(CaptureError::NoTarget)?;
@@ -395,8 +399,8 @@ pub(crate) fn open_target(
 }
 
 /// 打开一个已经定位好的路径（挂载点形态的整盘）：与 [`open_target`] 同一套规则。
-pub(super) fn open_path(
-    platform: &dyn Platform,
+pub(super) fn open_path<P: TargetIo + ?Sized>(
+    platform: &P,
     path: &std::path::Path,
     declared: Option<&str>,
     sector_override: Option<u64>,
@@ -413,8 +417,8 @@ pub(super) fn open_path(
 ///
 /// 探测失败以 `Err` 返回，调用方不得把它折成"没有身份"——否则声明名会变成读故障
 /// 的兜底。身份的唯一判定入口是这里，确认阶段同样复用它。
-pub(crate) fn probe_identity(
-    platform: &dyn Platform,
+pub(crate) fn probe_identity<P: TargetIo + ?Sized>(
+    platform: &P,
     path: &std::path::Path,
 ) -> PlatformResult<Option<Fingerprint>> {
     let fingerprint = platform.identity(path)?;
@@ -424,7 +428,10 @@ pub(crate) fn probe_identity(
 /// 目标形态由端口探一次，之后不再靠"打开是否成功"推断：目录在有的宿主上能只读
 /// 打开、在别的宿主上打开即失败，两种结果不该给出不同的退出码。这条判定放在身份
 /// 探测之后：目标不存在时先报打开失败，而不是"形态不认识"。
-fn check_shape(platform: &dyn Platform, path: &std::path::Path) -> Result<(), CaptureError> {
+fn check_shape<P: TargetIo + ?Sized>(
+    platform: &P,
+    path: &std::path::Path,
+) -> Result<(), CaptureError> {
     if platform.path_kind(path) == TargetKind::Other {
         return Err(CaptureError::Unreadable {
             why: "the target is neither a regular file nor a block device".to_owned(),
@@ -443,8 +450,8 @@ fn alias_not_applicable(
 }
 
 /// 身份已探测后的打开与判定：形态、`--alias` 适用性、扇区尺寸都在这里收口。
-fn open_with_identity(
-    platform: &dyn Platform,
+fn open_with_identity<P: TargetIo + ?Sized>(
+    platform: &P,
     path: &std::path::Path,
     declared: Option<&str>,
     sector_override: Option<u64>,
@@ -486,8 +493,8 @@ fn overrides_block_sector(kind: TargetKind, declared: Option<u64>) -> bool {
 }
 
 /// 按目标身份或声明名定位记录。
-pub(crate) fn record_state(
-    platform: &dyn Platform,
+pub(crate) fn record_state<P: RecordStore + ?Sized>(
+    platform: &P,
     target: &TargetFacts,
 ) -> Result<RecordState, CaptureError> {
     records::locate(platform, target.identity).map_err(CaptureError::from)

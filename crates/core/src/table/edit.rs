@@ -439,6 +439,42 @@ pub fn new_entry(
     }
 }
 
+/// 首末 LBA 已按 `start <= end` 排好的闭区间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LbaExtent {
+    start: u64,
+    end: u64,
+}
+
+/// 区间的起点大于终点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvertedExtent {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl LbaExtent {
+    pub fn new(start: u64, end: u64) -> Result<Self, InvertedExtent> {
+        if start > end {
+            return Err(InvertedExtent { start, end });
+        }
+        Ok(Self { start, end })
+    }
+
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    pub const fn end(self) -> u64 {
+        self.end
+    }
+
+    /// 闭区间包含的扇区数。
+    pub const fn sectors(self) -> u64 {
+        self.end - self.start + 1
+    }
+}
+
 /// 自动放置：第一个按 `unit` 对齐且完整容纳 `sectors` 的空洞。
 ///
 /// `unit == 1` 表示不额外对齐。空洞两端都按 `unit` 调整到可用范围内。
@@ -448,7 +484,7 @@ pub fn first_fit(
     last: u64,
     unit: u64,
     sectors: u64,
-) -> Result<(u64, u64), EditError> {
+) -> Result<LbaExtent, EditError> {
     if sectors == 0 {
         return Err(EditError::ZeroSize);
     }
@@ -463,7 +499,7 @@ pub fn first_fit(
                     sectors,
                     limit: u64::MAX,
                 })?;
-            return Ok((start, end));
+            return Ok(LbaExtent { start, end });
         }
     }
     Err(EditError::NoGapFits { sectors })
@@ -477,7 +513,7 @@ pub fn fixed_start(
     unit: u64,
     sectors: u64,
     requested: u64,
-) -> Result<(u64, u64), EditError> {
+) -> Result<LbaExtent, EditError> {
     if sectors == 0 {
         return Err(EditError::ZeroSize);
     }
@@ -517,7 +553,7 @@ pub fn fixed_start(
             existing_end,
         });
     }
-    Ok((start, end))
+    Ok(LbaExtent { start, end })
 }
 
 /// 对齐后的空闲区间，含两端。
@@ -968,7 +1004,8 @@ mod tests {
     #[test]
     fn first_fit_picks_the_first_aligned_gap() {
         let used = [(2048, 4095)];
-        assert_eq!(first_fit(&used, 34, 8189, 2048, 1024), Ok((4096, 5119)));
+        let placed = first_fit(&used, 34, 8189, 2048, 1024).expect("应找到空洞");
+        assert_eq!((placed.start(), placed.end()), (4096, 5119));
         assert_eq!(
             first_fit(&used, 2048, 4095, 1, 10),
             Err(EditError::NoGapFits { sectors: 10 })
@@ -978,10 +1015,8 @@ mod tests {
     #[test]
     fn fixed_start_aligns_and_rejects_overlap() {
         let used = [(2048, 4095)];
-        assert_eq!(
-            fixed_start(&used, 34, 8189, 2048, 10, 2100),
-            Ok((4096, 4105))
-        );
+        let placed = fixed_start(&used, 34, 8189, 2048, 10, 2100).expect("应对齐并落位");
+        assert_eq!((placed.start(), placed.end()), (4096, 4105));
         assert!(matches!(
             fixed_start(&used, 34, 8189, 1, 10, 3000),
             Err(EditError::Overlaps { .. })

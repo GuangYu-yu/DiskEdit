@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use diskedit_core::fs::{ContentKind, Program};
+use diskedit_core::table::LbaExtent;
 
 use crate::platform::Occupancy;
 
@@ -94,55 +95,13 @@ pub struct AddPreview {
     pub sector_size: u64,
 }
 
-/// 首末 LBA 已按 `start <= end` 排好的闭区间。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LbaExtent {
-    start: u64,
-    end: u64,
-}
-
-impl LbaExtent {
-    /// 由判定层已经校验的首末 LBA 构造；倒置边界在构造期即被拒绝。
-    pub fn new(start: u64, end: u64) -> Result<Self, InvertedExtent> {
-        if start > end {
-            return Err(InvertedExtent { start, end });
-        }
-        Ok(Self { start, end })
-    }
-
-    pub const fn start(self) -> u64 {
-        self.start
-    }
-
-    pub const fn end(self) -> u64 {
-        self.end
-    }
-
-    /// 闭区间包含的扇区数。
-    pub const fn sectors(self) -> u64 {
-        self.end - self.start + 1
-    }
-}
-
-/// 预览区间的起点大于终点。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvertedExtent {
-    pub start: u64,
-    pub end: u64,
-}
-
 impl AddPreview {
-    pub fn new(
-        partition: u32,
-        start_lba: u64,
-        end_lba: u64,
-        sector_size: u64,
-    ) -> Result<Self, InvertedExtent> {
-        Ok(Self {
+    pub fn new(partition: u32, extent: LbaExtent, sector_size: u64) -> Self {
+        Self {
             partition,
-            extent: LbaExtent::new(start_lba, end_lba)?,
+            extent,
             sector_size,
-        })
+        }
     }
 
     pub const fn start_lba(&self) -> u64 {
@@ -153,23 +112,9 @@ impl AddPreview {
         self.extent.end()
     }
 
-    /// 预览区间包含的扇区数；区间已在构造期保证不倒置。
+    /// 预览区间包含的扇区数；`LbaExtent` 保证首末顺序。
     pub const fn sectors(&self) -> u64 {
         self.extent.sectors()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn add_preview_rejects_an_inverted_extent() {
-        let error = AddPreview::new(1, 10, 9, 512).expect_err("倒置区间不得构造");
-        assert_eq!(error.start, 10);
-        assert_eq!(error.end, 9);
-        let preview = AddPreview::new(1, 9, 10, 512).expect("顺序区间应成立");
-        assert_eq!(preview.sectors(), 2);
     }
 }
 

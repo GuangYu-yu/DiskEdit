@@ -1,19 +1,19 @@
-//! LVM 物理卷链：只读查询、目标 LV 选择与 PV resize 与 LV extend 执行。
+//! LVM 共享领域：只读查询、目标 LV 选择与报表解析。
 //!
-//! 本模块只经 [`Platform`] 的端口运行外部程序，不出现可执行名或系统路径。报表解析
-//! 与执行分离：解析是纯函数（可单测），执行只组装程序身份与参数。设备身份按
-//! [`DeviceMatch`] 三态判定——"无法证明相同"不等于"不同"，按拒绝处理。
+//! 本模块只经平台角色端口运行查询程序，不出现系统路径。PV resize 与 LV extend
+//! 属于执行层，位于 `app::execute::lvm`。设备身份按 [`DeviceMatch`] 三态判定：
+//! "无法证明相同"不等于"不同"，按拒绝处理。
 //!
 //! accepted-residual: D-DECIDABLE — LV 扩容仍以本次增量折算 extent 下发，中断窗口内
 //! "LV 是否已按原计划到位"没有落盘记录可独立判定；已带新尺寸但仍有空闲 extent 时
 //! 只报需人工确认。f2fs 扩容没有尺寸读回、btrfs 在线收缩下界由执行期工具判定，
 //! 同属这一类。撤回条件：新增 `lvresize` 程序身份或恢复期读回协议落地时重启。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use diskedit_core::fs::Program;
 
-use crate::platform::{DeviceMatch, Platform, PlatformError, ToolOutcome};
+use crate::platform::{DeviceMatch, PlatformError, TargetIo, ToolOutcome, ToolRunner};
 
 /// LVM 链失败的四态。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,9 +75,9 @@ pub struct PvSizeReport {
     pub pv_pe_alloc_count: u64,
 }
 
-/// 执行一次外部程序并取 stdout；区分"工具缺失"与"命令失败"。
-fn tool_stdout(
-    platform: &dyn Platform,
+/// 执行一次 LVM 外部程序并取 stdout；区分"工具缺失"与"命令失败"。
+pub(crate) fn tool_stdout<P: ToolRunner + ?Sized>(
+    platform: &P,
     program: Program,
     args: &[String],
 ) -> Result<String, LvmError> {
@@ -110,7 +110,7 @@ fn describe(error: &PlatformError) -> String {
 }
 
 /// 报表里"是否为同一设备"的判据。
-fn matches(platform: &dyn Platform, target: &str, reported: &str) -> DeviceMatch {
+fn matches<P: TargetIo + ?Sized>(platform: &P, target: &str, reported: &str) -> DeviceMatch {
     platform.compare_devices(Path::new(target), Path::new(reported))
 }
 
@@ -485,7 +485,10 @@ pub struct LvState {
 }
 
 /// 该分区所属 VG；`Ok(None)` 表示 PV 不属于任何 VG。
-pub fn vg_of(platform: &dyn Platform, part_dev: &str) -> Result<Option<String>, LvmError> {
+pub fn vg_of<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    part_dev: &str,
+) -> Result<Option<String>, LvmError> {
     let stdout = tool_stdout(
         platform,
         Program::Pvs,
@@ -508,8 +511,8 @@ pub fn vg_of(platform: &dyn Platform, part_dev: &str) -> Result<Option<String>, 
 }
 
 /// 落在该 PV 上的顶层 LV。
-pub fn lvs_on_pv(
-    platform: &dyn Platform,
+pub fn lvs_on_pv<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
     vg: &str,
     part_dev: &str,
 ) -> Result<Vec<(String, String)>, LvmError> {
@@ -535,7 +538,7 @@ pub fn lvs_on_pv(
 }
 
 /// VG extent 大小（字节）。
-pub fn vg_extent_size(platform: &dyn Platform, vg: &str) -> Result<u64, LvmError> {
+pub fn vg_extent_size<P: ToolRunner + ?Sized>(platform: &P, vg: &str) -> Result<u64, LvmError> {
     let stdout = tool_stdout(
         platform,
         Program::Vgs,
@@ -554,8 +557,8 @@ pub fn vg_extent_size(platform: &dyn Platform, vg: &str) -> Result<u64, LvmError
 }
 
 /// 按路径取 LV 的当前尺寸，并核对它仍由这块 PV 承载。
-pub fn lv_state(
-    platform: &dyn Platform,
+pub fn lv_state<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
     part_dev: &str,
     lv_path: &str,
 ) -> Result<LvState, LvmError> {
@@ -614,7 +617,10 @@ pub fn lv_state(
 }
 
 /// 采集 PV 的尺寸字段。
-pub fn pv_size_report(platform: &dyn Platform, part_dev: &str) -> Result<PvSizeReport, LvmError> {
+pub fn pv_size_report<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    part_dev: &str,
+) -> Result<PvSizeReport, LvmError> {
     let stdout = tool_stdout(
         platform,
         Program::Pvs,
@@ -636,7 +642,10 @@ pub fn pv_size_report(platform: &dyn Platform, part_dev: &str) -> Result<PvSizeR
 }
 
 /// 已分配 extent 的最小合法末端字节数 `pe_start + max_end × extent`。
-pub fn pv_allocated_end_bytes(platform: &dyn Platform, part_dev: &str) -> Result<u64, LvmError> {
+pub fn pv_allocated_end_bytes<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    part_dev: &str,
+) -> Result<u64, LvmError> {
     let report = pv_size_report(platform, part_dev)?;
     if report.pv_pe_alloc_count == 0 {
         return Ok(report.pe_start);
@@ -679,8 +688,8 @@ pub fn pv_allocated_end_bytes(platform: &dyn Platform, part_dev: &str) -> Result
 }
 
 /// 只读选择目标顶层 LV：`--lv` 精确匹配裸名或 `vg/lv`；缺省要求该 PV 上只有一个顶层 LV。
-pub fn select_lv(
-    platform: &dyn Platform,
+pub fn select_lv<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
     part_dev: &str,
     want_lv: Option<&str>,
 ) -> Result<LvSelection, LvmError> {
@@ -739,190 +748,6 @@ pub fn select_lv(
     })
 }
 
-/// 扩容方向的 PV 链：先让 PV 吸收全部新增空间，必要时再扩目标 LV。
-pub struct GrowChain<'a> {
-    pub part_dev: &'a Path,
-    pub expected_bytes: u64,
-    pub delta_bytes: u64,
-    pub grow_lv: bool,
-    pub want_lv: Option<&'a str>,
-}
-
-/// 扩展量折算的拒绝原因；文案由调用点补上设备与路径。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GrowthRefusal {
-    /// 已带新尺寸但仍有空闲 extent：中断窗口没有落盘依据可判断原计划量。
-    AlreadyCarriesSize { free: u64 },
-    /// 增量不足一个 extent。
-    BelowOneExtent { delta: u64, extent: u64 },
-    /// 需要的 extent 超过 PV 的空闲数。
-    ExceedsFree { want: u64, free: u64 },
-}
-
-/// 本次增量折算出的 extent 数；`Ok(None)` 表示不需要再扩。
-fn growth_extents(
-    delta_bytes: u64,
-    extent_bytes: u64,
-    free: u64,
-) -> Result<Option<u64>, GrowthRefusal> {
-    if delta_bytes == 0 {
-        return if free == 0 {
-            Ok(None)
-        } else {
-            Err(GrowthRefusal::AlreadyCarriesSize { free })
-        };
-    }
-    let want = delta_bytes / extent_bytes;
-    if want == 0 {
-        return Err(GrowthRefusal::BelowOneExtent {
-            delta: delta_bytes,
-            extent: extent_bytes,
-        });
-    }
-    if want > free {
-        return Err(GrowthRefusal::ExceedsFree { want, free });
-    }
-    Ok(Some(want))
-}
-
-/// 读回判定：LV 读到的尺寸必须达到计划目标，低于目标即未成功。
-fn growth_reached(after: u64, target: u64) -> bool {
-    after >= target
-}
-
-/// 执行 PV 链；`grow_lv` 为真时按本次增量折算 extent 并扩 LV。
-pub(crate) fn grow_chain(platform: &dyn Platform, chain: &GrowChain<'_>) -> Result<(), LvmError> {
-    let dev = chain.part_dev.to_str().ok_or_else(|| {
-        LvmError::Failed("the partition device path is not valid UTF-8".to_string())
-    })?;
-    let selection = if chain.grow_lv {
-        Some(select_lv(platform, dev, chain.want_lv)?)
-    } else {
-        None
-    };
-    tool_stdout(platform, Program::Pvresize, &[dev.to_string()])?;
-    let report = pv_size_report(platform, dev)?;
-    if report.dev_size < chain.expected_bytes {
-        return Err(LvmError::Failed(format!(
-            "PV resize: {dev} reports dev_size {} bytes, below the resized partition ({} bytes) — the PV did not absorb the resize",
-            report.dev_size, chain.expected_bytes
-        )));
-    }
-    let Some(selection) = selection else {
-        return Ok(());
-    };
-    // 分配数大于总数说明 PV 报表自身矛盾；饱和成 0 会把"报表不可信"伪装成
-    // "没有空闲 extent"，这里按失败处理。
-    let free = report.pv_pe_count.checked_sub(report.pv_pe_alloc_count).ok_or_else(|| {
-        LvmError::Failed(format!(
-            "{dev} reports {} allocated extents out of {} — the PV report contradicts itself, so the free extent count cannot be trusted",
-            report.pv_pe_alloc_count, report.pv_pe_count
-        ))
-    })?;
-    let want = match growth_extents(chain.delta_bytes, selection.extent_bytes, free) {
-        Ok(Some(want)) => want,
-        Ok(None) => return Ok(()),
-        Err(GrowthRefusal::AlreadyCarriesSize { free }) => {
-            return Err(LvmError::Failed(format!(
-                "{dev} already carries its new size, so this run has no amount to add, while {free} extent(s) on it are unallocated — the amount an interrupted resize meant for {} is not recorded on disk, and extending by whatever is free would also take space nobody asked for. If the LV is already the size you want, nothing is missing; otherwise extend it explicitly (lvextend -l +<N> -r {}) and rerun to confirm",
-                selection.path, selection.path
-            )));
-        }
-        Err(GrowthRefusal::BelowOneExtent { delta, extent }) => {
-            return Err(LvmError::Failed(format!(
-                "added {delta} bytes, less than one extent ({extent} bytes) — LV left unchanged"
-            )));
-        }
-        Err(GrowthRefusal::ExceedsFree { want, free }) => {
-            return Err(LvmError::Failed(format!(
-                "added {} bytes = {want} extents of {} bytes, but {dev} has only {free} unallocated extent(s) — {} left unchanged",
-                chain.delta_bytes, selection.extent_bytes, selection.path
-            )));
-        }
-    };
-    tool_stdout(
-        platform,
-        Program::Lvextend,
-        &[
-            "-l".to_string(),
-            format!("+{want}"),
-            "-r".to_string(),
-            selection.path.clone(),
-        ],
-    )?;
-    let after = lv_state(platform, dev, &selection.path)?;
-    let grown = want.checked_mul(selection.extent_bytes).ok_or_else(|| {
-        LvmError::Failed("the requested LV growth overflows the address space".to_string())
-    })?;
-    let target = selection.size.checked_add(grown).ok_or_else(|| {
-        LvmError::Failed("the recorded LV target size overflows the address space".to_string())
-    })?;
-    if !growth_reached(after.size, target) {
-        return Err(LvmError::Failed(format!(
-            "lvextend -l +{want} reported success, but {} is {} bytes (expected at least {target})",
-            selection.path, after.size
-        )));
-    }
-    Ok(())
-}
-
-/// 缩容方向的 PV 链：把 PV 元数据缩到 `bytes` 字节（调用方先证明已分配 extent 都在其内）。
-pub(crate) fn shrink_pv(
-    platform: &dyn Platform,
-    part_dev: &Path,
-    bytes: u64,
-) -> Result<(), LvmError> {
-    let dev = part_dev.to_str().ok_or_else(|| {
-        LvmError::Failed("the partition device path is not valid UTF-8".to_string())
-    })?;
-    tool_stdout(
-        platform,
-        Program::Pvresize,
-        &[
-            "--yes".to_string(),
-            "--setphysicalvolumesize".to_string(),
-            format!("{bytes}b"),
-            dev.to_string(),
-        ],
-    )?;
-    Ok(())
-}
-
-/// 目标分区设备的持有者：镜像经 loop 临时映射，块设备直接用分区节点。
-pub struct PartitionDevice {
-    pub path: PathBuf,
-    _binding: Option<crate::platform::LoopBinding>,
-}
-
-/// 为 LVM 链取出分区的块设备视图。
-pub fn partition_device(
-    platform: &dyn Platform,
-    target: &Path,
-    is_block: bool,
-    partition: u32,
-    start_bytes: u64,
-    bytes: u64,
-) -> Result<PartitionDevice, LvmError> {
-    if is_block {
-        let path = platform
-            .partition_device(target, partition)
-            .map_err(|error| LvmError::Failed(error.to_string()))?;
-        Ok(PartitionDevice {
-            path,
-            _binding: None,
-        })
-    } else {
-        let binding = platform
-            .bind_loop(target, start_bytes, bytes)
-            .map_err(|error| LvmError::Failed(error.to_string()))?;
-        let path = binding.device().to_path_buf();
-        Ok(PartitionDevice {
-            path,
-            _binding: Some(binding),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,7 +756,6 @@ mod tests {
       "report": [ { "pv": [ {"pv_name":"dev/sda3","vg_name":"vg0"},
                             {"pv_name":"dev/sdb1","vg_name":""} ] } ]
     }"#;
-
     const LVS_JSON: &str = r#"{
       "report": [ { "lv": [
         {"lv_name":"root","lv_path":"dev/vg0/root","devices":"dev/sda3(0)"},
@@ -940,38 +764,6 @@ mod tests {
         {"lv_name":"[pool0]","lv_path":"","devices":"dev/sda3(256)"}
       ] } ]
     }"#;
-
-    #[test]
-    fn growth_extent_plan_separates_the_guards_from_the_messages() {
-        // 已带新尺寸且没有空闲 extent：没有要补的量，正常结束。
-        assert_eq!(growth_extents(0, 4 << 20, 0), Ok(None));
-        // 已带新尺寸但仍有空闲 extent：不自动再扩，交人工确认。
-        assert_eq!(
-            growth_extents(0, 4 << 20, 3),
-            Err(GrowthRefusal::AlreadyCarriesSize { free: 3 })
-        );
-        // 增量不足一个 extent 与超过空闲数各自拒绝。
-        assert_eq!(
-            growth_extents(1, 4 << 20, 10),
-            Err(GrowthRefusal::BelowOneExtent {
-                delta: 1,
-                extent: 4 << 20
-            })
-        );
-        assert_eq!(
-            growth_extents(9 << 20, 4 << 20, 1),
-            Err(GrowthRefusal::ExceedsFree { want: 2, free: 1 })
-        );
-        assert_eq!(growth_extents(8 << 20, 4 << 20, 2), Ok(Some(2)));
-    }
-
-    #[test]
-    fn a_read_back_below_the_recorded_target_is_not_success() {
-        // lvextend 报成功但读回尺寸低于计划目标：不能当成功，必须按未达成拒绝。
-        assert!(!growth_reached(1023, 1024));
-        assert!(growth_reached(1024, 1024));
-        assert!(growth_reached(2048, 1024));
-    }
 
     fn exact(target: &str) -> impl Fn(&str) -> DeviceMatch + '_ {
         move |reported| {

@@ -31,8 +31,8 @@ pub struct RecordState {
 }
 
 /// 按目标身份定位记录目录。
-pub fn locate(
-    platform: &dyn RecordStore,
+pub fn locate<P: RecordStore + ?Sized>(
+    platform: &P,
     fingerprint: Option<Fingerprint>,
 ) -> PlatformResult<RecordState> {
     let Some(root) = platform.state_root() else {
