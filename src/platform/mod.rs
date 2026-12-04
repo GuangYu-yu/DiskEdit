@@ -433,7 +433,7 @@ macro_rules! unsupported_platform {
         }
 
         impl $crate::platform::Platform for $ty {
-            // accepted-residual: D-IDLE-CONTENT — 未接入宿主显式返回不支持；
+            // accepted-residual: D4 — 未接入宿主显式返回不支持；
             // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
         }
     };

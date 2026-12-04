@@ -91,7 +91,7 @@ bundle 目录包含 `manifest.json`、`kernel` 与 `initramfs`。清单声明 `s
 - **后置核对覆盖实际写入的分段。** 写通道未接受的段不进入回读摘要；对计划声明区间的覆盖由写循环的区间/长度对账另行保证。
 <!-- report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN -->
 - **诊断措辞识别属于 bounded-unknown。** 工具退出 0 时，除登记表中的问题片段外按干净处理；未识别的措辞或本地化输出可能漏报问题。这里不声称词表已经完备。
-<!-- accepted-residual: D-IDLE-CONTENT -->
+<!-- accepted-residual: D4 -->
 - **非写入宿主的内容占用不被报告为空闲。** Windows 显式报告无法检查镜像内的内容元数据；其他未接入宿主由生成桩返回同样的“不支持”。任何后端都不再继承返回 `Idle` 的肯定默认体。撤回条件：`WRITING_HOSTS` 向该宿主开放写入，或出现 Unknown/Idle 误导决策的实证。
 <!-- accepted-residual: D-DECIDABLE -->
 - **部分不可逆动作的过程量不在盘上。** LV 扩容按本次分区增量折算 extent 下发，执行后用 `pvs`/`lvs` 读回 PV 与 LV 尺寸；但中断窗口内“LV 是否已按原计划到位”没有落盘记录可供恢复器独立判定，因此遇到 LV 已带新尺寸而仍有空闲 extent 时只报需人工确认，不自动再扩。f2fs 扩容没有尺寸读回，成功只凭工具退出码；btrfs 在线收缩的下界由执行期工具判定，判定层不预判。撤回条件：新增 `lvresize` 程序身份或恢复期读回协议落地时重启。
