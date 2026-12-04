@@ -18,7 +18,7 @@ use super::{ExecError, FailureKind, Outcome};
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::app::observe::RecoverMode;
 use crate::app::observe::records::{RECORD_FILE, hex16};
-use crate::platform::{Platform, TargetHandle};
+use crate::platform::{Platform, TargetHandle, TargetIo};
 
 /// 执行一份已确认的回滚计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
@@ -430,8 +430,8 @@ impl Preimage {
 ///
 /// 每条的当前字节必须是原像、写后字节，或停在两者之间唯一断点的撕裂值；
 /// 其余情况说明盘面被外部改过，拒绝并保留记录。
-fn admit_restore(
-    platform: &dyn Platform,
+fn admit_restore<P: TargetIo + ?Sized>(
+    platform: &P,
     target: &Path,
     preimages: &[Preimage],
     payload: Payload,
@@ -490,8 +490,8 @@ fn admit_restore(
 }
 
 /// 逆序写入选定的一侧字节，随后按并集图像读回核对。首个字节写出去之后的任何失败都按待恢复报告。
-fn restore(
-    platform: &dyn Platform,
+fn restore<P: TargetIo + ?Sized>(
+    platform: &P,
     target: &Path,
     preimages: &[Preimage],
     payload: Payload,

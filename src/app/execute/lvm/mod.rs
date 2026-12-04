@@ -11,7 +11,7 @@ use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::app::lvm::{self, LvmError, lv_state, pv_size_report, select_lv, tool_stdout};
-use crate::platform::Platform;
+use crate::platform::{Platform, TargetIo, ToolRunner};
 use diskedit_core::fs::Program;
 
 /// 意图记录里的固定标签：一次 PV 元数据改写。
@@ -288,7 +288,10 @@ fn growth_reached(after: u64, target: u64) -> bool {
 }
 
 /// 执行 PV 链；`grow_lv` 为真时按本次增量折算 extent 并扩 LV。
-fn grow_chain(platform: &dyn Platform, chain: &GrowRequest<'_>) -> Result<(), LvmError> {
+fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    chain: &GrowRequest<'_>,
+) -> Result<(), LvmError> {
     let dev = chain.part_dev.to_str().ok_or_else(|| {
         LvmError::Failed("the partition device path is not valid UTF-8".to_string())
     })?;
@@ -364,7 +367,11 @@ fn grow_chain(platform: &dyn Platform, chain: &GrowRequest<'_>) -> Result<(), Lv
 }
 
 /// 缩容方向的 PV 链：把 PV 元数据缩到 `bytes` 字节（调用方先证明已分配 extent 都在其内）。
-fn shrink_pv(platform: &dyn Platform, part_dev: &Path, bytes: u64) -> Result<(), LvmError> {
+fn shrink_pv<P: ToolRunner + ?Sized>(
+    platform: &P,
+    part_dev: &Path,
+    bytes: u64,
+) -> Result<(), LvmError> {
     let dev = part_dev.to_str().ok_or_else(|| {
         LvmError::Failed("the partition device path is not valid UTF-8".to_string())
     })?;

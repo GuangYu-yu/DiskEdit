@@ -16,8 +16,8 @@ use super::{ExecError, FailureKind, Outcome, WriteChannel};
 use crate::app::decide::{ConfirmedPlan, PropertyValue, Step, StepKind};
 use crate::app::observe::ContentProperty;
 use crate::platform::{
-    LoopBinding, Occupancy, Platform, TargetKind, ToolOutcome, ToolRun,
-    remove_empty_directory_best_effort,
+    LoopBinding, MountControl, Occupancy, Platform, TargetIo, TargetKind, ToolOutcome, ToolRun,
+    ToolRunner, remove_empty_directory_best_effort,
 };
 
 /// 意图记录里的固定标签：一次文件系统改写。
@@ -216,7 +216,7 @@ fn single_online_step(steps: &[Step]) -> Result<&Step, ExecError> {
 }
 
 /// 挂载点必须仍指向计划确认时的同一个分区。
-fn confirm_mount(platform: &dyn Platform, online: &Online<'_>) -> Result<(), ExecError> {
+fn confirm_mount<P: MountControl + ?Sized>(platform: &P, online: &Online<'_>) -> Result<(), ExecError> {
     use crate::platform::MountFacts;
     match platform
         .mount_facts(online.mount_point)
@@ -449,7 +449,11 @@ fn verify_size(
 }
 
 /// 运行一次只读探针；退出码非零即按"探针失败"报错，不解析半截输出。
-fn probe(platform: &dyn Platform, program: Program, args: &[String]) -> Result<ToolRun, ExecError> {
+fn probe<P: ToolRunner + ?Sized>(
+    platform: &P,
+    program: Program,
+    args: &[String],
+) -> Result<ToolRun, ExecError> {
     let run = platform
         .run(program, args, crate::platform::TOOL_DEADLINE)
         .map_err(ExecError::from)?;
@@ -737,8 +741,8 @@ pub(super) fn execute_plan(
 ///
 /// 普通文件经 loop 得到分区视图，不受限；块设备目标在缺能力且无载体时按
 /// "不支持"拒绝，而不是照常执行再得到内核 `EPERM`。
-pub(super) fn ensure_block_capability(
-    platform: &dyn Platform,
+pub(super) fn ensure_block_capability<P: TargetIo + MountControl + ?Sized>(
+    platform: &P,
     target: &Path,
 ) -> Result<(), ExecError> {
     match capability_refusal(
@@ -763,8 +767,8 @@ fn capability_refusal(kind: TargetKind, ready: bool) -> Option<ExecError> {
     None
 }
 
-pub(super) fn check_identity(
-    platform: &dyn Platform,
+pub(super) fn check_identity<P: TargetIo + ?Sized>(
+    platform: &P,
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<(), ExecError> {
@@ -873,8 +877,8 @@ impl Device {
     }
 }
 
-pub(super) fn resolve_device(
-    platform: &dyn Platform,
+pub(super) fn resolve_device<P: TargetIo + MountControl + ?Sized>(
+    platform: &P,
     target: &Path,
     partition: u32,
     base: u64,
@@ -909,7 +913,10 @@ pub(super) fn resolve_device(
     }
 }
 
-pub(super) fn target_sector_size(platform: &dyn Platform, target: &Path) -> Result<u64, ExecError> {
+pub(super) fn target_sector_size<P: TargetIo + ?Sized>(
+    platform: &P,
+    target: &Path,
+) -> Result<u64, ExecError> {
     let handle = platform
         .open_target_read_only(target)
         .map_err(ExecError::from)?;
@@ -951,8 +958,8 @@ pub(super) fn preflight_swap(
 
 /// 旧 swap 首部的 UUID 与卷标：`info` 区固定偏移，与页大小无关
 /// （内核 `union swap_header`：sws_uuid @1036、sws_volume @1052）。
-fn read_swap_identity(
-    platform: &dyn Platform,
+fn read_swap_identity<P: TargetIo + ?Sized>(
+    platform: &P,
     target: &Path,
     start_bytes: u64,
 ) -> Result<SwapIdentity, ExecError> {
@@ -1360,8 +1367,8 @@ fn run_while_mounted(
 ///
 /// 文件系统检查工具的退出码 1/2 表示"检查出问题并已修复"（例如脏 ext），那是成功而不是
 /// 失败；修复本身已写目标，后续步骤若失败，调用方按"已写过"归入部分完成。
-pub(super) fn run_checked(
-    platform: &dyn Platform,
+pub(super) fn run_checked<P: ToolRunner + ?Sized>(
+    platform: &P,
     program: Program,
     args: &[String],
 ) -> Result<ToolRun, (ExecError, bool)> {
@@ -1715,8 +1722,8 @@ fn set_property(
 }
 
 /// 卷标写后核对：走档案登记的同族读回命令，读出目标上的实际标签并与请求值比对。
-fn verify_label(
-    platform: &dyn Platform,
+fn verify_label<P: ToolRunner + ?Sized>(
+    platform: &P,
     device: &Path,
     content: ContentKind,
     value: &PropertyValue,
@@ -1917,8 +1924,8 @@ fn uuid_read_invocation(kind: ContentKind, device: &Path) -> Option<(Program, Ve
 }
 
 /// 只读回读一次 UUID；读失败发生在任何写入之前，按"未动过目标"返回。
-fn read_uuid(
-    platform: &dyn Platform,
+fn read_uuid<P: ToolRunner + ?Sized>(
+    platform: &P,
     kind: ContentKind,
     device: &Path,
 ) -> Result<String, ExecError> {

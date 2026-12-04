@@ -31,8 +31,8 @@ use crate::platform::PlatformError;
 ///
 /// 观测能自证设备事实时按事实比对；观测自证不了（或压根给不出）时，只有受控声明
 /// 身份接受，其余按已变拒绝。
-pub(crate) fn identity_still_matches(
-    platform: &dyn crate::platform::Platform,
+pub(crate) fn identity_still_matches<P: crate::platform::TargetIo + ?Sized>(
+    platform: &P,
     target: &std::path::Path,
     planned: diskedit_core::fingerprint::Fingerprint,
 ) -> bool {
