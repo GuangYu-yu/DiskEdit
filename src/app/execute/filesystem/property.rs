@@ -1,11 +1,12 @@
 //! 内容属性（卷标、UUID）的写入与回读核对。
 
+use crate::app::execute::ExecError;
+
 use std::path::Path;
 
 use diskedit_core::fs::{ContentKind, FsKind, LabelParse, Program, profile};
 
 use super::resize::run_checked;
-use super::*;
 use crate::app::decide::PropertyValue;
 use crate::app::observe::ContentProperty;
 use crate::platform::{Platform, ToolOutcome, ToolRunner};

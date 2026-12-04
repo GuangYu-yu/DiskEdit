@@ -87,13 +87,15 @@ fn every_port_default_body_is_a_registered_convenience() {
     let inherited: BTreeSet<String> = platform
         .supertraits
         .iter()
-        .filter_map(|bound| match bound {
-            syn::TypeParamBound::Trait(trait_bound) => trait_bound
+        .filter_map(|bound| {
+            let syn::TypeParamBound::Trait(trait_bound) = bound else {
+                return None;
+            };
+            trait_bound
                 .path
                 .segments
                 .last()
-                .map(|segment| segment.ident.to_string()),
-            _ => None,
+                .map(|segment| segment.ident.to_string())
         })
         .collect();
     assert_eq!(inherited, roles, "Platform 必须恰好继承全部角色");
@@ -105,16 +107,15 @@ fn every_port_default_body_is_a_registered_convenience() {
 fn role_names(file: &syn::File) -> BTreeSet<String> {
     file.items
         .iter()
-        .filter_map(|item| match item {
-            Item::Trait(trait_item)
-                if trait_item.ident != "Platform"
-                    && trait_item.supertraits.iter().any(|bound| {
-                        matches!(bound, syn::TypeParamBound::Trait(path) if path.path.is_ident("PlatformRole"))
-                    }) =>
-            {
-                Some(trait_item.ident.to_string())
-            }
-            _ => None,
+        .filter_map(|item| {
+            let Item::Trait(trait_item) = item else {
+                return None;
+            };
+            (trait_item.ident != "Platform"
+                && trait_item.supertraits.iter().any(|bound| {
+                    matches!(bound, syn::TypeParamBound::Trait(path) if path.path.is_ident("PlatformRole"))
+                }))
+            .then(|| trait_item.ident.to_string())
         })
         .collect()
 }
@@ -122,9 +123,11 @@ fn role_names(file: &syn::File) -> BTreeSet<String> {
 fn role_trait<'a>(file: &'a syn::File, name: &str) -> &'a ItemTrait {
     file.items
         .iter()
-        .find_map(|item| match item {
-            Item::Trait(trait_item) if trait_item.ident == name => Some(trait_item),
-            _ => None,
+        .find_map(|item| {
+            let Item::Trait(trait_item) = item else {
+                return None;
+            };
+            (trait_item.ident == name).then_some(trait_item)
         })
         .unwrap_or_else(|| panic!("缺少角色 trait {name}"))
 }

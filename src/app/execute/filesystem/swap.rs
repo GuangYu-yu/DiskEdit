@@ -1,11 +1,12 @@
 //! swap 区域的签名识别与重建参数。
 
+use crate::app::execute::ExecError;
+
 use std::path::Path;
 
 use diskedit_core::fs::Program;
 
 use super::resize::run_checked;
-use super::*;
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::platform::{Platform, TargetIo};
 

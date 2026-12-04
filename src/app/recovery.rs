@@ -50,7 +50,7 @@ pub(crate) fn admit_release(plan: RecoveryPlan, discard_replay: bool) -> Result<
         // 记录文件为空：既没有可读的标识，也没有可读的目标身份。
         RecoveryPlan::Absent => Err(ReleaseBlock::Empty),
         RecoveryPlan::Committed | RecoveryPlan::Foreign { .. } => Ok(()),
-        RecoveryPlan::RollBack { frames } | RecoveryPlan::Replay { frames } => {
+        RecoveryPlan::RollBack { frames, .. } | RecoveryPlan::Replay { frames, .. } => {
             let replayable = replayable_ranges(&frames);
             if replayable > 0 && !discard_replay {
                 return Err(ReleaseBlock::ReplayableRanges(replayable));

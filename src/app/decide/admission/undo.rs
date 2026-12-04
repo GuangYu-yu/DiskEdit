@@ -113,6 +113,7 @@ fn rollback(
     target_bytes: u64,
     command: &str,
 ) -> Decision {
+    let no_write_evidence = plan.has_no_write_evidence();
     match plan {
         RecoveryPlan::Absent => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("no recovery record at {path} — nothing to {command}"),
@@ -131,7 +132,7 @@ fn rollback(
         RecoveryPlan::NeedsManual { why } => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("the record at {path} is not replayable: {why}"),
         }),
-        RecoveryPlan::RollBack { frames } | RecoveryPlan::Replay { frames } => {
+        RecoveryPlan::RollBack { frames, .. } | RecoveryPlan::Replay { frames, .. } => {
             if mode == RecoverMode::Undo && data_may_have_moved(&frames) {
                 return Decision::Refuse(Refusal::RecoveryRefused {
                     why: "the record holds data-region steps that may already have moved; \
@@ -144,11 +145,22 @@ fn rollback(
                 Err(why) => return Decision::Refuse(why),
             };
             if regions.is_empty() {
-                return external_cleanup(
-                    mode,
-                    identity,
-                    "the record held no written ranges — the recovery record was removed",
-                );
+                if no_write_evidence {
+                    return external_cleanup(
+                        mode,
+                        identity,
+                        "the record stopped before any restorable write was registered — \
+                         the recovery record was removed",
+                    );
+                }
+                // 其余空原像记录不能证明目标未被写过：数据搬移可能先写目标、
+                // 后落 checkpoint，残尾也可能吞掉后续帧。清记录会删掉唯一线索。
+                return Decision::Refuse(Refusal::RecoveryRefused {
+                    why: "the record holds no restorable preimage; it may describe writes \
+                          without an original image — inspect the target, then use `diskedit release` \
+                          to abandon the record"
+                        .to_owned(),
+                });
             }
             // 记录里登记的区间必须仍落在当前目标长度内；越界是几何
             // 漂移，按拒绝处理，不拿旧偏移去写。
@@ -350,6 +362,42 @@ mod tests {
             plan,
             Decision::Refuse(Refusal::RecoveryRefused { .. })
         ));
+    }
+
+    #[test]
+    fn a_lone_complete_intent_is_refused_instead_of_cleaned_up() {
+        // 完整记录里只有普通意图，不能区分"尚未写"与"数据已写、进度未落盘"。
+        let bytes = encode(
+            &body(MIB),
+            &[frame(0, FrameKind::Intent, false, false, &[])],
+        )
+        .unwrap();
+        let decision = decide(
+            &snapshot(Some(bytes), Occupancy::Idle),
+            &request(Command::Undo),
+        );
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = decision else {
+            panic!("expected a recovery refusal, got {decision:?}");
+        };
+        assert!(why.contains("no restorable preimage"), "{why}");
+    }
+
+    #[test]
+    fn an_initial_registration_cut_before_its_preimage_can_be_cleaned() {
+        let frames = [
+            frame(0, FrameKind::Intent, false, false, &[]),
+            frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]),
+        ];
+        let mut bytes = encode(&body(MIB), &frames).unwrap();
+        bytes.truncate(bytes.len() - 1);
+        let decision = decide(
+            &snapshot(Some(bytes), Occupancy::Idle),
+            &request(Command::Undo),
+        );
+        assert!(
+            matches!(decision, Decision::Execute { .. }),
+            "未完成的初始登记应允许清理：{decision:?}"
+        );
     }
 
     #[test]

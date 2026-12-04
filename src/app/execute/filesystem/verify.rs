@@ -2,11 +2,12 @@
 //!
 //! 新增一种文件系统的尺寸回读只应改动本模块与纯核档案表；调度层不登记能力。
 
+use crate::app::execute::ExecError;
+
 use std::path::Path;
 
 use diskedit_core::fs::{FsKind, Program};
 
-use super::*;
 use crate::platform::{Platform, ToolOutcome, ToolRun, ToolRunner};
 
 /// 尺寸核对的方向：扩容要求到得了目标，收缩要求不超过目标。

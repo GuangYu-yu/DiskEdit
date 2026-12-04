@@ -159,7 +159,9 @@ fn rollback(
     mode: RecoverMode,
     total_bytes: u64,
 ) -> Result<Outcome, (ExecError, bool)> {
-    match recover(&bytes, RecoveryExpectation::new(identity, total_bytes)) {
+    let plan = recover(&bytes, RecoveryExpectation::new(identity, total_bytes));
+    let no_write_evidence = plan.has_no_write_evidence();
+    match plan {
         // 文件存在而字节为空：不是"没有记录"，其布局与目标身份都读不出来。
         RecoveryPlan::Absent => Err((
             ExecError::Record(format!(
@@ -180,7 +182,7 @@ fn rollback(
             false,
         )),
         RecoveryPlan::NeedsManual { why } => Err((ExecError::Record(why.to_string()), false)),
-        RecoveryPlan::RollBack { frames } | RecoveryPlan::Replay { frames } => {
+        RecoveryPlan::RollBack { frames, .. } | RecoveryPlan::Replay { frames, .. } => {
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
@@ -195,6 +197,18 @@ fn rollback(
                 ));
             }
             let items = preimages(&frames).map_err(|error| (error, false))?;
+            // 决策层通常已拒绝空原像记录；这里是执行侧第二道闸，防止其他调用方
+            // 直接构造确认计划后把"无法证明未写"的记录清掉。
+            if items.is_empty() && !no_write_evidence {
+                return Err((
+                    ExecError::Record(
+                        "the record holds no restorable preimage; keep it for inspection and \
+                         use `release` only after confirming the target's state"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
             let payload = match mode {
                 RecoverMode::Undo => Payload::Original,
                 RecoverMode::ReplayTableOnly => {

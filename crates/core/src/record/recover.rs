@@ -22,13 +22,53 @@ pub enum RecoveryPlan {
     /// 记录完整且事务已提交；只需清理记录。
     Committed,
     /// 完整前缀要求写回原像。
-    RollBack { frames: Vec<Frame> },
+    RollBack { frames: Vec<Frame>, end: PrefixEnd },
     /// 最后一个完整帧已落盘但事务未收尾，从该处继续。
-    Replay { frames: Vec<Frame> },
+    Replay { frames: Vec<Frame>, end: PrefixEnd },
     /// 记录不是本实现写下的，拒绝且不读后续帧。
     Foreign { magic: [u8; 4] },
     /// 结构损坏或证据冲突，需要人工。
     NeedsManual { why: ManualReason },
+}
+
+/// 完整帧序列之后的字节结局。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixEnd {
+    /// 文件恰好结束在最后一个完整帧；若头部声明的初始前缀短于文件，
+    /// 其余部分是逐帧追加区。
+    Complete,
+    /// 末尾是未写完的一帧，且该帧位于头部认证的初始载荷之外。
+    /// 它可能掩盖已发生的数据写，不能与"尚未登记任何写"混为一谈。
+    TornAppend,
+    /// 头部声明的初始载荷本身没有写全。没有任何已认证的完整帧时，
+    /// 尚无目标写入；若已有完整帧，则残缺部分同样位于初始登记区。
+    TornInitialPayload,
+}
+
+impl RecoveryPlan {
+    /// 记录是否完全没有"目标写可能已经发生"的证据。
+    ///
+    /// 只有空帧序列，或初始登记区在唯一普通意图之后、原像帧之前截断时成立。
+    /// 完整记录里只剩一个意图并不在此列：数据搬移会先写目标、后追加进度，
+    /// 因此这种记录不能被当成"写前中断"清理。追加区残尾同样可能掩盖写后进度。
+    pub fn has_no_write_evidence(&self) -> bool {
+        let (frames, end) = match self {
+            Self::RollBack { frames, end } | Self::Replay { frames, end } => (frames, *end),
+            Self::Absent | Self::Committed | Self::Foreign { .. } | Self::NeedsManual { .. } => {
+                return false;
+            }
+        };
+        match frames.as_slice() {
+            [] => !matches!(end, PrefixEnd::TornAppend),
+            [frame] => {
+                frame.kind == FrameKind::Intent
+                    && !frame.completed
+                    && !frame.irreversible
+                    && end == PrefixEnd::TornInitialPayload
+            }
+            _ => false,
+        }
+    }
 }
 
 /// 记录不能被归入四种结论之一的原因。
@@ -119,8 +159,11 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
         ));
     }
     if available.len() < BODY_LEN {
-        // 前缀未写全：没有任何帧完整落盘，因此没有目标写入发生。
-        return RecoveryPlan::RollBack { frames: Vec::new() };
+        // 初始登记连记录体都未写全：没有任何完整帧或目标写入证据。
+        return RecoveryPlan::RollBack {
+            frames: Vec::new(),
+            end: PrefixEnd::TornInitialPayload,
+        };
     }
     // 前缀之后允许追加帧；头部 CRC 只认证到它声明的长度为止。前缀未写全时
     // 无法核对 CRC，按截断前缀继续解析到已有帧为止。
@@ -143,20 +186,31 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
     {
         return needs_manual(ManualReason::PayloadCrc);
     }
-    let frames = match parse_frames(available) {
-        Ok(frames) => frames,
+    let (frames, incomplete_at) = match parse_frames(available) {
+        Ok(parsed) => parsed,
         Err(why) => return needs_manual(ManualReason::Frames(why)),
     };
+    let end = if available.len() < declared {
+        // 即使恰好停在两帧边界、解析器没有看到残片，头部声明的初始载荷也未写全。
+        PrefixEnd::TornInitialPayload
+    } else {
+        match incomplete_at {
+            None => PrefixEnd::Complete,
+            Some(offset) if offset >= declared => PrefixEnd::TornAppend,
+            Some(_) => PrefixEnd::TornInitialPayload,
+        }
+    };
     match frames.last() {
-        None => RecoveryPlan::RollBack { frames },
+        None => RecoveryPlan::RollBack { frames, end },
         Some(frame) if frame.kind == FrameKind::Committed => RecoveryPlan::Committed,
-        Some(frame) if frame.kind == FrameKind::Aborted => RecoveryPlan::RollBack { frames },
-        Some(frame) if frame.completed => RecoveryPlan::Replay { frames },
-        Some(_) => RecoveryPlan::RollBack { frames },
+        Some(frame) if frame.kind == FrameKind::Aborted => RecoveryPlan::RollBack { frames, end },
+        Some(frame) if frame.completed => RecoveryPlan::Replay { frames, end },
+        Some(_) => RecoveryPlan::RollBack { frames, end },
     }
 }
 
-fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
+/// 返回完整帧前缀，以及首个不完整帧（或尾部坏帧）的起始偏移。
+fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, Option<usize>), String> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut offset = BODY_LEN;
     while offset < payload.len() {
@@ -187,13 +241,14 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
             // 结论可能退回 `RollBack`。没有独立帧边界就无法与真实的尾部撕裂区分；
             // 该形态由 `a_corrupt_*_prefix_frame_is_a_known_residual` 钉住，不按
             // closed 表述。
-            Err(FrameError::Incomplete) => break,
+            Err(FrameError::Incomplete) => return Ok((frames, Some(offset))),
             // 帧边界已由 parse 算出：损坏只落在最后一帧时与截断同义，停在最后一个
-            // 完整帧；损坏之后还有字节说明中段帧坏了，其后可能仍有完整帧，不能静默
-            // 丢帧后照常回放。
+            // 完整帧（同时记下停止偏移，供上层区分初始载荷残尾与追加区残尾）；
+            // 损坏之后还有字节说明中段帧坏了，其后可能仍有完整帧，不能静默丢帧后
+            // 照常回放。
             Err(FrameError::CrcMismatch { used, .. }) => {
                 if offset + used == payload.len() {
-                    break;
+                    return Ok((frames, Some(offset)));
                 }
                 return Err(format!(
                     "frame at offset {offset} has a bad CRC but {} byte(s) follow it",
@@ -209,7 +264,7 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, String> {
             Err(other) => return Err(other.to_string()),
         }
     }
-    Ok(frames)
+    Ok((frames, None))
 }
 
 fn needs_manual(why: ManualReason) -> RecoveryPlan {
@@ -320,7 +375,7 @@ mod tests {
         let all = all_frames();
         let bytes = bytes_with(&all[..2]);
         match recover(&bytes, expectation(TARGET)) {
-            RecoveryPlan::Replay { frames } => assert_eq!(frames, all[..2].to_vec()),
+            RecoveryPlan::Replay { frames, .. } => assert_eq!(frames, all[..2].to_vec()),
             RecoveryPlan::Absent
             | RecoveryPlan::Committed
             | RecoveryPlan::RollBack { .. }
@@ -334,7 +389,7 @@ mod tests {
         let all = all_frames();
         let bytes = bytes_with(&all[..1]);
         match recover(&bytes, expectation(TARGET)) {
-            RecoveryPlan::RollBack { frames } => assert_eq!(frames, all[..1].to_vec()),
+            RecoveryPlan::RollBack { frames, .. } => assert_eq!(frames, all[..1].to_vec()),
             RecoveryPlan::Absent
             | RecoveryPlan::Committed
             | RecoveryPlan::Replay { .. }
@@ -368,25 +423,42 @@ mod tests {
         frame::Frame::encode_into(&all[1], &mut appended).expect("编码应成立");
         bytes.extend_from_slice(&appended);
         let plan = recover(&bytes, expectation(TARGET));
-        let RecoveryPlan::Replay { frames } = plan else {
+        let RecoveryPlan::Replay { frames, .. } = plan else {
             panic!("expected replay, got {plan:?}");
         };
         assert_eq!(frames, all[..2].to_vec());
     }
 
     #[test]
-    fn a_partial_appended_frame_is_ignored() {
-        // 追加写到一半就被打断：残片不属于任何完整帧，恢复停在上一条完整帧。
+    fn a_partial_appended_frame_marks_a_torn_append() {
+        // 追加区写到一半被打断：恢复停在上一条完整帧，并把"追加区残缺"作为
+        // 独立事实交给上层——它可能掩盖已发生的数据写。
         let all = all_frames();
         let mut bytes = bytes_with(&all[..1]);
         let mut tail = Vec::new();
         frame::Frame::encode_into(&all[2], &mut tail).expect("编码应成立");
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
         let plan = recover(&bytes, expectation(TARGET));
-        let RecoveryPlan::RollBack { frames } = plan else {
+        assert!(!plan.has_no_write_evidence());
+        let RecoveryPlan::RollBack { frames, end } = plan else {
             panic!("expected rollback, got {plan:?}");
         };
         assert_eq!(frames, all[..1].to_vec());
+        assert_eq!(end, PrefixEnd::TornAppend);
+    }
+
+    #[test]
+    fn a_partial_initial_frame_is_not_a_torn_append() {
+        let all = all_frames();
+        let mut bytes = bytes_with(&all[..1]);
+        bytes.truncate(bytes.len() - 1);
+        let plan = recover(&bytes, expectation(TARGET));
+        assert!(plan.has_no_write_evidence());
+        let RecoveryPlan::RollBack { frames, end } = plan else {
+            panic!("expected rollback, got {plan:?}");
+        };
+        assert!(frames.is_empty());
+        assert_eq!(end, PrefixEnd::TornInitialPayload);
     }
 
     #[test]
@@ -426,7 +498,7 @@ mod tests {
         bytes.extend_from_slice(&tail);
         bytes[start + 8] ^= 0xFF;
         let plan = recover(&bytes, expectation(TARGET));
-        let RecoveryPlan::RollBack { frames } = plan else {
+        let RecoveryPlan::RollBack { frames, .. } = plan else {
             panic!("expected rollback, got {plan:?}");
         };
         assert_eq!(frames, all[..1].to_vec());
@@ -437,17 +509,25 @@ mod tests {
         // 四态各自成立时，目标指纹与长度代次的核对仍然独立生效：它们不是
         // "看到终态就跳过"的旁路。
         let cases: Vec<(Vec<Frame>, RecoveryPlan)> = vec![
-            (Vec::new(), RecoveryPlan::RollBack { frames: Vec::new() }),
+            (
+                Vec::new(),
+                RecoveryPlan::RollBack {
+                    frames: Vec::new(),
+                    end: PrefixEnd::Complete,
+                },
+            ),
             (
                 vec![frame(0, FrameKind::Preimage, false)],
                 RecoveryPlan::RollBack {
                     frames: vec![frame(0, FrameKind::Preimage, false)],
+                    end: PrefixEnd::Complete,
                 },
             ),
             (
                 vec![frame(0, FrameKind::Progress, true)],
                 RecoveryPlan::Replay {
                     frames: vec![frame(0, FrameKind::Progress, true)],
+                    end: PrefixEnd::Complete,
                 },
             ),
             (all_frames(), RecoveryPlan::Committed),
@@ -590,7 +670,7 @@ mod tests {
     fn a_corrupt_region_count_prefix_frame_is_a_known_residual() {
         let mut payload = payload_of_all_frames();
         corrupt_first_frame(&mut payload, 6, &[0xFF, 0xFF]);
-        let frames = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
+        let (frames, _) = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
         assert!(
             frames.is_empty(),
             "已知残区：首个长度字段损坏时后面的完整帧被丢弃"
@@ -601,7 +681,7 @@ mod tests {
     fn a_corrupt_data_len_prefix_frame_is_a_known_residual() {
         let mut payload = payload_of_all_frames();
         corrupt_first_frame(&mut payload, 40, &[0xFF, 0xFF, 0xFF, 0xFF]);
-        let frames = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
+        let (frames, _) = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
         assert!(
             frames.is_empty(),
             "已知残区：区域 data_len 上翻后后面的完整帧被丢弃"
@@ -612,7 +692,7 @@ mod tests {
     fn a_corrupt_intent_len_prefix_frame_is_a_known_residual() {
         let mut payload = payload_of_all_frames();
         corrupt_first_frame(&mut payload, 48, &[0xFF, 0xFF]);
-        let frames = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
+        let (frames, _) = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
         assert!(
             frames.is_empty(),
             "已知残区：意图长度上翻后后面的完整帧被丢弃"

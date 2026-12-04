@@ -1,9 +1,10 @@
 //! 结构边界的机器闸：角色与文件一一对应、调度器不含能力字面量、
-//! 文件系统尺寸回读登记完整。
+//! 文件系统尺寸回读登记完整、能力文件自带测试、生产模块不隐式继承父作用域。
 //!
 //! 这些约束指向"下一次变更的落点"，不是文件长度。新增一种文件系统时，
 //! 尺寸回读必须落在 `verify.rs`；新增一个平台角色时，实现必须落在同名文件；
-//! 调度器只允许调用能力模块，不允许自己长出具体工具或文件系统分支。
+//! 调度器只允许调用能力模块，不允许自己长出具体工具或文件系统分支。拆出的模块
+//! 必须写明自己依赖父项的什么，而不是靠 `use super::*;` 把整个父作用域搬进来。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -178,4 +179,62 @@ fn every_filesystem_capability_keeps_its_tests_next_to_it() {
         checked += 1;
     }
     assert!(checked >= 7, "至少应检查全部能力模块，实际 {checked}");
+}
+
+#[test]
+fn every_resize_capability_keeps_its_tests_next_to_it() {
+    let directory = manifest_dir().join("src/app/decide/command/resize");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&directory).expect("resize 目录可读") {
+        let path = entry.expect("目录项可读").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+            || path.file_name().and_then(|name| name.to_str()) == Some("mod.rs")
+        {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("判定模块可读");
+        assert!(
+            source.contains("#[cfg(test)]\nmod tests {"),
+            "{} 必须把测试留在自己文件里；判定与用例分居两处会让拆分假成立",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 4, "至少应检查全部判定模块，实际 {checked}");
+}
+
+/// 去掉文件末尾的测试模块，只留生产代码。
+///
+/// 测试模块统一写作 `#[cfg(test)]\nmod tests {`，且在文件中位于最后；`mod.rs` 里
+/// 另有 `#[cfg(test)] mod testing;` 声明，因为不匹配该串而保留在生产前缀中，
+/// 但它只是一行声明，不构成依赖隐藏。
+fn production_source(source: &str) -> &str {
+    source
+        .find("#[cfg(test)]\nmod tests {")
+        .map_or(source, |index| &source[..index])
+}
+
+#[test]
+fn split_modules_name_their_dependencies_instead_of_globbing_the_parent() {
+    let roots = [
+        "src/app/execute/filesystem",
+        "src/app/decide/command/resize",
+    ];
+    let mut checked = 0;
+    for root in roots {
+        let directory = manifest_dir().join(root);
+        for path in rust_sources(&directory) {
+            if path.file_name().and_then(|name| name.to_str()) == Some("testing.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("模块可读");
+            assert!(
+                !production_source(&source).contains("use super::*;"),
+                "{} 的生产代码不得 `use super::*;`；请显式列出所依赖的父项，否则改父模块的导入会静默波及全部子模块",
+                path.display()
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 10, "至少应检查全部拆分模块，实际 {checked}");
 }

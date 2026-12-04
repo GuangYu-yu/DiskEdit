@@ -1,8 +1,9 @@
 //! 残留签名的擦除：按分区几何算出擦除区间并经唯一写通道清零。
 
-use diskedit_core::region::Region;
+use super::{ERASE_COUNT, ERASE_RADIUS, ERASE_WINDOW_BYTES, SIGNATURE_SITE_BYTES, WIPE_CHUNK};
+use crate::app::execute::{ExecError, WriteChannel};
 
-use super::*;
+use diskedit_core::region::Region;
 
 /// 经唯一写通道把擦除区间的字节清零并落盘。
 pub(super) fn wipe(channel: &mut WriteChannel<'_>, ranges: &[(u64, u64)]) -> Result<(), ExecError> {

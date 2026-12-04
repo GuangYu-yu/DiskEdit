@@ -1,5 +1,7 @@
 //! `resize --fs-only` 与挂载文件系统的判定：只读 FS 快照，不碰表几何。
 
+use super::{finish, refuse};
+
 use diskedit_core::fs::{ContentKind, Program, Support, Verb, catalog};
 
 use crate::app::observe::resize::ResizeSnapshot;
@@ -10,7 +12,6 @@ use super::super::super::report_value::{Report, ResizePreview};
 use super::super::super::{Decision, Plan, Refusal};
 
 use super::table::*;
-use super::*;
 use crate::app::decide::command::filesystem as command_fs;
 
 pub(super) struct FsGeometry {
@@ -642,4 +643,158 @@ pub(super) fn filesystem_online(
         Plan::write(vec![step], identity, snapshot.stamp),
         format!("resized the filesystem on partition #{number} through its mounted volume"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::observe::records::RecordState;
+    use crate::app::observe::table::{MbrView, PartitionView, TableView};
+    use crate::app::observe::{
+        PartitionFacts, PartitionSelector, PriorState, TargetFacts, TargetSpec,
+    };
+    use crate::platform::{Occupancy, TargetKind};
+    use diskedit_core::fingerprint::Fingerprint;
+    use diskedit_core::fs::{ContentKind, FsKind};
+
+    fn snapshot(content: ContentKind, tools: Vec<(Program, bool)>) -> FilesystemSnapshot {
+        let partition = PartitionFacts {
+            number: 1,
+            base_bytes: 0,
+            bytes: 4096,
+            content,
+        };
+        let view = TableView::Mbr(MbrView {
+            sector_size: 512,
+            partitions: vec![PartitionView {
+                number: 1,
+                first_lba: 0,
+                last_lba: 7,
+                type_text: "83".to_owned(),
+                name: String::new(),
+                base_bytes: 0,
+                bytes: 4096,
+                content,
+            }],
+        });
+        FilesystemSnapshot {
+            target: TargetFacts {
+                display: "disk.img".to_owned(),
+                path: "disk.img".into(),
+                bytes: 1 << 20,
+                kind: TargetKind::File,
+                sector_size: 512,
+                identity: Some(Fingerprint::strong([0x11; 32])),
+            },
+            view,
+            record: RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            occupancy: Occupancy::Idle,
+            prior: PriorState::Absent,
+            is_partition_node: false,
+            selector: Some(PartitionSelector::Number(1)),
+            selected: Some(partition),
+            tools,
+            partition_usage: None,
+            mount: None,
+            stamp: [0; 32],
+        }
+    }
+
+    fn request(partition: Option<PartitionSelector>, no_fs: bool) -> Request {
+        Request::new(
+            TargetSpec::new("disk.img", partition),
+            Command::Resize(ResizeRequest {
+                partition,
+                size: None,
+                end: None,
+                grow_to_end: true,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs,
+                fs_only: true,
+                dry_run: false,
+            }),
+        )
+    }
+
+    #[test]
+    fn fs_only_with_no_fs_is_refused_as_mutually_exclusive() {
+        let snapshot = snapshot(ContentKind::Filesystem(FsKind::Ext), Vec::new());
+        let decision = decide_filesystem(
+            &snapshot,
+            &request(Some(PartitionSelector::Number(1)), true),
+        );
+        let Decision::Refuse(Refusal::TableEdit { why }) = decision else {
+            panic!("--fs-only 与 --no-fs 必须互斥");
+        };
+        assert!(why.contains("mutually exclusive"), "{why}");
+    }
+
+    #[test]
+    fn an_unknown_content_is_refused_before_planning() {
+        let snapshot = snapshot(ContentKind::Unknown, Vec::new());
+        assert!(matches!(
+            decide_filesystem(
+                &snapshot,
+                &request(Some(PartitionSelector::Number(1)), false)
+            ),
+            Decision::Refuse(Refusal::FilesystemUnknown { number: 1 })
+        ));
+    }
+
+    #[test]
+    fn a_swap_area_has_no_in_place_resize() {
+        let snapshot = snapshot(ContentKind::Swap, Vec::new());
+        assert!(matches!(
+            decide_filesystem(
+                &snapshot,
+                &request(Some(PartitionSelector::Number(1)), false)
+            ),
+            Decision::Refuse(Refusal::ContentUnsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn a_missing_grow_tool_is_refused_before_any_region_work() {
+        let snapshot = snapshot(
+            ContentKind::Filesystem(FsKind::Ext),
+            vec![(Program::Resize2fs, false)],
+        );
+        assert!(matches!(
+            decide_filesystem(
+                &snapshot,
+                &request(Some(PartitionSelector::Number(1)), false)
+            ),
+            Decision::Refuse(Refusal::ToolMissing {
+                program: Program::Resize2fs
+            })
+        ));
+    }
+
+    #[test]
+    fn a_supported_filesystem_with_its_tool_plans_a_grow() {
+        let snapshot = snapshot(
+            ContentKind::Filesystem(FsKind::Ext),
+            vec![(Program::Resize2fs, true)],
+        );
+        let Decision::Execute { plan, .. } = decide_filesystem(
+            &snapshot,
+            &request(Some(PartitionSelector::Number(1)), false),
+        ) else {
+            panic!("可增长的文件系统应给出执行计划");
+        };
+        assert!(matches!(
+            plan.steps()[0].kind,
+            StepKind::GrowFilesystem { partition: 1, .. }
+        ));
+    }
 }

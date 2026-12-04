@@ -44,7 +44,6 @@ use online::execute_online;
 use property::{read_uuid, set_property, uuid_read_invocation};
 use resize::{grow, run_checked, shrink};
 use swap::rebuild as rebuild_swap;
-use verify::ToolDisposition;
 use wipe::erase_ranges;
 use wipe::wipe as wipe_bytes;
 

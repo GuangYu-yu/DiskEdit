@@ -264,11 +264,11 @@ impl<'ast> Visit<'ast> for Usage<'_> {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         // UFCS `TargetIo::identity(platform, ..)` 是角色使用，不是转发。
         if let Expr::Path(function) = &*call.func
-            && let Some(role) = function.path.segments.iter().find_map(|segment| {
-                self.methods
-                    .values()
-                    .find(|role| **role == segment.ident.to_string())
-            })
+            && let Some(role) = function
+                .path
+                .segments
+                .iter()
+                .find_map(|segment| self.methods.values().find(|role| segment.ident == **role))
             && call
                 .args
                 .iter()
@@ -291,17 +291,23 @@ impl<'ast> Visit<'ast> for Usage<'_> {
 
 impl Usage<'_> {
     fn is_port_value(&self, expression: &Expr) -> bool {
-        match expression {
-            Expr::Path(path) => path
+        if let Expr::Path(path) = expression {
+            return path
                 .path
                 .get_ident()
-                .is_some_and(|ident| self.aliases.contains(&ident.to_string())),
-            Expr::Reference(reference) => self.is_port_value(&reference.expr),
-            Expr::Paren(paren) => self.is_port_value(&paren.expr),
-            Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
-                self.is_port_value(&unary.expr)
-            }
-            _ => false,
+                .is_some_and(|ident| self.aliases.contains(&ident.to_string()));
         }
+        if let Expr::Reference(reference) = expression {
+            return self.is_port_value(&reference.expr);
+        }
+        if let Expr::Paren(paren) = expression {
+            return self.is_port_value(&paren.expr);
+        }
+        if let Expr::Unary(unary) = expression
+            && matches!(unary.op, syn::UnOp::Deref(_))
+        {
+            return self.is_port_value(&unary.expr);
+        }
+        false
     }
 }

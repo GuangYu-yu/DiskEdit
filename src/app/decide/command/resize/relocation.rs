@@ -1,13 +1,13 @@
 //! 为 `--allow-move` 生成搬迁几何。
 
+use super::beyond_table;
+
 use diskedit_core::table::edit::GptTable;
 
 use super::super::super::plan::step::{
     Displacement, Step, StepKind, lba_bytes, span_bytes, span_sectors,
 };
 use super::super::super::{DEFAULT_CHUNK, Refusal};
-
-use super::*;
 
 pub(super) fn relocation_tail(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
     let Some(max_end) = used

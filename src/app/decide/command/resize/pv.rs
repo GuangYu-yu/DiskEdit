@@ -1,5 +1,7 @@
 //! 在线 LVM2 PV/LV 的判定与工具前提。
 
+use super::{finish, refuse};
+
 use diskedit_core::fs::{ContentKind, Program};
 
 use crate::app::observe::resize::ResizeSnapshot;
@@ -12,7 +14,6 @@ use super::super::super::{Decision, PartitionUsageFacts, Plan, Refusal};
 
 use super::filesystem::*;
 use super::table::*;
-use super::*;
 
 pub(super) fn pv_chain_step(
     snapshot: &ResizeSnapshot,
@@ -405,7 +406,6 @@ pub(super) fn pv_online_decide(
 #[cfg(test)]
 mod tests {
     use super::proven::ExtentEnd;
-    use super::*;
     use crate::app::lvm::LvmError;
     use crate::app::observe::resize::LvmFacts;
 

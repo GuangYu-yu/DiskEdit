@@ -351,7 +351,7 @@ fn app_layer_edges_match_the_declared_dag() {
         let source = std::fs::read_to_string(&file).expect("读取源文件");
         let syntax = syn::parse_file(&source)
             .unwrap_or_else(|error| panic!("{} 不是合法 Rust：{error}", file.display()));
-        let mut deps = AppDependencies::new(file_module(&relative));
+        let mut deps = AppDependencies::new(file_module(relative));
         deps.visit_file(&syntax);
         for (callee, reexport) in deps.modules {
             if callee == caller {
@@ -430,7 +430,7 @@ impl<'ast> Visit<'ast> for AppDependencies {
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
         let reexport = matches!(item.vis, syn::Visibility::Public(_));
         collect_use_paths(item, &mut |path, _local| {
-            if let Some(module) = app_module_of_path(&path, &self.current) {
+            if let Some(module) = app_module_of_path(path, &self.current) {
                 *self.modules.entry(module.to_owned()).or_insert(false) |= reexport;
             }
         });
@@ -461,9 +461,11 @@ impl AppDependencies {
 fn file_module(relative: &std::path::Path) -> Vec<String> {
     let mut parts: Vec<String> = relative
         .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
+        .filter_map(|component| {
+            let std::path::Component::Normal(name) = component else {
+                return None;
+            };
+            Some(name.to_string_lossy().into_owned())
         })
         .collect();
     if parts.last().is_some_and(|name| name == "mod.rs") {

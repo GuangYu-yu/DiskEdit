@@ -2,12 +2,13 @@
 //!
 //! 尺寸判据在 [`super::verify`]；swap 前提在 [`super::swap`]。
 
+use crate::app::execute::ExecError;
+
 use std::path::Path;
 
 use diskedit_core::fs::{FsKind, Program};
 
-use super::verify::{SizeDirection, run_outcome, verify_size};
-use super::*;
+use super::verify::{SizeDirection, ToolDisposition, run_outcome, verify_size};
 use crate::platform::{
     Occupancy, Platform, ToolRun, ToolRunner, remove_empty_directory_best_effort,
 };

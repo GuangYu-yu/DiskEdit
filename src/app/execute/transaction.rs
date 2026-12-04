@@ -375,7 +375,7 @@ fn preimage(region: Region, before: &[u8], after: &[u8]) -> Preimage {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use diskedit_core::record::{RecoveryExpectation, RecoveryPlan, recover};
+    use diskedit_core::record::{PrefixEnd, RecoveryExpectation, RecoveryPlan, recover};
 
     use super::*;
     use crate::platform::testing::{FakePlatform, IDENTITY};
@@ -506,7 +506,8 @@ mod tests {
         assert_eq!(
             recover(&bytes, RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)),
             RecoveryPlan::RollBack {
-                frames: decoded.frames.clone()
+                frames: decoded.frames.clone(),
+                end: PrefixEnd::Complete,
             },
             "未完成的不可逆记录不是已提交"
         );

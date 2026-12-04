@@ -3,13 +3,15 @@
 //! 本模块只处理在线路径；离线尺寸回读在 [`super::verify`]，搬迁与顺序执行在
 //! [`super::resize`]。
 
+use super::{check_identity, target_sector_size};
+use crate::app::execute::ExecError;
+
 use std::path::Path;
 
 use diskedit_core::fs::{ContentKind, FsKind, OnlineGrow, Program, online_grow, profile};
 
 use super::resize::btrfs_size;
 use super::verify::{SizeDirection, verify_size};
-use super::*;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::{MountControl, Platform, ToolOutcome};
 
