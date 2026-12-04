@@ -17,7 +17,6 @@ pub use plan::confirmed::{ConfirmedPlan, confirm};
 pub use plan::identity::{DeclaredIdentity, WriteIdentity};
 pub use plan::records;
 pub use plan::refusal::Refusal;
-pub use plan::step;
 pub use plan::step::{Access, PropertyValue, Step, StepKind};
 pub use report_value::Report;
 

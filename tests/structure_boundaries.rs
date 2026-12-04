@@ -6,8 +6,10 @@
 //! 调度器只允许调用能力模块，不允许自己长出具体工具或文件系统分支。拆出的模块
 //! 必须写明自己依赖父项的什么，而不是靠 `use super::*;` 把整个父作用域搬进来。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use syn::visit::Visit;
 
 /// 六个平台角色及其唯一实现文件；路径相对 `src/platform/linux`。
 const ROLE_FILES: &[(&str, &str)] = &[
@@ -48,16 +50,63 @@ fn read_source(path: &Path) -> String {
         .replace("\r\n", "\n")
 }
 
-/// 去掉整行注释：注释里写出同样字样不应满足"已登记"或"未出现"的文本断言。
-fn without_comment_lines(source: &str) -> String {
+/// 去掉注释：注释里写出同样字样不应满足"已登记"或"未出现"的文本断言。
+fn without_comments(source: &str) -> String {
     source
         .lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            !(line.starts_with("//") || line.starts_with("/*"))
-        })
+        .map(|line| line.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// 一段代码里出现的 glob 导入路径；注释与字符串不参与，跨行写法也能识别。
+fn glob_imports(source: &str) -> Vec<String> {
+    fn walk(tree: &syn::UseTree, prefix: &mut Vec<String>, found: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                prefix.push(path.ident.to_string());
+                walk(&path.tree, prefix, found);
+                prefix.pop();
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    walk(item, prefix, found);
+                }
+            }
+            syn::UseTree::Glob(_) => found.push(prefix.join("::")),
+            syn::UseTree::Name(_) | syn::UseTree::Rename(_) => {}
+        }
+    }
+    let file = syn::parse_file(source).expect("生产代码应可解析");
+    let mut found = Vec::new();
+    for item in &file.items {
+        if let syn::Item::Use(item) = item {
+            walk(&item.tree, &mut Vec::new(), &mut found);
+        }
+    }
+    found
+}
+
+/// 生产代码里以 `FsKind::` 取到的变体名；注释与字符串中出现的字样不算。
+fn filesystem_probe_kinds(source: &str) -> BTreeSet<String> {
+    struct Kinds(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Kinds {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let mut segments = path.segments.iter();
+            if segments
+                .next()
+                .is_some_and(|segment| segment.ident == "FsKind")
+                && let Some(variant) = segments.next()
+            {
+                self.0.insert(variant.ident.to_string());
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let file = syn::parse_file(source).expect("生产代码应可解析");
+    let mut kinds = Kinds(BTreeSet::new());
+    kinds.visit_file(&file);
+    kinds.0
 }
 
 #[test]
@@ -112,10 +161,7 @@ fn every_linux_role_lives_in_exactly_one_named_file() {
 fn the_filesystem_dispatcher_has_no_capability_literals() {
     let path = manifest_dir().join("src/app/execute/filesystem/mod.rs");
     let source = read_source(&path);
-    let production = source
-        .split("#[cfg(test)]")
-        .next()
-        .expect("调度器有生产代码");
+    let production = without_comments(production_source(&source));
     for literal in ["FsKind::", "Program::"] {
         assert!(
             !production.contains(literal),
@@ -128,12 +174,11 @@ fn the_filesystem_dispatcher_has_no_capability_literals() {
 fn every_filesystem_registers_a_size_probe() {
     let path = manifest_dir().join("src/app/execute/filesystem/verify.rs");
     let source = read_source(&path);
-    let production = without_comment_lines(production_source(&source));
+    let kinds = filesystem_probe_kinds(production_source(&source));
     for kind in diskedit_core::fs::FsKind::ALL {
-        let needle = format!("FsKind::{kind:?}");
         assert!(
-            production.contains(&needle),
-            "新增文件系统 {kind:?} 必须在 verify.rs 登记尺寸回读，否则扩容/收缩无法核对结果"
+            kinds.contains(&format!("{kind:?}")),
+            "新增文件系统 {kind:?} 必须在 verify.rs 的代码里登记尺寸回读，否则扩容/收缩无法核对结果"
         );
     }
 }
@@ -142,10 +187,7 @@ fn every_filesystem_registers_a_size_probe() {
 fn the_resize_dispatcher_has_no_filesystem_literals() {
     let path = manifest_dir().join("src/app/decide/command/resize/mod.rs");
     let source = read_source(&path);
-    let production = source
-        .split("#[cfg(test)]")
-        .next()
-        .expect("调度器有生产代码");
+    let production = without_comments(production_source(&source));
     for literal in ["FsKind::", "Program::", "ContentKind::Filesystem"] {
         assert!(
             !production.contains(literal),
@@ -248,15 +290,15 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
                 continue;
             }
             let source = read_source(&path);
-            let glob = production_source(&source).lines().find(|line| {
-                let line = line.trim_start();
-                line.starts_with("use super::") && line.contains("::*")
-            });
+            let globs = glob_imports(production_source(&source));
+            let parent = globs
+                .iter()
+                .find(|path| *path == "super" || path.starts_with("super::"));
             assert!(
-                glob.is_none(),
+                parent.is_none(),
                 "{} 的生产代码不得用 glob 导入父/姐妹模块（{}）；请显式列出所依赖的名字，否则一处导入变化会静默波及全部引用方",
                 path.display(),
-                glob.unwrap_or("").trim()
+                parent.map_or("", String::as_str)
             );
             checked += 1;
         }
@@ -264,20 +306,24 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
     assert!(checked >= 10, "至少应检查全部拆分模块，实际 {checked}");
 }
 
-/// `execute` 对 `decide` 的调用门禁按导入名解析；glob 导入会让函数名脱离该门禁。
+/// `execute` 对 `decide` 的调用门禁按导入名解析；任何 glob 导入都会让名字脱离该门禁。
 #[test]
-fn execute_does_not_glob_import_decide() {
+fn execute_production_has_no_glob_imports() {
     let directory = manifest_dir().join("src/app/execute");
     for path in rust_sources(&directory) {
-        let source = read_source(&path);
-        for line in source.lines() {
-            let line = line.trim_start();
-            assert!(
-                !(line.starts_with("use ") && line.contains("decide") && line.contains("::*")),
-                "{} 用 glob 导入了 decide（{}）：判定调用会绕过 execute→decide 的调用门禁，请按名导入",
-                path.display(),
-                line.trim()
-            );
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("tests.rs" | "testing.rs")
+        ) {
+            continue;
         }
+        let source = read_source(&path);
+        let globs = glob_imports(production_source(&source));
+        assert!(
+            globs.is_empty(),
+            "{} 用 glob 导入（{}）：判定与写入调用会绕过按名门禁，请显式导入",
+            path.display(),
+            globs.join(", ")
+        );
     }
 }

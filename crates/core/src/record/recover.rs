@@ -45,8 +45,9 @@ pub enum DiscardReason {
 
 /// 可以在不回写目标的情况下删除记录的凭据。
 ///
-/// 字段私有，只有 [`recover`] 在证明目标未被写之后才能构造；调用方拿不到构造入口，
-/// 就无法绕开判据直接清理记录。
+/// 字段私有，只有 [`recover`] 判定记录可以删除时才能构造；[`DiscardReason`]
+/// 区分"事务已提交"与"证明目标未被写"两种依据。调用方拿不到构造入口，就无法
+/// 绕开判据直接清理记录。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CleanupPermit(());
 
@@ -262,9 +263,9 @@ fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, Option<usize>), String> {
             //
             // 已知残区（accepted-residual: D-TAIL）：追加区的长度字段被向上改大时，
             // `Frame::parse` 返回 `Incomplete`，本函数按尾部截断停下，其后的完整帧
-            // （包括提交帧）不会被看到。上层据此判为 `PrefixEnd::TornAppend` 并拒绝
-            // 清理，因此后果是保留记录交人工，而不是静默回滚。没有独立帧边界就无法
-            // 与真实的尾部撕裂区分；该形态由
+            // （包括提交帧）不会被看到。上层只拿到可见帧前缀：前缀里若还有可回写
+            // 原像，`undo` 会照常回滚这一段；只有原像为空时才拒绝清理。没有独立帧
+            // 边界就无法与真实的尾部撕裂区分；该形态由
             // `a_corrupt_appended_frame_length_hides_later_frames` 钉住。
             Err(FrameError::Incomplete) => return Ok((frames, Some(offset))),
             // 帧边界已由 parse 算出：损坏只落在最后一帧时与截断同义，停在最后一个
