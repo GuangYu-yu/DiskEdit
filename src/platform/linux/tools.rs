@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use diskedit_core::fs::Program;
 
-use crate::platform::execution;
+use crate::platform::unix;
 
 /// 可执行名。
 pub fn executable(program: Program) -> &'static str {
@@ -112,7 +112,7 @@ pub fn locate(program: Program) -> Option<PathBuf> {
     let name = executable(program);
     let paths = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&paths) {
-        if !execution::is_trusted_tool_dir(&directory) {
+        if !unix::process::is_trusted_tool_dir(&directory) {
             continue;
         }
         if let Some(executable) = trusted_executable(&directory.join(name)) {
@@ -131,14 +131,14 @@ pub fn locate(program: Program) -> Option<PathBuf> {
 pub(super) fn trusted_executable(candidate: &Path) -> Option<PathBuf> {
     if !candidate
         .parent()
-        .is_some_and(execution::is_trusted_tool_dir)
+        .is_some_and(unix::process::is_trusted_tool_dir)
     {
         return None;
     }
     let resolved = std::fs::canonicalize(candidate).ok()?;
     if !resolved
         .parent()
-        .is_some_and(execution::is_trusted_tool_dir)
+        .is_some_and(unix::process::is_trusted_tool_dir)
     {
         return None;
     }
@@ -149,7 +149,7 @@ pub(super) fn trusted_executable(candidate: &Path) -> Option<PathBuf> {
 
 /// 定位失败的诊断文案：列出受信目录清单，说明工具不在这些目录里。
 pub fn locate_failure(program: Program) -> String {
-    execution::locate_failure_message(executable(program))
+    unix::process::locate_failure_message(executable(program))
 }
 
 #[cfg(test)]

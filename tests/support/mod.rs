@@ -28,6 +28,29 @@ pub fn code_only(source: &str) -> String {
     String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8")
 }
 
+/// 只把注释替换成空格；字符串与字符字面量原样保留。
+///
+/// 平台假设可能直接写在路径字符串里，因此不能像 [`code_only`] 那样把字面量
+/// 一并抹掉；文档注释里提到的设备名与工具名则不属于代码假设。
+pub fn comments_only(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = comment(bytes, index) {
+            blank(&mut out, &bytes[index..end]);
+            index = end;
+        } else if let Some(end) = literal(bytes, index) {
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8")
+}
+
 fn blank(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(
         bytes

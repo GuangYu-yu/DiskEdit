@@ -10,7 +10,7 @@ use std::path::Path;
 use diskedit_core::fs::{FsKind, Program};
 use serde_json::Value;
 
-use crate::platform::{Platform, execution, host, remove_empty_directory_best_effort};
+use crate::platform::{Platform, host, remove_empty_directory_best_effort};
 
 use super::protocol::{self, GrowRequest, Reply};
 use super::qemu::GUEST_DISK;
@@ -285,7 +285,7 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
         &[mount_text],
         crate::platform::TOOL_DEADLINE,
     ) {
-        Ok(run) if execution::may_remove_after_umount(&run) => {
+        Ok(run) if crate::platform::execution::may_remove_after_umount(&run) => {
             remove_empty_directory_best_effort(platform, &mount);
         }
         Ok(run) => {

@@ -40,12 +40,93 @@ fn core_does_not_depend_on_the_package_root() {
     }
 }
 
-/// 平台假设只许出现在 `src/platform/`。
+/// 平台假设按文件归属放行；未列出的路径一律禁止。
 ///
-/// `app` 与纯核一旦写下系统接口、虚拟文件系统路径或具体工具名，移植时每一处都要
-/// 重新判断语义，所以这里把它们当作结构不变量静态核对。
+/// 每一行是 `(路径前缀, 允许的假设类别, 为什么属于该宿主)`。前缀按路径分量匹配，
+/// `src/platform/mod.rs` 与 `src/platform/execution.rs`、`src/platform/probe.rs`
+/// 不在表中，因此适用全部禁词。新增放行必须同时写明归属理由。
+const PLATFORM_ASSUMPTION_OWNERS: &[(&str, &[&str], &str)] = &[
+    (
+        "src/platform/linux/",
+        &[
+            "platform::linux",
+            "libc",
+            "std::os::unix",
+            "std::os::linux",
+            "std::process::Command",
+            "cfg(unix)",
+            "errno",
+            "/sys/",
+            "/proc/",
+            "/dev/",
+            "/usr/bin",
+            "ioctl",
+            "BLKPG",
+            "BTRFS_IOC",
+            "mkfs.",
+            "e2fsck",
+            "resize2fs",
+            "dumpe2fs",
+            "tune2fs",
+            "ntfsresize",
+            "ntfsfix",
+            "ntfslabel",
+            "fsck.",
+            "resize.f2fs",
+            "xfs_growfs",
+            "xfs_repair",
+            "xfs_admin",
+            "fatresize",
+            "fatlabel",
+            "exfatlabel",
+            "mkswap",
+            "swaplabel",
+            "pvresize",
+            "mkntfs",
+            "losetup",
+            "sfdisk",
+            "partx",
+        ],
+        "Linux 后端：系统调用、sysfs/procfs、设备节点与外部工具只在此拼接",
+    ),
+    (
+        "src/platform/mod.rs",
+        &["target_os"],
+        "平台选择是中立端口模块的唯一条件编译；宿主事实仍在各后端子树",
+    ),
+    (
+        "src/platform/unix/",
+        &[
+            "libc",
+            "std::os::unix",
+            "std::process::Command",
+            "/dev/",
+            "/usr/bin",
+            "e2fsck",
+            "losetup",
+        ],
+        "Linux 与 macOS 共享的 POSIX 进程环境、受信目录、loop 设备名与页大小",
+    ),
+    (
+        "src/platform/windows/",
+        &[
+            "platform::windows",
+            "std::os::windows",
+            "target_os",
+            "errno",
+        ],
+        "Windows 后端：句柄、卷路径与 Win32 错误只在此出现",
+    ),
+    (
+        "src/platform/macos/",
+        &["platform::macos", "std::os::unix", "target_os"],
+        "macOS 后端：宿主类型与 Unix 句柄只在此出现",
+    ),
+];
+
+/// 全树平台假设普查：每个 `.rs` 文件按归属表决定允许项，其余文件适用全部禁词。
 #[test]
-fn app_and_core_do_not_leak_platform_assumptions() {
+fn platform_assumptions_stay_within_their_registered_owner() {
     const FORBIDDEN: &[&str] = &[
         "platform::linux",
         "platform::windows",
@@ -62,6 +143,7 @@ fn app_and_core_do_not_leak_platform_assumptions() {
         "/sys/",
         "/proc/",
         "/dev/",
+        "/usr/bin",
         "ioctl",
         "BLKPG",
         "BTRFS_IOC",
@@ -91,26 +173,52 @@ fn app_and_core_do_not_leak_platform_assumptions() {
     ];
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for relative in ["src/app", "crates/core/src"] {
-        let dir = root.join(relative);
-        let files = support::collect_paths(
-            std::slice::from_ref(&dir),
-            &support::WalkOptions::rust_paths(),
-        )
-        .expect("源码遍历失败");
-        assert!(!files.is_empty(), "{} 下应存在源文件", dir.display());
-        for file in files {
-            let text = std::fs::read_to_string(&file)
-                .unwrap_or_else(|error| panic!("读 {} 失败: {error}", file.display()));
-            for needle in FORBIDDEN {
-                assert!(
-                    !mentions(&text, needle),
-                    "{} 出现了平台假设 `{needle}`；它只许留在 src/platform/",
-                    file.display()
-                );
+    let mut roots = support::root_src(root);
+    roots.push(root.join("crates/core/src"));
+    let files =
+        support::collect_paths(&roots, &support::WalkOptions::rust_paths()).expect("源码遍历失败");
+    assert!(files.len() > 50, "全树普查应覆盖全部产品源码");
+    for (prefix, allowed, reason) in PLATFORM_ASSUMPTION_OWNERS {
+        assert!(!reason.trim().is_empty(), "{prefix} 的归属理由不得为空");
+        for needle in *allowed {
+            assert!(
+                FORBIDDEN.contains(needle),
+                "{prefix} 放行的 `{needle}` 不在禁词表中，登记没有意义"
+            );
+        }
+    }
+    let mut violations = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(root)
+            .expect("源码位于仓库根下")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let allowed = PLATFORM_ASSUMPTION_OWNERS
+            .iter()
+            .find(|(prefix, _, _)| relative.starts_with(prefix))
+            .map(|(_, allowed, reason)| (*allowed, *reason));
+        let text = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("读 {} 失败: {error}", file.display()));
+        let text = support::comments_only(&text);
+        for needle in FORBIDDEN {
+            if allowed.is_some_and(|(allowed, _)| allowed.contains(needle)) {
+                continue;
+            }
+            if mentions(&text, needle) {
+                let ownership = match allowed {
+                    Some((_, reason)) => format!("归属理由不覆盖该假设：{reason}"),
+                    None => "该文件没有宿主假设归属登记".to_owned(),
+                };
+                violations.push(format!("{relative}: `{needle}`（{ownership}）"));
             }
         }
     }
+    assert!(
+        violations.is_empty(),
+        "平台假设越出登记归属：\n{}",
+        violations.join("\n")
+    );
 }
 
 /// 平台选择只许出现在 `src/platform/mod.rs`。
@@ -271,4 +379,38 @@ fn mentions(text: &str, needle: &str) -> bool {
 
 fn is_ident(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// LVM 的两个写入口只允许在 execute 中调用；查询与选择不在此列。
+#[test]
+fn lvm_write_entrypoints_are_only_reachable_from_execute() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let app = root.join("src/app");
+    let files = support::collect_paths(&[app.clone()], &support::WalkOptions::rust_paths())
+        .expect("遍历 app 失败");
+    let mut violations = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("读取源文件");
+        let is_definition = file.ends_with("lvm/mod.rs");
+        for line in text.lines() {
+            if !(line.contains("grow_chain") || line.contains("shrink_pv")) {
+                continue;
+            }
+            if is_definition && line.trim_start().starts_with("pub(crate) fn") {
+                continue;
+            }
+            if file.starts_with(app.join("execute")) && !line.trim_start().starts_with("//!") {
+                continue;
+            }
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            violations.push(format!("{}: {line}", file.display()));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "LVM 写入口越界：\n{}",
+        violations.join("\n")
+    );
 }

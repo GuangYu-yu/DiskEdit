@@ -13,6 +13,20 @@
 
 pub mod execution;
 pub mod probe;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unix;
+
+/// 非 Unix 宿主的页大小回退。
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn page_size() -> u64 {
+    4096
+}
+
+/// Unix 宿主的页大小查询。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn page_size() -> u64 {
+    unix::page_size()
+}
 
 use std::fmt;
 use std::path::{Path, PathBuf};

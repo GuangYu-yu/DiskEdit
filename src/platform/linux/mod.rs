@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::platform::{
     Carrier, DeviceMatch, IndeterminateReason, LoopBinding, MountFacts, Occupancy, PartitionMount,
     Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind,
-    ToolOutcome, ToolRun, execution,
+    ToolOutcome, ToolRun, execution, unix,
 };
 
 mod record;
@@ -205,7 +205,7 @@ impl Platform for LinuxPlatform {
         // `Indeterminate` 回答，不能让调用方以为目标一个字节都没动。
         let mut command = Command::new(&executable);
         command.args(args);
-        execution::lock_environment(&mut command);
+        unix::process::lock_environment(&mut command);
         let mut child = command
             // 采集输出而不让它继承到本进程的终端：调用方按 ToolRun 判断结局。
             .stdout(Stdio::piped())
@@ -289,7 +289,7 @@ impl Platform for LinuxPlatform {
             .arg("--sizelimit")
             .arg(len.to_string())
             .arg(path);
-        execution::lock_environment(&mut command);
+        unix::process::lock_environment(&mut command);
         let output = command
             .output()
             .map_err(|error| PlatformError::io(path, error))?;
@@ -304,7 +304,7 @@ impl Platform for LinuxPlatform {
         if reported.is_empty() {
             return Err(PlatformError::parse("losetup reported no device"));
         }
-        let device = execution::validate_loop_device(&reported)
+        let device = unix::process::validate_loop_device(&reported)
             .ok_or_else(|| PlatformError::parse("losetup reported an unexpected device path"))?;
         Ok(LoopBinding::new(device))
     }
@@ -500,7 +500,7 @@ impl Drop for LoopBinding {
             Some(path) => Command::new(path),
             None => Command::new(tools::executable(Program::Losetup)),
         };
-        execution::lock_environment(&mut command);
+        unix::process::lock_environment(&mut command);
         drop(command.arg("--detach").arg(&self.device).output());
     }
 }
