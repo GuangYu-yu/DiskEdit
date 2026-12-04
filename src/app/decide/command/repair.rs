@@ -58,8 +58,6 @@ pub fn append_protective(segments: &mut Vec<Segment>, protective: Option<Vec<u8>
     let Some(bytes) = protective else {
         return;
     };
-    let Ok(region) = Region::sized(0, bytes.len() as u64) else {
-        return;
-    };
+    let region = Region::bytes(&bytes);
     segments.push(Segment { region, bytes });
 }

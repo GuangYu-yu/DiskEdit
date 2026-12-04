@@ -28,6 +28,8 @@ const RETIRED: &[&str] = &[
     "src/app/execute/steps",
     "src/app/execute/online",
     "src/app/decide/common",
+    "src/app/decide/plan.rs",
+    "src/app/decide/report.rs",
 ];
 
 /// 生产源码里不允许出现的临时标记。

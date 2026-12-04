@@ -632,12 +632,8 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                     snapshot.stamp,
                     identity,
                 ),
-                AddPreview {
-                    partition: number,
-                    start_lba: placed.0,
-                    end_lba: placed.1,
-                    sector_size: *sector_size,
-                },
+                AddPreview::new(number, placed.0, placed.1, *sector_size)
+                    .expect("放置结果的首 LBA 不大于末 LBA"),
                 format!(
                     "added partition #{number} (verify with: diskedit layout {})",
                     snapshot.target.display
@@ -727,12 +723,8 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                     snapshot.stamp,
                     identity,
                 ),
-                AddPreview {
-                    partition: number,
-                    start_lba: placed.0,
-                    end_lba: placed.1,
-                    sector_size,
-                },
+                AddPreview::new(number, placed.0, placed.1, sector_size)
+                    .expect("放置结果的首 LBA 不大于末 LBA"),
                 format!(
                     "added partition #{number} (verify with: diskedit layout {})",
                     snapshot.target.display

@@ -94,10 +94,13 @@ pub fn resize(report: &ResizePreview) -> String {
 
 /// `add --dry-run` 的落位预览；不写字节。
 pub fn add_preview(preview: &AddPreview) -> String {
-    let bytes = (preview.end_lba - preview.start_lba + 1).saturating_mul(preview.sector_size);
+    let bytes = preview.sectors().saturating_mul(preview.sector_size);
     format!(
         "partition #{}: LBA {}..{} ({} bytes)\n(dry run: no bytes were written)",
-        preview.partition, preview.start_lba, preview.end_lba, bytes
+        preview.partition,
+        preview.start_lba(),
+        preview.end_lba(),
+        bytes
     )
 }
 
