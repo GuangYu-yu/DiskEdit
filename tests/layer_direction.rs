@@ -153,6 +153,99 @@ fn guard_detector_matches_identifiers_not_substrings() {
     assert!(!mentions("mkfs_xfs", "mkfs."));
 }
 
+/// app 内层依赖只允许 `app::ALLOWED_APP_EDGES` 列出的方向。
+///
+/// 扫描真实源码而不是文档：新增一个未登记的兄弟模块引用即红。`decide` 的
+/// 函数调用另有一道单独的闸，见 [`execute_does_not_call_decide_functions`]。
+#[test]
+fn app_layer_edges_match_the_declared_dag() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let app = root.join("src/app");
+    let allowed = diskedit::app::ALLOWED_APP_EDGES;
+    let modules = [
+        "cli", "report", "execute", "decide", "observe", "lvm", "recovery",
+    ];
+    let files = support::collect_paths(&[app.clone()], &support::WalkOptions::rust_paths())
+        .expect("遍历 app 源码失败");
+    let mut violations = Vec::new();
+    for file in files {
+        let relative = file.strip_prefix(&app).expect("app 内文件");
+        let Some(caller) = relative.components().next() else {
+            continue;
+        };
+        let caller = caller.as_os_str().to_string_lossy();
+        if !modules.contains(&caller.as_ref()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("读取源文件");
+        for callee in modules {
+            if callee == caller {
+                continue;
+            }
+            let needle = format!("crate::app::{callee}");
+            if !mentions(&text, &needle) {
+                continue;
+            }
+            let permitted = allowed
+                .iter()
+                .find(|(name, _)| *name == caller)
+                .is_some_and(|(_, edges)| edges.contains(&callee));
+            if !permitted {
+                violations.push(format!(
+                    "{}: {caller} → {callee} 不在 ALLOWED_APP_EDGES",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "发现未登记的 app 跨层依赖：\n{}",
+        violations.join("\n")
+    );
+}
+
+/// `execute → decide` 只允许类型与计划值；调用判定函数会绕过“判定先铸造、
+/// 执行只复核”的边界。这里用调用形态的白名单核对每个命中。
+#[test]
+fn execute_does_not_call_decide_functions() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let execute = root.join("src/app/execute");
+    let files = support::collect_paths(&[execute], &support::WalkOptions::rust_paths())
+        .expect("遍历 execute 源码失败");
+    let mut violations = Vec::new();
+    for file in files {
+        if file.file_name().is_some_and(|name| name == "tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("读取源文件");
+        for line in text.lines() {
+            let mut from = 0;
+            while let Some(offset) = line[from..].find("decide::") {
+                let start = from + offset;
+                let tail = &line[start + "decide::".len()..];
+                let path_len = tail
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == ':'))
+                    .unwrap_or(tail.len());
+                let path = &tail[..path_len];
+                let last = path.rsplit("::").next().unwrap_or(path);
+                let after = tail[path_len..].trim_start();
+                let is_call =
+                    after.starts_with('(') && last.starts_with(|ch: char| ch.is_ascii_lowercase());
+                if is_call {
+                    violations.push(format!("{}: {line}", file.display()));
+                }
+                from = start + "decide::".len();
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "execute 出现白名单之外的 decide 路径（疑似调用判定函数）：\n{}",
+        violations.join("\n")
+    );
+}
+
 /// 以标识符边界查找：`Exfatlabel` 不算出现 `fatlabel`。
 fn mentions(text: &str, needle: &str) -> bool {
     let mut from = 0;

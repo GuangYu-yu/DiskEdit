@@ -4,9 +4,10 @@
 //! 身份一致、布局归属可确认、记录状态允许放弃、记录可完整解码。能确认是外来
 //! 布局的记录仍可显式释放；头部或载荷前缀读不出来时归属无从证明，拒绝动它。
 
-use diskedit_core::record::{Frame, ManualReason, RecoveryExpectation, RecoveryPlan};
+use diskedit_core::record::{RecoveryExpectation, RecoveryPlan};
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
+use crate::app::recovery::{ReleaseBlock, admit_release};
 
 use super::step::{Step, StepKind};
 use super::undo::{gates, record_path};
@@ -51,67 +52,21 @@ fn release(
     identity: diskedit_core::fingerprint::Fingerprint,
     path: &str,
 ) -> Decision {
-    match admit(plan, discard_replay, path) {
+    match admit_release(plan, discard_replay) {
         Ok(()) => external_release(identity, RecoverMode::Release { discard_replay }),
-        Err(refusal) => Decision::Refuse(refusal),
+        Err(block) => Decision::Refuse(refusal(block, path)),
     }
 }
 
-/// 释放的四道准入；判定层与执行层共用这一份判据。
-///
-/// - 身份：记录声明属于别的目标时拒绝，不替它清掉回滚凭据；
-/// - 归属：头部或载荷前缀读不出来时无法确认布局归属，拒绝；
-/// - 状态：仍能回放的区间、或已无法枚举的区间，需要显式 `--discard-replay`；
-/// - 解码：能确认是本实现的布局、只是载荷不完整时，按上述状态闸处理。
-pub(crate) fn admit(plan: RecoveryPlan, discard_replay: bool, path: &str) -> Result<(), Refusal> {
-    match plan {
-        // 记录文件为空：既没有可读的标识，也没有可读的目标身份。
-        RecoveryPlan::Absent => Err(Refusal::RecordDamaged {
-            why: format!("the record at {path} is empty — its layout and target cannot be read"),
-        }),
-        RecoveryPlan::Committed => Ok(()),
-        RecoveryPlan::RollBack { frames } | RecoveryPlan::Replay { frames } => {
-            let replayable = replayable_ranges(&frames);
-            if replayable > 0 && !discard_replay {
-                return Err(Refusal::RecoveryRefused {
-                    why: format!(
-                        "the record still holds {replayable} replayable range(s); pass \
-                         --discard-replay to give them up"
-                    ),
-                });
-            }
-            Ok(())
+/// 共享准入类别到判定层拒绝变体的映射。
+fn refusal(block: ReleaseBlock, path: &str) -> Refusal {
+    let why = block.describe(path);
+    match block {
+        ReleaseBlock::DifferentTarget(_) => Refusal::RecordForeign { why },
+        ReleaseBlock::Empty | ReleaseBlock::Damaged(_) => Refusal::RecordDamaged { why },
+        ReleaseBlock::ReplayableRanges(_) | ReleaseBlock::UnknownReplayableRanges => {
+            Refusal::RecoveryRefused { why }
         }
-        // 外来说明本实现不读其载荷；布局由标识确认，显式释放仍然允许。
-        RecoveryPlan::Foreign { .. } => Ok(()),
-        RecoveryPlan::NeedsManual { why } => match why {
-            ManualReason::DifferentTarget => Err(Refusal::RecordForeign {
-                why: format!("the record at {path} belongs to a different target: {why}"),
-            }),
-            ManualReason::HeaderCrc
-            | ManualReason::ShortHeader { .. }
-            | ManualReason::PayloadTooLarge(_)
-            | ManualReason::BodyCrc => Err(Refusal::RecordDamaged {
-                why: format!(
-                    "the record at {path} cannot be read as this implementation's layout: {why}"
-                ),
-            }),
-            // 载荷前缀可读、目标身份已核对；能回放的区间数无从枚举。
-            ManualReason::PayloadCrc
-            | ManualReason::Frames(_)
-            | ManualReason::GenerationMismatch => {
-                if discard_replay {
-                    Ok(())
-                } else {
-                    Err(Refusal::RecoveryRefused {
-                        why: format!(
-                            "the record at {path} is not fully readable, so the ranges it could \
-                             still replay are unknown; pass --discard-replay to give them up"
-                        ),
-                    })
-                }
-            }
-        },
     }
 }
 
@@ -133,19 +88,10 @@ fn external_release(
     }
 }
 
-/// 记录里携带原像的区间数；只统计放弃会真丢掉的可回放区间。
-fn replayable_ranges(frames: &[Frame]) -> usize {
-    frames
-        .iter()
-        .flat_map(|frame| &frame.regions)
-        .filter(|preimage| !preimage.data.is_empty())
-        .count()
-}
-
 #[cfg(test)]
 mod tests {
     use diskedit_core::fingerprint::Fingerprint;
-    use diskedit_core::record::{FrameKind, Preimage, RecordBody, encode};
+    use diskedit_core::record::{Frame, FrameKind, Preimage, RecordBody, encode};
 
     use super::*;
     use crate::app::decide::MIB;

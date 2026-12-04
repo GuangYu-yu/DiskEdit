@@ -185,7 +185,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// 入口名，与 [`crate::app::cli::declare::COMMANDS`] 的 `name` 逐字一致。
+    /// 入口名，与命令声明表 `cli::declare::COMMANDS` 的 `name` 逐字一致。
     ///
     /// 入口名取自命令面声明，这里只把枚举变体映射到那张表；两个方向覆盖的
     /// 入口是否一致由 `tests/inventory.rs` 核对。
