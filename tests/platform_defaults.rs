@@ -78,25 +78,38 @@ fn the_scanner_detects_a_new_default_body() {
 }
 
 #[test]
-fn every_record_store_method_is_registered_once() {
+fn every_role_method_is_registered_exactly_once() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
     let source = std::fs::read_to_string(&path).expect("读取 platform/mod.rs");
     let code = support::code_only(&source);
-    let start = code
-        .find("pub trait RecordStore: Send + Sync {")
-        .expect("RecordStore");
-    let body = support::block_body(&code[start..]);
-    let mut methods: Vec<&str> = method_signatures(body)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    methods.sort();
-    let mut registered = diskedit::platform::PLATFORM_ROLES
-        .iter()
-        .find(|(role, _)| *role == "RecordStore")
-        .expect("角色表应登记 RecordStore")
-        .1
-        .to_vec();
-    registered.sort();
-    assert_eq!(methods, registered, "RecordStore 方法与归属表必须一一对应");
+    let mut all_methods = Vec::new();
+    for (role, expected) in diskedit::platform::PLATFORM_ROLES {
+        let declaration = format!("pub trait {role}: Send + Sync {{");
+        let start = code
+            .find(&declaration)
+            .unwrap_or_else(|| panic!("缺少角色 trait {role}"));
+        let body = support::block_body(&code[start..]);
+        let mut methods: Vec<&str> = method_signatures(body)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        methods.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(methods, expected, "{role} 方法与归属表必须一一对应");
+        all_methods.extend(methods);
+    }
+    let total = all_methods.len();
+    all_methods.sort();
+    all_methods.dedup();
+    assert_eq!(all_methods.len(), total, "同一方法不得归属多个角色");
+
+    let platform_start = code
+        .find("pub trait Platform:")
+        .expect("Platform 组合 trait");
+    let platform_body = support::block_body(&code[platform_start..]);
+    assert!(
+        method_signatures(platform_body).is_empty(),
+        "组合 trait 不得重复声明角色方法"
+    );
 }

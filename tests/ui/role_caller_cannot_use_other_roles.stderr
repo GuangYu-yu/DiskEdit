@@ -1,0 +1,5 @@
+error[E0599]: no method named `open_target` found for reference `&dyn RecordStore` in the current scope
+ --> tests/ui/role_caller_cannot_use_other_roles.rs:9:50
+  |
+9 |     let _: Option<Box<dyn TargetHandle>> = store.open_target(path).ok();
+  |                                                  ^^^^^^^^^^^ method not found in `&dyn RecordStore`
