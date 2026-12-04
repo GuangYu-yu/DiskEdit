@@ -862,3 +862,89 @@ pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> 
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::app::decide::MIB;
+    use crate::app::decide::Refusal;
+    use diskedit_core::table::edit::{self, GptTable};
+    use diskedit_core::table::{GptHeader, Guid};
+
+    use super::*;
+
+    #[test]
+    fn an_mbr_table_too_short_for_entries_is_not_an_empty_table() {
+        // 短于一个扇区的 MBR 解析不出任何分区记录：占用区间是"不知道"，不是
+        // "没有占用"。按空集继续会让扩容把已有分区当成空白区域。
+        assert!(
+            matches!(
+                mbr_resizable(&[0u8; 64], 1024),
+                Err(Refusal::TableDamaged { .. })
+            ),
+            "解析不出分区记录的 MBR 必须拒绝，不能按无占用继续"
+        );
+    }
+
+    #[test]
+    fn mbr_used_range_past_last_usable_is_table_damaged() {
+        // 占用末端 4096 越过 last usable 3000：表自身矛盾，按表损坏拒绝。
+        let table = Resizable::Mbr {
+            lba0: Vec::new(),
+            total_lba: 3001,
+            used: vec![(2048u64, 4096u64)],
+        };
+        assert!(matches!(
+            table.last_usable(),
+            Err(Refusal::TableDamaged { .. })
+        ));
+    }
+
+    #[test]
+    fn gpt_entry_past_last_usable_is_table_damaged() {
+        let mut type_bytes = [0u8; 16];
+        type_bytes[0] = 0x0c;
+        let entry = edit::new_entry(2048, 4096, Guid(type_bytes), Guid::ZERO, "");
+        let table = Resizable::Gpt(GptTable {
+            header: GptHeader {
+                revision: 0x0001_0000,
+                primary_lba: 1,
+                backup_lba: 3000,
+                first_usable_lba: 34,
+                last_usable_lba: 3000,
+                disk_guid: Guid::ZERO,
+                partition_entry_lba: 2,
+                number_of_partition_entries: 128,
+                size_of_partition_entry: 128,
+                header_size: 92,
+                entry_array_crc32: 0,
+            },
+            entries: vec![entry],
+            sector_size: 512,
+            total_bytes: 3001 * 512,
+        });
+        assert!(matches!(
+            table.last_usable(),
+            Err(Refusal::TableDamaged { .. })
+        ));
+    }
+
+    #[test]
+    fn free_right_gap_covers_adjacent_boundary_empty_table_and_reversed_end() {
+        // 右侧分区起点紧接选中末端：空隙为 0。
+        assert_eq!(free_right(&[(1025u64, 2048u64)], 1024, 5000), 0);
+        // 选中末端不早于 last usable：右侧没有可表达的空隙，返回 0。
+        assert_eq!(free_right(&[], 5000, 3000), 0);
+        // 右侧无占用：空隙即 last usable 与选中末端之差。
+        assert_eq!(free_right(&[], 1024, 5000), 3976);
+    }
+
+    #[test]
+    fn an_alignment_unit_that_is_not_a_whole_sector_is_refused() {
+        assert!(align_down(1000, Some(MIB), 512).is_ok());
+        assert!(
+            align_down(1000, Some(1000), 512).is_err(),
+            "不整倍的对齐单位不能悄悄降级"
+        );
+        assert!(align_down(1000, Some(MIB), 0).is_err(), "零扇区必须拒绝");
+    }
+}

@@ -307,3 +307,309 @@ pub(super) fn ntfs_cluster_size(text: &str) -> Option<u64> {
         rest.split_whitespace().next()?.parse().ok()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use diskedit_core::fs::{FsKind, Program};
+
+    use super::super::testing::{Probe, geometry};
+    use super::*;
+    use crate::app::execute::ExecError;
+    use crate::platform::{IndeterminateReason, ToolOutcome, ToolRun};
+
+    #[test]
+    fn size_checks_run_the_family_probe_and_enforce_the_direction() {
+        let device = Path::new("target-with-prefix");
+
+        let ext = Probe::with(&geometry(100, 1024));
+        assert!(verify_size(&ext, FsKind::Ext, device, 100 * 1024, SizeDirection::Grow).is_ok());
+        assert_eq!(
+            ext.calls(),
+            vec![(
+                Program::Dumpe2fs,
+                vec!["-h".to_owned(), "target-with-prefix".to_owned()]
+            )]
+        );
+
+        let short = Probe::with(&geometry(100, 1024));
+        assert!(
+            verify_size(
+                &short,
+                FsKind::Ext,
+                device,
+                100 * 1024 + 1024,
+                SizeDirection::Grow
+            )
+            .is_err()
+        );
+
+        let ntfs = Probe::with(
+            "Current volume size: 104857600 bytes (105 MB)\nCluster size               : 4096 bytes\n",
+        );
+        assert!(
+            verify_size(
+                &ntfs,
+                FsKind::Ntfs,
+                device,
+                104_857_600,
+                SizeDirection::Grow
+            )
+            .is_ok()
+        );
+        assert_eq!(ntfs.calls()[0].0, Program::Ntfsresize);
+
+        let btrfs = Probe::with("sectorsize             4096\ntotal_bytes            104857600\n");
+        assert!(
+            verify_size(
+                &btrfs,
+                FsKind::Btrfs,
+                device,
+                104_857_600,
+                SizeDirection::Shrink
+            )
+            .is_ok()
+        );
+        assert_eq!(btrfs.calls()[0].0, Program::Btrfs);
+
+        let mount = Path::new("/mnt");
+        let xfs = Probe::with("data     bsize=4096 blocks=25600\n");
+        assert!(verify_size(&xfs, FsKind::Xfs, mount, 4096 * 25600, SizeDirection::Grow).is_ok());
+        assert_eq!(
+            xfs.calls(),
+            vec![(Program::XfsGrowfs, vec!["-n".to_owned(), "/mnt".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn a_family_without_a_probe_is_unsupported_not_success() {
+        let probe = Probe::default();
+        let error = verify_size(
+            &probe,
+            FsKind::F2fs,
+            Path::new("target-with-prefix"),
+            1 << 20,
+            SizeDirection::Grow,
+        )
+        .expect_err("没有探针必须报错");
+        assert!(matches!(error, ExecError::Unsupported(_)), "{error:?}");
+        assert!(probe.calls().is_empty(), "没有探针时不得调用工具");
+    }
+
+    #[test]
+    fn ntfs_shrink_readback_requires_current_volume_size() {
+        let run = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "Current volume size: 104857600 bytes (105 MB)\n".to_owned(),
+            stderr: String::new(),
+        };
+        assert!(
+            verify_ntfs_size(&run, 104_857_600, SizeDirection::Shrink).is_ok(),
+            "恰好相等应通过"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_599, SizeDirection::Shrink).is_err(),
+            "卷仍大于请求值应拒绝"
+        );
+        let missing = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "Volume: data\n".to_owned(),
+            stderr: String::new(),
+        };
+        assert!(
+            verify_ntfs_size(&missing, 104_857_600, SizeDirection::Shrink).is_err(),
+            "字段缺失必须拒绝而不猜"
+        );
+    }
+
+    #[test]
+    fn ntfs_grow_readback_requires_the_volume_to_reach_the_partition() {
+        let run = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "Current volume size: 104857600 bytes (105 MB)\n\
+                     Cluster size               : 4096 bytes\n"
+                .to_owned(),
+            stderr: String::new(),
+        };
+        assert!(
+            verify_ntfs_size(&run, 104_857_600, SizeDirection::Grow).is_ok(),
+            "长到分区末尾应通过"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_600 + 2048, SizeDirection::Grow).is_ok(),
+            "落在分配单元内应通过"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_600 + 4096, SizeDirection::Grow).is_err(),
+            "仍短一个分配单元应拒绝"
+        );
+        assert!(
+            verify_ntfs_size(&run, 104_857_599, SizeDirection::Grow).is_err(),
+            "卷大于目标应拒绝"
+        );
+    }
+
+    #[test]
+    fn write_class_programs_are_named_and_bounded_by_the_token() {
+        use diskedit_core::fs::Access;
+        // 执行器只经 Program 身份调用外部工具。写类工具都带写令牌参数，且文件系统
+        // 改写后以尺寸探针回读核对；只读探针不改变目标。
+        assert_eq!(Program::Dumpe2fs.access(), Access::ReadOnly);
+        for program in [Program::E2fsck, Program::Resize2fs, Program::Mke2fs] {
+            assert_eq!(
+                program.access(),
+                Access::WritesTarget,
+                "{program:?} 写目标，必须在写令牌包围下执行"
+            );
+        }
+        let filled = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "Block count:   16\nBlock size:    512\n".to_owned(),
+            stderr: String::new(),
+        };
+        assert!(verify_ext_size(&filled, 16 * 512).is_ok());
+    }
+
+    #[test]
+    fn a_tool_without_an_exit_status_is_indeterminate() {
+        use crate::platform::PlatformError;
+
+        let done = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(matches!(
+            run_outcome(Program::Resize2fs, Ok(done.clone())),
+            ToolDisposition::Done(_)
+        ));
+
+        let failed = ToolRun {
+            outcome: ToolOutcome::Failed(1),
+            ..done.clone()
+        };
+        assert!(matches!(
+            run_outcome(Program::Resize2fs, Ok(failed)),
+            ToolDisposition::Failed(_)
+        ));
+
+        let signalled = ToolRun {
+            outcome: ToolOutcome::Indeterminate(IndeterminateReason::Signaled),
+            ..done
+        };
+        assert!(matches!(
+            run_outcome(Program::Resize2fs, Ok(signalled)),
+            ToolDisposition::Indeterminate(_)
+        ));
+
+        assert!(matches!(
+            run_outcome(
+                Program::Resize2fs,
+                Err(PlatformError::not_supported("no tool"))
+            ),
+            ToolDisposition::NotStarted(_)
+        ));
+    }
+
+    #[test]
+    fn a_repaired_filesystem_is_a_success_and_a_later_failure_is_partial() {
+        // 脏 ext 上检查器会报 1（已修复）；那是成功，修复本身已写目标。
+        let repaired = ToolRun {
+            outcome: ToolOutcome::Failed(1),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(matches!(
+            run_outcome(Program::E2fsck, Ok(repaired)),
+            ToolDisposition::Done(_)
+        ));
+        // 4 表示存在未修复的错误：不得当作修复成功。
+        let uncorrected = ToolRun {
+            outcome: ToolOutcome::Failed(4),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(matches!(
+            run_outcome(Program::E2fsck, Ok(uncorrected)),
+            ToolDisposition::Failed(_)
+        ));
+        assert!(exit_is_clean(Program::E2fsck, 2));
+        assert!(!exit_is_clean(Program::Resize2fs, 1));
+    }
+
+    #[test]
+    fn the_size_readback_accepts_only_a_filled_filesystem() {
+        let filled = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "Block count:              12288\nBlock size:               4096\n".to_owned(),
+            stderr: String::new(),
+        };
+        assert!(verify_ext_size(&filled, 12288 * 4096).is_ok());
+        // 比目标小了一整块以上：没有长满。
+        assert!(verify_ext_size(&filled, 12288 * 4096 + 4096).is_err());
+        // 超出目标：不得接受。
+        assert!(verify_ext_size(&filled, 12288 * 4096 - 4096).is_err());
+        // 输出里没有几何：无法核对，按错误交回。
+        let silent = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(verify_ext_size(&silent, 4096).is_err());
+    }
+
+    #[test]
+    fn a_btrfs_shrink_only_requires_the_filesystem_to_fit() {
+        let superblock = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "total_bytes\t\t  104857600\nsectorsize\t\t\t4096\n".to_owned(),
+            stderr: String::new(),
+        };
+        // 收缩：只要不大于请求值就成立，内核可能缩到更小的可用尺寸。
+        assert!(verify_btrfs_size(&superblock, 104857600, true).is_ok());
+        assert!(verify_btrfs_size(&superblock, 209715200, true).is_ok());
+        // 仍比请求值大：分区不能缩进去。
+        assert!(verify_btrfs_size(&superblock, 52428800, true).is_err());
+        // 扩容：必须覆盖到区间末端（允许最后一个 sectorsize 内的取整）。
+        assert!(verify_btrfs_size(&superblock, 104857600, false).is_ok());
+        assert!(verify_btrfs_size(&superblock, 104857600 + 4095, false).is_ok());
+        assert!(verify_btrfs_size(&superblock, 104857600 + 4096, false).is_err());
+        assert!(verify_btrfs_size(&superblock, 104857600 - 4096, false).is_err());
+        // 输出里没有超级块字段：无法核对，按错误交回。
+        let silent = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(verify_btrfs_size(&silent, 104857600, true).is_err());
+    }
+
+    #[test]
+    fn an_xfs_grow_is_verified_by_the_data_geometry() {
+        // 真实探针输出形态：data 行给出块大小与块数。
+        let probe = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "meta-data=loop0p1              isize=512    agcount=5, agsize=20480 blks\n\
+                     data     =                       bsize=4096   blocks=102139, imaxpct=25\n\
+                     naming   =version 2              bsize=4096   ascii-ci=0, ftype=1\n\
+                     log      =internal log           bsize=4096   blocks=16384, version=2\n"
+                .to_owned(),
+            stderr: String::new(),
+        };
+        let total = 102139 * 4096;
+        assert!(verify_xfs_size(&probe, total).is_ok());
+        // 分区末尾最多差一个块：仍算长到位。
+        assert!(verify_xfs_size(&probe, total + 4095).is_ok());
+        assert!(verify_xfs_size(&probe, total + 4096).is_err());
+        assert!(verify_xfs_size(&probe, total - 4096).is_err());
+        // 输出里没有 data 行：不能凭工具退出码当作成功。
+        let silent = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(verify_xfs_size(&silent, total).is_err());
+        assert!(xfs_geometry("log =internal log bsize=4096 blocks=16384").is_none());
+    }
+}

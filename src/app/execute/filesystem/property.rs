@@ -368,3 +368,360 @@ pub(super) fn uuid_verdict(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use diskedit_core::fs::{ContentKind, FsKind, Program};
+
+    use super::super::testing::{Probe, tool_run};
+    use super::*;
+    use crate::app::decide::PropertyValue;
+    use crate::app::observe::ContentProperty;
+    use crate::platform::{ToolOutcome, ToolRun};
+
+    #[test]
+    fn label_commands_follow_each_family() {
+        let device = Path::new("fake1");
+        let label = PropertyValue::Text("LABEL".to_owned());
+        for (kind, program, args) in [
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                Program::Tune2fs,
+                vec!["-L", "LABEL", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Xfs),
+                Program::XfsAdmin,
+                vec!["-L", "LABEL", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Btrfs),
+                Program::Btrfs,
+                vec!["filesystem", "label", "fake1", "LABEL"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Ntfs),
+                Program::Ntfslabel,
+                vec!["fake1", "LABEL"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Vfat),
+                Program::Fatlabel,
+                vec!["fake1", "LABEL"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Exfat),
+                Program::Exfatlabel,
+                vec!["fake1", "LABEL"],
+            ),
+            (
+                ContentKind::Swap,
+                Program::Swaplabel,
+                vec!["-L", "LABEL", "fake1"],
+            ),
+        ] {
+            let (got_program, got_args) =
+                attr_invocation(ContentProperty::Label, &label, kind, device).expect("有工具");
+            assert_eq!(got_program, program, "{kind:?}");
+            assert_eq!(got_args, args, "{kind:?}");
+        }
+        // 非文本形态写不了卷标。
+        assert!(
+            attr_invocation(
+                ContentProperty::Label,
+                &PropertyValue::Generate,
+                ContentKind::Filesystem(FsKind::Ext),
+                device
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn label_readback_invocation_follows_the_archive() {
+        let device = Path::new("fake1");
+        for (kind, program, args) in [
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                Program::Tune2fs,
+                vec!["-l", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Xfs),
+                Program::XfsAdmin,
+                vec!["-l", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Btrfs),
+                Program::Btrfs,
+                vec!["filesystem", "show", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Ntfs),
+                Program::Ntfslabel,
+                vec!["fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Vfat),
+                Program::Fatlabel,
+                vec!["fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Exfat),
+                Program::Exfatlabel,
+                vec!["fake1"],
+            ),
+            (ContentKind::Swap, Program::Swaplabel, vec!["fake1"]),
+        ] {
+            let (got_program, got_args, _) =
+                label_read_invocation(kind, device).expect("档案登记了回读出口");
+            assert_eq!(got_program, program, "{kind:?}");
+            assert_eq!(got_args, args, "{kind:?}");
+        }
+        assert!(label_read_invocation(ContentKind::Unknown, device).is_none());
+    }
+
+    #[test]
+    fn label_output_is_parsed_per_the_registered_strategy() {
+        let device = Path::new("fake1");
+        let cases = [
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                "Filesystem volume name:   DATA\n",
+                "DATA",
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Xfs),
+                "label = \"DATA\"\n",
+                "DATA",
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Btrfs),
+                "Label: \"DATA\"  uuid: 12345678-0000-4000-8000-000000000000\n",
+                "DATA",
+            ),
+            (ContentKind::Filesystem(FsKind::Ntfs), "DATA\n", "DATA"),
+            (ContentKind::Filesystem(FsKind::Vfat), "DATA\n", "DATA"),
+            (
+                ContentKind::Filesystem(FsKind::Exfat),
+                "exfatprogs version : 1.2.2\nlabel: DATA\n",
+                "DATA",
+            ),
+            (ContentKind::Swap, "LABEL: SWAP\n", "SWAP"),
+        ];
+        for (kind, stdout, expected) in cases {
+            let (_, _, parse) = label_read_invocation(kind, device).expect("档案登记了回读出口");
+            assert_eq!(
+                label_from_output(parse, stdout),
+                Some(expected.to_owned()),
+                "{kind:?}"
+            );
+        }
+        // 原始行工具的空标签就是空白输出；空串归一为空标签。
+        let (_, _, ntfs_parse) =
+            label_read_invocation(ContentKind::Filesystem(FsKind::Ntfs), device).expect("");
+        assert_eq!(label_from_output(ntfs_parse, ""), Some(String::new()));
+        // 空标签工具回 `<none>`，归一为空串；输出里找不到登记的前缀则解析不出。
+        let (_, _, ext_parse) =
+            label_read_invocation(ContentKind::Filesystem(FsKind::Ext), device).expect("");
+        assert_eq!(
+            label_from_output(ext_parse, "Filesystem volume name:   <none>\n"),
+            Some(String::new())
+        );
+        assert_eq!(label_from_output(ext_parse, "noise\n"), None);
+    }
+
+    fn label_probe(replies: Vec<ToolRun>) -> Probe {
+        Probe::with_replies(replies)
+    }
+
+    #[test]
+    fn set_label_is_confirmed_by_a_read_back_matching_value() {
+        let probe = label_probe(vec![
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "Filesystem volume name:   DATA\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let calls = probe.calls();
+        assert_eq!(calls.len(), 2, "写后必须再回读一次");
+        assert_eq!(calls[0].0, Program::Tune2fs);
+        assert_eq!(calls[0].1, vec!["-L", "DATA", "fake1"]);
+        assert_eq!(calls[1].0, Program::Tune2fs);
+        assert_eq!(calls[1].1, vec!["-l", "fake1"]);
+    }
+
+    #[test]
+    fn a_label_write_whose_read_back_disagrees_is_refused() {
+        let probe = label_probe(vec![
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "Filesystem volume name:   OLD\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+        assert_eq!(probe.calls().len(), 2, "不一致也要走写完回读");
+    }
+
+    #[test]
+    fn an_unparseable_label_read_back_is_not_a_success() {
+        let probe = label_probe(vec![
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "completely unrecognized output\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+    }
+
+    #[test]
+    fn a_label_read_back_with_a_failed_exit_is_refused() {
+        let probe = label_probe(vec![
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Failed(2), "still old label\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+    }
+
+    #[test]
+    fn uuid_commands_follow_each_request_form() {
+        let device = Path::new("fake1");
+        let uuid = PropertyValue::Text("00010203-0405-0607-0809-0a0b0c0d0e0f".to_owned());
+        let generate = PropertyValue::Generate;
+        for (kind, value, program, args) in [
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                &uuid,
+                Program::Tune2fs,
+                vec!["-U", "00010203-0405-0607-0809-0a0b0c0d0e0f", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Ext),
+                &generate,
+                Program::Tune2fs,
+                vec!["-U", "random", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Xfs),
+                &generate,
+                Program::XfsAdmin,
+                vec!["-U", "generate", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Btrfs),
+                &generate,
+                Program::Btrfstune,
+                vec!["-f", "-u", "fake1"],
+            ),
+            (
+                ContentKind::Swap,
+                &uuid,
+                Program::Swaplabel,
+                vec!["-U", "00010203-0405-0607-0809-0a0b0c0d0e0f", "fake1"],
+            ),
+            (
+                ContentKind::Filesystem(FsKind::Ntfs),
+                &generate,
+                Program::Ntfslabel,
+                vec!["--new-serial", "fake1"],
+            ),
+        ] {
+            let (got_program, got_args) =
+                attr_invocation(ContentProperty::Uuid, value, kind, device).expect("有工具");
+            assert_eq!(got_program, program, "{kind:?}");
+            assert_eq!(got_args, args, "{kind:?}");
+        }
+        // ntfs 的显式值、swap 的生成形式都没有工具：绝不静默降级。
+        assert!(
+            attr_invocation(
+                ContentProperty::Uuid,
+                &uuid,
+                ContentKind::Filesystem(FsKind::Ntfs),
+                device
+            )
+            .is_none()
+        );
+        assert!(
+            attr_invocation(ContentProperty::Uuid, &generate, ContentKind::Swap, device).is_none()
+        );
+    }
+
+    #[test]
+    fn uuids_are_read_back_from_each_tool_output() {
+        let ext = "Filesystem UUID: 4d4f4e4b-0000-4000-8000-000000000000\n";
+        assert_eq!(
+            uuid_from_output(ContentKind::Filesystem(FsKind::Ext), ext).as_deref(),
+            Some("4d4f4e4b000040008000000000000000")
+        );
+        let xfs = "name = fake1\nUUID = 4d4f4e4b-0000-4000-8000-000000000000\n";
+        assert_eq!(
+            uuid_from_output(ContentKind::Filesystem(FsKind::Xfs), xfs).as_deref(),
+            Some("4d4f4e4b000040008000000000000000")
+        );
+        let swap = "LABEL: SWAP\nUUID: 4d4f4e4b-0000-4000-8000-000000000000\n";
+        assert_eq!(
+            uuid_from_output(ContentKind::Swap, swap).as_deref(),
+            Some("4d4f4e4b000040008000000000000000")
+        );
+        let btrfs = "\tdevid    1 size 100MiB used 5MiB path fake1\n\tuuid: 4d4f4e4b-0000-4000-8000-000000000000\n";
+        assert_eq!(
+            uuid_from_output(ContentKind::Filesystem(FsKind::Btrfs), btrfs).as_deref(),
+            Some("4d4f4e4b000040008000000000000000")
+        );
+        assert!(uuid_from_output(ContentKind::Filesystem(FsKind::Ntfs), "").is_none());
+    }
+
+    #[test]
+    fn uuid_verdict_separates_explicit_from_generated() {
+        let want = PropertyValue::Text("4d4f4e4b-0000-4000-8000-000000000000".to_owned());
+        // 大小写与分隔符差异不算不同。
+        assert!(uuid_verdict(&want, None, "4D4F4E4B000040008000000000000000").is_ok());
+        assert!(uuid_verdict(&want, None, "11111111-1111-4111-8111-111111111111").is_err());
+        // 生成值必须真的变了："工具退 0 但没写"在这里失败。
+        assert!(
+            uuid_verdict(
+                &PropertyValue::Generate,
+                Some("4d4f4e4b-0000-4000-8000-000000000000"),
+                "4d4f4e4b-0000-4000-8000-000000000000"
+            )
+            .is_err()
+        );
+        assert!(
+            uuid_verdict(
+                &PropertyValue::Generate,
+                Some("4d4f4e4b-0000-4000-8000-000000000000"),
+                "11111111-1111-4111-8111-111111111111"
+            )
+            .is_ok()
+        );
+    }
+}

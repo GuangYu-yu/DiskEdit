@@ -406,3 +406,103 @@ pub(super) fn run_online_carrier(
         Err(error) => Err((ExecError::Postcondition(error.to_string()), true)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use diskedit_core::fs::{ContentKind, FsKind, Program, online_grow, profile};
+
+    use super::*;
+
+    /// 一个在线步骤的现场事实；路径都是常量，生命周期足够跑完用例。
+    fn online_step_facts(filesystem: FsKind, shrink: bool) -> Online<'static> {
+        Online {
+            mount_point: Path::new("/mnt"),
+            device: Path::new("dev0"),
+            disk: Path::new("disk0"),
+            partition: 1,
+            filesystem,
+            bytes: 64 << 20,
+            shrink,
+        }
+    }
+
+    #[test]
+    fn online_capabilities_come_from_the_matrix_not_a_second_table() {
+        for filesystem in FsKind::ALL {
+            let kind = ContentKind::Filesystem(filesystem);
+            let grow = online_step_facts(filesystem, false);
+            match (online_grow(kind).program(), online_invocation(&grow)) {
+                (Some(expected), Some((program, _))) => {
+                    assert_eq!(program, expected, "{filesystem:?} 的程序必须来自档案表")
+                }
+                (None, None) => assert!(
+                    online_grow(kind).reason().is_some(),
+                    "{filesystem:?} 没有在线程序时必须带理由"
+                ),
+                (expected, got) => {
+                    panic!("{filesystem:?} 的执行能力与档案表不一致：表 {expected:?}，执行 {got:?}")
+                }
+            }
+            let shrink = online_step_facts(filesystem, true);
+            let shrink_expected =
+                filesystem == FsKind::Btrfs && profile(kind).shrink.is_supported();
+            assert_eq!(
+                online_invocation(&shrink).is_some(),
+                shrink_expected,
+                "{filesystem:?} 的在线收缩只由档案表同时允许时成立"
+            );
+        }
+    }
+
+    #[test]
+    fn online_grow_hands_the_tool_the_device_or_the_mount_point_it_asks_for() {
+        let ext =
+            online_invocation(&online_step_facts(FsKind::Ext, false)).expect("ext 有在线扩容");
+        assert_eq!(ext.0, Program::Resize2fs);
+        assert_eq!(ext.1, vec!["dev0".to_owned()]);
+
+        let xfs =
+            online_invocation(&online_step_facts(FsKind::Xfs, false)).expect("xfs 有在线扩容");
+        assert_eq!(xfs.0, Program::XfsGrowfs);
+        assert_eq!(xfs.1, vec!["/mnt".to_owned()]);
+
+        let btrfs =
+            online_invocation(&online_step_facts(FsKind::Btrfs, false)).expect("btrfs 有在线扩容");
+        assert_eq!(
+            btrfs.1,
+            vec![
+                "filesystem".to_owned(),
+                "resize".to_owned(),
+                "max".to_owned(),
+                "/mnt".to_owned()
+            ]
+        );
+
+        let shrink = online_invocation(&online_step_facts(FsKind::Btrfs, true))
+            .expect("挂载中的 btrfs 可以收缩");
+        assert_eq!(
+            shrink.1,
+            vec![
+                "filesystem".to_owned(),
+                "resize".to_owned(),
+                "65536k".to_owned(),
+                "/mnt".to_owned()
+            ]
+        );
+
+        // 档案表判为不支持的内容不给出程序，并按表里的原话拒绝。
+        for filesystem in [FsKind::Ntfs, FsKind::F2fs, FsKind::Vfat] {
+            let facts = online_step_facts(filesystem, false);
+            assert!(
+                online_invocation(&facts).is_none(),
+                "{filesystem:?} 不得凭空得到在线程序"
+            );
+            assert!(
+                online_refusal(&facts).len() > 20,
+                "{filesystem:?} 的拒绝理由过短"
+            );
+        }
+    }
+}

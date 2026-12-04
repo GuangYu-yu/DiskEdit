@@ -127,3 +127,57 @@ pub(super) fn plan_relocations(
     planned.sort_by_key(|relocation| std::cmp::Reverse(relocation.old_start));
     Ok(planned)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::app::decide::plan::step::{Displacement, StepKind};
+
+    use super::*;
+
+    #[test]
+    fn relocation_tail_covers_tail_gap_and_empty_right() {
+        // 末端落在 last usable 之内：余量即 last usable 与最远占用末端之差。
+        assert_eq!(relocation_tail(&[(2048u64, 4096u64)], 1024, 5000), 904);
+        // 右侧无占用：盘尾余量即 last usable。
+        assert_eq!(relocation_tail(&[], 1024, 5000), 5000);
+    }
+
+    #[test]
+    fn a_relocation_carries_its_signed_displacement() {
+        let right = Relocation {
+            index: 0,
+            number: 2,
+            old_start: 100,
+            new_start: 300,
+            sectors: 50,
+            ntfs_hidden: false,
+        };
+        let step = right.step(512).expect("可搬");
+        let StepKind::MovePartition {
+            offset_sectors,
+            source_lba,
+            ..
+        } = step.kind
+        else {
+            panic!("搬移步骤");
+        };
+        assert_eq!(offset_sectors, 200);
+        assert_eq!(source_lba, 100);
+
+        // 位移量小于长度：自重叠，方向仍由带符号位移给出。
+        let overlap = Relocation {
+            index: 0,
+            number: 2,
+            old_start: 100,
+            new_start: 120,
+            sectors: 50,
+            ntfs_hidden: false,
+        };
+        assert!(
+            Displacement::between(overlap.old_start, overlap.new_start)
+                .expect("可表示")
+                .overlaps(overlap.sectors)
+        );
+        assert!(overlap.step(512).is_ok());
+    }
+}

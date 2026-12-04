@@ -35,3 +35,46 @@ pub(super) fn mkfs_invocation(
     }
     Some((program, args))
 }
+
+#[cfg(test)]
+mod tests {
+    use diskedit_core::fs::{MkfsKind, Program};
+
+    use super::*;
+
+    fn args_of(kind: MkfsKind, label: Option<&str>) -> (Program, Vec<String>) {
+        mkfs_invocation(kind, label).expect("家庭有建卷程序")
+    }
+
+    #[test]
+    fn mkfs_arguments_follow_the_family() {
+        assert_eq!(
+            args_of(MkfsKind::Ext4, None),
+            (Program::Mke2fs, vec!["-t".to_owned(), "ext4".to_owned()])
+        );
+        assert_eq!(
+            args_of(MkfsKind::Xfs, None),
+            (Program::MkfsXfs, vec!["-f".to_owned()])
+        );
+        assert_eq!(
+            args_of(MkfsKind::Btrfs, None),
+            (Program::MkfsBtrfs, vec!["-f".to_owned()])
+        );
+        assert_eq!(
+            args_of(MkfsKind::F2fs, Some("data")),
+            (
+                Program::MkfsF2fs,
+                vec!["-f".to_owned(), "-l".to_owned(), "data".to_owned()]
+            )
+        );
+        assert_eq!(
+            args_of(MkfsKind::Vfat, Some("BOOT")),
+            (Program::MkfsVfat, vec!["-n".to_owned(), "BOOT".to_owned()])
+        );
+    }
+
+    #[test]
+    fn lvm_mkfs_has_no_tool() {
+        assert!(mkfs_invocation(MkfsKind::Lvm2Pv, None).is_none());
+    }
+}

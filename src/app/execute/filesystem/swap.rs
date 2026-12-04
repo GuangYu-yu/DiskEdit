@@ -129,3 +129,49 @@ pub(super) fn rebuild(
         .map(|_| ())
         .map_err(|(error, _)| (error, true))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_rebuild_keeps_the_old_uuid_and_label() {
+        let mut fields = [0u8; 32];
+        for (at, byte) in fields.iter_mut().take(16).enumerate() {
+            *byte = u8::try_from(at).expect("下标可表示");
+        }
+        fields[16..21].copy_from_slice(b"SWAPL");
+        let identity = parse_swap_identity(&fields).expect("首部可解析");
+        assert_eq!(
+            identity.uuid.as_deref(),
+            Some("00010203-0405-0607-0809-0a0b0c0d0e0f")
+        );
+        assert_eq!(identity.label.as_deref(), Some("SWAPL"));
+        assert_eq!(
+            swap_invocation(&identity),
+            vec![
+                "-U".to_owned(),
+                "00010203-0405-0607-0809-0a0b0c0d0e0f".to_owned(),
+                "-L".to_owned(),
+                "SWAPL".to_owned()
+            ]
+        );
+        // 全零首部：没有 UUID 也没有卷标，重建会生成新的，不传任何标志。
+        let blank = parse_swap_identity(&[0u8; 32]).expect("全零首部可解析");
+        assert_eq!(
+            blank,
+            SwapIdentity {
+                uuid: None,
+                label: None
+            }
+        );
+        assert!(swap_invocation(&blank).is_empty());
+    }
+
+    #[test]
+    fn a_non_utf8_swap_label_is_refused_instead_of_being_rewritten() {
+        let mut fields = [0u8; 32];
+        fields[16] = 0xff;
+        assert!(parse_swap_identity(&fields).is_err());
+    }
+}

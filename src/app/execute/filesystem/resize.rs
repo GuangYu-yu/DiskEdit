@@ -338,3 +338,109 @@ pub(super) fn run_checked<P: ToolRunner + ?Sized>(
         ToolDisposition::NotStarted(error) => Err((ExecError::from(error), false)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use diskedit_core::fs::{FsKind, Program};
+
+    use super::super::failure;
+    use super::super::testing::{Probe, fail_run, ok_run};
+    use super::*;
+    use crate::app::execute::{ExecError, FailureKind};
+    use crate::platform::Occupancy;
+
+    #[test]
+    fn grow_programs_are_fixed_per_family() {
+        let ext = grow_plan(FsKind::Ext).expect("ext 扩容");
+        match ext {
+            GrowPlan::InPlace(ops) => {
+                assert_eq!(ops[0].0, Program::E2fsck);
+                assert_eq!(ops[0].1, vec!["-fp".to_owned()]);
+                assert_eq!(ops[1].0, Program::Resize2fs);
+            }
+            GrowPlan::Mounted(_) => panic!("ext 不挂载扩容"),
+        }
+        match grow_plan(FsKind::Btrfs).expect("btrfs 扩容") {
+            GrowPlan::Mounted(ops) => {
+                assert_eq!(ops[0].0, Program::Btrfs);
+                assert_eq!(
+                    ops[0].1,
+                    vec![
+                        "filesystem".to_owned(),
+                        "resize".to_owned(),
+                        "max".to_owned()
+                    ]
+                );
+            }
+            GrowPlan::InPlace(_) => panic!("btrfs 经挂载扩容"),
+        }
+        assert!(grow_plan(FsKind::Vfat).is_none());
+        assert!(grow_plan(FsKind::Squashfs).is_none());
+    }
+
+    #[test]
+    fn a_used_btrfs_shrink_is_refused_as_occupied() {
+        let platform = Probe::default();
+        *platform.occupancy.lock().unwrap() = Some(Occupancy::Used {
+            evidence: "mounted at /mnt".to_owned(),
+        });
+        let (error, touched) = shrink(
+            &platform,
+            FsKind::Btrfs,
+            Path::new("fixture-partition"),
+            1 << 20,
+        )
+        .expect_err("使用中的 btrfs 不能收缩");
+        assert!(!touched, "占用拒绝不得声称写过字节");
+        assert!(matches!(error, ExecError::Occupied(_)), "{error:?}");
+        assert!(error.to_string().contains("unmount"), "{error}");
+        assert_eq!(
+            failure(error, false).failure(),
+            Some(FailureKind::Refused),
+            "占用必须按拒绝映射，而不是不支持"
+        );
+    }
+
+    #[test]
+    fn an_unknown_btrfs_usage_is_refused_as_occupancy_unknown() {
+        let platform = Probe::default();
+        *platform.occupancy.lock().unwrap() = Some(Occupancy::Unknown {
+            why: "the holders could not be read".to_owned(),
+        });
+        let (error, touched) = shrink(
+            &platform,
+            FsKind::Btrfs,
+            Path::new("fixture-partition"),
+            1 << 20,
+        )
+        .expect_err("占用未知的 btrfs 不能收缩");
+        assert!(!touched, "占用未知不得声称写过字节");
+        assert!(matches!(error, ExecError::UsageUnknown(_)), "{error:?}");
+        assert_eq!(
+            failure(error, false).failure(),
+            Some(FailureKind::Refused),
+            "占用未知必须按拒绝映射，与判定/预检一致"
+        );
+    }
+
+    #[test]
+    fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
+        let temp = PathBuf::from("target/fixtures/r14-mount-fail");
+        let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run()]);
+        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], None).is_err());
+        assert!(
+            fake.removed().is_empty(),
+            "卸载失败时临时目录必须保留，不得删除"
+        );
+    }
+
+    #[test]
+    fn unmount_success_removes_the_mount_temp_dir() {
+        let temp = PathBuf::from("target/fixtures/r14-mount-ok");
+        let fake = Probe::with_temp_dir(temp.clone(), vec![ok_run(), ok_run()]);
+        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], None).is_ok());
+        assert_eq!(fake.removed(), vec![temp]);
+    }
+}

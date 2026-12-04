@@ -57,3 +57,34 @@ pub(super) fn floor_to_unit(value: u64, unit: u64) -> u64 {
 pub(super) fn ceil_to_unit(value: u64, unit: u64) -> u64 {
     value.div_ceil(unit).saturating_mul(unit)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::SIGNATURE_SITE_BYTES;
+    use super::*;
+
+    #[test]
+    fn erase_ranges_protect_both_ends() {
+        let ranges = erase_ranges(64 << 20, 512).expect("区间");
+        assert_eq!(ranges.first().map(|range| range.0), Some(0));
+        assert_eq!(ranges.last().map(|range| range.0 + range.1), Some(64 << 20));
+        for &(offset, len) in &ranges {
+            assert_eq!(offset % 512, 0);
+            assert!(offset + len <= 64 << 20);
+        }
+    }
+
+    #[test]
+    fn erase_window_never_exceeds_the_partition() {
+        let ranges = erase_ranges(4096, 512).expect("区间");
+        assert_eq!(ranges, vec![(0, 4096)]);
+        assert!(erase_ranges(0, 512).is_err());
+    }
+
+    #[test]
+    fn units_round_as_expected() {
+        assert_eq!(floor_to_unit(4097, 512), 4096);
+        assert_eq!(ceil_to_unit(4097, 512), 4608);
+        assert_eq!(SIGNATURE_SITE_BYTES % 1024, 0);
+    }
+}

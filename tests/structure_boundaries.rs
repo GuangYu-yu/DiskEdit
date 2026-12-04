@@ -153,3 +153,29 @@ fn the_decide_root_holds_only_the_module_and_report_value() {
         "decide 根只允许 mod.rs 与 report_value.rs；新的判定域必须落成子目录，不能回到扁平文件"
     );
 }
+
+#[test]
+fn every_filesystem_capability_keeps_its_tests_next_to_it() {
+    let directory = manifest_dir().join("src/app/execute/filesystem");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&directory).expect("filesystem 目录可读") {
+        let path = entry.expect("目录项可读").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+            || matches!(name, "mod.rs" | "testing.rs")
+        {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("能力模块可读");
+        assert!(
+            source.contains("#[cfg(test)]\nmod tests {"),
+            "{} 必须把测试留在自己文件里；能力与用例分居两处会让拆分假成立",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 7, "至少应检查全部能力模块，实际 {checked}");
+}

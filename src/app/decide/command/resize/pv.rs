@@ -401,3 +401,34 @@ pub(super) fn pv_online_decide(
         ),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::proven::ExtentEnd;
+    use super::*;
+    use crate::app::lvm::LvmError;
+    use crate::app::observe::resize::LvmFacts;
+
+    fn lvm_facts(allocated_end: Result<u64, LvmError>) -> LvmFacts {
+        LvmFacts {
+            selection: None,
+            allocated_end,
+        }
+    }
+
+    #[test]
+    fn shrinking_a_pv_requires_a_proven_extent_end() {
+        // 读不到已分配末端：没有见证可构造，缩 PV 的步骤也就造不出来。
+        let unreadable = lvm_facts(Err(LvmError::Failed("pvs did not report".to_owned())));
+        assert!(
+            ExtentEnd::prove(&unreadable).is_err(),
+            "没有末端证明时不得缩 PV"
+        );
+        // 读到了，但末端越过新长度：拒绝。
+        let proven = ExtentEnd::prove(&lvm_facts(Ok(4096))).expect("有证明");
+        assert!(proven.fits_within(2048).is_err(), "末端越过新长度必须拒绝");
+        // 末端正好落在新长度内：允许。
+        let proven = ExtentEnd::prove(&lvm_facts(Ok(4096))).expect("有证明");
+        assert!(proven.fits_within(8192).is_ok());
+    }
+}
