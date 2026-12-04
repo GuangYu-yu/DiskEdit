@@ -24,6 +24,7 @@ pub const UNSUPPORTED: u8 = 6;
 /// 一次执行结果对应的退出码。
 pub fn exit_of(outcome: &Outcome) -> u8 {
     match outcome.state() {
+        // report-contract: RC-ROLLBACK-SUCCESS
         ExecutionState::Committed | ExecutionState::RolledBack => SUCCESS,
         ExecutionState::CommittedUnsynced | ExecutionState::NeedsRecovery => PARTIAL,
         ExecutionState::Armed => PARTIAL,
@@ -93,7 +94,7 @@ mod tests {
             (FailureKind::NeedsRecovery, PARTIAL),
             (FailureKind::Internal, INTERNAL),
         ] {
-            let outcome = Outcome::new(ExecutionState::Unwritten, Some(failure), None);
+            let outcome = Outcome::for_test(ExecutionState::Unwritten, Some(failure), None);
             assert_eq!(exit_of(&outcome), expected, "{failure:?}");
         }
     }
@@ -106,14 +107,14 @@ mod tests {
             (ExecutionState::CommittedUnsynced, PARTIAL),
             (ExecutionState::NeedsRecovery, PARTIAL),
         ] {
-            let outcome = Outcome::new(state, None, None);
+            let outcome = Outcome::for_test(state, None, None);
             assert_eq!(exit_of(&outcome), expected, "{state:?}");
         }
     }
 
     #[test]
     fn an_armed_state_is_partial_not_success() {
-        let outcome = Outcome::new(ExecutionState::Armed, None, None);
+        let outcome = Outcome::for_test(ExecutionState::Armed, None, None);
         assert_eq!(exit_of(&outcome), PARTIAL, "持锁待执行不得报成功");
         assert_ne!(exit_of(&outcome), SUCCESS);
     }

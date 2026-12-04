@@ -6,21 +6,15 @@ error[E0277]: the trait bound `WriteIdentity: From<Fingerprint>` is not satisfie
   |                 |
   |                 required by a bound introduced by this call
   |
-help: `WriteIdentity` implements trait `From<T>`
- --> src/app/decide/identity.rs
-  |
-  | impl From<StrongFingerprint> for WriteIdentity {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `From<StrongFingerprint>`
-...
-  | impl From<DeclaredIdentity> for WriteIdentity {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `From<DeclaredIdentity>`
+  = help: the following other types implement trait `From<T>`:
+            `WriteIdentity` implements `From<DeclaredIdentity>`
+            `WriteIdentity` implements `From<StrongFingerprint>`
   = note: required for `Fingerprint` to implement `Into<WriteIdentity>`
 note: required by a bound in `Plan::write`
- --> src/app/decide/plan.rs
+ --> src/app/decide/plan/model.rs
   |
-  | impl Plan {
-...
   |     pub fn write(
+  |            ----- required by a bound in this associated function
   |         steps: Vec<Step>,
   |         identity: impl Into<WriteIdentity>,
   |                        ^^^^^^^^^^^^^^^^^^^ required by this bound in `Plan::write`

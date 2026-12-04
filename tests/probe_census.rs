@@ -75,7 +75,7 @@ struct Site {
 const SITES: &[Site] = &[
     // tool_available —— 取反即报错/缺失
     Site {
-        path: "src/app/lvm.rs",
+        path: "src/app/lvm/mod.rs",
         probe: Probe::ToolAvailable,
         form: Form::NegatedErr,
         anchor: "!platform.tool_available(program)",
@@ -88,7 +88,7 @@ const SITES: &[Site] = &[
     },
     // tool_available —— 匹配守卫：真走原生，否则降级载体/不支持
     Site {
-        path: "src/app/execute/filesystem.rs",
+        path: "src/app/execute/filesystem/online.rs",
         probe: Probe::ToolAvailable,
         form: Form::MatchGuard,
         anchor: "if platform.tool_available(program)",
@@ -132,7 +132,7 @@ const SITES: &[Site] = &[
     },
     // filesystem_ready —— 只作 capability_refusal 入参
     Site {
-        path: "src/app/execute/filesystem.rs",
+        path: "src/app/execute/filesystem/mod.rs",
         probe: Probe::FilesystemReady,
         form: Form::CapabilityArgument,
         anchor: "platform.filesystem_ready(target)",
@@ -197,37 +197,37 @@ const SITES: &[Site] = &[
     },
     // is_partition_node —— 快照字段在判定层守卫/资格排除
     Site {
-        path: "src/app/decide/edit.rs",
+        path: "src/app/decide/command/edit.rs",
         probe: Probe::IsPartitionNode,
         form: Form::DecisionGuard,
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/new.rs",
+        path: "src/app/decide/command/new.rs",
         probe: Probe::IsPartitionNode,
         form: Form::DecisionGuard,
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/undo.rs",
+        path: "src/app/decide/admission/undo.rs",
         probe: Probe::IsPartitionNode,
         form: Form::DecisionGuard,
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/filesystem.rs",
+        path: "src/app/decide/command/filesystem.rs",
         probe: Probe::IsPartitionNode,
         form: Form::DecisionGuard,
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/resize.rs",
+        path: "src/app/decide/command/resize/mod.rs",
         probe: Probe::IsPartitionNode,
         form: Form::DecisionGuard,
         anchor: "if snapshot.is_partition_node",
     },
     Site {
-        path: "src/app/decide/resize.rs",
+        path: "src/app/decide/command/resize/pv.rs",
         probe: Probe::IsPartitionNode,
         form: Form::EligibilityGuard,
         anchor: "snapshot.is_partition_node",

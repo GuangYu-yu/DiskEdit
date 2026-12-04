@@ -1,6 +1,6 @@
 //! 拒绝成因退出码穷尽：每个 [`Refusal`] 变体都映射到非 SUCCESS 的退出码。
 //!
-//! 变体名从 `src/app/decide/refusal.rs` 源码文本枚举（与 `refusal_surface` 同款做法），
+//! 变体名从 `src/app/decide/plan/refusal.rs` 源码文本枚举（与 `refusal_surface` 同款做法），
 //! 登记表逐条用最小构造值实例化并交给 `exit_of_refusal` 映射。源码里新增变体而登记表
 //! 未跟上，或某个变体被映射成 SUCCESS，闸即报红；不许因为构造成本高而漏登变体。
 
@@ -135,7 +135,7 @@ const REGISTRY: &[RegistryEntry] = &[
 #[test]
 fn every_refusal_variant_is_registered_and_maps_to_a_non_success_code() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = std::fs::read_to_string(base.join("src/app/decide/refusal.rs"))
+    let source = std::fs::read_to_string(base.join("src/app/decide/plan/refusal.rs"))
         .unwrap_or_else(|error| panic!("读 refusal.rs 失败: {error}"));
     let enumerated = support::enum_variants(&support::code_only(&source), "Refusal");
     assert!(!enumerated.is_empty(), "未能从 refusal.rs 解析出任何变体");

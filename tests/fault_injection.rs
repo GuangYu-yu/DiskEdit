@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use diskedit::app::decide::plan::PartitionGeometry;
-use diskedit::app::decide::step::TableSegment;
+use diskedit::app::decide::plan::model::PartitionGeometry;
+use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
@@ -24,7 +24,7 @@ use diskedit::platform::{
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{FrameKind, RecoveryExpectation, RecoveryPlan, decode, recover};
+use diskedit_core::record::{Disposition, FrameKind, RecoveryExpectation, decode, recover};
 use diskedit_core::region::Region;
 use diskedit_core::table::stamp::{stamp_regions, table_stamp};
 
@@ -216,67 +216,19 @@ impl Memory {
     }
 }
 
-impl Platform for Memory {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(FaultTarget {
-            bytes: Arc::clone(&self.target),
-            faults: Arc::clone(&self.faults),
-            counts: Arc::clone(&self.counts),
-            sector: self.sector,
-            kind: self.kind,
-            identity: self.current_identity(),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(FaultTarget {
-            bytes: Arc::clone(&self.target),
-            faults: Arc::clone(&self.faults),
-            counts: Arc::clone(&self.counts),
-            sector: self.sector,
-            kind: self.kind,
-            identity: self.current_identity(),
-        }))
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.kind
-    }
-    fn filesystem_ready(&self, _path: &Path) -> bool {
-        self.kind == TargetKind::BlockDevice
-    }
-    /// 这个假端口模拟一台可写宿主；平台能力门只应被它放过，而不是被宿主决定。
-    fn supports_writes(&self) -> bool {
-        true
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        if self.identity_failure {
-            return Err(PlatformError::parse("injected identity read failure"));
-        }
-        Ok(self.current_identity())
-    }
-    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
-        Ok(PartitionMount::NotMounted)
-    }
-    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-        Ok(false)
-    }
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(self.occupancy.lock().unwrap().clone())
-    }
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
+impl diskedit::platform::RecordStore for Memory {
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
+
     fn is_directory(&self, _path: &Path) -> bool {
         self.kind == TargetKind::File
     }
+
     fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
         Ok(self.scan_files.clone())
     }
+
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
         if self.read_failure {
             return Err(PlatformError::parse("injected record read failure"));
@@ -286,47 +238,7 @@ impl Platform for Memory {
             None => RecordEntry::Absent,
         })
     }
-    fn run(
-        &self,
-        _program: diskedit_core::fs::Program,
-        _args: &[String],
-        _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        Err(PlatformError::not_supported("no tools"))
-    }
-    fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-        false
-    }
-    fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
-        "unavailable"
-    }
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
-    }
-    /// 假端口模拟一台带分区节点的整盘：分区设备按真实命名规则派生（`memory1`），
-    /// 其占用与整盘同源。分区级占用探测（挂载/swap/holders）因此可以如常完成。
-    fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
-        let name = disk
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
-        Ok(disk.with_file_name(format!("{name}{number}")))
-    }
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        Ok(vec![0u8; len])
-    }
-    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-        Err(PlatformError::not_supported("no temp"))
-    }
+
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         let call = self.counts.state_writes.fetch_add(1, Ordering::SeqCst) + 1;
         if self.faults.fail_state_write == Some(call) {
@@ -338,6 +250,7 @@ impl Platform for Memory {
             .insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
     }
+
     fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         let call = self.counts.state_writes.fetch_add(1, Ordering::SeqCst) + 1;
         if self.faults.fail_state_write == Some(call) {
@@ -351,6 +264,7 @@ impl Platform for Memory {
             .extend_from_slice(bytes);
         Ok(())
     }
+
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
         let call = self.counts.state_removes.fetch_add(1, Ordering::SeqCst) + 1;
         if self.faults.fail_state_remove == Some(call) {
@@ -359,6 +273,7 @@ impl Platform for Memory {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
+
     fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
         let mut files = self.files.lock().unwrap();
         if let Some(bytes) = files.remove(from) {
@@ -366,14 +281,201 @@ impl Platform for Memory {
         }
         Ok(())
     }
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
-    }
+
     fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
         Ok(Box::new(Lock))
     }
 }
+
+impl diskedit::platform::ToolRunner for Memory {
+    fn run(
+        &self,
+        _program: diskedit_core::fs::Program,
+        _args: &[String],
+        _deadline: std::time::Duration,
+    ) -> PlatformResult<ToolRun> {
+        Err(PlatformError::not_supported("no tools"))
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
+        false
+    }
+
+    fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
+        "unavailable"
+    }
+
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        Ok(vec![0u8; len])
+    }
+}
+
+impl diskedit::platform::TargetIo for Memory {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(FaultTarget {
+            bytes: Arc::clone(&self.target),
+            faults: Arc::clone(&self.faults),
+            counts: Arc::clone(&self.counts),
+            sector: self.sector,
+            kind: self.kind,
+            identity: self.current_identity(),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(FaultTarget {
+            bytes: Arc::clone(&self.target),
+            faults: Arc::clone(&self.faults),
+            counts: Arc::clone(&self.counts),
+            sector: self.sector,
+            kind: self.kind,
+            identity: self.current_identity(),
+        }))
+    }
+
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.kind
+    }
+
+    /// 这个假端口模拟一台可写宿主；平台能力门只应被它放过，而不是被宿主决定。
+    fn supports_writes(&self) -> bool {
+        true
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        if self.identity_failure {
+            return Err(PlatformError::parse("injected identity read failure"));
+        }
+        Ok(self.current_identity())
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl diskedit::platform::OccupancyProbe for Memory {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(self.occupancy.lock().unwrap().clone())
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+}
+
+impl diskedit::platform::MountControl for Memory {
+    fn filesystem_ready(&self, _path: &Path) -> bool {
+        self.kind == TargetKind::BlockDevice
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::MountFacts> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
+        Ok(PartitionMount::NotMounted)
+    }
+
+    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+        Ok(false)
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(PlatformError::not_supported("no loop"))
+    }
+
+    /// 假端口模拟一台带分区节点的整盘：分区设备按真实命名规则派生（`memory1`），
+    /// 其占用与整盘同源。分区级占用探测（挂载/swap/holders）因此可以如常完成。
+    fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+        let name = disk
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
+        Ok(disk.with_file_name(format!("{name}{number}")))
+    }
+}
+
+impl diskedit::platform::CarrierHost for Memory {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported("no temp"))
+    }
+
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
+    }
+}
+
+impl diskedit::platform::PlatformRole for Memory {}
+
+impl Platform for Memory {}
 
 fn initial_bytes() -> Vec<u8> {
     (0..TOTAL).map(|i| (i % 251) as u8 ^ 0x5a).collect()
@@ -962,9 +1064,11 @@ fn a_commit_that_cannot_clear_its_record_leaves_a_terminal_record() {
         .get(&path)
         .cloned()
         .expect("清理失败后记录应留在原处");
-    assert_eq!(
-        recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL)),
-        RecoveryPlan::Committed,
+    assert!(
+        matches!(
+            recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL)),
+            Disposition::Discard { .. }
+        ),
         "删除记录前盘上必须已经是完整的已提交记录"
     );
 }

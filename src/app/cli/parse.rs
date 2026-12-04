@@ -15,6 +15,20 @@ use crate::app::observe::{
     SetKey, SetRequest, SizeSpec, StartSpec, TableFormat, TargetSpec, TypeSelector,
 };
 
+/// `resize --fs-only` 不接受的几何旗标，以及每个旗标在测试里需要的取值。
+///
+/// 解析器的拒绝循环与测试都读这一份：新增旗标只改这里，测试不会因为漏抄而继续绿。
+const FS_ONLY_REJECTED: &[(&str, Option<&str>)] = &[
+    ("--align", Some("1")),
+    ("--allow-move", None),
+    ("--chunk", Some("1")),
+    ("--dry-run", None),
+    ("--end", Some("1")),
+    ("--grow-lv", None),
+    ("--grow-to-end", None),
+    ("--lv", Some("vg/lv")),
+];
+
 /// 用法错误：外层打印到 stderr 并以 2 退出。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageError {
@@ -329,16 +343,7 @@ pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
 /// 挂载点在线形态 `<MOUNTPOINT> [BYTES]`；两者都不接受分区几何旗标。
 fn parse_resize_fs_only(tokens: &Tokens) -> Result<Request, UsageError> {
     confirm_gate(tokens, "resize", false)?;
-    for flag in [
-        "--align",
-        "--allow-move",
-        "--chunk",
-        "--dry-run",
-        "--end",
-        "--grow-lv",
-        "--grow-to-end",
-        "--lv",
-    ] {
+    for &(flag, _) in FS_ONLY_REJECTED {
         if tokens.has(flag) {
             return Err(UsageError::new(format!(
                 "`--fs-only` does not accept `{flag}`"
@@ -969,6 +974,39 @@ mod tests {
     fn parse_words(words: &[&str]) -> Result<Request, UsageError> {
         let args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
         parse(&args)
+    }
+
+    #[test]
+    fn fs_only_rejects_every_geometry_flag() {
+        // 拒绝循环里的每个旗标都要真的被拒绝，否则 `--fs-only` 会带着几何参数
+        // 静默走文件系统分支。
+        // 拒绝循环与解析器共用同一份旗标表：新增旗标只改表，测试不会漏抄。
+        for &(flag, value) in FS_ONLY_REJECTED {
+            let mut words = vec!["resize", "disk.img:1", "--fs-only", "--yes", flag];
+            if let Some(value) = value {
+                words.push(value);
+            }
+            let error = parse_words(&words)
+                .err()
+                .unwrap_or_else(|| panic!("`{flag}` 应被 `--fs-only` 拒绝"));
+            assert!(
+                error.message.contains(flag),
+                "`{flag}` 的拒绝文案应点名该旗标：{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn fs_only_accepts_no_fs_and_keeps_it_false() {
+        // DS-2 既有结论：`--no-fs` 在 fs-only 形态被收下但恒为 false，不改变行为。
+        let request =
+            parse_words(&["resize", "disk.img:1", "--fs-only", "--no-fs", "--yes"]).expect("合法");
+        let Command::Resize(resize) = request.command() else {
+            panic!("应走 resize");
+        };
+        assert!(resize.fs_only);
+        assert!(!resize.no_fs);
     }
 
     #[test]

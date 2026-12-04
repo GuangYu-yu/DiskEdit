@@ -50,17 +50,17 @@ const MINT_POINTS: &[Registration] = &[
     },
     Registration {
         name: "Plan",
-        path: "src/app/decide/plan.rs",
+        path: "src/app/decide/plan/model.rs",
         kind: Kind::Struct,
     },
     Registration {
         name: "Refusal",
-        path: "src/app/decide/refusal.rs",
+        path: "src/app/decide/plan/refusal.rs",
         kind: Kind::Enum,
     },
     Registration {
         name: "ConfirmedPlan",
-        path: "src/app/decide/confirmed.rs",
+        path: "src/app/decide/plan/confirmed.rs",
         kind: Kind::Struct,
     },
     Registration {
@@ -95,12 +95,12 @@ const MINT_POINTS: &[Registration] = &[
     },
     Registration {
         name: "DeclaredIdentity",
-        path: "src/app/decide/identity.rs",
+        path: "src/app/decide/plan/identity.rs",
         kind: Kind::Struct,
     },
     Registration {
         name: "WriteIdentity",
-        path: "src/app/decide/identity.rs",
+        path: "src/app/decide/plan/identity.rs",
         kind: Kind::Enum,
     },
     Registration {
@@ -115,7 +115,7 @@ const MINT_POINTS: &[Registration] = &[
     },
     Registration {
         name: "mount_source_eq",
-        path: "src/platform/linux/mod.rs",
+        path: "src/platform/linux/procfs.rs",
         kind: Kind::FreeFunction,
     },
     Registration {
@@ -125,7 +125,7 @@ const MINT_POINTS: &[Registration] = &[
     },
     Registration {
         name: "recover_write",
-        path: "src/app/decide/plan.rs",
+        path: "src/app/decide/plan/model.rs",
         kind: Kind::MintPoint,
     },
     Registration {
@@ -135,7 +135,7 @@ const MINT_POINTS: &[Registration] = &[
     },
     Registration {
         name: "from_declared",
-        path: "src/app/decide/identity.rs",
+        path: "src/app/decide/plan/identity.rs",
         kind: Kind::MintPoint,
     },
 ];

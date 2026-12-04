@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::platform::{
     DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry,
-    StateLock, TargetHandle, TargetKind, ToolRun,
+    StateLock, TargetHandle, TargetKind, ToolRun, ToolRunner,
 };
 
 mod identity;
@@ -26,68 +26,7 @@ mod record;
 #[derive(Debug, Default)]
 pub struct WindowsPlatform;
 
-impl Platform for WindowsPlatform {
-    fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        WindowsHandle::open(path.to_path_buf(), file)
-    }
-
-    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        WindowsHandle::open(path.to_path_buf(), file)
-    }
-
-    fn path_kind(&self, path: &Path) -> TargetKind {
-        match std::fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => TargetKind::File,
-            _ => TargetKind::Other,
-        }
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        // 本宿主的块设备没有可按路径打开的分区节点；`\\.\PhysicalDriveN` 不是
-        // 分区视图，不能当作分区节点。
-        false
-    }
-
-    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
-        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if !metadata.is_file() {
-            // 不是普通文件：目录、设备与管道都不该有记录身份。这里返回"不可比较"，
-            // 由上层按形态拒绝；不退回按路径派生身份，那会把不同的对象认成同一个。
-            return Ok(Fingerprint::unusable([0u8; 32]));
-        }
-        let file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
-        let (volume_serial, file_index) =
-            identity::file_id(&file).map_err(|error| PlatformError::io(path, error))?;
-        Ok(file_fingerprint(
-            u64::from(volume_serial),
-            file_index,
-            metadata.len(),
-        ))
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        // 本宿主没有 loop 设备，也没有可枚举的持有者视图：镜像被别的进程打开时
-        // 无从判定。返回未知而不是空闲，写路径据此拒绝而不是当作可以写。
-        Ok(Occupancy::Unknown {
-            why: "this host cannot enumerate the holders of an image file".to_owned(),
-        })
-    }
-
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Err(PlatformError::not_supported(
-            "this host cannot inspect content metadata inside an image",
-        ))
-    }
-
+impl crate::platform::RecordStore for WindowsPlatform {
     fn state_root(&self) -> Option<PathBuf> {
         if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
             return Some(PathBuf::from(root).join("diskedit"));
@@ -123,6 +62,29 @@ impl Platform for WindowsPlatform {
         record::rename(from, to)
     }
 
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        file.try_lock().map_err(|error| {
+            let kind = match error {
+                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock,
+                std::fs::TryLockError::Error(_) => io::ErrorKind::Other,
+            };
+            PlatformError::io(
+                path,
+                io::Error::new(kind, format!("another run holds the lock: {error}")),
+            )
+        })?;
+        Ok(Box::new(ExclusiveLock { _file: file }))
+    }
+}
+
+impl crate::platform::ToolRunner for WindowsPlatform {
     fn run(
         &self,
         _program: Program,
@@ -134,12 +96,153 @@ impl Platform for WindowsPlatform {
         ))
     }
 
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
     fn tool_available(&self, _program: Program) -> bool {
         false
     }
 
     fn tool_name(&self, _program: Program) -> &'static str {
         "unavailable"
+    }
+
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        random::bytes(len)
+    }
+}
+
+impl crate::platform::TargetIo for WindowsPlatform {
+    fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        WindowsHandle::open(path.to_path_buf(), file)
+    }
+
+    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        WindowsHandle::open(path.to_path_buf(), file)
+    }
+
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn path_kind(&self, path: &Path) -> TargetKind {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => TargetKind::File,
+            _ => TargetKind::Other,
+        }
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        // 本宿主的块设备没有可按路径打开的分区节点；`\\.\PhysicalDriveN` 不是
+        // 分区视图，不能当作分区节点。
+        false
+    }
+
+    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        if !metadata.is_file() {
+            // 不是普通文件：目录、设备与管道都不该有记录身份。这里返回"不可比较"，
+            // 由上层按形态拒绝；不退回按路径派生身份，那会把不同的对象认成同一个。
+            return Ok(Fingerprint::unusable([0u8; 32]));
+        }
+        let file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
+        let (volume_serial, file_index) =
+            identity::file_id(&file).map_err(|error| PlatformError::io(path, error))?;
+        Ok(file_fingerprint(
+            u64::from(volume_serial),
+            file_index,
+            metadata.len(),
+        ))
+    }
+
+    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
+        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
+    }
+}
+
+impl crate::platform::OccupancyProbe for WindowsPlatform {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        // 本宿主没有 loop 设备，也没有可枚举的持有者视图：镜像被别的进程打开时
+        // 无从判定。返回未知而不是空闲，写路径据此拒绝而不是当作可以写。
+        Ok(Occupancy::Unknown {
+            why: "this host cannot enumerate the holders of an image file".to_owned(),
+        })
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Err(PlatformError::not_supported(
+            "this host cannot inspect content metadata inside an image",
+        ))
+    }
+}
+
+impl crate::platform::MountControl for WindowsPlatform {
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> crate::platform::PlatformResult<bool> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> crate::platform::PlatformResult<()> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
     }
 
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
@@ -153,13 +256,13 @@ impl Platform for WindowsPlatform {
             "this host has no partition device nodes",
         ))
     }
+}
 
-    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
-        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
-    }
-
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        random::bytes(len)
+impl crate::platform::CarrierHost for WindowsPlatform {
+    fn carrier(
+        &self,
+    ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+        Ok(None)
     }
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
@@ -197,27 +300,13 @@ impl Platform for WindowsPlatform {
         // Windows 没有同一套属主/组/其他位语义；默认 ACL 即当前行为，不做位收敛。
         Ok(())
     }
+}
 
-    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        file.try_lock().map_err(|error| {
-            let kind = match error {
-                std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock,
-                std::fs::TryLockError::Error(_) => io::ErrorKind::Other,
-            };
-            PlatformError::io(
-                path,
-                io::Error::new(kind, format!("another run holds the lock: {error}")),
-            )
-        })?;
-        Ok(Box::new(ExclusiveLock { _file: file }))
-    }
+impl PlatformRole for WindowsPlatform {}
+
+impl Platform for WindowsPlatform {
+    // accepted-residual: D-4 — 显式保持“不支持”，不继承 Idle 默认体；
+    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
 }
 
 /// 句柄关闭即释放整文件锁。
@@ -357,6 +446,8 @@ impl TargetHandle for WindowsHandle {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::{RecordStore, TargetIo};
+
     use super::*;
     use crate::platform::RecordEntry;
 

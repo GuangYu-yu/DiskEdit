@@ -24,9 +24,12 @@ const ALL_FILES: support::WalkOptions = support::WalkOptions {
 const RETIRED: &[&str] = &[
     "src/app/carrier",
     "src/app/docsgen",
+    "src/docsgen.rs",
     "src/app/execute/steps",
     "src/app/execute/online",
     "src/app/decide/common",
+    "src/app/decide/plan.rs",
+    "src/app/decide/report.rs",
 ];
 
 /// 生产源码里不允许出现的临时标记。
@@ -164,15 +167,22 @@ fn readmes_name_the_binary_the_manifest_builds() {
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml 可读");
     let bin = manifest
         .split("[[bin]]")
-        .nth(1)
-        .and_then(|section| {
-            section.lines().find_map(|line| {
-                line.trim()
-                    .strip_prefix("name = ")
-                    .map(|value| value.trim_matches('"').to_owned())
-            })
+        .skip(1)
+        .find_map(|section| {
+            let mut name = None;
+            let mut is_product = false;
+            for line in section.lines() {
+                let line = line.trim();
+                if let Some(value) = line.strip_prefix("name = ") {
+                    name = Some(value.trim_matches('"').to_owned());
+                }
+                if line == "path = \"src/main.rs\"" {
+                    is_product = true;
+                }
+            }
+            is_product.then_some(name).flatten()
         })
-        .expect("Cargo.toml 必须显式声明 [[bin]] name");
+        .expect("Cargo.toml 必须显式声明产物二进制的 [[bin]] name");
     let expected = format!("target/release/{bin}");
     for readme in ["README.md", "README.zh-CN.md"] {
         let text = std::fs::read_to_string(root.join(readme))

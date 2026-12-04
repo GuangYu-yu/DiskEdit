@@ -5,7 +5,9 @@
 
 use diskedit_core::fs::{ContentKind, MountNeed, Program, Verb, catalog};
 
-use crate::platform::{MountFacts, Occupancy, Platform};
+use crate::platform::{
+    MountControl, MountFacts, Occupancy, OccupancyProbe, RecordStore, TargetIo, ToolRunner,
+};
 
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
@@ -52,8 +54,8 @@ pub struct FilesystemSnapshot {
 ///
 /// 目标是一个目录时先把它反查成挂载事实，再以所在整盘为现场：这样在线形态与
 /// 离线形态消费同一份分区事实。
-pub fn capture(
-    platform: &dyn Platform,
+pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized>(
+    platform: &P,
     request: &Request,
 ) -> Result<FilesystemSnapshot, CaptureError> {
     if let Some(path) = request.target()
@@ -121,8 +123,10 @@ pub fn capture(
 ///
 /// 在线形态的目标本来就挂载着，占用闸不适用；这里只如实记录"它挂在哪里、是哪
 /// 个分区的文件系统"。
-fn capture_mounted(
-    platform: &dyn Platform,
+fn capture_mounted<
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+>(
+    platform: &P,
     request: &Request,
     path: &std::path::Path,
 ) -> Result<FilesystemSnapshot, CaptureError> {
@@ -195,8 +199,8 @@ fn capture_mounted(
 
 /// 以整盘为现场：与整目标形态同一套打开规则（身份探测失败不折成无身份、
 /// 扇区尺寸不可知即拒绝、`--alias` 只用于自身证明不了身份的盘）。
-pub(super) fn open_disk(
-    platform: &dyn Platform,
+pub(super) fn open_disk<P: TargetIo + ?Sized>(
+    platform: &P,
     disk: &std::path::Path,
     request: &Request,
 ) -> Result<TargetFacts, CaptureError> {

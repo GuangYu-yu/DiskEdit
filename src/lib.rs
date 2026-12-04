@@ -6,7 +6,6 @@
 //! 每层内部的文件职责由各自的 `mod.rs` 说明。
 
 pub mod app;
-pub mod docsgen;
 pub mod platform;
 pub mod version;
 

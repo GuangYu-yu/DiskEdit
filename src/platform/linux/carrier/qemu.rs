@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use crate::platform::{PlatformError, PlatformResult, execution};
+use crate::platform::{PlatformError, PlatformResult, unix};
 
 use super::{direct_io_matches, fd_flags, protocol};
 
@@ -65,7 +65,7 @@ impl Guest {
         );
         let mut command = Command::new(&executable);
         command.args(&args);
-        execution::lock_environment(&mut command);
+        unix::process::lock_environment(&mut command);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -180,7 +180,7 @@ fn emulator(arch: &str) -> Option<(&'static str, &'static str, &'static str, &'s
 fn locate(name: &str) -> PlatformResult<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for directory in std::env::split_paths(&path) {
-        if !execution::is_trusted_tool_dir(&directory) {
+        if !unix::process::is_trusted_tool_dir(&directory) {
             continue;
         }
         if let Some(executable) =

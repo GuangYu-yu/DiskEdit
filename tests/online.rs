@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use diskedit::app::decide::step::TableSegment;
+use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{Plan, Refusal, Report, Step, StepKind, confirm};
 use diskedit::app::execute::{ExecutionState, filesystem, resize};
 use diskedit::app::observe::records::RecordState;
@@ -86,38 +86,7 @@ impl Fake {
     }
 }
 
-impl Platform for Fake {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Err(PlatformError::not_supported("no target in this test"))
-    }
-
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        // 只读句柄提供磁盘的扇区事实；在线扩容经载体交接时宿主据此填写请求。
-        Ok(Box::new(MemHandle {
-            bytes: Arc::new(Mutex::new(Vec::new())),
-        }))
-    }
-
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.kind
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-
+impl diskedit::platform::RecordStore for Fake {
     fn state_root(&self) -> Option<PathBuf> {
         None
     }
@@ -134,6 +103,28 @@ impl Platform for Fake {
         Ok(RecordEntry::Absent)
     }
 
+    fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Ok(Box::new(Lock))
+    }
+}
+
+impl diskedit::platform::ToolRunner for Fake {
     fn run(
         &self,
         program: Program,
@@ -156,6 +147,10 @@ impl Platform for Fake {
         }
     }
 
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
     fn tool_available(&self, _program: Program) -> bool {
         self.native
     }
@@ -164,55 +159,75 @@ impl Platform for Fake {
         "tool"
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop device in this test"))
-    }
-
-    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Err(PlatformError::not_supported("no partitions in this test"))
-    }
-
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
         Ok(vec![0u8; len])
     }
+}
 
-    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-
-    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
-    }
-    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
+impl diskedit::platform::TargetIo for Fake {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Err(PlatformError::not_supported("no target in this test"))
     }
 
-    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from("/tmp"))
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        // 只读句柄提供磁盘的扇区事实；在线扩容经载体交接时宿主据此填写请求。
+        Ok(Box::new(MemHandle {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        }))
     }
 
-    fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-        Ok(())
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
     }
 
-    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-        Ok(())
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.kind
     }
 
-    fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
     }
 
-    fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
-        Ok(())
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
     }
 
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
     }
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Ok(Box::new(Lock))
+}
+
+impl diskedit::platform::OccupancyProbe for Fake {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+}
+
+impl diskedit::platform::MountControl for Fake {
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
     }
 
     fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
@@ -224,6 +239,49 @@ impl Platform for Fake {
         })
     }
 
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::PartitionMount> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<bool> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
+    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported("no partitions in this test"))
+    }
+}
+
+impl diskedit::platform::CarrierHost for Fake {
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
         let Some(report) = self.carrier.lock().unwrap().clone() else {
             return Ok(None);
@@ -231,7 +289,32 @@ impl Platform for Fake {
         *self.carrier_calls.lock().unwrap() += 1;
         Ok(Some(Box::new(ReportCarrier { report })))
     }
+
+    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from("/tmp"))
+    }
+
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
+    }
 }
+
+impl diskedit::platform::PlatformRole for Fake {}
+
+impl Platform for Fake {}
 
 struct ReportCarrier {
     report: OnlineReport,
@@ -526,7 +609,7 @@ fn resize_request(size: Option<SizeSpec>, end: Option<u64>) -> Request {
 fn online_resize_plans_table_then_kernel_view_then_filesystem() {
     let snapshot = online_snapshot(2048, 1024);
     let request = resize_request(Some(SizeSpec::Grow), None);
-    let decision = diskedit::app::decide::resize::decide(&snapshot, &request);
+    let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request);
     let diskedit::app::decide::Decision::Execute { plan, .. } = decision else {
         panic!("an online grow must plan executable steps: {decision:?}");
     };
@@ -580,7 +663,7 @@ fn online_resize_refuses_flags_the_online_path_cannot_honour() {
         mutate(&mut resize);
         let request = request_for(resize);
         let diskedit::app::decide::Decision::Refuse(refusal) =
-            diskedit::app::decide::resize::decide(&snapshot, &request)
+            diskedit::app::decide::command::resize::decide(&snapshot, &request)
         else {
             panic!("the online path must refuse this flag: {request:?}");
         };
@@ -593,7 +676,7 @@ fn online_resize_refuses_shrinking_a_mounted_partition_with_a_non_btrfs_filesyst
     let snapshot = online_snapshot(2048, 1024);
     let request = resize_request(None, Some(3000));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("only btrfs can shrink while mounted");
     };
@@ -628,8 +711,10 @@ fn offline_ext_shrink_below_the_probed_minimum_is_refused_before_any_write() {
     let mut snapshot = offline_ext_snapshot(2048, 1024);
     snapshot.min_bytes = Some(Ok(600_000));
     // 收缩到分区 1 的 2500 LBA：新尺寸 453 扇区 = 231936 字节 < 探针最小值。
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("收缩低于 resize2fs -P 的最小尺寸必须拒绝：{decision:?}");
     };
@@ -651,8 +736,10 @@ fn offline_ext_shrink_with_an_unreadable_minimum_is_refused_as_unknown() {
     snapshot.min_bytes = Some(Err(MinimumSizeError::Probe(
         "resize2fs -P exited Some(1): bad".to_owned(),
     )));
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("探针失败必须按最小值未知拒绝：{decision:?}");
     };
@@ -690,8 +777,10 @@ fn a_missing_shrink_floor_tool_is_refused_as_tool_missing() {
         (ext, Program::Resize2fs),
         (ntfs, Program::Ntfsresize),
     ] {
-        let decision =
-            diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+        let decision = diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(2500)),
+        );
         let diskedit::app::decide::Decision::Refuse(diskedit::app::decide::Refusal::ToolMissing {
             program: refused,
         }) = decision
@@ -708,8 +797,10 @@ fn an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools() {
     snapshot.tools.push((Program::Resize2fs, true));
     snapshot.tools.push((Program::Dumpe2fs, true));
     snapshot.min_bytes = None;
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("工具齐全但没采到下限，必须按未知拒绝：{decision:?}");
     };
@@ -726,8 +817,10 @@ fn an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools() {
 fn offline_ext_shrink_above_the_probed_minimum_plans_the_shrink() {
     let mut snapshot = offline_ext_snapshot(2048, 1024);
     snapshot.min_bytes = Some(Ok(1024));
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Execute { plan, .. } = decision else {
         panic!("高于最小值应可收缩：{decision:?}");
     };
@@ -751,7 +844,7 @@ fn offline_mbr_entry_past_last_usable_is_refused_as_self_contradictory_table() {
         lba0: mbr_lba0(2048, 2048),
         total_lba: 3001,
     });
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );
@@ -773,7 +866,7 @@ fn offline_btrfs_shrink_plans_the_temporary_mounted_shrink() {
     let request = resize_request(None, Some(2500));
     // 离线 btrfs 收缩由执行器临时挂载完成：判定层放行，计划里带文件系统收缩步骤。
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("离线 btrfs 收缩应当排进计划，而不是先要求挂载");
     };
@@ -802,7 +895,7 @@ fn offline_multidevice_btrfs_member_is_refused_as_unsupported() {
     };
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("多设备 btrfs 成员必须按内容不支持拒绝");
     };
@@ -831,7 +924,10 @@ fn an_image_partition_that_is_a_multidevice_btrfs_member_is_refused() {
         }),
     });
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)))
+        diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(2500)),
+        )
     else {
         panic!("镜像里的多设备 btrfs 成员必须按内容不支持拒绝");
     };
@@ -858,7 +954,10 @@ fn an_image_partition_with_unknown_content_is_refused() {
         }),
     });
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)))
+        diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(2500)),
+        )
     else {
         panic!("读不出的分区内容必须拒绝");
     };
@@ -881,7 +980,7 @@ fn an_image_partition_with_an_idle_content_probe_is_not_refused() {
         offset: 2048 * 512,
         occupancy: Probe::Known(Occupancy::Idle),
     });
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );
@@ -903,7 +1002,7 @@ fn online_btrfs_shrink_plans_filesystem_then_table_then_kernel_view() {
     let snapshot = btrfs_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a mounted btrfs can shrink online");
     };
@@ -944,7 +1043,7 @@ fn online_btrfs_shrink_without_the_tool_is_refused_before_any_write() {
     snapshot.tools = vec![(Program::Btrfs, false)];
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a missing btrfs tool must refuse the shrink");
     };
@@ -958,7 +1057,7 @@ fn an_online_btrfs_shrink_preview_reports_the_shrink_direction() {
     resize.dry_run = true;
     let request = request_for(resize);
     let diskedit::app::decide::Decision::Report { report, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a dry run must only report");
     };
@@ -978,7 +1077,7 @@ fn online_grow_without_free_space_is_refused() {
     let snapshot = online_snapshot(2048, 6144);
     let request = resize_request(Some(SizeSpec::Grow), None);
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("grow with no free space must be refused");
     };
@@ -1087,39 +1186,15 @@ impl LivePlatform {
     }
 }
 
-impl Platform for LivePlatform {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemHandle {
-            bytes: Arc::new(Mutex::new(self.image.lock().unwrap().clone())),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.open_target(_path)
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.kind
-    }
-    fn filesystem_ready(&self, _path: &Path) -> bool {
-        self.ready
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
-    }
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
+impl diskedit::platform::RecordStore for LivePlatform {
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
+
     fn is_directory(&self, path: &Path) -> bool {
         path == Path::new("/mnt")
     }
+
     fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
         Ok(self
             .files
@@ -1132,12 +1207,51 @@ impl Platform for LivePlatform {
             .cloned()
             .collect())
     }
+
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
         Ok(match self.files.lock().unwrap().get(path).cloned() {
             Some(bytes) => RecordEntry::Contents(bytes),
             None => RecordEntry::Absent,
         })
     }
+
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+        let mut files = self.files.lock().unwrap();
+        if let Some(bytes) = files.remove(from) {
+            files.insert(to.to_path_buf(), bytes);
+        }
+        Ok(())
+    }
+
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Ok(Box::new(Lock))
+    }
+}
+
+impl diskedit::platform::ToolRunner for LivePlatform {
     fn run(
         &self,
         program: Program,
@@ -1163,67 +1277,89 @@ impl Platform for LivePlatform {
             }),
         }
     }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
     fn tool_available(&self, _program: Program) -> bool {
         true
     }
+
     fn tool_name(&self, _program: Program) -> &'static str {
         "tool"
     }
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop device in this test"))
-    }
-    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from("/dev/sda1"))
-    }
+
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
         Ok(vec![0u8; len])
     }
-    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
+}
+
+impl diskedit::platform::TargetIo for LivePlatform {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(MemHandle {
+            bytes: Arc::new(Mutex::new(self.image.lock().unwrap().clone())),
+        }))
     }
-    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.open_target(_path)
     }
-    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-        Ok(())
+
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
     }
-    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from("/tmp"))
+
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.kind
     }
-    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), bytes.to_vec());
-        Ok(())
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
     }
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
-        Ok(())
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
     }
-    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-        self.files.lock().unwrap().remove(path);
-        Ok(())
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
     }
-    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-        let mut files = self.files.lock().unwrap();
-        if let Some(bytes) = files.remove(from) {
-            files.insert(to.to_path_buf(), bytes);
-        }
-        Ok(())
+}
+
+impl diskedit::platform::OccupancyProbe for LivePlatform {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
     }
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
     }
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Ok(Box::new(Lock))
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
     }
+}
+
+impl diskedit::platform::MountControl for LivePlatform {
+    fn filesystem_ready(&self, _path: &Path) -> bool {
+        self.ready
+    }
+
     fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
         Ok(MountFacts::Mounted {
             mount_point: PathBuf::from("/mnt"),
@@ -1232,14 +1368,17 @@ impl Platform for LivePlatform {
             partition: 1,
         })
     }
+
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
         Ok(PartitionMount::Here {
             mount_point: PathBuf::from("/mnt"),
         })
     }
+
     fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
         Ok(false)
     }
+
     fn resize_partition_live(
         &self,
         _disk: &Path,
@@ -1257,7 +1396,48 @@ impl Platform for LivePlatform {
             Err(why) => Err(PlatformError::not_supported(why)),
         }
     }
+
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
+    fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from("/dev/sda1"))
+    }
 }
+
+impl diskedit::platform::CarrierHost for LivePlatform {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
+    }
+
+    fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from("/tmp"))
+    }
+
+    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
+        // 内存替身不落盘，没有目录位可收敛。
+        Ok(())
+    }
+}
+
+impl diskedit::platform::PlatformRole for LivePlatform {}
+
+impl Platform for LivePlatform {}
 
 fn image_stamp(bytes: &[u8]) -> [u8; 32] {
     let regions = stamp_regions(bytes.len() as u64, 512);
@@ -1472,7 +1652,7 @@ fn resizing_a_swap_partition_plans_a_mkswap_rebuild_after_the_table() {
     let snapshot = swap_snapshot(2048, 1024);
     let request = resize_request(Some(SizeSpec::Grow), None);
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a swap partition grows by rebuilding it");
     };
@@ -1496,7 +1676,7 @@ fn shrinking_a_swap_partition_is_unsupported() {
     let snapshot = swap_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("swap has no in-place shrink");
     };
@@ -1666,7 +1846,7 @@ fn pv_online_grow_plans_table_then_kernel_view_then_pv_chain() {
     let snapshot = pv_online_snapshot(2048, 1024);
     let request = resize_request(Some(SizeSpec::Grow), None);
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("an online PV grow must plan executable steps");
     };
@@ -1708,7 +1888,7 @@ fn pv_online_shrink_is_refused() {
     let snapshot = pv_online_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("the online PV path cannot shrink");
     };
@@ -1728,7 +1908,7 @@ fn pv_online_refuses_move_chunk_and_no_fs() {
         mutate(&mut resize);
         let request = request_for(resize);
         let diskedit::app::decide::Decision::Refuse(refusal) =
-            diskedit::app::decide::resize::decide(&snapshot, &request)
+            diskedit::app::decide::command::resize::decide(&snapshot, &request)
         else {
             panic!("the online PV path must refuse this flag");
         };
@@ -1832,7 +2012,7 @@ fn block_partition_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
 }
 
 fn refuse_of(snapshot: &ResizeSnapshot) -> Refusal {
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );
@@ -1892,7 +2072,7 @@ fn an_unknown_pv_usage_is_refused() {
 #[test]
 fn a_definitely_idle_partition_still_resizes() {
     let snapshot = block_partition_snapshot(2048, 1024);
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );

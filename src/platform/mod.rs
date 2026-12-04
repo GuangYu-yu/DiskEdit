@@ -13,6 +13,22 @@
 
 pub mod execution;
 pub mod probe;
+#[cfg(test)]
+pub(crate) mod testing;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unix;
+
+/// 非 Unix 宿主的页大小回退。
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn page_size() -> u64 {
+    4096
+}
+
+/// Unix 宿主的页大小查询。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn page_size() -> u64 {
+    unix::page_size()
+}
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -55,66 +71,7 @@ pub struct UnsupportedPlatform;
 /// 为尚未接入的宿主生成显式"不支持"实现。
 macro_rules! unsupported_platform {
     ($ty:ty, $os:literal) => {
-        impl $crate::platform::Platform for $ty {
-            fn open_target(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no target-opening backend in this build"
-                )))
-            }
-
-            fn open_target_read_only(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no target-opening backend in this build"
-                )))
-            }
-
-            fn path_kind(&self, _path: &std::path::Path) -> $crate::platform::TargetKind {
-                $crate::platform::TargetKind::Other
-            }
-
-            fn is_partition_node(&self, _path: &std::path::Path) -> bool {
-                false
-            }
-
-            fn identity(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<diskedit_core::fingerprint::Fingerprint> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no target identity backend in this build"
-                )))
-            }
-
-            fn occupancy(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no occupancy backend in this build"
-                )))
-            }
-
-            fn content_occupancy_at(
-                &self,
-                _path: &std::path::Path,
-                _offset: u64,
-            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no content-occupancy backend in this build"
-                )))
-            }
-
+        impl $crate::platform::RecordStore for $ty {
             fn state_root(&self) -> Option<std::path::PathBuf> {
                 None
             }
@@ -187,6 +144,25 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            fn lock_state(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::StateLock>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no state-lock backend in this build"
+                )))
+            }
+        }
+
+        impl crate::platform::ToolRunner for $ty {
+            fn check_arguments(
+                &self,
+                _program: diskedit_core::fs::Program,
+            ) -> &'static [&'static str] {
+                &[]
+            }
+
             fn run(
                 &self,
                 _program: diskedit_core::fs::Program,
@@ -205,6 +181,150 @@ macro_rules! unsupported_platform {
 
             fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
                 "unavailable"
+            }
+
+            fn entropy(&self, _len: usize) -> $crate::platform::PlatformResult<Vec<u8>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no entropy backend in this build"
+                )))
+            }
+        }
+
+        impl $crate::platform::TargetIo for $ty {
+            fn open_target(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no target-opening backend in this build"
+                )))
+            }
+
+            fn open_target_read_only(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no target-opening backend in this build"
+                )))
+            }
+
+            fn open_target_direct(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this platform has no direct-I/O target backend",
+                ))
+            }
+
+            fn path_kind(&self, _path: &std::path::Path) -> $crate::platform::TargetKind {
+                $crate::platform::TargetKind::Other
+            }
+
+            fn is_partition_node(&self, _path: &std::path::Path) -> bool {
+                false
+            }
+
+            fn identity(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no target identity backend in this build"
+                )))
+            }
+
+            fn compare_devices(
+                &self,
+                _target: &std::path::Path,
+                _reported: &std::path::Path,
+            ) -> $crate::platform::DeviceMatch {
+                $crate::platform::DeviceMatch::Unknown(
+                    "this host cannot compare device identities".to_owned(),
+                )
+            }
+        }
+
+        impl $crate::platform::OccupancyProbe for $ty {
+            fn occupancy(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no occupancy backend in this build"
+                )))
+            }
+
+            fn minimum_content_bytes(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Option<u64>> {
+                Ok(None)
+            }
+
+            fn content_occupancy_at(
+                &self,
+                _path: &std::path::Path,
+                _offset: u64,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no content-occupancy backend in this build"
+                )))
+            }
+        }
+
+        impl $crate::platform::MountControl for $ty {
+            fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+                false
+            }
+
+            fn mount_facts(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<$crate::platform::MountFacts> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not resolve mount points",
+                ))
+            }
+
+            fn partition_mount(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+            ) -> $crate::platform::PlatformResult<$crate::platform::PartitionMount> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not resolve partition mounts",
+                ))
+            }
+
+            fn swap_active(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+            ) -> $crate::platform::PlatformResult<bool> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not report active swap",
+                ))
+            }
+
+            fn resize_partition_live(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+                _start_bytes: u64,
+                _len_bytes: u64,
+                _expected: diskedit_core::fingerprint::Fingerprint,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host cannot resize a partition in the kernel view",
+                ))
             }
 
             fn bind_loop(
@@ -229,12 +349,13 @@ macro_rules! unsupported_platform {
                     " has no partition-device backend in this build"
                 )))
             }
+        }
 
-            fn entropy(&self, _len: usize) -> $crate::platform::PlatformResult<Vec<u8>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no entropy backend in this build"
-                )))
+        impl $crate::platform::CarrierHost for $ty {
+            fn carrier(
+                &self,
+            ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
+                Ok(None)
             }
 
             fn create_directory_all(
@@ -286,16 +407,13 @@ macro_rules! unsupported_platform {
                     " has no directory-permission backend in this build"
                 )))
             }
+        }
 
-            fn lock_state(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::StateLock>> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no state-lock backend in this build"
-                )))
-            }
+        impl $crate::platform::PlatformRole for $ty {}
+
+        impl $crate::platform::Platform for $ty {
+            // accepted-residual: D-4 — 未接入宿主显式返回不支持；
+            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
         }
     };
 }
@@ -637,6 +755,12 @@ pub struct DiskWriteRequest {
     pub writes: Vec<CarrierWrite>,
 }
 
+/// 平台角色的共同标记：六个组合角色都继承它，[`Carrier`] 不继承。
+///
+/// 它让消费侧与结构测试按类型系统识别角色，而不是靠 `Send` 启发或名字排除；
+/// 新增非角色 trait 时不会再被误认成角色。
+pub trait PlatformRole: Send + Sync {}
+
 /// 虚拟机载体端口：把宿主做不了的在线操作交给来宾。
 pub trait Carrier: Send + Sync {
     /// 在来宾里把 `request.device` 上的文件系统撑满分区。
@@ -713,123 +837,8 @@ pub trait TargetHandle {
 /// 记录目录上的独占锁；销毁时释放。
 pub trait StateLock {}
 
-/// 宿主端口。
-pub trait Platform: Send + Sync {
-    /// 以读写方式打开目标。
-    fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
-
-    /// 以只读方式打开目标。
-    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
-
-    /// 以读写方式打开目标，并要求内核绕开页缓存。
-    ///
-    /// 载体把这个句柄继承给来宾；来宾的写入与宿主的读取不能靠同一份页缓存粘连，
-    /// 否则边界处的字节可能看见旧内容。宿主不需要直接 I/O 的路径不走这里。
-    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let _ = path;
-        Err(PlatformError::not_supported(
-            "this platform has no direct-I/O target backend",
-        ))
-    }
-
-    /// 目标的宿主形态；只读元数据，不打开文件。
-    fn path_kind(&self, path: &Path) -> TargetKind;
-
-    /// 本宿主能否写目标字节与恢复记录。
-    ///
-    /// 只由 [`WRITING_HOSTS`] 派生；端口不另作声明，注入的测试端口可以覆盖它来
-    /// 模拟不同宿主。
-    fn supports_writes(&self) -> bool {
-        host_writes()
-    }
-
-    /// 本宿主能否对目标所在的块设备执行分区表与视图操作（BLKPG/BLKRRPART、挂载）。
-    ///
-    /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
-    /// 没有可用载体时上层据此按"不支持"拒绝，而不是照常执行再得到内核 `EPERM`。
-    fn filesystem_ready(&self, path: &Path) -> bool {
-        let _ = path;
-        false
-    }
-
-    /// 把一个挂载点反查成挂载事实；本平台不做反查时按"不支持"返回。
-    fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts> {
-        let _ = path;
-        Err(PlatformError::not_supported(
-            "this host does not resolve mount points",
-        ))
-    }
-
-    /// 整盘上第 N 个分区当前的挂载情况，取全部可读挂载命名空间。
-    ///
-    /// 不能返回空事实猜测"未挂载"：读不出来就是 `Err`，由调用方按未知处理。
-    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
-        Err(PlatformError::not_supported(
-            "this host does not resolve partition mounts",
-        ))
-    }
-
-    /// 整盘上第 N 个分区是否是活动 swap 区域。
-    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-        Err(PlatformError::not_supported(
-            "this host does not report active swap",
-        ))
-    }
-
-    /// 让内核把已存在分区的几何改成给定的起点与长度（`BLKPG_RESIZE_PARTITION`）。
-    ///
-    /// 用于已挂载分区：整盘重读（`BLKRRPART`）在分区被占用时返回 `EBUSY`，只能按
-    /// 分区增量调整。实现必须先在同一独立 fd 上重取身份并与 `expected` 比较，不
-    /// 足以证明是计划目标时拒绝。缺能力时返回 `NotSupported`，调用方据此落"表已写、
-    /// 视图未同步"。
-    fn resize_partition_live(
-        &self,
-        _disk: &Path,
-        _partition: u32,
-        _start_bytes: u64,
-        _len_bytes: u64,
-        _expected: Fingerprint,
-    ) -> PlatformResult<()> {
-        Err(PlatformError::not_supported(
-            "this host cannot resize a partition in the kernel view",
-        ))
-    }
-
-    /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
-    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
-        Ok(None)
-    }
-
-    /// 目标本身是不是块设备上的分区节点（`/dev/sda1`），而不是整盘。
-    fn is_partition_node(&self, path: &Path) -> bool;
-
-    /// 目标的稳定身份；镜像取文件对象，块设备取设备本身。
-    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint>;
-
-    /// 目标的占用结论。
-    fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy>;
-
-    /// LVM2 PV 收尾可接受的占用：DM 栈持有镜像的 loop 不算冲突（pvresize 只改 PV
-    /// 元数据，持有它的 dm 栈不解析这部分字节）。默认与 [`Self::occupancy`] 相同。
-    fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
-        self.occupancy(path)
-    }
-
-    /// 只读探针：内容在只读元数据里声明的可收缩下限（字节）。
-    ///
-    /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
-    /// 调用方按探针失败拒绝，不折成"没有下限"。
-    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
-        Ok(None)
-    }
-
-    /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
-    ///
-    /// 供镜像里的分区使用：按字节偏移直接读内容元数据，不建立块设备视图、不受
-    /// loop 工具影响。没有默认实现：每个宿主必须显式表态，读不了内容元数据的宿主
-    /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
-    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
-
+/// 恢复记录与状态锁的存储端口。
+pub trait RecordStore: PlatformRole {
     /// 记录根目录；宿主没有可写状态目录时返回 `None`。
     fn state_root(&self) -> Option<PathBuf>;
 
@@ -860,6 +869,12 @@ pub trait Platform: Send + Sync {
     /// 在同一目录内改名：两个父目录 fd 锚定，改名后同步目录。
     fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()>;
 
+    /// 对状态文件取独占锁；离开作用域即释放。
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>>;
+}
+
+/// ToolRunner 角色端口。
+pub trait ToolRunner: PlatformRole {
     /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
     ///
     /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
@@ -872,9 +887,7 @@ pub trait Platform: Send + Sync {
     ) -> PlatformResult<ToolRun>;
 
     /// 只读检查类程序必须带上的固定旗标（例如 `e2fsck -f -n`）；其他调用为空。
-    fn check_arguments(&self, _program: Program) -> &'static [&'static str] {
-        &[]
-    }
+    fn check_arguments(&self, _program: Program) -> &'static [&'static str];
 
     /// 仅当 `program` 在宿主上可执行时返回真。
     fn tool_available(&self, program: Program) -> bool;
@@ -882,21 +895,118 @@ pub trait Platform: Send + Sync {
     /// 程序在宿主上的可执行名，用于提示文案。
     fn tool_name(&self, program: Program) -> &'static str;
 
+    /// 宿主随机字节，用于新表的 GUID。
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;
+}
+
+/// TargetIo 角色端口。
+pub trait TargetIo: PlatformRole {
+    /// 以读写方式打开目标。
+    fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
+
+    /// 以只读方式打开目标。
+    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
+
+    /// 以读写方式打开目标，并要求内核绕开页缓存。
+    ///
+    /// 载体把这个句柄继承给来宾；来宾的写入与宿主的读取不能靠同一份页缓存粘连，
+    /// 否则边界处的字节可能看见旧内容。宿主不需要直接 I/O 的路径不走这里。
+    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
+
+    /// 目标的宿主形态；只读元数据，不打开文件。
+    fn path_kind(&self, path: &Path) -> TargetKind;
+
+    /// 本宿主能否写目标字节与恢复记录。
+    ///
+    /// 只由 [`WRITING_HOSTS`] 派生；端口不另作声明，注入的测试端口可以覆盖它来
+    /// 模拟不同宿主。
+    fn supports_writes(&self) -> bool {
+        host_writes()
+    }
+
+    /// 目标本身是不是块设备上的分区节点（`/dev/sda1`），而不是整盘。
+    fn is_partition_node(&self, path: &Path) -> bool;
+
+    /// 目标的稳定身份；镜像取文件对象，块设备取设备本身。
+    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint>;
+
+    /// LVM 报表里报出的设备与目标设备是不是同一段存储。
+    ///
+    /// 每个宿主必须显式表态；证明不了时返回 [`DeviceMatch::Unknown`]，不能把不确定
+    /// 当成不同。
+    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
+}
+
+/// OccupancyProbe 角色端口。
+pub trait OccupancyProbe: PlatformRole {
+    /// 目标的占用结论。
+    fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy>;
+
+    /// LVM2 PV 收尾可接受的占用：DM 栈持有镜像的 loop 不算冲突（pvresize 只改 PV
+    /// 元数据，持有它的 dm 栈不解析这部分字节）。默认与 [`Self::occupancy`] 相同。
+    fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
+        self.occupancy(path)
+    }
+
+    /// 只读探针：内容在只读元数据里声明的可收缩下限（字节）。
+    ///
+    /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
+    /// 调用方按探针失败拒绝，不折成"没有下限"。
+    fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>>;
+
+    /// 只读探针：`path` 从 `offset` 开始处内容的多设备 btrfs 成员身份。
+    ///
+    /// 供镜像里的分区使用：按字节偏移直接读内容元数据，不建立块设备视图、不受
+    /// loop 工具影响。没有默认实现：每个宿主必须显式表态，读不了内容元数据的宿主
+    /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
+    fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
+}
+
+/// MountControl 角色端口。
+pub trait MountControl: PlatformRole {
+    /// 本宿主能否对目标所在的块设备执行分区表与视图操作（BLKPG/BLKRRPART、挂载）。
+    ///
+    /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
+    /// 没有可用载体时上层据此按"不支持"拒绝，而不是照常执行再得到内核 `EPERM`。
+    fn filesystem_ready(&self, path: &Path) -> bool;
+
+    /// 把一个挂载点反查成挂载事实；本平台不做反查时按"不支持"返回。
+    fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts>;
+
+    /// 整盘上第 N 个分区当前的挂载情况，取全部可读挂载命名空间。
+    ///
+    /// 不能返回空事实猜测"未挂载"：读不出来就是 `Err`，由调用方按未知处理。
+    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount>;
+
+    /// 整盘上第 N 个分区是否是活动 swap 区域。
+    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool>;
+
+    /// 让内核把已存在分区的几何改成给定的起点与长度（`BLKPG_RESIZE_PARTITION`）。
+    ///
+    /// 用于已挂载分区：整盘重读（`BLKRRPART`）在分区被占用时返回 `EBUSY`，只能按
+    /// 分区增量调整。实现必须先在同一独立 fd 上重取身份并与 `expected` 比较，不
+    /// 足以证明是计划目标时拒绝。缺能力时返回 `NotSupported`，调用方据此落"表已写、
+    /// 视图未同步"。
+    fn resize_partition_live(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: Fingerprint,
+    ) -> PlatformResult<()>;
+
     /// 把文件的字节区间绑定为块设备视图。
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding>;
 
     /// 整盘块设备上第 N 个分区的设备节点。
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf>;
+}
 
-    /// LVM 报表里报出的设备与目标设备是不是同一段存储。
-    ///
-    /// 默认按"无法证明"返回：没有该能力的宿主不能让调用方把不确定当成不同。
-    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
-        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
-    }
-
-    /// 宿主随机字节，用于新表的 GUID。
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;
+/// CarrierHost 角色端口。
+pub trait CarrierHost: PlatformRole {
+    /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
+    fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 
     /// 递归建立目录。
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()>;
@@ -917,9 +1027,12 @@ pub trait Platform: Send + Sync {
     /// 平台收敛到位权；没有同一套语义的平台写明保持平台默认 ACL。静默默认成功会
     /// 让临时目录的属主隔离承诺在新平台上无声退化。
     fn restrict_directory(&self, path: &Path) -> PlatformResult<()>;
+}
 
-    /// 对状态文件取独占锁；离开作用域即释放。
-    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>>;
+/// 完整宿主端口；需要同时驱动多种平台能力的入口使用它，其他调用方按角色收窄。
+pub trait Platform:
+    RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl + CarrierHost
+{
 }
 
 // 尽力删除遗留临时目录的两个入口，共享同一约定：
@@ -931,13 +1044,13 @@ pub trait Platform: Send + Sync {
 //    结果的调用点仍直接走端口方法。
 
 /// 尽力删除一个空临时目录；经端口 [`Platform::remove_directory`] 删除。
-pub fn remove_empty_directory_best_effort(platform: &dyn Platform, path: &Path) {
+pub fn remove_empty_directory_best_effort(platform: &dyn CarrierHost, path: &Path) {
     drop(platform.remove_directory(path));
 }
 
 /// 尽力删除一棵临时目录树；经端口 [`Platform::remove_directory_tree`] 删除，用于整棵
 /// 自有临时根的清理。
-pub fn remove_tree_best_effort(platform: &dyn Platform, path: &Path) {
+pub fn remove_tree_best_effort(platform: &dyn CarrierHost, path: &Path) {
     drop(platform.remove_directory_tree(path));
 }
 

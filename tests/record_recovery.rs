@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use diskedit::app::decide::step::TableSegment;
+use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{ConfirmedPlan, Plan, Step, StepKind, confirm};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::{ExecutionState, FailureKind};
@@ -19,7 +19,7 @@ use diskedit::platform::{
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{
-    Frame, FrameKind, ManualReason, RecordBody, RecoveryExpectation, RecoveryPlan, decode, encode,
+    Disposition, Frame, FrameKind, ManualReason, RecordBody, RecoveryExpectation, decode, encode,
     length_generation, recover,
 };
 use diskedit_core::region::Region;
@@ -129,38 +129,7 @@ impl Memory {
     }
 }
 
-impl Platform for Memory {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(Target {
-            bytes: Arc::clone(&self.bytes),
-        }))
-    }
-
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(Target {
-            bytes: Arc::clone(&self.bytes),
-        }))
-    }
-
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        TargetKind::File
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
-    }
-
+impl diskedit::platform::RecordStore for Memory {
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
@@ -213,6 +182,12 @@ impl Platform for Memory {
         Ok(())
     }
 
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Ok(Box::new(Lock))
+    }
+}
+
+impl diskedit::platform::ToolRunner for Memory {
     fn run(
         &self,
         _program: diskedit_core::fs::Program,
@@ -220,6 +195,10 @@ impl Platform for Memory {
         _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         Err(PlatformError::not_supported("no tools"))
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
     }
 
     fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
@@ -230,6 +209,120 @@ impl Platform for Memory {
         "unavailable"
     }
 
+    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
+        Ok(vec![0u8; len])
+    }
+}
+
+impl diskedit::platform::TargetIo for Memory {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(Target {
+            bytes: Arc::clone(&self.bytes),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(Target {
+            bytes: Arc::clone(&self.bytes),
+        }))
+    }
+
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        TargetKind::File
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl diskedit::platform::OccupancyProbe for Memory {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+}
+
+impl diskedit::platform::MountControl for Memory {
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::MountFacts> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::PartitionMount> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<bool> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))
     }
@@ -237,9 +330,13 @@ impl Platform for Memory {
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no partitions"))
     }
+}
 
-    fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-        Ok(vec![0u8; len])
+impl diskedit::platform::CarrierHost for Memory {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
@@ -249,6 +346,7 @@ impl Platform for Memory {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
@@ -261,11 +359,11 @@ impl Platform for Memory {
         // 内存替身不落盘，没有目录位可收敛。
         Ok(())
     }
-
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Ok(Box::new(Lock))
-    }
 }
+
+impl diskedit::platform::PlatformRole for Memory {}
+
+impl Platform for Memory {}
 
 fn stamp_of(bytes: &[u8]) -> [u8; 32] {
     let parts: Vec<Vec<u8>> = stamp_regions(TOTAL, SECTOR)
@@ -510,12 +608,12 @@ fn a_record_whose_target_length_changed_is_refused() {
     assert!(
         !matches!(
             recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL)),
-            RecoveryPlan::NeedsManual { .. }
+            Disposition::Manual { .. }
         ),
         "长度未变时记录应按帧前缀给出结论"
     );
     let plan = recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL + SECTOR));
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("长度改动后必须拒绝，实际：{plan:?}");
     };
     assert_eq!(why, ManualReason::GenerationMismatch);
@@ -526,7 +624,7 @@ fn a_record_for_another_target_with_the_same_geometry_is_refused_by_identity() {
     let record = first_written_record();
     let other = Fingerprint::strong([0x99; 32]);
     let plan = recover(&record, RecoveryExpectation::new(other, TOTAL));
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("别的载体即使几何相同也必须拒绝，实际：{plan:?}");
     };
     assert_eq!(why, ManualReason::DifferentTarget);
@@ -550,10 +648,10 @@ fn a_record_without_a_length_generation_is_not_replayed() {
     let record = encode(&body, &frames).expect("记录应可编码");
     let plan = recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL));
     assert!(
-        !matches!(plan, RecoveryPlan::Replay { .. }),
+        !matches!(plan, Disposition::Resume { .. }),
         "代次为零的记录不得回放"
     );
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("代次为零的记录必须拒绝，实际：{plan:?}");
     };
     assert_eq!(why, ManualReason::GenerationMismatch);

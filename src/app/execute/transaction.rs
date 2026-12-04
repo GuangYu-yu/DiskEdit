@@ -373,20 +373,13 @@ fn preimage(region: Region, before: &[u8], after: &[u8]) -> Preimage {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::Path;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    use diskedit_core::record::{RecoveryExpectation, RecoveryPlan, recover};
+    use diskedit_core::record::{Disposition, PrefixEnd, RecoveryExpectation, recover};
 
     use super::*;
-    use crate::platform::{
-        LoopBinding, Occupancy, PlatformError, PlatformResult, RecordEntry, StateLock,
-        TargetHandle, TargetKind, ToolRun,
-    };
+    use crate::platform::testing::{FakePlatform, IDENTITY};
 
-    const IDENTITY: Fingerprint = Fingerprint::strong([0x42; 32]);
     /// 测试里记录会话看到的目标总字节数。
     const TOTAL_BYTES: u64 = 1 << 20;
 
@@ -398,23 +391,17 @@ mod tests {
             .join(RECORD_FILE)
     }
 
-    struct Lock;
+    /// 记录存储替身；其余角色由共享 fake 提供。
+    type Memory = FakePlatform;
 
-    impl StateLock for Lock {}
-
-    /// 只实现记录位置读写的宿主；其余端口显式失败，不假装成功。
-    #[derive(Default)]
-    struct Memory {
-        files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-        /// 置位后下一次记录追加失败，随后自动复位。
-        fail_next_append: AtomicBool,
-        /// 置位后下一次记录删除失败，随后自动复位。
-        fail_next_remove: AtomicBool,
-        /// 记录位置累计写入的字节数（覆盖写与追加都计入）。
-        state_bytes: std::sync::atomic::AtomicUsize,
+    /// 事务测试只关心记录位置上的字节与写入计数。
+    trait MemoryExt {
+        fn bytes(&self) -> Vec<u8>;
+        fn has_record(&self) -> bool;
+        fn state_bytes(&self) -> usize;
     }
 
-    impl Memory {
+    impl MemoryExt for Memory {
         fn bytes(&self) -> Vec<u8> {
             self.files
                 .lock()
@@ -430,122 +417,6 @@ mod tests {
 
         fn state_bytes(&self) -> usize {
             self.state_bytes.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Platform for Memory {
-        fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-            Err(PlatformError::not_supported("no target handle"))
-        }
-        fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-            Err(PlatformError::not_supported("no target handle"))
-        }
-        fn path_kind(&self, _path: &Path) -> TargetKind {
-            TargetKind::Other
-        }
-        fn is_partition_node(&self, _path: &Path) -> bool {
-            false
-        }
-        fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-            Ok(IDENTITY)
-        }
-        fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-            Ok(Occupancy::Idle)
-        }
-        fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-            Ok(Occupancy::Idle)
-        }
-        fn state_root(&self) -> Option<PathBuf> {
-            Some(PathBuf::from("/state"))
-        }
-        fn is_directory(&self, _path: &Path) -> bool {
-            true
-        }
-        fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-            Ok(Vec::new())
-        }
-        fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-            Ok(match self.files.lock().unwrap().get(path).cloned() {
-                Some(bytes) => RecordEntry::Contents(bytes),
-                None => RecordEntry::Absent,
-            })
-        }
-        fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            self.files
-                .lock()
-                .unwrap()
-                .insert(path.to_path_buf(), bytes.to_vec());
-            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-        fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-            if self.fail_next_append.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record append failure"));
-            }
-            self.files
-                .lock()
-                .unwrap()
-                .entry(path.to_path_buf())
-                .or_default()
-                .extend_from_slice(bytes);
-            self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-            Ok(())
-        }
-        fn remove_record(&self, path: &Path) -> PlatformResult<()> {
-            if self.fail_next_remove.swap(false, Ordering::SeqCst) {
-                return Err(PlatformError::parse("injected record removal failure"));
-            }
-            self.files.lock().unwrap().remove(path);
-            Ok(())
-        }
-        fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
-            let mut files = self.files.lock().unwrap();
-            if let Some(bytes) = files.remove(from) {
-                files.insert(to.to_path_buf(), bytes);
-            }
-            Ok(())
-        }
-        fn run(
-            &self,
-            _program: diskedit_core::fs::Program,
-            _args: &[String],
-            _deadline: std::time::Duration,
-        ) -> PlatformResult<ToolRun> {
-            Err(PlatformError::not_supported("no tools"))
-        }
-        fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-            false
-        }
-        fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
-            "unavailable"
-        }
-        fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-            Err(PlatformError::not_supported("no loop"))
-        }
-        fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-            Err(PlatformError::not_supported("no partitions"))
-        }
-        fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
-            Ok(vec![0u8; len])
-        }
-        fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-        fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-        fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-            Ok(())
-        }
-        fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-            Err(PlatformError::not_supported("no temp"))
-        }
-        fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-            // 内存替身不落盘，没有目录位可收敛。
-            Ok(())
-        }
-        fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-            Ok(Box::new(Lock))
         }
     }
 
@@ -634,8 +505,9 @@ mod tests {
         assert!(!decoded.frames[0].completed, "外部动作尚未成功");
         assert_eq!(
             recover(&bytes, RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)),
-            RecoveryPlan::RollBack {
-                frames: decoded.frames.clone()
+            Disposition::Restore {
+                frames: decoded.frames.clone(),
+                end: PrefixEnd::Complete,
             },
             "未完成的不可逆记录不是已提交"
         );
@@ -714,9 +586,11 @@ mod tests {
         );
         let total = super::relocate_session::spec_total_bytes(b"diskedit-relocate-v1")
             .expect("规格携带目标大小");
-        assert_eq!(
-            recover(&memory.bytes(), RecoveryExpectation::new(IDENTITY, total)),
-            RecoveryPlan::Committed,
+        assert!(
+            matches!(
+                recover(&memory.bytes(), RecoveryExpectation::new(IDENTITY, total)),
+                Disposition::Discard { .. }
+            ),
             "记录未清理时盘上必须已经是完整的已提交记录"
         );
     }
@@ -792,12 +666,14 @@ mod tests {
             matches!(session.commit(), Commit::RecordLeft(_)),
             "终态帧已落盘、记录未清理是第三种结果"
         );
-        assert_eq!(
-            recover(
-                &memory.bytes(),
-                RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)
+        assert!(
+            matches!(
+                recover(
+                    &memory.bytes(),
+                    RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)
+                ),
+                Disposition::Discard { .. }
             ),
-            RecoveryPlan::Committed,
             "记录未清理时盘上必须已经是完整的已提交记录"
         );
     }
@@ -864,8 +740,7 @@ mod tests {
             regions: Vec::new(),
         };
         let bytes = record::encode(&stale, &[intent]).expect("编码应成立");
-        memory
-            .write_record(&record_path(), &bytes)
+        crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
             .expect("写入应成立");
         let result = RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES);
         assert!(result.is_err(), "另一长度载体的未终结记录不得续跑");
@@ -890,8 +765,7 @@ mod tests {
             regions: Vec::new(),
         };
         let bytes = record::encode(&stale, &[intent]).expect("编码应成立");
-        memory
-            .write_record(&record_path(), &bytes)
+        crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
             .expect("写入应成立");
         let result = RelocateSession::prepare(&memory, IDENTITY, plan, spec);
         assert!(result.is_err(), "另一长度载体的搬移记录不得续跑");

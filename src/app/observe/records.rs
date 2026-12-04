@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
 
-use crate::platform::{Platform, PlatformError, PlatformResult, RecordEntry};
+use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore};
 
 /// 记录目录的文件名。
 pub const RECORD_FILE: &str = "record";
@@ -31,8 +31,8 @@ pub struct RecordState {
 }
 
 /// 按目标身份定位记录目录。
-pub fn locate(
-    platform: &dyn Platform,
+pub fn locate<P: RecordStore + ?Sized>(
+    platform: &P,
     fingerprint: Option<Fingerprint>,
 ) -> PlatformResult<RecordState> {
     let Some(root) = platform.state_root() else {
@@ -94,7 +94,7 @@ pub fn locate(
 /// 读记录字节：不存在为 `None`，不是普通文件为错误。
 ///
 /// 执行器只经这里读记录；判断"没有记录"与"位置被动过"的差异不能靠调用方各自拼。
-pub fn read_bytes(platform: &dyn Platform, path: &Path) -> PlatformResult<Option<Vec<u8>>> {
+pub fn read_bytes(platform: &dyn RecordStore, path: &Path) -> PlatformResult<Option<Vec<u8>>> {
     match platform.read_record(path)? {
         RecordEntry::Absent => Ok(None),
         RecordEntry::Contents(bytes) => Ok(Some(bytes)),

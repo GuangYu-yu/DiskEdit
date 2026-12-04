@@ -123,7 +123,7 @@ impl From<FrameError> for RecordError {
     fn from(error: FrameError) -> Self {
         match error {
             FrameError::Incomplete => Self::FrameIncomplete,
-            FrameError::CrcMismatch { seq } => Self::FrameCrcMismatch { seq },
+            FrameError::CrcMismatch { seq, .. } => Self::FrameCrcMismatch { seq },
             FrameError::UnknownKind(byte) => Self::UnknownFrameKind(byte),
             FrameError::ReservedFlags(flags) => Self::ReservedFrameFlags(flags),
             FrameError::TooManyRegions => Self::TooManyRegions,

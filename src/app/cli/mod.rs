@@ -12,7 +12,7 @@ use crate::app::decide::{self, Decision};
 use crate::app::execute;
 use crate::app::observe::{self, Command};
 use crate::app::report::{self, exit};
-use crate::platform::{self, Platform};
+use crate::platform::{self, MountControl, Platform, RecordStore, TargetIo, ToolRunner};
 
 pub use declare::declared_entries;
 
@@ -74,90 +74,93 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
     }
 
     let decision = match request.command() {
-        Command::RecordsList { root: Some(root) } => return scan_root(platform, root, request),
+        Command::RecordsList { root: Some(root) } => match scan_root(platform, root) {
+            Ok(decision) => decision,
+            Err(code) => return code,
+        },
         Command::RecordsList { root: None } if request.target_spec().is_none() => {
-            decide::records::list(None, platform.state_root())
+            decide::plan::records::list(None, platform.state_root())
         }
         Command::Layout { .. } => match observe_or_exit(platform, request, observe::capture) {
-            Ok(snapshot) => decide::layout::decide(&snapshot, request),
+            Ok(snapshot) => decide::command::layout::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Check { partition } => {
             match observe_or_exit(platform, request, observe::capture) {
-                Ok(snapshot) => decide::check::decide(&snapshot, *partition),
+                Ok(snapshot) => decide::admission::check::decide(&snapshot, *partition),
                 Err(code) => return code,
             }
         }
         Command::RecordsShow => {
             match observe_or_exit(platform, request, observe::capture_record_site) {
-                Ok(snapshot) => decide::records::show(&snapshot),
+                Ok(snapshot) => decide::plan::records::show(&snapshot),
                 Err(code) => return code,
             }
         }
         Command::RecordsList { root: None } => {
             match observe_or_exit(platform, request, observe::capture_records) {
-                Ok(snapshot) => decide::records::list(Some(&snapshot), platform.state_root()),
+                Ok(snapshot) => decide::plan::records::list(Some(&snapshot), platform.state_root()),
                 Err(code) => return code,
             }
         }
         Command::RecordsVerify { token } => {
             match observe_or_exit(platform, request, observe::capture_records) {
-                Ok(snapshot) => decide::records::verify(&snapshot, token),
+                Ok(snapshot) => decide::plan::records::verify(&snapshot, token),
                 Err(code) => return code,
             }
         }
         Command::New { .. } => match observe_or_exit(platform, request, observe::capture_new) {
-            Ok(snapshot) => decide::new::decide(&snapshot, request),
+            Ok(snapshot) => decide::command::new::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Add(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::add(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::add(&snapshot, request),
             Err(code) => return code,
         },
         Command::Delete { .. } => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::delete(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::delete(&snapshot, request),
             Err(code) => return code,
         },
         Command::Set(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::set(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::set(&snapshot, request),
             Err(code) => return code,
         },
         Command::Move(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::move_partition(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::move_partition(&snapshot, request),
             Err(code) => return code,
         },
         Command::Copy(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::copy_partition(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::copy_partition(&snapshot, request),
             Err(code) => return code,
         },
         Command::Mkfs { .. } => {
             match observe_or_exit(platform, request, observe::capture_filesystem) {
-                Ok(snapshot) => decide::mkfs::decide(&snapshot, request),
+                Ok(snapshot) => decide::command::mkfs::decide(&snapshot, request),
                 Err(code) => return code,
             }
         }
         // `--fs-only` 的两种形态消费文件系统现场；分区几何形态消费完整快照。
         Command::Resize(resize) if resize.fs_only => {
             match observe_or_exit(platform, request, observe::capture_filesystem) {
-                Ok(snapshot) => decide::resize::decide_filesystem(&snapshot, request),
+                Ok(snapshot) => decide::command::resize::decide_filesystem(&snapshot, request),
                 Err(code) => return code,
             }
         }
         Command::Resize(_) => match observe_or_exit(platform, request, observe::capture_resize) {
-            Ok(snapshot) => decide::resize::decide(&snapshot, request),
+            Ok(snapshot) => decide::command::resize::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Undo => match observe_or_exit(platform, request, observe::capture_recover) {
-            Ok(snapshot) => decide::undo::decide(&snapshot, request),
+            Ok(snapshot) => decide::admission::undo::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Replay => match observe_or_exit(platform, request, observe::capture_recover) {
-            Ok(snapshot) => decide::replay::decide(&snapshot, request),
+            Ok(snapshot) => decide::admission::replay::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Release { .. } => {
             match observe_or_exit(platform, request, observe::capture_recover) {
-                Ok(snapshot) => decide::release::decide(&snapshot, request),
+                Ok(snapshot) => decide::admission::release::decide(&snapshot, request),
                 Err(code) => return code,
             }
         }
@@ -166,19 +169,19 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
 }
 
 /// `records list --root`：先证明根是可读目录，再交给判定层。
-fn scan_root(platform: &dyn Platform, root: &std::path::Path, request: &observe::Request) -> u8 {
+fn scan_root(platform: &dyn RecordStore, root: &std::path::Path) -> Result<Decision, u8> {
     if !platform.is_directory(root) {
         eprintln!(
             "refused: {} does not exist or is not a directory",
             root.display()
         );
-        return exit::REFUSED;
+        return Err(exit::REFUSED);
     }
     let files = match platform.list_record_entries(root, observe::records::RECORD_FILE) {
         Ok(files) => files,
         Err(error) => {
             eprintln!("error: cannot scan {}: {error}", root.display());
-            return exit::ENVIRONMENT;
+            return Err(exit::ENVIRONMENT);
         }
     };
     let records: Vec<(std::path::PathBuf, Vec<u8>)> = {
@@ -190,42 +193,34 @@ fn scan_root(platform: &dyn Platform, root: &std::path::Path, request: &observe:
                 Ok(crate::platform::RecordEntry::Contents(bytes)) => records.push((file, bytes)),
                 Ok(crate::platform::RecordEntry::Absent) => {
                     eprintln!("error: {} disappeared while scanning", file.display());
-                    return exit::ENVIRONMENT;
+                    return Err(exit::ENVIRONMENT);
                 }
                 Ok(crate::platform::RecordEntry::NotARecoveryFile) => {
                     eprintln!("error: {} is not a recovery file", file.display());
-                    return exit::ENVIRONMENT;
+                    return Err(exit::ENVIRONMENT);
                 }
                 Err(error) => {
                     eprintln!("error: cannot read {}: {error}", file.display());
-                    return exit::ENVIRONMENT;
+                    return Err(exit::ENVIRONMENT);
                 }
             }
         }
         records
     };
-    conclude(
-        platform,
-        request,
-        decide::records::scan_with(root, &records),
-    )
+    Ok(decide::plan::records::scan_with(root, &records))
 }
 
 /// 采集失败直接折算成进程出口。
-fn observe_or_exit<T>(
-    platform: &dyn Platform,
+fn observe_or_exit<P: ?Sized, T>(
+    platform: &P,
     request: &observe::Request,
-    capture: fn(&dyn Platform, &observe::Request) -> Result<T, observe::CaptureError>,
+    capture: fn(&P, &observe::Request) -> Result<T, observe::CaptureError>,
 ) -> Result<T, u8> {
-    capture(platform, request).map_err(|error| capture_failed(request, platform, error))
+    capture(platform, request).map_err(|error| capture_failed(request, error))
 }
 
 /// 观察失败：只读命令把打不开的目标当作拒绝。
-fn capture_failed(
-    request: &observe::Request,
-    platform: &dyn Platform,
-    error: observe::CaptureError,
-) -> u8 {
+fn capture_failed(request: &observe::Request, error: observe::CaptureError) -> u8 {
     let error = match error {
         observe::CaptureError::DeclaredIdentityNotApplicable => {
             eprintln!(
@@ -280,11 +275,7 @@ fn capture_failed(
     match request.command() {
         // 装不下一个扇区的目标对 `check` 等于没有分区表；对 `layout` 是读失败。
         Command::Check { .. } if matches!(error, observe::CaptureError::TooSmall { .. }) => {
-            conclude(
-                platform,
-                request,
-                Decision::Refuse(decide::Refusal::TableMissing),
-            )
+            refuse(&decide::Refusal::TableMissing)
         }
         // `check` 已经进入执行阶段：目标字节读不出来是环境故障，不是拒绝。
         // 打开失败仍按拒绝处理。
@@ -511,7 +502,7 @@ fn write(
 /// 失败时结果是"未知"，不能被声明名填成已知事实——否则读故障会被当成可继续写入
 /// 的依据。块设备上的确认也不会因自动身份不适用而误报"身份不可证明"。
 fn observe_identity(
-    platform: &dyn Platform,
+    platform: &dyn TargetIo,
     path: &std::path::Path,
     declared: Option<&str>,
 ) -> diskedit_core::evidence::Observation<diskedit_core::fingerprint::Fingerprint> {
@@ -536,7 +527,10 @@ fn observe_identity(
 }
 
 /// 只读检查：执行层给出四类结论，这里映射退出码。
-fn check(platform: &dyn Platform, query: &decide::report::CheckQuery) -> u8 {
+fn check<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
+    query: &decide::report_value::CheckQuery,
+) -> u8 {
     match execute::diagnose::run(platform, query) {
         execute::diagnose::DiagnoseResult::Clean { message } => {
             println!("{message}");

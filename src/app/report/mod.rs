@@ -7,7 +7,7 @@ pub mod exit;
 pub mod json;
 pub mod text;
 
-use super::decide::report::Report;
+use super::decide::report_value::Report;
 
 /// 渲染后的输出。
 #[derive(Clone, Debug, PartialEq, Eq)]

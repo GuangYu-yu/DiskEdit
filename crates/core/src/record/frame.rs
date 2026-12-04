@@ -244,7 +244,7 @@ impl Frame {
             bytes[total - 1],
         ]);
         if crc32(&bytes[..total - FRAME_CRC_BYTES]) != stored {
-            return Err(FrameError::CrcMismatch { seq });
+            return Err(FrameError::CrcMismatch { seq, used: total });
         }
         let intent = bytes[intent_at + 2..intent_at + 2 + intent_len].to_vec();
         Ok((
@@ -266,8 +266,9 @@ impl Frame {
 pub enum FrameError {
     /// 字节数不足一帧。
     Incomplete,
-    /// 序号与 CRC 不符。
-    CrcMismatch { seq: u32 },
+    /// 帧 CRC 不符；`used` 是按帧内长度字段算出的完整帧边界，供调用方区分
+    /// “损坏发生在最后一帧”与“损坏之后还有字节”。
+    CrcMismatch { seq: u32, used: usize },
     /// 类型字节不属于本实现。
     UnknownKind(u8),
     /// 标记位含有未定义位。
@@ -292,7 +293,7 @@ impl std::fmt::Display for FrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Incomplete => f.write_str("frame is incomplete"),
-            Self::CrcMismatch { seq } => write!(f, "frame {seq} CRC does not match"),
+            Self::CrcMismatch { seq, .. } => write!(f, "frame {seq} CRC does not match"),
             Self::UnknownKind(kind) => write!(f, "frame kind {kind} is not known"),
             Self::ReservedFlags(flags) => {
                 write!(f, "frame flags {flags:#04x} carry undefined bits")

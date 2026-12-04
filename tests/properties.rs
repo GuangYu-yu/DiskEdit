@@ -145,30 +145,6 @@ fn region_intersection_is_symmetric_and_bounded() {
 }
 
 #[test]
-fn generated_reference_mentions_every_declared_syntax() {
-    let files = diskedit::docsgen::files();
-    let reference = &files
-        .iter()
-        .find(|(path, _)| *path == "docs/en/reference.md")
-        .expect("参考文档应由生成器产出")
-        .1;
-    for command in diskedit::app::cli::declare::COMMANDS {
-        for variant in command.variants {
-            let syntax = format!(
-                "{} {} {}",
-                diskedit::docsgen::PROGRAM,
-                command.name,
-                variant.syntax
-            );
-            assert!(
-                reference.contains(&syntax),
-                "参考文档缺少声明过的调用形态 {syntax}"
-            );
-        }
-    }
-}
-
-#[test]
 fn relocation_spans_cover_the_source_exactly_once() {
     let mut rng = Rng(0x0f0f_1e1e_2d2d);
     for _ in 0..500 {

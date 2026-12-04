@@ -1,0 +1,6 @@
+//! 恢复、回放、释放与只读检查的准入判定。
+
+pub mod check;
+pub mod release;
+pub mod replay;
+pub mod undo;

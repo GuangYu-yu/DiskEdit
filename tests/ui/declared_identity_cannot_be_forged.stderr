@@ -4,9 +4,8 @@ error[E0423]: cannot initialize a tuple struct which contains private fields
 6 |     let _id = DeclaredIdentity(Fingerprint::declared("lab-disk"));
   |               ^^^^^^^^^^^^^^^^
   |
-  = note: a struct named `DeclaredIdentity` exists in another namespace
 note: constructor is not visible here due to private fields
- --> src/app/decide/identity.rs
+ --> src/app/decide/plan/identity.rs
   |
   | pub struct DeclaredIdentity(Fingerprint);
   |                             ^^^^^^^^^^^ private field

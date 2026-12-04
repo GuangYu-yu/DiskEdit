@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use diskedit::app::decide::step::TableSegment;
+use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
@@ -121,54 +121,26 @@ impl Memory {
     }
 }
 
-impl Platform for Memory {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemoryTarget {
-            bytes: Arc::clone(&self.bytes),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.open_target(_path)
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        TargetKind::File
-    }
-    fn supports_writes(&self) -> bool {
-        true
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
-    }
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(self.occupancy.lock().unwrap().clone())
-    }
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(self.content_occupancy.lock().unwrap().clone())
-    }
-    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
-        Ok(self.mount.lock().unwrap().clone())
-    }
-    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-        Ok(self.swap_active.load(Ordering::SeqCst))
-    }
+impl diskedit::platform::RecordStore for Memory {
     fn state_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/state"))
     }
+
     fn is_directory(&self, _path: &Path) -> bool {
         false
     }
+
     fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
         Ok(Vec::new())
     }
+
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
         Ok(match self.files.lock().unwrap().get(path).cloned() {
             Some(bytes) => RecordEntry::Contents(bytes),
             None => RecordEntry::Absent,
         })
     }
+
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         self.files
             .lock()
@@ -176,6 +148,7 @@ impl Platform for Memory {
             .insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
     }
+
     fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         self.files
             .lock()
@@ -185,10 +158,12 @@ impl Platform for Memory {
             .extend_from_slice(bytes);
         Ok(())
     }
+
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
         self.files.lock().unwrap().remove(path);
         Ok(())
     }
+
     fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
         let mut files = self.files.lock().unwrap();
         if let Some(bytes) = files.remove(from) {
@@ -196,6 +171,13 @@ impl Platform for Memory {
         }
         Ok(())
     }
+
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Ok(Box::new(Lock))
+    }
+}
+
+impl diskedit::platform::ToolRunner for Memory {
     fn run(
         &self,
         _program: diskedit_core::fs::Program,
@@ -204,41 +186,164 @@ impl Platform for Memory {
     ) -> PlatformResult<ToolRun> {
         Err(PlatformError::not_supported("no tools"))
     }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
+    }
+
     fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
         false
     }
+
     fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
         "unavailable"
     }
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
-    }
-    fn partition_device(&self, _disk: &Path, number: u32) -> PlatformResult<PathBuf> {
-        Ok(PathBuf::from(format!("/dev/partition{number}")))
-    }
+
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>> {
         Ok(vec![0u8; len])
     }
+}
+
+impl diskedit::platform::TargetIo for Memory {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(MemoryTarget {
+            bytes: Arc::clone(&self.bytes),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.open_target(_path)
+    }
+
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        TargetKind::File
+    }
+
+    fn supports_writes(&self) -> bool {
+        true
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl diskedit::platform::OccupancyProbe for Memory {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Ok(self.occupancy.lock().unwrap().clone())
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Ok(self.content_occupancy.lock().unwrap().clone())
+    }
+}
+
+impl diskedit::platform::MountControl for Memory {
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::MountFacts> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
+        Ok(self.mount.lock().unwrap().clone())
+    }
+
+    fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+        Ok(self.swap_active.load(Ordering::SeqCst))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(PlatformError::not_supported("no loop"))
+    }
+
+    fn partition_device(&self, _disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+        Ok(PathBuf::from(format!("/dev/partition{number}")))
+    }
+}
+
+impl diskedit::platform::CarrierHost for Memory {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
+    }
+
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Ok(())
     }
+
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Err(PlatformError::not_supported("no temp"))
     }
+
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // 内存替身不落盘，没有目录位可收敛。
         Ok(())
     }
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Ok(Box::new(Lock))
-    }
 }
+
+impl diskedit::platform::PlatformRole for Memory {}
+
+impl Platform for Memory {}
 
 fn initial_bytes() -> Vec<u8> {
     (0..TOTAL).map(|i| (i % 251) as u8 ^ 0x5a).collect()

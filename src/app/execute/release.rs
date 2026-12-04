@@ -72,10 +72,11 @@ fn release(
         &bytes,
         diskedit_core::record::RecoveryExpectation::new(identity, total_bytes),
     );
-    if let Err(refusal) =
-        crate::app::decide::release::admit(plan, discard_replay, &file.display().to_string())
-    {
-        return Err((ExecError::Record(refusal.describe()), false));
+    if let Err(block) = crate::app::recovery::admit_release(plan, discard_replay) {
+        return Err((
+            ExecError::Record(block.describe(&file.display().to_string())),
+            false,
+        ));
     }
     abandon(platform, directory, file, &bytes).map_err(|error| (error, false))?;
     Ok(Outcome::completed())

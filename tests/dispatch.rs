@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use diskedit::app::cli::dispatch_with;
 use diskedit::app::report::exit;
 use diskedit::platform::{
-    LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry, StateLock,
-    TargetHandle, TargetKind, ToolRun,
+    LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, PlatformRole, RecordEntry,
+    StateLock, TargetHandle, TargetKind, ToolRun,
 };
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
@@ -51,39 +51,7 @@ fn unwired() -> PlatformError {
     PlatformError::not_supported("the backend is not wired in this test host")
 }
 
-impl Platform for ReadOnlyHost {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.note();
-        Err(unwired())
-    }
-
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.note();
-        Err(unwired())
-    }
-
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.note();
-        TargetKind::Other
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        self.note();
-        Err(unwired())
-    }
-
-    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Err(unwired())
-    }
-
-    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Err(unwired())
-    }
-
+impl diskedit::platform::RecordStore for ReadOnlyHost {
     fn state_root(&self) -> Option<PathBuf> {
         None
     }
@@ -116,6 +84,12 @@ impl Platform for ReadOnlyHost {
         Err(unwired())
     }
 
+    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        Err(unwired())
+    }
+}
+
+impl diskedit::platform::ToolRunner for ReadOnlyHost {
     fn run(
         &self,
         _program: Program,
@@ -123,6 +97,10 @@ impl Platform for ReadOnlyHost {
         _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         Err(unwired())
+    }
+
+    fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
+        &[]
     }
 
     fn tool_available(&self, _program: Program) -> bool {
@@ -133,6 +111,124 @@ impl Platform for ReadOnlyHost {
         "unavailable"
     }
 
+    fn entropy(&self, _len: usize) -> PlatformResult<Vec<u8>> {
+        Err(unwired())
+    }
+}
+
+impl diskedit::platform::TargetIo for ReadOnlyHost {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.note();
+        Err(unwired())
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.note();
+        Err(unwired())
+    }
+
+    fn open_target_direct(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Box<dyn diskedit::platform::TargetHandle>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this platform has no direct-I/O target backend",
+        ))
+    }
+
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.note();
+        TargetKind::Other
+    }
+
+    fn supports_writes(&self) -> bool {
+        false
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        self.note();
+        Err(unwired())
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl diskedit::platform::OccupancyProbe for ReadOnlyHost {
+    fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+        Err(unwired())
+    }
+
+    fn minimum_content_bytes(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+        Err(unwired())
+    }
+}
+
+impl diskedit::platform::MountControl for ReadOnlyHost {
+    fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn mount_facts(
+        &self,
+        _path: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::MountFacts> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve mount points",
+        ))
+    }
+
+    fn partition_mount(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::PartitionMount> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve partition mounts",
+        ))
+    }
+
+    fn swap_active(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+    ) -> diskedit::platform::PlatformResult<bool> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not report active swap",
+        ))
+    }
+
+    fn resize_partition_live(
+        &self,
+        _disk: &std::path::Path,
+        _partition: u32,
+        _start_bytes: u64,
+        _len_bytes: u64,
+        _expected: diskedit_core::fingerprint::Fingerprint,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host cannot resize a partition in the kernel view",
+        ))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(unwired())
     }
@@ -140,9 +236,13 @@ impl Platform for ReadOnlyHost {
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
         Err(unwired())
     }
+}
 
-    fn entropy(&self, _len: usize) -> PlatformResult<Vec<u8>> {
-        Err(unwired())
+impl diskedit::platform::CarrierHost for ReadOnlyHost {
+    fn carrier(
+        &self,
+    ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
+        Ok(None)
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
@@ -152,6 +252,7 @@ impl Platform for ReadOnlyHost {
     fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
         Err(unwired())
     }
+
     fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
         Err(unwired())
     }
@@ -164,15 +265,11 @@ impl Platform for ReadOnlyHost {
         // 测试替身不落盘，没有目录位可收敛。
         Ok(())
     }
-
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        Err(unwired())
-    }
-
-    fn supports_writes(&self) -> bool {
-        false
-    }
 }
+
+impl PlatformRole for ReadOnlyHost {}
+
+impl Platform for ReadOnlyHost {}
 
 /// 以给定宿主跑一条命令，返回退出码与进入端口的次数。
 fn dispatch_on(host: &ReadOnlyHost, argv: &[&str]) -> (u8, usize) {

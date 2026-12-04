@@ -1,0 +1,948 @@
+//! `resize` 的表几何判定：把请求换算成终点，并生成写表步骤。
+//!
+//! 纯文件系统判定在 [`super::filesystem`]，在线 PV/LV 在 [`super::pv`]，
+//! 搬迁几何在 [`super::relocation`]。
+
+use super::{admission, beyond_table, finish, refuse, refuse_selector, unusable};
+
+use diskedit_core::fs::{ContentKind, FsKind, ShrinkFloor, Support, Verb, catalog};
+use diskedit_core::table::create::Segment;
+use diskedit_core::table::edit::{self, GptTable};
+
+use crate::app::observe::resize::ResizeSnapshot;
+use crate::app::observe::table::TableView;
+use crate::app::observe::{
+    Command, MinimumSizeError, PartitionSelector, Probe, Request, ResizeRequest, SizeSpec,
+    TableFacts, TableFormat,
+};
+
+use super::super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor, span_bytes};
+use super::super::super::report_value::{Report, ResizePreview};
+use super::super::super::{Decision, MIB, Plan, Refusal};
+
+use super::filesystem::{FsGeometry, filesystem_step, online};
+use super::pv::{pv_chain_step, pv_online};
+use super::relocation::{Relocation, plan_relocations, relocation_tail};
+
+pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
+    let Command::Resize(resize) = request.command() else {
+        return refuse("resize reached with a different command");
+    };
+    if resize.fs_only {
+        return refuse("resize --fs-only reached the partition-geometry path");
+    }
+    if matches!(snapshot.view, TableView::None) {
+        return superfloppy(snapshot, resize);
+    }
+    if let Some(refusal) = online_precondition(snapshot) {
+        return Decision::Refuse(refusal);
+    }
+    if let Some(decision) = pv_online(snapshot, resize) {
+        return decision;
+    }
+    if snapshot.online.is_some() {
+        return online(snapshot, resize);
+    }
+    if let Some(refusal) = admission(snapshot) {
+        return Decision::Refuse(refusal);
+    }
+    let Some(partition) = &snapshot.selected else {
+        return Decision::Refuse(match snapshot.selector {
+            Some(PartitionSelector::Number(number)) => Refusal::PartitionMissing { number },
+            Some(PartitionSelector::Last) => refuse_selector(),
+            None => Refusal::TableMissing,
+        });
+    };
+    let pv = partition.content == ContentKind::Lvm2Pv;
+    if (resize.grow_lv || resize.lv.is_some()) && !pv {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: format!(
+                "--grow-lv/--lv needs an LVM2 PV — partition #{0} holds {1}",
+                partition.number,
+                partition.content.as_str()
+            ),
+        });
+    }
+    if pv && resize.no_fs {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "--no-fs cannot resize an LVM2 PV — the PV has to be resized together with the \
+                  partition; omit --no-fs"
+                .to_owned(),
+        });
+    }
+    let Some(fingerprint) = snapshot.target.identity else {
+        return Decision::Refuse(Refusal::IdentityUnprovable {
+            why: "the target gives no comparable identity".to_owned(),
+        });
+    };
+    let identity = match super::super::super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let sector = snapshot.target.sector_size;
+    if sector == 0 {
+        return Decision::Refuse(Refusal::GeometryUnknown {
+            why: "the logical sector size is unknown".to_owned(),
+        });
+    }
+
+    let (table, protective_mbr) = match editable(snapshot) {
+        Ok(editable) => editable,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+
+    // MBR 主表没有可搬移的数据通道：`--allow-move` 与 `--chunk` 在 MBR 上无从执行，
+    // 拒绝（退出码 3），而不是静默忽略后按普通扩缩继续。
+    if matches!(table, Resizable::Mbr { .. }) {
+        if resize.allow_move {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "--allow-move is not supported for MBR resize — MBR cannot relocate \
+                      blocking partitions"
+                    .to_owned(),
+            });
+        }
+        if resize.chunk.is_some() {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "--chunk has no effect for MBR resize — MBR cannot relocate blocking \
+                      partitions"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let number = partition.number;
+    let start = partition.first_lba;
+    let old_end = partition.last_lba;
+    let current = partition.bytes;
+    let last_usable = match table.last_usable() {
+        Ok(last_usable) => last_usable,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let free = free_right(&table.used_ranges(), old_end, last_usable);
+
+    // `--allow-move` 只在 GPT 上成立（MBR 已在上面拒绝）：让 `grow` 能吃掉右侧被
+    // 邻接分区占住的空间，并把这些分区整体右移。
+    let relocatable = matches!(table, Resizable::Gpt(_)) && resize.allow_move;
+    // `grow --allow-move` 的天花板：右侧分区整体右移后仍要落在 last usable 之内，
+    // 因此可扩的量 = 右侧空隙 + 盘尾余量。
+    let grow_ceiling = if relocatable && resize.size.as_ref() == Some(&SizeSpec::Grow) {
+        let tail = relocation_tail(&table.used_ranges(), old_end, last_usable);
+        match old_end
+            .checked_add(free)
+            .and_then(|sum| sum.checked_add(tail))
+        {
+            Some(ceiling) => Some(ceiling),
+            None => {
+                return Decision::Refuse(Refusal::TableEdit {
+                    why: "the relocation ceiling overflows the LBA range".to_owned(),
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let new_end = match resolve_end(
+        resize,
+        EndContext {
+            start,
+            old_end,
+            current,
+            free,
+            sector,
+            last_usable,
+            grow_ceiling,
+        },
+    ) {
+        Ok(end) => end,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    if new_end < start {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "the requested end lands before the partition start".to_owned(),
+        });
+    }
+    let grow = new_end > old_end;
+    let shrink = new_end < old_end;
+
+    // `grow` 请求无空间可扩不是"原样重跑"：顶到 last usable 与右侧被占是两种拒绝，
+    // 退出码 3。显式 SIZE/--end 等于现状才是空操作。
+    if resize.size.as_ref() == Some(&SizeSpec::Grow) && !grow && !shrink {
+        let why = if old_end >= last_usable {
+            format!("partition already ends at last_usable_lba {last_usable} — nothing to grow")
+        } else {
+            "right side is occupied — pass --allow-move to relocate the blocking partitions \
+             (plan will be printed; --yes confirms)"
+                .to_owned()
+        };
+        return Decision::Refuse(Refusal::TableEdit { why });
+    }
+
+    // 右侧被挡时的搬移计划：把 `old_end` 之后的分区整体右移，腾出的空间恰好够
+    // 目标终点。没有 `--allow-move` 时拒绝。
+    let mut moves: Vec<Relocation> = Vec::new();
+    if grow && new_end - old_end > free {
+        if !resize.allow_move {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "the right side is occupied by another partition — move it first, then rerun"
+                    .to_owned(),
+            });
+        }
+        let Resizable::Gpt(gpt) = &table else {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "--allow-move is not supported for MBR resize — MBR cannot relocate \
+                      blocking partitions"
+                    .to_owned(),
+            });
+        };
+        let delta = (new_end - old_end) - free;
+        match plan_relocations(gpt, old_end, delta, last_usable) {
+            Ok(planned) => moves = planned,
+            Err(refusal) => return Decision::Refuse(refusal),
+        }
+        // 被搬分区的内容类型取自本次观察：NTFS 的 HiddenSectors 必须跟着新起点走。
+        for relocation in &mut moves {
+            relocation.ntfs_hidden =
+                snapshot
+                    .view
+                    .find(relocation.number)
+                    .is_some_and(|partition| {
+                        partition.content == ContentKind::Filesystem(FsKind::Ntfs)
+                    });
+        }
+    } else if resize.allow_move && grow {
+        // 右侧本来就空：`--allow-move` 没有可搬的对象，拒绝而不是静默忽略。
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "no partition to relocate (right side is free — no --allow-move needed)"
+                .to_owned(),
+        });
+    }
+
+    let Some(new_bytes) = span_bytes(start, new_end, sector) else {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "the new partition size overflows a 64-bit byte count".to_owned(),
+        });
+    };
+    let geometry = FsGeometry {
+        number,
+        start_lba: start,
+        old_bytes: current,
+        new_bytes,
+        sector,
+    };
+    // btrfs 的收缩由执行器临时挂载完成，判定层不再要求先挂载；执行器在挂载前
+    // 核对多设备成员占用，把"成员不能单独缩"按不支持拒绝。档案标注需要下限探针
+    // 的族（ext、ntfs、btrfs）在离线采集阶段取到最小尺寸：目标小于最小值即拒绝，
+    // 探针本身失败按"最小值未知"拒绝，两者都发生在任何写盘之前。layout、dry-run
+    // 与 MBR 路径共用同一判据。
+    let floor_probed = matches!(
+        catalog::profile(partition.content).shrink_floor,
+        ShrinkFloor::Probed
+    );
+    // 在线形态不做下限判断：收缩下限由 `btrfs filesystem resize` 在执行期判。
+    if shrink && !resize.no_fs && floor_probed && snapshot.online.is_none() {
+        match &snapshot.min_bytes {
+            Some(Ok(minimum)) if geometry.new_bytes < *minimum => {
+                return Decision::Refuse(Refusal::BelowMinimumSize {
+                    number,
+                    minimum: *minimum,
+                    requested: geometry.new_bytes,
+                });
+            }
+            Some(Ok(_)) => {}
+            // 缺工具与基线同义，按 ToolMissing（不支持）拒绝；探针失败按下限未知。
+            Some(Err(MinimumSizeError::ToolMissing(program))) => {
+                return Decision::Refuse(Refusal::ToolMissing { program: *program });
+            }
+            Some(Err(MinimumSizeError::Probe(why))) => {
+                return Decision::Refuse(Refusal::MinimumSizeUnknown {
+                    number,
+                    why: why.clone(),
+                });
+            }
+            // 标了"必须探"却没有探到：判据不依赖上游记得填。
+            None => {
+                return Decision::Refuse(Refusal::MinimumSizeUnknown {
+                    number,
+                    why: "the shrink floor was not probed for this offline target".to_owned(),
+                });
+            }
+        }
+    }
+    let lvm_step = if pv {
+        match pv_chain_step(snapshot, resize, grow, shrink, &geometry) {
+            Ok(step) => step,
+            Err(refusal) => return Decision::Refuse(refusal),
+        }
+    } else {
+        None
+    };
+    let filesystem_step = if pv {
+        None
+    } else {
+        match filesystem_step(
+            partition.content,
+            resize.no_fs,
+            grow,
+            shrink,
+            &geometry,
+            &snapshot.tools,
+        ) {
+            Ok(step) => step,
+            Err(refusal) => return Decision::Refuse(refusal),
+        }
+    };
+
+    if resize.dry_run {
+        return super::super::super::report_value::decision(
+            Report::Resize(ResizePreview {
+                partition: number,
+                start_lba: start,
+                old_end_lba: old_end,
+                new_end_lba: new_end,
+                sector_size: sector,
+                filesystem: filesystem_step
+                    .as_ref()
+                    .map(|_| partition.content)
+                    .or_else(|| lvm_step.as_ref().map(|_| partition.content)),
+                grow,
+            }),
+            vec![Step::new(StepKind::Inspect, Vec::new())],
+        );
+    }
+    if !grow && !shrink {
+        return Decision::Unchanged {
+            note: format!("partition #{number} already ends at LBA {old_end} — nothing to resize"),
+        };
+    }
+
+    let mut segments = match table.resized(number, start, new_end, &moves) {
+        Ok(segments) => segments,
+        Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
+    };
+    super::super::repair::append_protective(&mut segments, protective_mbr);
+    let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
+
+    let mut steps = Vec::new();
+    if shrink {
+        // 收缩：先缩 PV/文件系统，再写表。
+        if let Some(step) = lvm_step {
+            steps.push(step);
+        }
+        if let Some(step) = filesystem_step {
+            steps.push(step);
+        }
+        steps.push(table_step);
+    } else {
+        // 扩容：先把挡路分区搬到新位置，再写表，最后扩 PV/文件系统。
+        for relocation in &moves {
+            match relocation.step(sector) {
+                Ok(step) => steps.push(step),
+                Err(refusal) => return Decision::Refuse(refusal),
+            }
+        }
+        steps.push(table_step);
+        if let Some(step) = filesystem_step {
+            steps.push(step);
+        }
+        if let Some(step) = lvm_step {
+            steps.push(step);
+        }
+    }
+    let plan = match Plan::write(steps, identity, snapshot.stamp) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let relocated = if moves.is_empty() {
+        String::new()
+    } else {
+        format!(", relocated {} blocking partition(s)", moves.len())
+    };
+    finish(
+        snapshot,
+        plan,
+        format!(
+            "resized partition #{number} to LBA {start}..{new_end}{relocated} (verify with: diskedit layout {})",
+            snapshot.target.display
+        ),
+    )
+}
+
+pub(super) enum Resizable {
+    Gpt(GptTable),
+    Mbr {
+        lba0: Vec<u8>,
+        total_lba: u64,
+        /// 编辑前解析出的占用区间；解析失败在 `editable` 已按表损坏拒绝。
+        used: Vec<(u64, u64)>,
+    },
+}
+
+impl Resizable {
+    pub(super) fn format(&self) -> TableFormat {
+        match self {
+            Self::Gpt(_) => TableFormat::Gpt,
+            Self::Mbr { .. } => TableFormat::Mbr,
+        }
+    }
+
+    /// 表的可用末端。
+    ///
+    /// 解析出的占用末端越过它，说明表自身矛盾；按表损坏拒绝，不把越界折成 0、也不当成空闲。
+    /// 这是"表自相矛盾"的唯一判定处：下游只拿到已核对的末端，不再各自复核。
+    pub(super) fn last_usable(&self) -> Result<u64, Refusal> {
+        let last = match self {
+            Self::Gpt(table) => table.header.last_usable_lba,
+            Self::Mbr { total_lba, .. } => {
+                total_lba
+                    .checked_sub(1)
+                    .ok_or_else(|| Refusal::GeometryUnknown {
+                        why: "the MBR total sector count is zero".to_owned(),
+                    })?
+            }
+        };
+        if let Some((_, end)) = self.used_ranges().into_iter().find(|&(_, end)| end > last) {
+            return Err(Refusal::TableDamaged {
+                why: format!(
+                    "a blocking partition ends at LBA {end}, past the last usable LBA {last}"
+                ),
+            });
+        }
+        Ok(last)
+    }
+
+    pub(super) fn used_ranges(&self) -> Vec<(u64, u64)> {
+        match self {
+            Self::Gpt(table) => table.used_ranges(),
+            Self::Mbr { used, .. } => used.clone(),
+        }
+    }
+
+    /// 把指定分区的新终点落进表字节，返回写段；`moves` 里的分区同时改到新起点。
+    pub(super) fn resized(
+        &self,
+        number: u32,
+        start: u64,
+        new_end: u64,
+        moves: &[Relocation],
+    ) -> Result<Vec<Segment>, String> {
+        match self {
+            Self::Gpt(table) => {
+                let index = table
+                    .live_index(number)
+                    .map_err(|error| error.to_string())?;
+                let mut entries = table.entries.clone();
+                entries[index].ending_lba = new_end;
+                for relocation in moves {
+                    let new_end = relocation.new_end().ok_or_else(|| {
+                        "the relocation target overflows the LBA range".to_owned()
+                    })?;
+                    entries[relocation.index].starting_lba = relocation.new_start;
+                    entries[relocation.index].ending_lba = new_end;
+                }
+                table.segments(&entries).map_err(|error| error.to_string())
+            }
+            Self::Mbr {
+                lba0, total_lba, ..
+            } => {
+                let bytes = edit::resize_mbr(lba0, number, start, new_end, *total_lba)
+                    .map_err(|error| error.to_string())?;
+                let region = super::super::super::region_of_span(0, bytes.len() as u64)
+                    .map_err(|error| error.describe())?;
+                Ok(vec![Segment { region, bytes }])
+            }
+        }
+    }
+}
+
+/// `resolve_end` 的输入：当前几何、右侧空隙与（`--allow-move` 时的）增长天花板。
+pub(super) struct EndContext {
+    pub(super) start: u64,
+    pub(super) old_end: u64,
+    pub(super) current: u64,
+    pub(super) free: u64,
+    pub(super) sector: u64,
+    pub(super) last_usable: u64,
+    pub(super) grow_ceiling: Option<u64>,
+}
+
+/// 计算新终点：SIZE、`--end`、`--grow-to-end` 三种入口，逐项 checked。
+pub(super) fn resolve_end(resize: &ResizeRequest, context: EndContext) -> Result<u64, Refusal> {
+    let EndContext {
+        start,
+        old_end,
+        current,
+        free,
+        sector,
+        last_usable,
+        grow_ceiling,
+    } = context;
+    let end = if resize.grow_to_end {
+        last_usable
+    } else if let Some(end) = resize.end {
+        end
+    } else if let Some(size) = &resize.size {
+        if *size == SizeSpec::Grow {
+            match grow_ceiling {
+                Some(ceiling) => ceiling,
+                None => old_end
+                    .checked_add(free)
+                    .ok_or_else(|| beyond_table("the grow ceiling overflows the LBA range"))?,
+            }
+        } else {
+            let bytes = resolve_bytes(*size, current)?;
+            if bytes < sector {
+                return Err(beyond_table(format!(
+                    "size {bytes} < one sector ({sector})"
+                )));
+            }
+            let sectors = sectors_floor(bytes, sector)
+                .ok_or_else(|| beyond_table("the sector size is zero"))?;
+            start
+                .checked_add(sectors)
+                .and_then(|end| end.checked_sub(1))
+                .ok_or_else(|| beyond_table(format!("size {bytes} overflows the LBA range")))?
+        }
+    } else {
+        return Err(beyond_table(
+            "`resize` needs a size, --end or --grow-to-end",
+        ));
+    };
+    let end = align_down(end, resize.align, sector)?;
+    if end > last_usable {
+        return Err(Refusal::TableEdit {
+            why: format!("the requested end {end} is past the last usable LBA {last_usable}"),
+        });
+    }
+    if end < start {
+        return Err(Refusal::TableEdit {
+            why: format!("the requested end {end} is before the partition start {start}"),
+        });
+    }
+    Ok(end)
+}
+
+/// SIZE → 目标字节数（绝对值，不是增量）。
+pub(super) fn resolve_bytes(size: SizeSpec, current: u64) -> Result<u64, Refusal> {
+    match size {
+        SizeSpec::Grow => Ok(current),
+        SizeSpec::Absolute(bytes) => Ok(bytes),
+        SizeSpec::Delta { grow, bytes } => {
+            if grow {
+                current
+                    .checked_add(bytes)
+                    .ok_or_else(|| beyond_table("SIZE overflows the partition size"))
+            } else {
+                current
+                    .checked_sub(bytes)
+                    .ok_or_else(|| beyond_table(format!("SIZE exceeds the current size {current}")))
+            }
+        }
+        SizeSpec::Percent { grow, num, denom } => {
+            let raw = (current as u128)
+                .checked_mul(num as u128)
+                .and_then(|value| value.checked_div(100u128 * denom as u128))
+                .filter(|value| *value <= u64::MAX as u128)
+                .ok_or_else(|| beyond_table("SIZE overflows the partition size"))?
+                as u64;
+            let delta = raw / MIB * MIB;
+            if grow {
+                current
+                    .checked_add(delta)
+                    .ok_or_else(|| beyond_table("SIZE overflows the partition size"))
+            } else {
+                current
+                    .checked_sub(delta)
+                    .ok_or_else(|| beyond_table(format!("SIZE exceeds the current size {current}")))
+            }
+        }
+    }
+}
+
+/// 按 `--align` 下取整新终点；未给出对齐时原样返回。
+///
+/// 对齐单位以字节给出，必须正好是整数个扇区：不整倍的对齐会把"对齐到某边界"
+/// 悄悄降成"对齐到更弱的边界"，按拒绝处理。
+pub(super) fn align_down(end: u64, align: Option<u64>, sector: u64) -> Result<u64, Refusal> {
+    let Some(bytes) = align.filter(|bytes| *bytes > 1) else {
+        return Ok(end);
+    };
+    let unit =
+        sectors_floor(bytes, sector).ok_or_else(|| beyond_table("the sector size is zero"))?;
+    if unit == 0 || !bytes.is_multiple_of(sector) {
+        return Err(beyond_table(format!(
+            "the alignment unit {bytes} is not a whole number of {sector}-byte sectors"
+        )));
+    }
+    Ok(end / unit * unit)
+}
+
+/// 选中分区右侧到 last usable 的空隙；右侧第一个占用分区的起点截断它。
+pub(super) fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
+    if old_end >= last_usable {
+        return 0;
+    }
+    let mut free = last_usable - old_end;
+    for &(start, _end) in used {
+        if start > old_end {
+            free = free.min(start - old_end - 1);
+        }
+    }
+    free
+}
+
+/// 生成写分区表的步骤；执行端凭 `stamp` 在首个写步骤前复核表未被改动。
+pub(super) fn table_step(
+    format: TableFormat,
+    segment_size: u64,
+    segments: Vec<Segment>,
+    stamp: [u8; 32],
+) -> Step {
+    let regions = segments.iter().map(|segment| segment.region).collect();
+    let segments: Vec<TableSegment> = segments
+        .into_iter()
+        .map(|segment| TableSegment {
+            region: segment.region,
+            bytes: segment.bytes,
+        })
+        .collect();
+    Step::new(
+        StepKind::WriteTable {
+            format,
+            segment_size,
+            stamp,
+            segments,
+        },
+        regions,
+    )
+}
+
+/// 公共前置：分区节点、表形态、占用。
+/// 无分区表（superfloppy）的 resize：文件系统占整盘，唯一有意义的动作是把它撑到
+/// 容器末端；缩与"超过容器"都无分区边界可依，拒绝。
+pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
+    if let Some(refusal) = super::super::super::admit_whole_occupancy(&snapshot.occupancy) {
+        return Decision::Refuse(refusal);
+    }
+    if let Some(selector) = resize.partition {
+        let shown = match selector {
+            PartitionSelector::Number(number) => number.to_string(),
+            PartitionSelector::Last => "last".to_owned(),
+        };
+        return Decision::Refuse(Refusal::TableEdit {
+            why: format!(
+                "target has no partition table — drop :{shown} (the FS occupies the whole device)"
+            ),
+        });
+    }
+    if resize.grow_lv || resize.lv.is_some() {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "--grow-lv/--lv needs an LVM PV — a superfloppy has no partitions".to_owned(),
+        });
+    }
+    if resize.no_fs {
+        return Decision::Refuse(Refusal::TableEdit {
+            why:
+                "--no-fs leaves nothing to do on a superfloppy — there is no partition to change, \
+                  the only action is the filesystem grow"
+                    .to_owned(),
+        });
+    }
+    if resize.allow_move {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "--allow-move has nothing to do on a superfloppy — there are no partitions to \
+                  relocate"
+                .to_owned(),
+        });
+    }
+    if resize.chunk.is_some() {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "--chunk has no effect on a superfloppy — there is nothing to relocate".to_owned(),
+        });
+    }
+    let Some(fingerprint) = snapshot.target.identity else {
+        return Decision::Refuse(Refusal::IdentityUnprovable {
+            why: "the target gives no comparable identity".to_owned(),
+        });
+    };
+    let identity = match super::super::super::write_identity(fingerprint) {
+        Ok(identity) => identity,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let current = snapshot.target.bytes;
+    let Some(size) = &resize.size else {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "`resize` needs a size or `grow`".to_owned(),
+        });
+    };
+    let requested = match resolve_bytes(*size, current) {
+        Ok(bytes) => bytes,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    if requested < current {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "superfloppy cannot shrink — the FS occupies the whole device, there is no \
+                  partition boundary to shrink to"
+                .to_owned(),
+        });
+    }
+    if requested > current {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "target exceeds device/image size — extend the image or replace the disk first \
+                  (this tool does not resize the container)"
+                .to_owned(),
+        });
+    }
+    let Some(content) = snapshot.whole_content else {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "the whole-device content could not be identified".to_owned(),
+        });
+    };
+    let Some(filesystem) = content.filesystem() else {
+        return match content {
+            ContentKind::Filesystem(_) => Decision::Refuse(Refusal::TableEdit {
+                why: "this filesystem carries no grow step".to_owned(),
+            }),
+            ContentKind::Unknown
+            | ContentKind::Swap
+            | ContentKind::Lvm2Pv
+            | ContentKind::Luks
+            | ContentKind::BitLocker => Decision::Refuse(Refusal::NoFilesystem {
+                number: 0,
+                what: content.as_str().to_owned(),
+            }),
+        };
+    };
+    match catalog::profile(content).support(Verb::Grow) {
+        Support::Tools(required) => {
+            for program in required {
+                if !snapshot
+                    .tools
+                    .iter()
+                    .any(|(known, available)| known == program && *available)
+                {
+                    return Decision::Refuse(Refusal::ToolMissing { program: *program });
+                }
+            }
+        }
+        Support::Unsupported(why) => {
+            return Decision::Refuse(Refusal::ContentUnsupported {
+                what: format!("resize {}", content.as_str()),
+                why: why.to_owned(),
+            });
+        }
+        Support::NotApplicable => {
+            return Decision::Refuse(Refusal::ContentUnsupported {
+                what: format!("resize {}", content.as_str()),
+                why: "this content kind carries no filesystem to resize".to_owned(),
+            });
+        }
+    }
+    let Ok(region) = diskedit_core::region::Region::sized(0, current) else {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "the device region is not addressable".to_owned(),
+        });
+    };
+    let step = Step::new(
+        StepKind::GrowFilesystem {
+            partition: 0,
+            filesystem,
+            bytes: current,
+        },
+        vec![region],
+    );
+    let plan = match Plan::write(vec![step], identity, snapshot.stamp) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    finish(
+        snapshot,
+        plan,
+        format!(
+            "superfloppy: {} grown to full device ({current} bytes) — verify with: diskedit layout {}",
+            content.as_str(),
+            snapshot.target.display
+        ),
+    )
+}
+
+/// 把快照里的表事实变成可编辑的表；GPT 先按修复判据落新上界与保护 MBR。
+pub(super) fn editable(snapshot: &ResizeSnapshot) -> Result<(Resizable, Option<Vec<u8>>), Refusal> {
+    let Some(facts) = &snapshot.facts else {
+        return Err(unusable(snapshot));
+    };
+    match facts {
+        TableFacts::Gpt {
+            header,
+            entries,
+            sector_size,
+            total_bytes,
+            state,
+            pmbr,
+            lba0,
+        } => {
+            let mut gpt = GptTable {
+                header: header.clone(),
+                entries: entries.clone(),
+                sector_size: *sector_size,
+                total_bytes: *total_bytes,
+            };
+            let repaired = super::super::repair::adopt(&mut gpt, *state, *pmbr, lba0)?;
+            Ok((Resizable::Gpt(gpt), repaired.protective_mbr))
+        }
+        TableFacts::Mbr { lba0, total_lba } => Ok((mbr_resizable(lba0, *total_lba)?, None)),
+    }
+}
+
+/// MBR 的可编辑形态：占用区间在这里解析一次，解析失败是表不可用，不是"没有占用"。
+pub(super) fn mbr_resizable(lba0: &[u8], total_lba: u64) -> Result<Resizable, Refusal> {
+    let used = edit::mbr_used_ranges(lba0, total_lba).map_err(|error| Refusal::TableDamaged {
+        why: error.to_string(),
+    })?;
+    Ok(Resizable::Mbr {
+        lba0: lba0.to_vec(),
+        total_lba,
+        used,
+    })
+}
+
+/// 在线路径之前的使用事实：别的命名空间里的挂载、活动 swap 都不能在本次处理。
+pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
+    let selected = snapshot.selected.as_ref();
+    let usage = snapshot.partition_usage.as_ref();
+    if let Some(partition) = selected {
+        let in_use = usage.and_then(|usage| usage.mount()).is_some_and(|mount| {
+            matches!(
+                mount,
+                Probe::Known(
+                    crate::platform::PartitionMount::Here { .. }
+                        | crate::platform::PartitionMount::Elsewhere { .. }
+                        | crate::platform::PartitionMount::Ambiguous
+                )
+            )
+        });
+        let mount_unknown = usage
+            .and_then(|usage| usage.mount())
+            .is_some_and(|mount| matches!(mount, Probe::Unknown { .. }));
+        if partition.content == ContentKind::Lvm2Pv
+            && (snapshot.online.is_some() || in_use || mount_unknown)
+        {
+            return Some(Refusal::TableEdit {
+                why: "an LVM2 PV cannot be resized while its partition may be held by active \
+                      volumes — the online PV geometry path is not available in this build; \
+                      deactivate the volume group and use the offline PV path (or --grow-lv on an \
+                      unmounted PV)"
+                    .to_owned(),
+            });
+        }
+    }
+    // 下面两条成因的文案写明被占用的分区号；选中分区读不到时不在这里判断，
+    // 交给调用方按既有的"分区缺失/无表"拒绝路径。
+    let number = selected.map(|partition| partition.number)?;
+    super::super::super::admit_whole_occupancy(&snapshot.occupancy)?;
+    match usage {
+        Some(usage) => {
+            // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
+            // swap 与未知都拒绝。
+            if let Some(mount) = usage.mount() {
+                super::super::super::admit_partition_mount(number, mount, true)?;
+            }
+            if let Some(swap_active) = usage.swap_active() {
+                super::super::super::admit_partition_swap(number, swap_active)?;
+            }
+        }
+        // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。
+        None if snapshot.target.kind.is_block_device() => {
+            return Some(Refusal::FactUnknown {
+                what: format!("partition #{number} usage was not captured"),
+            });
+        }
+        None => {}
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::decide::MIB;
+    use crate::app::decide::Refusal;
+    use diskedit_core::table::edit::{self, GptTable};
+    use diskedit_core::table::{GptHeader, Guid};
+
+    use super::*;
+
+    #[test]
+    fn an_mbr_table_too_short_for_entries_is_not_an_empty_table() {
+        // 短于一个扇区的 MBR 解析不出任何分区记录：占用区间是"不知道"，不是
+        // "没有占用"。按空集继续会让扩容把已有分区当成空白区域。
+        assert!(
+            matches!(
+                mbr_resizable(&[0u8; 64], 1024),
+                Err(Refusal::TableDamaged { .. })
+            ),
+            "解析不出分区记录的 MBR 必须拒绝，不能按无占用继续"
+        );
+    }
+
+    #[test]
+    fn mbr_used_range_past_last_usable_is_table_damaged() {
+        // 占用末端 4096 越过 last usable 3000：表自身矛盾，按表损坏拒绝。
+        let table = Resizable::Mbr {
+            lba0: Vec::new(),
+            total_lba: 3001,
+            used: vec![(2048u64, 4096u64)],
+        };
+        assert!(matches!(
+            table.last_usable(),
+            Err(Refusal::TableDamaged { .. })
+        ));
+    }
+
+    #[test]
+    fn gpt_entry_past_last_usable_is_table_damaged() {
+        let mut type_bytes = [0u8; 16];
+        type_bytes[0] = 0x0c;
+        let entry = edit::new_entry(2048, 4096, Guid(type_bytes), Guid::ZERO, "");
+        let table = Resizable::Gpt(GptTable {
+            header: GptHeader {
+                revision: 0x0001_0000,
+                primary_lba: 1,
+                backup_lba: 3000,
+                first_usable_lba: 34,
+                last_usable_lba: 3000,
+                disk_guid: Guid::ZERO,
+                partition_entry_lba: 2,
+                number_of_partition_entries: 128,
+                size_of_partition_entry: 128,
+                header_size: 92,
+                entry_array_crc32: 0,
+            },
+            entries: vec![entry],
+            sector_size: 512,
+            total_bytes: 3001 * 512,
+        });
+        assert!(matches!(
+            table.last_usable(),
+            Err(Refusal::TableDamaged { .. })
+        ));
+    }
+
+    #[test]
+    fn free_right_gap_covers_adjacent_boundary_empty_table_and_reversed_end() {
+        // 右侧分区起点紧接选中末端：空隙为 0。
+        assert_eq!(free_right(&[(1025u64, 2048u64)], 1024, 5000), 0);
+        // 选中末端不早于 last usable：右侧没有可表达的空隙，返回 0。
+        assert_eq!(free_right(&[], 5000, 3000), 0);
+        // 右侧无占用：空隙即 last usable 与选中末端之差。
+        assert_eq!(free_right(&[], 1024, 5000), 3976);
+    }
+
+    #[test]
+    fn an_alignment_unit_that_is_not_a_whole_sector_is_refused() {
+        assert!(align_down(1000, Some(MIB), 512).is_ok());
+        assert!(
+            align_down(1000, Some(1000), 512).is_err(),
+            "不整倍的对齐单位不能悄悄降级"
+        );
+        assert!(align_down(1000, Some(MIB), 0).is_err(), "零扇区必须拒绝");
+    }
+}

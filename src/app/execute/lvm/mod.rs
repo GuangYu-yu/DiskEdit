@@ -1,0 +1,471 @@
+//! LVM PV 链的执行：经记录意图包围 PV resize，必要时再扩 LV。
+//!
+//! 写链函数私有于本模块；共享 `app::lvm` 只提供只读查询与选择。链改的是目标上的
+//! 元数据，没有可回滚原像，因此先落不可逆意图记录，再动外部工具。
+
+use std::path::Path;
+
+use diskedit_core::region::Region;
+
+use super::transaction::RecordSession;
+use super::{ExecError, FailureKind, Outcome};
+use crate::app::decide::{ConfirmedPlan, Step, StepKind};
+use crate::app::lvm::{self, LvmError, lv_state, pv_size_report, select_lv, tool_stdout};
+use crate::platform::{Platform, TargetIo, ToolRunner};
+use diskedit_core::fs::Program;
+
+/// 意图记录里的固定标签：一次 PV 元数据改写。
+const LVM_INTENT: &[u8] = b"lvm-pv";
+
+/// 执行一份只含 LVM 步骤的计划。
+pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
+    match execute_plan(platform, target, plan) {
+        Ok(()) => Outcome::completed(),
+        Err((error, started)) => {
+            if started {
+                Outcome::needs_recovery(error.to_string())
+            } else {
+                Outcome::unwritten(FailureKind::FailedBeforeWrite, error.to_string())
+            }
+        }
+    }
+}
+
+enum Action {
+    Shrink {
+        partition: u32,
+        bytes: u64,
+    },
+    Grow {
+        partition: u32,
+        old_bytes: u64,
+        new_bytes: u64,
+        grow_lv: bool,
+        lv: Option<String>,
+    },
+}
+
+fn action(steps: &[Step]) -> Result<(Action, Region), ExecError> {
+    // 锁内复核：计划成形处已拒绝多个 LVM 步骤，执行端再核一遍，不取首个静默忽略其余。
+    let lvm: Vec<&Step> = steps.iter().filter(|step| step.kind.is_lvm()).collect();
+    if lvm.len() > 1 {
+        return Err(ExecError::InvalidPlan(
+            "the plan carries more than one LVM step".to_owned(),
+        ));
+    }
+    let Some(first) = lvm.first().copied() else {
+        return Err(ExecError::InvalidPlan(
+            "the plan has no LVM step".to_owned(),
+        ));
+    };
+    let action = match &first.kind {
+        StepKind::LvmPvShrink {
+            partition, bytes, ..
+        } => Some(Action::Shrink {
+            partition: *partition,
+            bytes: *bytes,
+        }),
+        StepKind::LvmGrowChain {
+            partition,
+            old_bytes,
+            new_bytes,
+            grow_lv,
+            lv,
+            ..
+        } => Some(Action::Grow {
+            partition: *partition,
+            old_bytes: *old_bytes,
+            new_bytes: *new_bytes,
+            grow_lv: *grow_lv,
+            lv: lv.clone(),
+        }),
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::WriteTable { .. }
+        | StepKind::AddPartition { .. }
+        | StepKind::DeletePartition { .. }
+        | StepKind::ResizePartition { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::GrowFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::RebuildSwap { .. }
+        | StepKind::GrowFilesystemOnline { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::CopyPartition { .. }
+        | StepKind::MovePartition { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => None,
+    };
+    if let Some(action) = action {
+        let region =
+            first.regions.first().copied().ok_or_else(|| {
+                ExecError::InvalidPlan("the LVM step declares no region".to_owned())
+            })?;
+        return Ok((action, region));
+    }
+    Err(ExecError::InvalidPlan(
+        "the plan has no LVM step".to_owned(),
+    ))
+}
+
+/// 缩 PV 的边界判据：已分配 extent 的末端超出目标尺寸即拒绝。
+///
+/// 这个判据必须能用"删除即红"的用例守住：把它退化成无条件放行，
+/// 缩 PV 会截断仍在使用的 extent。
+fn shrink_allocated_check(allocated: u64, bytes: u64) -> Result<(), ExecError> {
+    if allocated > bytes {
+        return Err(ExecError::InvalidPlan(format!(
+            "the PV's allocated extents end at {allocated} bytes, past the shrink target {bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn execute_plan(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+) -> Result<(), (ExecError, bool)> {
+    let (action, region) = action(plan.steps()).map_err(|error| (error, false))?;
+    // 决策层只产出变大的 PV 尺寸；new < old 说明计划自相矛盾。差值不能按 0 处理
+    // 后照常放大/改写 PV 元数据——那会把 PV 静默缩小。
+    if let Action::Grow {
+        old_bytes,
+        new_bytes,
+        ..
+    } = &action
+        && new_bytes < old_bytes
+    {
+        return Err((
+            ExecError::InvalidPlan(format!(
+                "the grow target {new_bytes} bytes is smaller than the recorded PV size {old_bytes} bytes"
+            )),
+            false,
+        ));
+    }
+    super::filesystem::ensure_block_capability(platform, target).map_err(|error| (error, false))?;
+    super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
+    let probe = platform
+        .open_target_read_only(target)
+        .map_err(|error| (ExecError::from(error), false))?;
+    let total_bytes = probe.len();
+    let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
+        .map_err(|error| (error, false))?;
+    super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
+    // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
+    // 后续的 LVM 步看到的不再是计划前的表。
+    let step_index = plan
+        .steps()
+        .iter()
+        .position(|step| step.kind.is_lvm())
+        .ok_or_else(|| {
+            (
+                ExecError::InvalidPlan("the plan has no LVM step".to_owned()),
+                false,
+            )
+        })?;
+    if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
+        super::preflight::gate(platform, target, plan, probe.as_ref(), None)
+            .map_err(|error| (error, false))?;
+    }
+
+    let partition = match &action {
+        Action::Shrink { partition, .. } | Action::Grow { partition, .. } => *partition,
+    };
+    let device = super::filesystem::resolve_device(
+        platform,
+        target,
+        partition,
+        region.start(),
+        region.len(),
+    )
+    .map_err(|error| (error, false))?;
+
+    // 缩 PV 前在边界重核已分配 extent 的末端：计划与执行之间的窗口里分配区可能
+    // 长过新的 PV 尺寸，此前的计划结论不能替代这一次现场核对。
+    if let Action::Shrink { bytes, .. } = &action {
+        let dev = device.device().to_str().ok_or_else(|| {
+            (
+                ExecError::InvalidPlan("the partition device path is not valid UTF-8".to_owned()),
+                false,
+            )
+        })?;
+        let allocated = lvm::pv_allocated_end_bytes(platform, dev)
+            .map_err(|error| (lvm_exec_error(error), false))?;
+        shrink_allocated_check(allocated, *bytes).map_err(|error| (error, false))?;
+    }
+
+    session
+        .begin_irreversible(plan.request_digest(), LVM_INTENT)
+        .map_err(|error| (error, false))?;
+
+    let result = match &action {
+        Action::Shrink { bytes, .. } => shrink_pv(platform, device.device(), *bytes),
+        Action::Grow {
+            old_bytes,
+            new_bytes,
+            grow_lv,
+            lv,
+            ..
+        } => grow_chain(
+            platform,
+            &GrowRequest {
+                part_dev: device.device(),
+                expected_bytes: *new_bytes,
+                delta_bytes: new_bytes - old_bytes,
+                grow_lv: *grow_lv,
+                want_lv: lv.as_deref(),
+            },
+        ),
+    };
+    if let Err(error) = result {
+        return Err((lvm_exec_error(error), true));
+    }
+    session
+        .complete_irreversible()
+        .map_err(|error| (error, true))?;
+    session.commit().into_exec(true)?;
+    Ok(())
+}
+
+fn lvm_exec_error(error: LvmError) -> ExecError {
+    ExecError::Io(error.to_string())
+}
+
+/// 扩容方向的 PV 链：先让 PV 吸收全部新增空间，必要时再扩目标 LV。
+struct GrowRequest<'a> {
+    part_dev: &'a Path,
+    expected_bytes: u64,
+    delta_bytes: u64,
+    grow_lv: bool,
+    want_lv: Option<&'a str>,
+}
+
+/// 扩展量折算的拒绝原因；文案由调用点补上设备与路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrowthRefusal {
+    /// 已带新尺寸但仍有空闲 extent：中断窗口没有落盘依据可判断原计划量。
+    AlreadyCarriesSize { free: u64 },
+    /// 增量不足一个 extent。
+    BelowOneExtent { delta: u64, extent: u64 },
+    /// 需要的 extent 超过 PV 的空闲数。
+    ExceedsFree { want: u64, free: u64 },
+}
+
+/// 本次增量折算出的 extent 数；`Ok(None)` 表示不需要再扩。
+fn growth_extents(
+    delta_bytes: u64,
+    extent_bytes: u64,
+    free: u64,
+) -> Result<Option<u64>, GrowthRefusal> {
+    if delta_bytes == 0 {
+        return if free == 0 {
+            Ok(None)
+        } else {
+            Err(GrowthRefusal::AlreadyCarriesSize { free })
+        };
+    }
+    let want = delta_bytes / extent_bytes;
+    if want == 0 {
+        return Err(GrowthRefusal::BelowOneExtent {
+            delta: delta_bytes,
+            extent: extent_bytes,
+        });
+    }
+    if want > free {
+        return Err(GrowthRefusal::ExceedsFree { want, free });
+    }
+    Ok(Some(want))
+}
+
+/// 读回判定：LV 读到的尺寸必须达到计划目标，低于目标即未成功。
+fn growth_reached(after: u64, target: u64) -> bool {
+    after >= target
+}
+
+/// 执行 PV 链；`grow_lv` 为真时按本次增量折算 extent 并扩 LV。
+fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    chain: &GrowRequest<'_>,
+) -> Result<(), LvmError> {
+    let dev = chain.part_dev.to_str().ok_or_else(|| {
+        LvmError::Failed("the partition device path is not valid UTF-8".to_string())
+    })?;
+    let selection = if chain.grow_lv {
+        Some(select_lv(platform, dev, chain.want_lv)?)
+    } else {
+        None
+    };
+    tool_stdout(platform, Program::Pvresize, &[dev.to_string()])?;
+    let report = pv_size_report(platform, dev)?;
+    if report.dev_size < chain.expected_bytes {
+        return Err(LvmError::Failed(format!(
+            "PV resize: {dev} reports dev_size {} bytes, below the resized partition ({} bytes) — the PV did not absorb the resize",
+            report.dev_size, chain.expected_bytes
+        )));
+    }
+    let Some(selection) = selection else {
+        return Ok(());
+    };
+    // 分配数大于总数说明 PV 报表自身矛盾；饱和成 0 会把"报表不可信"伪装成
+    // "没有空闲 extent"，这里按失败处理。
+    let free = report.pv_pe_count.checked_sub(report.pv_pe_alloc_count).ok_or_else(|| {
+        LvmError::Failed(format!(
+            "{dev} reports {} allocated extents out of {} — the PV report contradicts itself, so the free extent count cannot be trusted",
+            report.pv_pe_alloc_count, report.pv_pe_count
+        ))
+    })?;
+    let want = match growth_extents(chain.delta_bytes, selection.extent_bytes, free) {
+        Ok(Some(want)) => want,
+        Ok(None) => return Ok(()),
+        Err(GrowthRefusal::AlreadyCarriesSize { free }) => {
+            return Err(LvmError::Failed(format!(
+                "{dev} already carries its new size, so this run has no amount to add, while {free} extent(s) on it are unallocated — the amount an interrupted resize meant for {} is not recorded on disk, and extending by whatever is free would also take space nobody asked for. If the LV is already the size you want, nothing is missing; otherwise extend it explicitly (lvextend -l +<N> -r {}) and rerun to confirm",
+                selection.path, selection.path
+            )));
+        }
+        Err(GrowthRefusal::BelowOneExtent { delta, extent }) => {
+            return Err(LvmError::Failed(format!(
+                "added {delta} bytes, less than one extent ({extent} bytes) — LV left unchanged"
+            )));
+        }
+        Err(GrowthRefusal::ExceedsFree { want, free }) => {
+            return Err(LvmError::Failed(format!(
+                "added {} bytes = {want} extents of {} bytes, but {dev} has only {free} unallocated extent(s) — {} left unchanged",
+                chain.delta_bytes, selection.extent_bytes, selection.path
+            )));
+        }
+    };
+    tool_stdout(
+        platform,
+        Program::Lvextend,
+        &[
+            "-l".to_string(),
+            format!("+{want}"),
+            "-r".to_string(),
+            selection.path.clone(),
+        ],
+    )?;
+    let after = lv_state(platform, dev, &selection.path)?;
+    let grown = want.checked_mul(selection.extent_bytes).ok_or_else(|| {
+        LvmError::Failed("the requested LV growth overflows the address space".to_string())
+    })?;
+    let target = selection.size.checked_add(grown).ok_or_else(|| {
+        LvmError::Failed("the recorded LV target size overflows the address space".to_string())
+    })?;
+    if !growth_reached(after.size, target) {
+        return Err(LvmError::Failed(format!(
+            "lvextend -l +{want} reported success, but {} is {} bytes (expected at least {target})",
+            selection.path, after.size
+        )));
+    }
+    Ok(())
+}
+
+/// 缩容方向的 PV 链：把 PV 元数据缩到 `bytes` 字节（调用方先证明已分配 extent 都在其内）。
+fn shrink_pv<P: ToolRunner + ?Sized>(
+    platform: &P,
+    part_dev: &Path,
+    bytes: u64,
+) -> Result<(), LvmError> {
+    let dev = part_dev.to_str().ok_or_else(|| {
+        LvmError::Failed("the partition device path is not valid UTF-8".to_string())
+    })?;
+    tool_stdout(
+        platform,
+        Program::Pvresize,
+        &[
+            "--yes".to_string(),
+            "--setphysicalvolumesize".to_string(),
+            format!("{bytes}b"),
+            dev.to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shrink_past_the_allocated_end_is_rejected() {
+        let error =
+            shrink_allocated_check(4_194_304, 1_048_576).expect_err("已分配末端超过目标必须拒绝");
+        assert!(
+            error
+                .to_string()
+                .contains("past the shrink target 1048576 bytes"),
+            "实际错误：{error}"
+        );
+    }
+
+    #[test]
+    fn a_plan_with_two_lvm_steps_is_rejected_at_execution() {
+        let region = Region::sized(0, 512).expect("区间");
+        let shrink = Step::new(
+            StepKind::LvmPvShrink {
+                partition: 1,
+                start_bytes: 0,
+                bytes: 1024,
+            },
+            vec![region],
+        );
+        let grow = Step::new(
+            StepKind::LvmGrowChain {
+                partition: 1,
+                start_bytes: 0,
+                old_bytes: 512,
+                new_bytes: 1024,
+                grow_lv: false,
+                lv: None,
+            },
+            vec![region],
+        );
+        assert!(
+            action(&[shrink, grow]).is_err(),
+            "两个 LVM 步骤必须在执行端复核拒绝"
+        );
+    }
+
+    #[test]
+    fn a_shrink_covering_the_allocated_end_is_accepted() {
+        shrink_allocated_check(4_194_304, 4_194_304).expect("目标等于已分配末端应成立");
+        shrink_allocated_check(4_194_304, 8_388_608).expect("目标大于已分配末端应成立");
+    }
+    #[test]
+    fn growth_extent_plan_separates_the_guards_from_the_messages() {
+        // 已带新尺寸且没有空闲 extent：没有要补的量，正常结束。
+        assert_eq!(growth_extents(0, 4 << 20, 0), Ok(None));
+        // 已带新尺寸但仍有空闲 extent：不自动再扩，交人工确认。
+        assert_eq!(
+            growth_extents(0, 4 << 20, 3),
+            Err(GrowthRefusal::AlreadyCarriesSize { free: 3 })
+        );
+        // 增量不足一个 extent 与超过空闲数各自拒绝。
+        assert_eq!(
+            growth_extents(1, 4 << 20, 10),
+            Err(GrowthRefusal::BelowOneExtent {
+                delta: 1,
+                extent: 4 << 20
+            })
+        );
+        assert_eq!(
+            growth_extents(9 << 20, 4 << 20, 1),
+            Err(GrowthRefusal::ExceedsFree { want: 2, free: 1 })
+        );
+        assert_eq!(growth_extents(8 << 20, 4 << 20, 2), Ok(Some(2)));
+    }
+
+    #[test]
+    fn a_read_back_below_the_recorded_target_is_not_success() {
+        // lvextend 报成功但读回尺寸低于计划目标：不能当成功，必须按未达成拒绝。
+        assert!(!growth_reached(1023, 1024));
+        assert!(growth_reached(1024, 1024));
+        assert!(growth_reached(2048, 1024));
+    }
+}

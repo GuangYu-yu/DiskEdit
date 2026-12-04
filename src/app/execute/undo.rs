@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover};
+use diskedit_core::record::{CleanupPermit, Disposition, Frame, RecoveryExpectation, recover};
 use diskedit_core::region::Region;
 
 use super::transaction::LOCK_FILE;
@@ -18,7 +18,7 @@ use super::{ExecError, FailureKind, Outcome};
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::app::observe::RecoverMode;
 use crate::app::observe::records::{RECORD_FILE, hex16};
-use crate::platform::{Platform, TargetHandle};
+use crate::platform::{Platform, TargetHandle, TargetIo};
 
 /// 执行一份已确认的回滚计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
@@ -161,26 +161,27 @@ fn rollback(
 ) -> Result<Outcome, (ExecError, bool)> {
     match recover(&bytes, RecoveryExpectation::new(identity, total_bytes)) {
         // 文件存在而字节为空：不是"没有记录"，其布局与目标身份都读不出来。
-        RecoveryPlan::Absent => Err((
+        Disposition::Absent => Err((
             ExecError::Record(format!(
                 "the record at {} is empty — its layout and target cannot be read",
                 file.display()
             )),
             false,
         )),
-        RecoveryPlan::Committed => {
-            clear(platform, file, &bytes).map_err(|error| (error, false))?;
+        // `permit` 由恢复器在证明目标未被写后签发；这里只能凭它跳过回写。
+        Disposition::Discard { permit, .. } => {
+            discard(platform, file, &bytes, permit).map_err(|error| (error, false))?;
             Ok(Outcome::completed())
         }
-        RecoveryPlan::Foreign { magic } => Err((
+        Disposition::Foreign { magic } => Err((
             ExecError::Record(format!(
                 "record was not written by this implementation: {:?}",
                 String::from_utf8_lossy(&magic)
             )),
             false,
         )),
-        RecoveryPlan::NeedsManual { why } => Err((ExecError::Record(why.to_string()), false)),
-        RecoveryPlan::RollBack { frames } | RecoveryPlan::Replay { frames } => {
+        Disposition::Manual { why } => Err((ExecError::Record(why.to_string()), false)),
+        Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
@@ -195,22 +196,38 @@ fn rollback(
                 ));
             }
             let items = preimages(&frames).map_err(|error| (error, false))?;
+            // 数据步已经不可逆地搬过，记录里却没有表区写后字节：向前无处完成，退回
+            // 旧表又会让唯一的完整副本失去指向。这条记录只能重跑同一命令补齐，或
+            // 显式放弃。
+            if mode == RecoverMode::ReplayTableOnly
+                && items.is_empty()
+                && frames.iter().any(|frame| frame.irreversible)
+            {
+                return Err((
+                    ExecError::Record(
+                        "the move copied data but the record holds no table write to \
+                         complete; rerun the same command to finish it, or use `release` \
+                         to abandon the record"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
+            // 能证明目标未写的空原像记录，恢复器已判成 `Discard`；走到这里的空
+            // 原像记录无法证明目标未被写，不能静默清掉。
+            if items.is_empty() {
+                return Err((
+                    ExecError::Record(
+                        "the record holds no restorable preimage; keep it for inspection and \
+                         use `release` only after confirming the target's state"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
             let payload = match mode {
                 RecoverMode::Undo => Payload::Original,
                 RecoverMode::ReplayTableOnly => {
-                    // 数据步已经不可逆地搬过：没有表区写后字节就无处向前完成，退回旧表
-                    // 又会让唯一的完整副本失去指向。两条路都不安全，交回用户重跑或显式放弃。
-                    if items.is_empty() && frames.iter().any(|frame| frame.irreversible) {
-                        return Err((
-                            ExecError::Record(
-                                "the move copied data but the record holds no table write to \
-                                 complete; rerun the same command to finish it, or use `release` \
-                                 to abandon the record"
-                                    .to_owned(),
-                            ),
-                            false,
-                        ));
-                    }
                     if items.iter().any(|item| item.after.is_empty()) {
                         return Err((
                             ExecError::Record(
@@ -430,8 +447,8 @@ impl Preimage {
 ///
 /// 每条的当前字节必须是原像、写后字节，或停在两者之间唯一断点的撕裂值；
 /// 其余情况说明盘面被外部改过，拒绝并保留记录。
-fn admit_restore(
-    platform: &dyn Platform,
+fn admit_restore<P: TargetIo + ?Sized>(
+    platform: &P,
     target: &Path,
     preimages: &[Preimage],
     payload: Payload,
@@ -490,8 +507,8 @@ fn admit_restore(
 }
 
 /// 逆序写入选定的一侧字节，随后按并集图像读回核对。首个字节写出去之后的任何失败都按待恢复报告。
-fn restore(
-    platform: &dyn Platform,
+fn restore<P: TargetIo + ?Sized>(
+    platform: &P,
     target: &Path,
     preimages: &[Preimage],
     payload: Payload,
@@ -568,6 +585,18 @@ fn read_exact(handle: &dyn TargetHandle, offset: u64, len: usize) -> Result<Vec<
 }
 
 /// 清理：回读必须仍是同一份记录，才删除并对目录 `fsync`。
+/// 不回写目标，直接删除记录。
+///
+/// 只有恢复器签发的 [`CleanupPermit`] 才能调用，避免新增调用方绕过"证明未写"。
+fn discard(
+    platform: &dyn Platform,
+    file: &Path,
+    expected: &[u8],
+    _permit: CleanupPermit,
+) -> Result<(), ExecError> {
+    clear(platform, file, expected)
+}
+
 fn clear(platform: &dyn Platform, file: &Path, expected: &[u8]) -> Result<(), ExecError> {
     let current = crate::app::observe::records::read_bytes(platform, file)?;
     if current.as_deref() != Some(expected) {

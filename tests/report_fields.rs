@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use diskedit::app::decide::report::{LayoutLabel, LayoutPartition, LayoutReport};
+use diskedit::app::decide::report_value::{LayoutLabel, LayoutPartition, LayoutReport};
 use diskedit::app::report::{LayoutField, json, text};
 use diskedit_core::fs::ContentKind;
 

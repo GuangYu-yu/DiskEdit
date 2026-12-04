@@ -28,6 +28,29 @@ pub fn code_only(source: &str) -> String {
     String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8")
 }
 
+/// 只把注释替换成空格；字符串与字符字面量原样保留。
+///
+/// 平台假设可能直接写在路径字符串里，因此不能像 [`code_only`] 那样把字面量
+/// 一并抹掉；文档注释里提到的设备名与工具名则不属于代码假设。
+pub fn comments_only(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = comment(bytes, index) {
+            blank(&mut out, &bytes[index..end]);
+            index = end;
+        } else if let Some(end) = literal(bytes, index) {
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8")
+}
+
 fn blank(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(
         bytes
@@ -408,18 +431,34 @@ pub fn root_src_core_and_tests(base: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// 从一行记号文本抽取 `accepted-residual: D-XXX` 的编号。
+/// 从一行记号文本抽取规范 residual 编号 `D-<字母、数字或连字符>`。
 ///
-/// 源码里的 `// accepted-residual: D-XXX` 与文档里的
-/// `<!-- accepted-residual: D-XXX -->` 共用同一种记号写法。
+/// 源码注释和 HTML 文档注释共用这一规则；`D4` 这类缺连字符的拼写返回 `None`，
+/// 由声明对账按无效记号拒绝，而不是静默忽略。
 fn residual_id(line: &str) -> Option<String> {
     let rest = line.split("accepted-residual:").nth(1)?;
     let token = rest.split_whitespace().next()?;
     let id = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-    id.strip_prefix("D-").map(|_| id.to_owned())
+    let suffix = id.strip_prefix("D-")?;
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(id.to_owned())
 }
 
-/// 一段文本里所有 `accepted-residual: D-XXX` 记号的编号集合（单一抽取实现）。
+/// 所有显式拼写的 residual 记号；与 [`residual_ids_in_text`] 配合识别无效记号。
+pub fn residual_marker_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
+        let rest = line.split("accepted-residual:").nth(1)?;
+        rest.split_whitespace().next()
+    })
+}
+
+/// 一段文本里所有 residual 记号的编号集合（单一抽取实现）。
 pub fn residual_ids_in_text(text: &str) -> BTreeSet<String> {
     text.lines().filter_map(residual_id).collect()
 }

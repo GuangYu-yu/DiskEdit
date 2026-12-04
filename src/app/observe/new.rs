@@ -11,7 +11,7 @@ use diskedit_core::table::Guid;
 use diskedit_core::table::create;
 use diskedit_core::table::stamp::{self, table_stamp};
 
-use crate::platform::{Occupancy, Platform, TargetHandle};
+use crate::platform::{Occupancy, OccupancyProbe, RecordStore, TargetHandle, TargetIo, ToolRunner};
 
 use super::records::RecordState;
 use super::snapshot::{CaptureError, TargetFacts, open_target, record_state};
@@ -66,8 +66,8 @@ pub struct NewSnapshot {
 }
 
 /// 采集 `new` 的现场。
-pub fn capture_new(
-    platform: &dyn Platform,
+pub fn capture_new<P: TargetIo + RecordStore + OccupancyProbe + ToolRunner + ?Sized>(
+    platform: &P,
     request: &Request,
 ) -> Result<NewSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
@@ -114,7 +114,7 @@ pub fn capture_new(
 }
 
 /// RFC 4122 版本 4 的 GUID；熵只从平台端口取。
-fn random_guid(platform: &dyn Platform) -> Result<Guid, CaptureError> {
+fn random_guid<P: ToolRunner + ?Sized>(platform: &P) -> Result<Guid, CaptureError> {
     let mut bytes = platform
         .entropy(16)
         .map_err(|error| CaptureError::Unreadable {
@@ -272,7 +272,7 @@ pub(super) fn prior_state(record: &RecordState) -> PriorState {
 
 /// 记录文件的目录与路径；执行器写记录前使用。
 pub fn record_paths(
-    platform: &dyn Platform,
+    platform: &dyn RecordStore,
     identity: diskedit_core::fingerprint::Fingerprint,
 ) -> Option<(PathBuf, PathBuf)> {
     let root = platform.state_root()?;

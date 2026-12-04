@@ -7,7 +7,7 @@ use diskedit_core::evidence::Evidence;
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, profile};
 use diskedit_core::record::{
-    Frame, FrameKind, RecordBody, RecoveryExpectation, RecoveryPlan, encode, recover,
+    Disposition, Frame, FrameKind, RecordBody, RecoveryExpectation, encode, recover,
 };
 
 #[test]
@@ -102,5 +102,8 @@ fn every_record_prefix_has_one_deterministic_recovery_plan() {
         let second = recover(&bytes[..cut], expectation);
         assert_eq!(first, second, "前缀 {cut} 的结论必须确定");
     }
-    assert_eq!(recover(&bytes, expectation), RecoveryPlan::Committed);
+    assert!(matches!(
+        recover(&bytes, expectation),
+        Disposition::Discard { .. }
+    ));
 }

@@ -21,7 +21,7 @@ use std::sync::{Mutex, MutexGuard};
 
 #[cfg(target_os = "linux")]
 use diskedit::platform::remove_tree_best_effort;
-use diskedit::platform::{OnlineRequest, Platform, host};
+use diskedit::platform::{CarrierHost, OnlineRequest, TargetIo, host};
 use diskedit_core::fs::FsKind;
 
 mod support;

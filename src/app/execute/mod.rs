@@ -31,8 +31,8 @@ use crate::platform::PlatformError;
 ///
 /// 观测能自证设备事实时按事实比对；观测自证不了（或压根给不出）时，只有受控声明
 /// 身份接受，其余按已变拒绝。
-pub(crate) fn identity_still_matches(
-    platform: &dyn crate::platform::Platform,
+pub(crate) fn identity_still_matches<P: crate::platform::TargetIo + ?Sized>(
+    platform: &P,
     target: &std::path::Path,
     planned: diskedit_core::fingerprint::Fingerprint,
 ) -> bool {
@@ -113,16 +113,22 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub(crate) fn new(
-        state: ExecutionState,
-        failure: Option<FailureKind>,
-        reason: Option<String>,
-    ) -> Self {
+    fn new(state: ExecutionState, failure: Option<FailureKind>, reason: Option<String>) -> Self {
         Self {
             state,
             failure,
             reason,
         }
+    }
+
+    /// 退出码映射的测试可以构造状态组合；生产入口只能使用下方的具名构造器。
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        state: ExecutionState,
+        failure: Option<FailureKind>,
+        reason: Option<String>,
+    ) -> Self {
+        Self::new(state, failure, reason)
     }
 
     /// 完成且无保留。

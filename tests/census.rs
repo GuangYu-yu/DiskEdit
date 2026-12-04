@@ -443,15 +443,16 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
                 "{relative} 重新引入了事后绑定整表摘要的 `with_stamp`；摘要必须在 `Plan::write` 构造期给出"
             ));
         }
-        if relative == "src/app/decide/plan.rs" {
+        if relative == "src/app/decide/plan/model.rs" {
             if !code.contains("pub fn write(") || !code.contains("stamp: [u8; 32],") {
                 errors.push(
-                    "src/app/decide/plan.rs 的 `Plan::write` 未把整表摘要作为构造参数".to_owned(),
+                    "src/app/decide/plan/model.rs 的 `Plan::write` 未把整表摘要作为构造参数"
+                        .to_owned(),
                 );
             }
             recover_definitions += code.matches("pub fn recover_write(").count();
         } else if code.contains("Plan::recover_write(")
-            && relative != "src/app/decide/undo.rs"
+            && relative != "src/app/decide/admission/undo.rs"
             && !relative.starts_with("src/app/execute/undo/")
         {
             errors.push(format!(

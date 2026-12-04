@@ -5,8 +5,8 @@
 
 use std::path::PathBuf;
 
-use crate::app::decide::report::{CheckQuery, CheckTarget};
-use crate::platform::{Platform, PlatformError, ToolOutcome};
+use crate::app::decide::report_value::{CheckQuery, CheckTarget};
+use crate::platform::{MountControl, PlatformError, ToolOutcome, ToolRunner};
 
 /// 一次检查的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +24,10 @@ pub enum DiagnoseResult {
 }
 
 /// 运行一次 `check`。
-pub fn run(platform: &dyn Platform, query: &CheckQuery) -> DiagnoseResult {
+pub fn run<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
+    query: &CheckQuery,
+) -> DiagnoseResult {
     if !platform.tool_available(query.program) {
         return DiagnoseResult::Missing {
             message: format!(
@@ -113,6 +116,7 @@ fn classify(outcome: &ToolOutcome, output: &str) -> Verdict {
 
 /// 退出码 0 时也要扫的问题措辞：个别检查工具发现问题仍以 0 退出，命中这些标记按
 /// 有问题处理。工具自身的退出码与措辞语义仍属 bounded-unknown，这里不声称已证实。
+// report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN
 fn reports_problem(output: &str) -> bool {
     const PROBLEM_MARKERS: &[&str] = &[
         "corrupt",
@@ -174,7 +178,10 @@ impl Device {
     }
 }
 
-fn resolve(platform: &dyn Platform, target: &CheckTarget) -> Result<Device, PlatformError> {
+fn resolve<P: MountControl + ?Sized>(
+    platform: &P,
+    target: &CheckTarget,
+) -> Result<Device, PlatformError> {
     match target {
         CheckTarget::PartitionDevice { disk, number } => Ok(Device {
             path: platform.partition_device(disk, *number)?,

@@ -39,10 +39,42 @@ const MONOLINGUAL: &[(&str, &str)] = &[(
     "策略说明：兜底与拒绝政策的论证，面向维护者，不是双语用户指南",
 )];
 
+fn docsgen() -> std::process::Command {
+    std::process::Command::new(env!("CARGO_BIN_EXE_docsgen"))
+}
+
+fn generated_files() -> Vec<(String, String)> {
+    let output = docsgen().arg("--dump").output().expect("运行 docsgen");
+    assert!(output.status.success(), "docsgen --dump 失败");
+    serde_json::from_slice(&output.stdout).expect("docsgen 输出应为文件数组")
+}
+
+fn i18n_catalogue(pairs: &[(&str, &str, &str, &str)]) -> String {
+    let payload = serde_json::to_string(pairs).expect("序列化对照对");
+    let mut child = docsgen()
+        .arg("--i18n")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("启动 docsgen --i18n");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(payload.as_bytes())
+        .expect("写入对照对");
+    let output = child.wait_with_output().expect("等待 docsgen");
+    assert!(output.status.success(), "docsgen --i18n 失败");
+    String::from_utf8(output.stdout).expect("目录应为 UTF-8")
+}
+
+const I18N_CATALOGUE: &str = "docs/catalogue.json";
+
 #[test]
 fn generated_docs_match_their_sources() {
     let write = std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1");
-    let mut expected = diskedit::docsgen::files();
+    let mut expected = generated_files();
 
     // 先把生成物落盘，再读回文件计算双语对照表：否则对照表描述的是上一版内容，
     // 一次写模式运行后仍与新版不一致。
@@ -65,18 +97,15 @@ fn generated_docs_match_their_sources() {
             (en.as_str(), en_text.as_str(), zh.as_str(), zh_text.as_str())
         })
         .collect();
-    expected.push((
-        diskedit::docsgen::I18N_CATALOGUE,
-        diskedit::docsgen::i18n_catalogue(&pairs),
-    ));
+    expected.push((I18N_CATALOGUE.to_owned(), i18n_catalogue(&pairs)));
 
     for (relative, expected) in expected {
-        if write && relative == diskedit::docsgen::I18N_CATALOGUE {
-            let path = root().join(relative);
+        if write && relative == I18N_CATALOGUE {
+            let path = root().join(&relative);
             std::fs::write(&path, &expected)
                 .unwrap_or_else(|error| panic!("写入 {} 失败: {error}", path.display()));
         }
-        let path = root().join(relative);
+        let path = root().join(&relative);
         let actual = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()));
         assert_eq!(
@@ -92,10 +121,11 @@ fn root_docs_belong_to_a_registered_class() {
     let root = root();
     let docs = root.join("docs");
 
-    let generated: BTreeSet<&str> = diskedit::docsgen::files()
+    let files = generated_files();
+    let generated: BTreeSet<&str> = files
         .iter()
-        .map(|(path, _)| *path)
-        .chain(std::iter::once(diskedit::docsgen::I18N_CATALOGUE))
+        .map(|(path, _)| path.as_str())
+        .chain(std::iter::once(I18N_CATALOGUE))
         .collect();
 
     let mut bilingual_en: BTreeSet<&str> = BTreeSet::new();
@@ -176,7 +206,7 @@ fn bilingual_docs_hold_only_markdown() {
             );
         }
     }
-    let catalogue = root().join(diskedit::docsgen::I18N_CATALOGUE);
+    let catalogue = root().join(I18N_CATALOGUE);
     assert!(
         catalogue.is_file(),
         "双语对照表应位于 docs/ 下：{}",
