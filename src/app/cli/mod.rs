@@ -76,88 +76,88 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
     let decision = match request.command() {
         Command::RecordsList { root: Some(root) } => return scan_root(platform, root, request),
         Command::RecordsList { root: None } if request.target_spec().is_none() => {
-            decide::records::list(None, platform.state_root())
+            decide::plan::records::list(None, platform.state_root())
         }
         Command::Layout { .. } => match observe_or_exit(platform, request, observe::capture) {
-            Ok(snapshot) => decide::layout::decide(&snapshot, request),
+            Ok(snapshot) => decide::command::layout::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Check { partition } => {
             match observe_or_exit(platform, request, observe::capture) {
-                Ok(snapshot) => decide::check::decide(&snapshot, *partition),
+                Ok(snapshot) => decide::admission::check::decide(&snapshot, *partition),
                 Err(code) => return code,
             }
         }
         Command::RecordsShow => {
             match observe_or_exit(platform, request, observe::capture_record_site) {
-                Ok(snapshot) => decide::records::show(&snapshot),
+                Ok(snapshot) => decide::plan::records::show(&snapshot),
                 Err(code) => return code,
             }
         }
         Command::RecordsList { root: None } => {
             match observe_or_exit(platform, request, observe::capture_records) {
-                Ok(snapshot) => decide::records::list(Some(&snapshot), platform.state_root()),
+                Ok(snapshot) => decide::plan::records::list(Some(&snapshot), platform.state_root()),
                 Err(code) => return code,
             }
         }
         Command::RecordsVerify { token } => {
             match observe_or_exit(platform, request, observe::capture_records) {
-                Ok(snapshot) => decide::records::verify(&snapshot, token),
+                Ok(snapshot) => decide::plan::records::verify(&snapshot, token),
                 Err(code) => return code,
             }
         }
         Command::New { .. } => match observe_or_exit(platform, request, observe::capture_new) {
-            Ok(snapshot) => decide::new::decide(&snapshot, request),
+            Ok(snapshot) => decide::command::new::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Add(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::add(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::add(&snapshot, request),
             Err(code) => return code,
         },
         Command::Delete { .. } => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::delete(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::delete(&snapshot, request),
             Err(code) => return code,
         },
         Command::Set(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::set(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::set(&snapshot, request),
             Err(code) => return code,
         },
         Command::Move(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::move_partition(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::move_partition(&snapshot, request),
             Err(code) => return code,
         },
         Command::Copy(_) => match observe_or_exit(platform, request, observe::capture_edit) {
-            Ok(snapshot) => decide::edit::copy_partition(&snapshot, request),
+            Ok(snapshot) => decide::command::edit::copy_partition(&snapshot, request),
             Err(code) => return code,
         },
         Command::Mkfs { .. } => {
             match observe_or_exit(platform, request, observe::capture_filesystem) {
-                Ok(snapshot) => decide::mkfs::decide(&snapshot, request),
+                Ok(snapshot) => decide::command::mkfs::decide(&snapshot, request),
                 Err(code) => return code,
             }
         }
         // `--fs-only` 的两种形态消费文件系统现场；分区几何形态消费完整快照。
         Command::Resize(resize) if resize.fs_only => {
             match observe_or_exit(platform, request, observe::capture_filesystem) {
-                Ok(snapshot) => decide::resize::decide_filesystem(&snapshot, request),
+                Ok(snapshot) => decide::command::resize::decide_filesystem(&snapshot, request),
                 Err(code) => return code,
             }
         }
         Command::Resize(_) => match observe_or_exit(platform, request, observe::capture_resize) {
-            Ok(snapshot) => decide::resize::decide(&snapshot, request),
+            Ok(snapshot) => decide::command::resize::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Undo => match observe_or_exit(platform, request, observe::capture_recover) {
-            Ok(snapshot) => decide::undo::decide(&snapshot, request),
+            Ok(snapshot) => decide::admission::undo::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Replay => match observe_or_exit(platform, request, observe::capture_recover) {
-            Ok(snapshot) => decide::replay::decide(&snapshot, request),
+            Ok(snapshot) => decide::admission::replay::decide(&snapshot, request),
             Err(code) => return code,
         },
         Command::Release { .. } => {
             match observe_or_exit(platform, request, observe::capture_recover) {
-                Ok(snapshot) => decide::release::decide(&snapshot, request),
+                Ok(snapshot) => decide::admission::release::decide(&snapshot, request),
                 Err(code) => return code,
             }
         }
@@ -207,7 +207,7 @@ fn scan_root(platform: &dyn Platform, root: &std::path::Path, request: &observe:
     conclude(
         platform,
         request,
-        decide::records::scan_with(root, &records),
+        decide::plan::records::scan_with(root, &records),
     )
 }
 
@@ -536,7 +536,7 @@ fn observe_identity(
 }
 
 /// 只读检查：执行层给出四类结论，这里映射退出码。
-fn check(platform: &dyn Platform, query: &decide::report::CheckQuery) -> u8 {
+fn check(platform: &dyn Platform, query: &decide::report_value::CheckQuery) -> u8 {
     match execute::diagnose::run(platform, query) {
         execute::diagnose::DiagnoseResult::Clean { message } => {
             println!("{message}");

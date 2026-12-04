@@ -10,9 +10,9 @@ use crate::app::observe::table::TableView;
 use crate::app::observe::{Command, Request, TableFormat};
 use crate::platform::Occupancy;
 
-use super::digest::request_digest;
-use super::step::{Step, StepKind, TableSegment, sectors_floor};
-use super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::super::plan::digest::request_digest;
+use super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor};
+use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
 
 /// 判定 `new`。
 pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
@@ -105,7 +105,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
             });
         }
         Occupancy::MultiDeviceBtrfsMember { evidence } => {
-            return Decision::Refuse(super::multi_device_member_refusal(
+            return Decision::Refuse(super::super::multi_device_member_refusal(
                 "creating a table",
                 evidence,
             ));
@@ -137,7 +137,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         },
         regions,
     );
-    let strong = match super::write_identity(identity) {
+    let strong = match super::super::write_identity(identity) {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };

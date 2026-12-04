@@ -1,7 +1,7 @@
 //! 现场结论的文本渲染。
 
 use super::LayoutField;
-use crate::app::decide::report::{
+use crate::app::decide::report_value::{
     AddPreview, LayoutPartition, LayoutReport, RecordSiteReport, RecordVerdict, ResizePreview,
 };
 use crate::platform::Occupancy;

@@ -10,7 +10,7 @@ use diskedit_core::table::create::{PmbrSize, Segment, protective_mbr_content};
 use diskedit_core::table::edit::GptTable;
 use diskedit_core::table::gpt::parse::GptState;
 
-use super::Refusal;
+use super::super::Refusal;
 
 /// 修复判定的结果：需要落地的保护 MBR 段（已合规时为 `None`）。
 pub struct Repaired {

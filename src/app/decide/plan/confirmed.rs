@@ -5,8 +5,8 @@
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 
-use super::OccupancySnapshot;
-use super::plan::{PartitionGeometry, Plan};
+use super::super::OccupancySnapshot;
+use super::model::{PartitionGeometry, Plan};
 use super::refusal::Refusal;
 use super::step::Step;
 

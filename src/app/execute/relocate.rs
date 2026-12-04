@@ -12,7 +12,7 @@ use diskedit_core::table::relocate::{self, ChunkSpan};
 use super::digest::{Hasher, read_region};
 use super::transaction::{Commit, RelocateSession};
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
-use crate::app::decide::step::TableSegment;
+use crate::app::decide::plan::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::{Platform, TargetHandle};
 

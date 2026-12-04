@@ -9,7 +9,7 @@ use std::path::Path;
 use super::digest::{Digest, digest, read_region};
 use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome, WriteChannel};
-use crate::app::decide::step::TableSegment;
+use crate::app::decide::plan::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::Platform;
 

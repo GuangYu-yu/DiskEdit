@@ -447,6 +447,36 @@ fn exit_codes() -> String {
     out
 }
 
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--dump") => {
+            let json = serde_json::to_string(&files()).expect("序列化生成文件");
+            print!("{json}");
+        }
+        Some("--i18n") => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).expect("读入对照对");
+            let pairs: Vec<(String, String, String, String)> =
+                serde_json::from_str(&input).expect("对照对应为四元组数组");
+            let refs: Vec<(&str, &str, &str, &str)> = pairs
+                .iter()
+                .map(|(en, en_text, zh, zh_text)| {
+                    (en.as_str(), en_text.as_str(), zh.as_str(), zh_text.as_str())
+                })
+                .collect();
+            print!("{}", i18n_catalogue(&refs));
+        }
+        _ if std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1") => {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            for (relative, text) in files() {
+                std::fs::write(root.join(relative), text).expect("写生成文档");
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,35 +518,5 @@ mod tests {
                 "{path} 没有写出实现使用的锁文件名 {LOCK_FILE}"
             );
         }
-    }
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--dump") => {
-            let json = serde_json::to_string(&files()).expect("序列化生成文件");
-            print!("{json}");
-        }
-        Some("--i18n") => {
-            let mut input = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).expect("读入对照对");
-            let pairs: Vec<(String, String, String, String)> =
-                serde_json::from_str(&input).expect("对照对应为四元组数组");
-            let refs: Vec<(&str, &str, &str, &str)> = pairs
-                .iter()
-                .map(|(en, en_text, zh, zh_text)| {
-                    (en.as_str(), en_text.as_str(), zh.as_str(), zh_text.as_str())
-                })
-                .collect();
-            print!("{}", i18n_catalogue(&refs));
-        }
-        _ if std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1") => {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            for (relative, text) in files() {
-                std::fs::write(root.join(relative), text).expect("写生成文档");
-            }
-        }
-        _ => {}
     }
 }

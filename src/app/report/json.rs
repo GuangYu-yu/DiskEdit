@@ -3,7 +3,7 @@
 use serde_json::{Map, Value, json};
 
 use super::LayoutField;
-use crate::app::decide::report::{LayoutLabel, LayoutReport, RecordsReport};
+use crate::app::decide::report_value::{LayoutLabel, LayoutReport, RecordsReport};
 
 /// `layout --json` 的整盘 JSON。
 pub fn layout(report: &LayoutReport) -> String {

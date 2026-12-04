@@ -4,8 +4,10 @@ use crate::app::observe::Request;
 use crate::app::observe::snapshot::Snapshot;
 use crate::app::observe::table::{PartitionView, TableView};
 
-use super::report::{self, LayoutLabel, LayoutPartition, LayoutReport, Report};
-use super::{Decision, Refusal, Step, StepKind};
+use super::super::report_value::{
+    self as report, LayoutLabel, LayoutPartition, LayoutReport, Report,
+};
+use super::super::{Decision, Refusal, Step, StepKind};
 
 /// 判定 `layout`。
 pub fn decide(snapshot: &Snapshot, _request: &Request) -> Decision {

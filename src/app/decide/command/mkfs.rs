@@ -7,9 +7,9 @@ use diskedit_core::fs::{Support, Verb, catalog, label_problem};
 
 use crate::app::observe::{Command, FilesystemSnapshot, Request};
 
+use super::super::plan::step::{Step, StepKind};
+use super::super::{Decision, Plan, Refusal};
 use super::filesystem::{admission, finish, identity, region, selected};
-use super::step::{Step, StepKind};
-use super::{Decision, Plan, Refusal};
 
 /// 判定 `mkfs`。
 // accepted-residual: D-MKFS — 不探测目标分区内既有文件系统/数据，建卷直接覆盖；撤回条件是批准新增覆盖确认旗标或扩展 --yes 语义。
@@ -33,7 +33,7 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };

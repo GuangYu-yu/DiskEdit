@@ -16,16 +16,16 @@ use crate::app::observe::{
 };
 use crate::platform::Occupancy;
 
-use super::filesystem;
-use super::plan::PartitionGeometry;
-use super::report::{Report, ResizePreview};
-use super::step::{
+use super::super::plan::model::PartitionGeometry;
+use super::super::plan::step::{
     Displacement, Step, StepKind, TableSegment, lba_bytes, sectors_floor, span_bytes, span_sectors,
 };
-use super::{
+use super::super::report_value::{Report, ResizePreview};
+use super::super::{
     DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, PartitionUsageFacts, Plan,
     Refusal,
 };
+use super::filesystem;
 
 /// 判定一次 `resize`。
 pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
@@ -79,7 +79,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -297,7 +297,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     };
 
     if resize.dry_run {
-        return super::report::decision(
+        return super::super::report_value::decision(
             Report::Resize(ResizePreview {
                 partition: number,
                 start_lba: start,
@@ -451,7 +451,7 @@ impl Resizable {
             } => {
                 let bytes = edit::resize_mbr(lba0, number, start, new_end, *total_lba)
                     .map_err(|error| error.to_string())?;
-                let region = super::region_of_span(0, bytes.len() as u64)
+                let region = super::super::region_of_span(0, bytes.len() as u64)
                     .map_err(|error| error.describe())?;
                 Ok(vec![Segment { region, bytes }])
             }
@@ -624,7 +624,7 @@ fn pv_chain_step(
         // 才能构造，读取失败不折成"末端为零"。
         let allocated = proven::ExtentEnd::prove(facts)?;
         allocated.fits_within(geometry.new_bytes)?;
-        let region = super::region_of_span(start_bytes, geometry.old_bytes)?;
+        let region = super::super::region_of_span(start_bytes, geometry.old_bytes)?;
         return Ok(Some(Step::new(
             StepKind::LvmPvShrink {
                 partition: geometry.number,
@@ -683,7 +683,7 @@ fn pv_chain_step(
     } else {
         None
     };
-    let region = super::region_of_span(start_bytes, geometry.new_bytes)?;
+    let region = super::super::region_of_span(start_bytes, geometry.new_bytes)?;
     Ok(Some(Step::new(
         StepKind::LvmGrowChain {
             partition: geometry.number,
@@ -972,7 +972,7 @@ fn table_step(
 /// 无分区表（superfloppy）的 resize：文件系统占整盘，唯一有意义的动作是把它撑到
 /// 容器末端；缩与"超过容器"都无分区边界可依，拒绝。
 fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
-    if let Some(refusal) = super::admit_whole_occupancy(&snapshot.occupancy) {
+    if let Some(refusal) = super::super::admit_whole_occupancy(&snapshot.occupancy) {
         return Decision::Refuse(refusal);
     }
     if let Some(selector) = resize.partition {
@@ -1016,7 +1016,7 @@ fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1190,16 +1190,16 @@ fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     // 下面两条成因的文案写明被占用的分区号；选中分区读不到时不在这里判断，
     // 交给调用方按既有的"分区缺失/无表"拒绝路径。
     let number = selected.map(|partition| partition.number)?;
-    super::admit_whole_occupancy(&snapshot.occupancy)?;
+    super::super::admit_whole_occupancy(&snapshot.occupancy)?;
     match usage {
         Some(usage) => {
             // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
             // swap 与未知都拒绝。
             if let Some(mount) = usage.mount() {
-                super::admit_partition_mount(number, mount, true)?;
+                super::super::admit_partition_mount(number, mount, true)?;
             }
             if let Some(swap_active) = usage.swap_active() {
-                super::admit_partition_swap(number, swap_active)?;
+                super::super::admit_partition_swap(number, swap_active)?;
             }
         }
         // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。
@@ -1281,7 +1281,7 @@ fn pv_online_decide(
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1375,7 +1375,7 @@ fn pv_online_decide(
         Err(refusal) => return Decision::Refuse(refusal),
     };
     if resize.dry_run {
-        return super::report::decision(
+        return super::super::report_value::decision(
             Report::Resize(ResizePreview {
                 partition: number,
                 start_lba: start,
@@ -1469,7 +1469,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1576,7 +1576,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         Err(refusal) => return Decision::Refuse(refusal),
     };
     if resize.dry_run {
-        return super::report::decision(
+        return super::super::report_value::decision(
             Report::Resize(ResizePreview {
                 partition: number,
                 start_lba: start,
@@ -1604,7 +1604,7 @@ fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
         },
         Vec::new(),
     );
-    let fs_region = match super::region_of_span(start_bytes, bytes) {
+    let fs_region = match super::super::region_of_span(start_bytes, bytes) {
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1707,7 +1707,7 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
+    super::super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
@@ -1929,7 +1929,7 @@ impl Relocation {
                 chunk: DEFAULT_CHUNK,
                 ntfs_hidden: self.ntfs_hidden,
             },
-            vec![super::region_of_span(start_bytes, len_bytes)?],
+            vec![super::super::region_of_span(start_bytes, len_bytes)?],
         ))
     }
 }
@@ -2020,7 +2020,7 @@ fn fs_offline(snapshot: &FilesystemSnapshot) -> Decision {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -2174,7 +2174,7 @@ fn filesystem_online(snapshot: &FilesystemSnapshot, requested: Option<&SizeSpec>
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };

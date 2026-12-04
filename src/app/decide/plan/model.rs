@@ -7,7 +7,7 @@ use diskedit_core::fingerprint::Fingerprint;
 
 use super::identity::WriteIdentity;
 
-use super::OccupancySnapshot;
+use super::super::OccupancySnapshot;
 use super::digest::plan_digest;
 use super::step::Step;
 
@@ -49,7 +49,7 @@ impl Plan {
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
         stamp: [u8; 32],
-    ) -> Result<Self, super::Refusal> {
+    ) -> Result<Self, super::super::Refusal> {
         Self::build(steps, identity, Some(stamp))
     }
 
@@ -61,7 +61,7 @@ impl Plan {
     pub fn recover_write(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
-    ) -> Result<Self, super::Refusal> {
+    ) -> Result<Self, super::super::Refusal> {
         Self::build(steps, identity, None)
     }
 
@@ -69,7 +69,7 @@ impl Plan {
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
         stamp: Option<[u8; 32]>,
-    ) -> Result<Self, super::Refusal> {
+    ) -> Result<Self, super::super::Refusal> {
         validate_steps(&steps)?;
         let identity = identity.into().inner();
         let digest = plan_digest(Some(identity), &steps);
@@ -105,7 +105,7 @@ impl Plan {
     pub fn external(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
-    ) -> Result<Self, super::Refusal> {
+    ) -> Result<Self, super::super::Refusal> {
         validate_steps(&steps)?;
         let identity = identity.into().inner();
         let digest = plan_digest(Some(identity), &steps);
@@ -192,22 +192,22 @@ impl Plan {
 /// 区间；会改写目标字节的步骤不声明区间，计划就说不清这一步要写到哪里。三者都
 /// 在计划成形处拒绝。是否“改写目标字节”只由 `Access::writes_target_bytes` 判定，
 /// 这里不再维护第二份变体清单。
-fn validate_steps(steps: &[Step]) -> Result<(), super::Refusal> {
+fn validate_steps(steps: &[Step]) -> Result<(), super::super::Refusal> {
     if steps.is_empty() {
-        return Err(super::Refusal::PlanDigestMismatch);
+        return Err(super::super::Refusal::PlanDigestMismatch);
     }
     // 一份计划至多一个 LVM 步骤：PV 缩链与 PV 增长链互斥，两个一起排会在锁内
     // 互相改对方刚动过的元数据。
     let lvm_count = steps.iter().filter(|step| step.kind.is_lvm()).count();
     if lvm_count > 1 {
-        return Err(super::Refusal::PlanDigestMismatch);
+        return Err(super::super::Refusal::PlanDigestMismatch);
     }
     for (index, step) in steps.iter().enumerate() {
         if steps[..index].contains(step) {
-            return Err(super::Refusal::PlanDigestMismatch);
+            return Err(super::super::Refusal::PlanDigestMismatch);
         }
         if step.access().writes_target_bytes() && step.regions.is_empty() {
-            return Err(super::Refusal::PlanDigestMismatch);
+            return Err(super::super::Refusal::PlanDigestMismatch);
         }
     }
     Ok(())
@@ -218,10 +218,10 @@ mod tests {
     use diskedit_core::fingerprint::StrongFingerprint;
     use diskedit_core::region::Region;
 
+    use super::super::step::StepKind;
     use super::*;
     use crate::app::decide::Refusal;
-    use crate::app::decide::identity::DeclaredIdentity;
-    use crate::app::decide::step::StepKind;
+    use crate::app::decide::plan::identity::DeclaredIdentity;
 
     fn identity() -> StrongFingerprint {
         Fingerprint::strong([0x21; 32])

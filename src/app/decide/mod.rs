@@ -2,33 +2,35 @@
 //!
 //! 判定只做纯计算，不读盘、不运行外部程序。计划在这里成形并被摘要绑定，
 //! 执行层只接受已确认的计划值。
+//!
+//! 模块按归属分三组：[`command`] 负责具体命令的规划，[`plan`] 持有计划、步骤、
+//! 身份与摘要值，[`admission`] 负责恢复、回放、释放与只读检查的准入。报告值
+//! 单独放在 [`report_value`]，避免与 `app::report` 的渲染层同名。
 
-pub mod check;
-pub mod confirmed;
-pub mod digest;
-pub mod edit;
-pub mod filesystem;
-pub mod identity;
-pub mod layout;
-pub mod mkfs;
-pub mod new;
+pub mod admission;
+pub mod command;
 pub mod plan;
-pub mod records;
-pub mod refusal;
-pub mod release;
-pub mod repair;
-pub mod replay;
-pub mod report;
-pub mod resize;
-pub mod step;
-pub mod undo;
+pub mod report_value;
 
-pub use confirmed::{ConfirmedPlan, confirm};
-pub use identity::{DeclaredIdentity, WriteIdentity};
+pub use admission::check;
+pub use admission::release;
+pub use admission::replay;
+pub use admission::undo;
+pub use command::edit;
+pub use command::filesystem;
+pub use command::layout;
+pub use command::mkfs;
+pub use command::new;
+pub use command::repair;
+pub use command::resize;
 pub use plan::Plan;
-pub use refusal::Refusal;
-pub use report::Report;
-pub use step::{Access, PropertyValue, Step, StepKind};
+pub use plan::confirmed::{ConfirmedPlan, confirm};
+pub use plan::identity::{DeclaredIdentity, WriteIdentity};
+pub use plan::records;
+pub use plan::refusal::Refusal;
+pub use plan::step;
+pub use plan::step::{Access, PropertyValue, Step, StepKind};
+pub use report_value::Report;
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::{Region, RegionError};

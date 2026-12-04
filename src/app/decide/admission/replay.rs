@@ -6,8 +6,8 @@
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
 
+use super::super::{Decision, Refusal};
 use super::undo;
-use super::{Decision, Refusal};
 
 /// 判定 `replay` 的一次调用。
 pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {

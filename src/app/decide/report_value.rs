@@ -9,7 +9,7 @@ use diskedit_core::fs::{ContentKind, Program};
 
 use crate::platform::Occupancy;
 
-use super::step::Step;
+use super::plan::step::Step;
 
 /// 一次只读判定的报告。
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,8 +9,8 @@ use diskedit_core::region::Region;
 use crate::app::observe::table::TableView;
 use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector, PriorState};
 
-use super::plan::PartitionGeometry;
-use super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::super::plan::model::PartitionGeometry;
+use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
 
 /// 写命令的公共前置：分区节点、表形态、占用。
 pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal> {
@@ -27,7 +27,7 @@ pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
+    super::super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
 }
 
 /// 选择器在表里的落点。
@@ -58,7 +58,7 @@ pub fn identity(snapshot: &FilesystemSnapshot) -> Result<Fingerprint, Refusal> {
 
 /// 分区覆盖的字节区间；表项几何越界时给出结构化拒绝，不在判定层 panic。
 pub fn region(partition: &PartitionFacts) -> Result<Region, Refusal> {
-    super::region_of_span(partition.base_bytes, partition.bytes)
+    super::super::region_of_span(partition.base_bytes, partition.bytes)
 }
 
 /// 处理未收尾记录：同计划续跑放行，异计划或不可读拒绝。

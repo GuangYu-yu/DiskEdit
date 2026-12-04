@@ -273,8 +273,11 @@ fn app_layer_edges_match_the_declared_dag() {
     let modules = [
         "cli", "report", "execute", "decide", "observe", "lvm", "recovery",
     ];
-    let files = support::collect_paths(&[app.clone()], &support::WalkOptions::rust_paths())
-        .expect("遍历 app 源码失败");
+    let files = support::collect_paths(
+        std::slice::from_ref(&app),
+        &support::WalkOptions::rust_paths(),
+    )
+    .expect("遍历 app 源码失败");
     let mut violations = Vec::new();
     for file in files {
         let relative = file.strip_prefix(&app).expect("app 内文件");
@@ -386,8 +389,11 @@ fn is_ident(ch: char) -> bool {
 fn lvm_write_entrypoints_are_only_reachable_from_execute() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let app = root.join("src/app");
-    let files = support::collect_paths(&[app.clone()], &support::WalkOptions::rust_paths())
-        .expect("遍历 app 失败");
+    let files = support::collect_paths(
+        std::slice::from_ref(&app),
+        &support::WalkOptions::rust_paths(),
+    )
+    .expect("遍历 app 失败");
     let mut violations = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).expect("读取源文件");

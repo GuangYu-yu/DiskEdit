@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use diskedit::app::decide::plan::PartitionGeometry;
-use diskedit::app::decide::step::TableSegment;
+use diskedit::app::decide::plan::model::PartitionGeometry;
+use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;

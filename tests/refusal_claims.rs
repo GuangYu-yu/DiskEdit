@@ -414,7 +414,7 @@ fn gpt_placement_rejects_address_space_overflow() {
 #[test]
 fn an_out_of_range_partition_region_is_refused_instead_of_panicking() {
     use diskedit::app::decide::Refusal;
-    use diskedit::app::decide::filesystem::region;
+    use diskedit::app::decide::command::filesystem::region;
     use diskedit::app::observe::PartitionFacts;
     use diskedit_core::fs::ContentKind;
 

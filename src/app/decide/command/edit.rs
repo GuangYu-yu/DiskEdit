@@ -24,15 +24,16 @@ use crate::app::observe::{
     TableFormat, TypeSelector,
 };
 
-use super::plan::PartitionGeometry;
-use super::report::{AddPreview, Report};
-use super::step::{
+use super::super::plan::model::PartitionGeometry;
+use super::super::plan::step::{
     Displacement, PropertyValue, Step, StepKind, TableSegment, lba_bytes, sectors_ceil,
     sectors_floor, span_bytes, span_sectors,
 };
-use super::{
-    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, Plan, Refusal, repair,
+use super::super::report_value::{AddPreview, Report};
+use super::super::{
+    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, Plan, Refusal,
 };
+use super::repair;
 
 /// 判定 `move`：保持长度，把分区内容与条目平移到新起点。
 pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
@@ -47,7 +48,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -172,7 +173,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -435,7 +436,7 @@ fn region_of(
         .ok_or_else(|| geometry_refusal("the range start overflows the byte offset"))?;
     let len = span_bytes(start_lba, end_lba, sector_size)
         .ok_or_else(|| geometry_refusal("the range length overflows the byte offset"))?;
-    super::region_of_span(start, len)
+    super::super::region_of_span(start, len)
 }
 
 fn geometry_refusal(why: &str) -> Refusal {
@@ -708,7 +709,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 Err(error) => return refuse_edit(&error.to_string()),
             };
             let sector_size = bytes.len() as u64;
-            let table_region = match super::region_of_span(0, sector_size) {
+            let table_region = match super::super::region_of_span(0, sector_size) {
                 Ok(region) => region,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
@@ -819,7 +820,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 Err(error) => return refuse_edit(&error.to_string()),
             };
             let sector_size = lba0.len() as u64;
-            let table_region = match super::region_of_span(0, sector_size) {
+            let table_region = match super::super::region_of_span(0, sector_size) {
                 Ok(region) => region,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
@@ -1069,7 +1070,7 @@ fn set_mbr(
         }
     };
     let sector_size = lba0.len() as u64;
-    let table_region = match super::region_of_span(0, sector_size) {
+    let table_region = match super::super::region_of_span(0, sector_size) {
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1305,7 +1306,7 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         }
     }
 
-    let region = match super::region_of_span(partition.base_bytes, partition.bytes) {
+    let region = match super::super::region_of_span(partition.base_bytes, partition.bytes) {
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1319,7 +1320,7 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         vec![region],
     );
     let fingerprint = snapshot.target.identity.expect("身份在 set 入口已核对");
-    let identity = match super::write_identity(fingerprint) {
+    let identity = match super::super::write_identity(fingerprint) {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1349,7 +1350,7 @@ fn precheck(snapshot: &EditSnapshot, command: &str) -> Option<Refusal> {
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
+    super::super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
 }
 
 fn unusable(view: &TableView) -> Refusal {
@@ -1413,7 +1414,7 @@ fn conclude_add(
         if let Err(refusal) = plan {
             return Decision::Refuse(refusal);
         }
-        return super::report::decision(
+        return super::super::report_value::decision(
             Report::Add(preview),
             vec![Step::new(StepKind::Inspect, Vec::new())],
         );
@@ -1486,7 +1487,7 @@ fn table_plan(
         },
         regions,
     );
-    Plan::write(vec![step], super::write_identity(identity)?, stamp)
+    Plan::write(vec![step], super::super::write_identity(identity)?, stamp)
 }
 
 #[cfg(test)]

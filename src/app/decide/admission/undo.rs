@@ -14,8 +14,8 @@ use diskedit_core::region::Region;
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
 use crate::platform::Occupancy;
 
-use super::step::{Step, StepKind};
-use super::{Decision, Plan, Refusal};
+use super::super::plan::step::{Step, StepKind};
+use super::super::{Decision, Plan, Refusal};
 
 /// 判定 `undo` 的一次调用。
 pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
@@ -41,7 +41,7 @@ pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerp
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = super::write_identity(identity)?.inner();
+    let identity = super::super::write_identity(identity)?.inner();
     // 回滚、表区回放与放弃都不豁免占用闸。
     match &snapshot.occupancy {
         Occupancy::Idle => {}
@@ -51,7 +51,7 @@ pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerp
             });
         }
         Occupancy::MultiDeviceBtrfsMember { evidence } => {
-            return Err(super::multi_device_member_refusal(
+            return Err(super::super::multi_device_member_refusal(
                 "recovering this target",
                 evidence,
             ));
@@ -166,7 +166,7 @@ fn rollback(
                 }
             }
             let step = Step::new(StepKind::RecoverRecords { mode }, regions);
-            let strong = match super::write_identity(identity) {
+            let strong = match super::super::write_identity(identity) {
                 Ok(strong) => strong,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
@@ -185,7 +185,7 @@ fn rollback(
 
 fn external_cleanup(mode: RecoverMode, identity: Fingerprint, note: &str) -> Decision {
     let step = Step::new(StepKind::RecoverRecords { mode }, Vec::new());
-    let strong = match super::write_identity(identity) {
+    let strong = match super::super::write_identity(identity) {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };

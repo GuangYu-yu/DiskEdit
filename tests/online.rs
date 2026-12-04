@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use diskedit::app::decide::step::TableSegment;
+use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{Plan, Refusal, Report, Step, StepKind, confirm};
 use diskedit::app::execute::{ExecutionState, filesystem, resize};
 use diskedit::app::observe::records::RecordState;
@@ -526,7 +526,7 @@ fn resize_request(size: Option<SizeSpec>, end: Option<u64>) -> Request {
 fn online_resize_plans_table_then_kernel_view_then_filesystem() {
     let snapshot = online_snapshot(2048, 1024);
     let request = resize_request(Some(SizeSpec::Grow), None);
-    let decision = diskedit::app::decide::resize::decide(&snapshot, &request);
+    let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request);
     let diskedit::app::decide::Decision::Execute { plan, .. } = decision else {
         panic!("an online grow must plan executable steps: {decision:?}");
     };
@@ -580,7 +580,7 @@ fn online_resize_refuses_flags_the_online_path_cannot_honour() {
         mutate(&mut resize);
         let request = request_for(resize);
         let diskedit::app::decide::Decision::Refuse(refusal) =
-            diskedit::app::decide::resize::decide(&snapshot, &request)
+            diskedit::app::decide::command::resize::decide(&snapshot, &request)
         else {
             panic!("the online path must refuse this flag: {request:?}");
         };
@@ -593,7 +593,7 @@ fn online_resize_refuses_shrinking_a_mounted_partition_with_a_non_btrfs_filesyst
     let snapshot = online_snapshot(2048, 1024);
     let request = resize_request(None, Some(3000));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("only btrfs can shrink while mounted");
     };
@@ -628,8 +628,10 @@ fn offline_ext_shrink_below_the_probed_minimum_is_refused_before_any_write() {
     let mut snapshot = offline_ext_snapshot(2048, 1024);
     snapshot.min_bytes = Some(Ok(600_000));
     // 收缩到分区 1 的 2500 LBA：新尺寸 453 扇区 = 231936 字节 < 探针最小值。
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("收缩低于 resize2fs -P 的最小尺寸必须拒绝：{decision:?}");
     };
@@ -651,8 +653,10 @@ fn offline_ext_shrink_with_an_unreadable_minimum_is_refused_as_unknown() {
     snapshot.min_bytes = Some(Err(MinimumSizeError::Probe(
         "resize2fs -P exited Some(1): bad".to_owned(),
     )));
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("探针失败必须按最小值未知拒绝：{decision:?}");
     };
@@ -690,8 +694,10 @@ fn a_missing_shrink_floor_tool_is_refused_as_tool_missing() {
         (ext, Program::Resize2fs),
         (ntfs, Program::Ntfsresize),
     ] {
-        let decision =
-            diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+        let decision = diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(2500)),
+        );
         let diskedit::app::decide::Decision::Refuse(diskedit::app::decide::Refusal::ToolMissing {
             program: refused,
         }) = decision
@@ -708,8 +714,10 @@ fn an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools() {
     snapshot.tools.push((Program::Resize2fs, true));
     snapshot.tools.push((Program::Dumpe2fs, true));
     snapshot.min_bytes = None;
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
         panic!("工具齐全但没采到下限，必须按未知拒绝：{decision:?}");
     };
@@ -726,8 +734,10 @@ fn an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools() {
 fn offline_ext_shrink_above_the_probed_minimum_plans_the_shrink() {
     let mut snapshot = offline_ext_snapshot(2048, 1024);
     snapshot.min_bytes = Some(Ok(1024));
-    let decision =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(2500)),
+    );
     let diskedit::app::decide::Decision::Execute { plan, .. } = decision else {
         panic!("高于最小值应可收缩：{decision:?}");
     };
@@ -751,7 +761,7 @@ fn offline_mbr_entry_past_last_usable_is_refused_as_self_contradictory_table() {
         lba0: mbr_lba0(2048, 2048),
         total_lba: 3001,
     });
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );
@@ -773,7 +783,7 @@ fn offline_btrfs_shrink_plans_the_temporary_mounted_shrink() {
     let request = resize_request(None, Some(2500));
     // 离线 btrfs 收缩由执行器临时挂载完成：判定层放行，计划里带文件系统收缩步骤。
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("离线 btrfs 收缩应当排进计划，而不是先要求挂载");
     };
@@ -802,7 +812,7 @@ fn offline_multidevice_btrfs_member_is_refused_as_unsupported() {
     };
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("多设备 btrfs 成员必须按内容不支持拒绝");
     };
@@ -831,7 +841,10 @@ fn an_image_partition_that_is_a_multidevice_btrfs_member_is_refused() {
         }),
     });
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)))
+        diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(2500)),
+        )
     else {
         panic!("镜像里的多设备 btrfs 成员必须按内容不支持拒绝");
     };
@@ -858,7 +871,10 @@ fn an_image_partition_with_unknown_content_is_refused() {
         }),
     });
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &resize_request(None, Some(2500)))
+        diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(2500)),
+        )
     else {
         panic!("读不出的分区内容必须拒绝");
     };
@@ -881,7 +897,7 @@ fn an_image_partition_with_an_idle_content_probe_is_not_refused() {
         offset: 2048 * 512,
         occupancy: Probe::Known(Occupancy::Idle),
     });
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );
@@ -903,7 +919,7 @@ fn online_btrfs_shrink_plans_filesystem_then_table_then_kernel_view() {
     let snapshot = btrfs_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a mounted btrfs can shrink online");
     };
@@ -944,7 +960,7 @@ fn online_btrfs_shrink_without_the_tool_is_refused_before_any_write() {
     snapshot.tools = vec![(Program::Btrfs, false)];
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a missing btrfs tool must refuse the shrink");
     };
@@ -958,7 +974,7 @@ fn an_online_btrfs_shrink_preview_reports_the_shrink_direction() {
     resize.dry_run = true;
     let request = request_for(resize);
     let diskedit::app::decide::Decision::Report { report, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a dry run must only report");
     };
@@ -978,7 +994,7 @@ fn online_grow_without_free_space_is_refused() {
     let snapshot = online_snapshot(2048, 6144);
     let request = resize_request(Some(SizeSpec::Grow), None);
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("grow with no free space must be refused");
     };
@@ -1472,7 +1488,7 @@ fn resizing_a_swap_partition_plans_a_mkswap_rebuild_after_the_table() {
     let snapshot = swap_snapshot(2048, 1024);
     let request = resize_request(Some(SizeSpec::Grow), None);
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("a swap partition grows by rebuilding it");
     };
@@ -1496,7 +1512,7 @@ fn shrinking_a_swap_partition_is_unsupported() {
     let snapshot = swap_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("swap has no in-place shrink");
     };
@@ -1666,7 +1682,7 @@ fn pv_online_grow_plans_table_then_kernel_view_then_pv_chain() {
     let snapshot = pv_online_snapshot(2048, 1024);
     let request = resize_request(Some(SizeSpec::Grow), None);
     let diskedit::app::decide::Decision::Execute { plan, .. } =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("an online PV grow must plan executable steps");
     };
@@ -1708,7 +1724,7 @@ fn pv_online_shrink_is_refused() {
     let snapshot = pv_online_snapshot(2048, 1024);
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
-        diskedit::app::decide::resize::decide(&snapshot, &request)
+        diskedit::app::decide::command::resize::decide(&snapshot, &request)
     else {
         panic!("the online PV path cannot shrink");
     };
@@ -1728,7 +1744,7 @@ fn pv_online_refuses_move_chunk_and_no_fs() {
         mutate(&mut resize);
         let request = request_for(resize);
         let diskedit::app::decide::Decision::Refuse(refusal) =
-            diskedit::app::decide::resize::decide(&snapshot, &request)
+            diskedit::app::decide::command::resize::decide(&snapshot, &request)
         else {
             panic!("the online PV path must refuse this flag");
         };
@@ -1832,7 +1848,7 @@ fn block_partition_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
 }
 
 fn refuse_of(snapshot: &ResizeSnapshot) -> Refusal {
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );
@@ -1892,7 +1908,7 @@ fn an_unknown_pv_usage_is_refused() {
 #[test]
 fn a_definitely_idle_partition_still_resizes() {
     let snapshot = block_partition_snapshot(2048, 1024);
-    let decision = diskedit::app::decide::resize::decide(
+    let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
         &resize_request(Some(SizeSpec::Grow), None),
     );

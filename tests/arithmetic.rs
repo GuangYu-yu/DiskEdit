@@ -19,7 +19,7 @@ mod support;
 use support::code_only;
 
 /// 受守卫的判定层：判定与它直接消费的 LVM 决策代码。
-const LAYERS: [&str; 2] = ["src/app/decide", "src/app/lvm.rs"];
+const LAYERS: [&str; 2] = ["src/app/decide", "src/app/lvm/mod.rs"];
 
 /// 判定层禁止的写法。
 const BANNED: [&str; 6] = [
@@ -91,19 +91,25 @@ fn app_sector_helpers_delegate_to_the_core_implementation() {
     let sector = SectorSize::new(512).expect("512 在几何允许集合内");
     for bytes in [0u64, 1, 511, 512, 513, 1023, 1024, u64::MAX - 1, u64::MAX] {
         assert_eq!(
-            diskedit::app::decide::step::sectors_floor(bytes, 512),
+            diskedit::app::decide::plan::step::sectors_floor(bytes, 512),
             Some(units::sectors_floor(bytes, sector)),
             "sectors_floor 在 {bytes} 上偏离 core"
         );
         assert_eq!(
-            diskedit::app::decide::step::sectors_ceil(bytes, 512),
+            diskedit::app::decide::plan::step::sectors_ceil(bytes, 512),
             units::sectors_ceil(bytes, sector),
             "sectors_ceil 在 {bytes} 上偏离 core"
         );
     }
     // 扇区尺寸非法时两处都必须拒绝，不能一边收下一边跪下取整。
-    assert_eq!(diskedit::app::decide::step::sectors_floor(1000, 3), None);
-    assert_eq!(diskedit::app::decide::step::sectors_ceil(1000, 3), None);
+    assert_eq!(
+        diskedit::app::decide::plan::step::sectors_floor(1000, 3),
+        None
+    );
+    assert_eq!(
+        diskedit::app::decide::plan::step::sectors_ceil(1000, 3),
+        None
+    );
 }
 
 /// 向上取整与向下取整在边界上只能相差 0 或 1 个扇区。

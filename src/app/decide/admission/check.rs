@@ -8,8 +8,8 @@ use diskedit_core::fs::{Support, Verb, profile};
 use crate::app::observe::PartitionSelector;
 use crate::app::observe::snapshot::Snapshot;
 
-use super::report::{self, CheckQuery, CheckTarget, Report};
-use super::{Decision, Refusal, Step, StepKind};
+use super::super::report_value::{self as report, CheckQuery, CheckTarget, Report};
+use super::super::{Decision, Refusal, Step, StepKind};
 
 /// 判定 `check`；`selector` 由解析层从命令形态带下来。
 pub fn decide(snapshot: &Snapshot, selector: PartitionSelector) -> Decision {

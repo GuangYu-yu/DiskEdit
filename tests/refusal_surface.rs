@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 mod support;
 
 /// 声明面：变体定义与退出码映射，不计构造点。
-const EXCLUDED: &[&str] = &["src/app/decide/refusal.rs", "src/app/report/exit.rs"];
+const EXCLUDED: &[&str] = &["src/app/decide/plan/refusal.rs", "src/app/report/exit.rs"];
 
 #[test]
 fn every_refusal_variant_is_constructed_outside_the_declaration() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let variants = refusal_variants(&base.join("src/app/decide/refusal.rs"));
+    let variants = refusal_variants(&base.join("src/app/decide/plan/refusal.rs"));
     assert!(!variants.is_empty(), "未能从 refusal.rs 解析出任何变体");
 
     let sources =

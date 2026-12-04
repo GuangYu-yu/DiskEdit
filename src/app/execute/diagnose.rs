@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::app::decide::report::{CheckQuery, CheckTarget};
+use crate::app::decide::report_value::{CheckQuery, CheckTarget};
 use crate::platform::{Platform, PlatformError, ToolOutcome};
 
 /// 一次检查的结果。

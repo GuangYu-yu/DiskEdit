@@ -9,9 +9,9 @@ use diskedit_core::record::{RecoveryExpectation, RecoveryPlan};
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
 use crate::app::recovery::{ReleaseBlock, admit_release};
 
-use super::step::{Step, StepKind};
+use super::super::plan::step::{Step, StepKind};
+use super::super::{Decision, Plan, Refusal};
 use super::undo::{gates, record_path};
-use super::{Decision, Plan, Refusal};
 
 /// 判定 `release` 的一次调用。
 pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
@@ -75,7 +75,7 @@ fn external_release(
     mode: RecoverMode,
 ) -> Decision {
     let step = Step::new(StepKind::RecoverRecords { mode }, Vec::new());
-    let strong = match super::write_identity(identity) {
+    let strong = match super::super::write_identity(identity) {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };

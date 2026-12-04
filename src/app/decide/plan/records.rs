@@ -9,8 +9,11 @@ use sha2::{Digest, Sha256};
 
 use crate::app::observe::snapshot::{RecordSiteSnapshot, RecordSnapshot};
 
-use super::report::{self, RecordEntry, RecordSiteReport, RecordVerdict, RecordsReport, Report};
-use super::{Decision, Refusal, Step, StepKind};
+use super::super::report_value::{
+    self as report, RecordEntry, RecordSiteReport, RecordVerdict, RecordsReport, Report,
+};
+use super::super::{Decision, Refusal};
+use super::step::{Step, StepKind};
 
 /// 列出目标的记录。
 pub fn list(snapshot: Option<&RecordSnapshot>, root: Option<PathBuf>) -> Decision {
