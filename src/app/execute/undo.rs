@@ -196,6 +196,23 @@ fn rollback(
                 ));
             }
             let items = preimages(&frames).map_err(|error| (error, false))?;
+            // 数据步已经不可逆地搬过，记录里却没有表区写后字节：向前无处完成，退回
+            // 旧表又会让唯一的完整副本失去指向。这条记录只能重跑同一命令补齐，或
+            // 显式放弃。
+            if mode == RecoverMode::ReplayTableOnly
+                && items.is_empty()
+                && frames.iter().any(|frame| frame.irreversible)
+            {
+                return Err((
+                    ExecError::Record(
+                        "the move copied data but the record holds no table write to \
+                         complete; rerun the same command to finish it, or use `release` \
+                         to abandon the record"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
             // 能证明目标未写的空原像记录，恢复器已判成 `Discard`；走到这里的空
             // 原像记录无法证明目标未被写，不能静默清掉。
             if items.is_empty() {
@@ -211,19 +228,6 @@ fn rollback(
             let payload = match mode {
                 RecoverMode::Undo => Payload::Original,
                 RecoverMode::ReplayTableOnly => {
-                    // 数据步已经不可逆地搬过：没有表区写后字节就无处向前完成，退回旧表
-                    // 又会让唯一的完整副本失去指向。两条路都不安全，交回用户重跑或显式放弃。
-                    if items.is_empty() && frames.iter().any(|frame| frame.irreversible) {
-                        return Err((
-                            ExecError::Record(
-                                "the move copied data but the record holds no table write to \
-                                 complete; rerun the same command to finish it, or use `release` \
-                                 to abandon the record"
-                                    .to_owned(),
-                            ),
-                            false,
-                        ));
-                    }
                     if items.iter().any(|item| item.after.is_empty()) {
                         return Err((
                             ExecError::Record(

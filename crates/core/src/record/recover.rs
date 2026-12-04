@@ -253,17 +253,19 @@ fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, Option<usize>), String> {
                 offset += used;
             }
             // 三分处理：
-            // 1. `Incomplete`：长度字段超出可用字节。它既可能是尾部撕裂，也可能是
-            //    前缀帧的长度字段被改大——两者在字节上不可区分，按下述已知残区处理；
+            // 1. `Incomplete`：长度字段超出可用字节。调用方的初始前缀已通过载荷
+            //    CRC，前缀帧不会以这种形态出现；它只可能落在追加区，与尾部撕裂在
+            //    字节上不可区分，按下述已知残区停下；
             // 2. 帧边界已算出且 CRC 损坏只落在最后一帧：与截断同义，停在最后一个
             //    完整帧；
             // 3. CRC 损坏之后仍有字节：中段帧坏了，其后可能还有完整帧，转人工。
             //
-            // 已知残区（DS-1 residual）：前缀帧的长度字段被向上改大时，`Frame::parse`
-            // 返回 `Incomplete`，本函数按尾部截断停下，其后的完整帧会被丢弃，恢复
-            // 结论可能退回 `RollBack`。没有独立帧边界就无法与真实的尾部撕裂区分；
-            // 该形态由 `a_corrupt_*_prefix_frame_is_a_known_residual` 钉住，不按
-            // closed 表述。
+            // 已知残区（accepted-residual: D-TAIL）：追加区的长度字段被向上改大时，
+            // `Frame::parse` 返回 `Incomplete`，本函数按尾部截断停下，其后的完整帧
+            // （包括提交帧）不会被看到。上层据此判为 `PrefixEnd::TornAppend` 并拒绝
+            // 清理，因此后果是保留记录交人工，而不是静默回滚。没有独立帧边界就无法
+            // 与真实的尾部撕裂区分；该形态由
+            // `a_corrupt_appended_frame_length_hides_later_frames` 钉住。
             Err(FrameError::Incomplete) => return Ok((frames, Some(offset))),
             // 帧边界已由 parse 算出：损坏只落在最后一帧时与截断同义，停在最后一个
             // 完整帧（同时记下停止偏移，供上层区分初始载荷残尾与追加区残尾）；

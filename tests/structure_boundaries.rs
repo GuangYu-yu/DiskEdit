@@ -41,6 +41,25 @@ fn rust_sources(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// 读源文件并把换行统一成 `\n`：闸门按行文本判断，不能随检出时的换行约定变化。
+fn read_source(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .expect("源文件可读")
+        .replace("\r\n", "\n")
+}
+
+/// 去掉整行注释：注释里写出同样字样不应满足"已登记"或"未出现"的文本断言。
+fn without_comment_lines(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !(line.starts_with("//") || line.starts_with("/*"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn every_linux_role_lives_in_exactly_one_named_file() {
     let directory = manifest_dir().join("src/platform/linux");
@@ -49,7 +68,7 @@ fn every_linux_role_lives_in_exactly_one_named_file() {
     let mut by_file: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
 
     for path in rust_sources(&directory) {
-        let text = std::fs::read_to_string(&path).expect("源文件可读");
+        let text = read_source(&path);
         for (role, _) in ROLE_FILES {
             let needle = format!("impl {role} for LinuxPlatform");
             let count = text.matches(&needle).count();
@@ -92,7 +111,7 @@ fn every_linux_role_lives_in_exactly_one_named_file() {
 #[test]
 fn the_filesystem_dispatcher_has_no_capability_literals() {
     let path = manifest_dir().join("src/app/execute/filesystem/mod.rs");
-    let source = std::fs::read_to_string(&path).expect("读取文件系统调度器");
+    let source = read_source(&path);
     let production = source
         .split("#[cfg(test)]")
         .next()
@@ -108,11 +127,12 @@ fn the_filesystem_dispatcher_has_no_capability_literals() {
 #[test]
 fn every_filesystem_registers_a_size_probe() {
     let path = manifest_dir().join("src/app/execute/filesystem/verify.rs");
-    let source = std::fs::read_to_string(&path).expect("读取尺寸回读模块");
+    let source = read_source(&path);
+    let production = without_comment_lines(production_source(&source));
     for kind in diskedit_core::fs::FsKind::ALL {
         let needle = format!("FsKind::{kind:?}");
         assert!(
-            source.contains(&needle),
+            production.contains(&needle),
             "新增文件系统 {kind:?} 必须在 verify.rs 登记尺寸回读，否则扩容/收缩无法核对结果"
         );
     }
@@ -121,7 +141,7 @@ fn every_filesystem_registers_a_size_probe() {
 #[test]
 fn the_resize_dispatcher_has_no_filesystem_literals() {
     let path = manifest_dir().join("src/app/decide/command/resize/mod.rs");
-    let source = std::fs::read_to_string(&path).expect("读取 resize 调度器");
+    let source = read_source(&path);
     let production = source
         .split("#[cfg(test)]")
         .next()
@@ -170,7 +190,7 @@ fn every_filesystem_capability_keeps_its_tests_next_to_it() {
         {
             continue;
         }
-        let source = std::fs::read_to_string(&path).expect("能力模块可读");
+        let source = read_source(&path);
         assert!(
             source.contains("#[cfg(test)]\nmod tests {"),
             "{} 必须把测试留在自己文件里；能力与用例分居两处会让拆分假成立",
@@ -192,7 +212,7 @@ fn every_resize_capability_keeps_its_tests_next_to_it() {
         {
             continue;
         }
-        let source = std::fs::read_to_string(&path).expect("判定模块可读");
+        let source = read_source(&path);
         assert!(
             source.contains("#[cfg(test)]\nmod tests {"),
             "{} 必须把测试留在自己文件里；判定与用例分居两处会让拆分假成立",
@@ -227,7 +247,7 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
             if path.file_name().and_then(|name| name.to_str()) == Some("testing.rs") {
                 continue;
             }
-            let source = std::fs::read_to_string(&path).expect("模块可读");
+            let source = read_source(&path);
             let glob = production_source(&source).lines().find(|line| {
                 let line = line.trim_start();
                 line.starts_with("use super::") && line.contains("::*")
@@ -242,4 +262,22 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
         }
     }
     assert!(checked >= 10, "至少应检查全部拆分模块，实际 {checked}");
+}
+
+/// `execute` 对 `decide` 的调用门禁按导入名解析；glob 导入会让函数名脱离该门禁。
+#[test]
+fn execute_does_not_glob_import_decide() {
+    let directory = manifest_dir().join("src/app/execute");
+    for path in rust_sources(&directory) {
+        let source = read_source(&path);
+        for line in source.lines() {
+            let line = line.trim_start();
+            assert!(
+                !(line.starts_with("use ") && line.contains("decide") && line.contains("::*")),
+                "{} 用 glob 导入了 decide（{}）：判定调用会绕过 execute→decide 的调用门禁，请按名导入",
+                path.display(),
+                line.trim()
+            );
+        }
+    }
 }

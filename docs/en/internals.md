@@ -86,7 +86,7 @@ These behaviours are deliberately not promised today. The prose below states the
 <!-- accepted-residual: D-CRC -->
 - **Record checksums detect accidental flips only.** The three record checksums are CRC32; they do not resist a deliberate rewrite followed by recomputation. The checks detect accidental bit flips only; deliberate tampering is outside the promise.
 <!-- report-contract: RC-ROLLBACK-SUCCESS -->
-- **A full rollback exits successfully.** `RolledBack` maps to the same status as `Committed`; callers that must distinguish an effective change from an undone one read the terminal JSON state rather than the exit code. Withdrawal: reopen D5 when a caller must distinguish them and a JSON terminal-state contract is defined.
+- **A full rollback exits successfully.** `RolledBack` maps to the same status as `Committed`. The exit code therefore does not say whether the change took effect or was undone, and no JSON terminal-state field exposes it today (`--json` is `layout` only). A caller that needs the distinction must define its own output contract. Withdrawal: reopen D5 when such a caller appears and a terminal-state field is defined in the output contract.
 <!-- report-contract: RC-SCAN-COMPLETE -->
 - **An incomplete record scan stays a successful read-only run.** The JSON `complete` field is false while the exit status remains success; machine consumers decide from that field. Withdrawal: reopen D6 when that field is insufficient for a consumer decision.
 <!-- report-contract: RC-POSTCONDITION-WRITTEN -->

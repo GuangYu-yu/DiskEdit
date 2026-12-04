@@ -86,7 +86,7 @@ bundle 目录包含 `manifest.json`、`kernel` 与 `initramfs`。清单声明 `s
 <!-- accepted-residual: D-CRC -->
 - **记录校验只检出偶然翻转。** 记录的三段校验和为 CRC32，不抵抗刻意改写后重算。这些校验只检出偶然位翻转；刻意篡改不在承诺范围内。
 <!-- report-contract: RC-ROLLBACK-SUCCESS -->
-- **完整回滚以成功退出。** `RolledBack` 与 `Committed` 映射到同一退出码；必须区分“改动生效”与“已撤销”的调用方读取 JSON 终态字段，而不是退出码。撤回条件：调用方必须区分二者且定义了 JSON 终态字段契约时重开 D5。
+- **完整回滚以成功退出。** `RolledBack` 与 `Committed` 映射到同一退出码。退出码因此不表达“改动已生效”还是“已撤销”，当前也没有可供此判定的 JSON 终态字段（`--json` 仅 `layout` 支持）。需要区分二者的调用方必须另行定义输出契约。撤回条件：出现必须区分二者的调用方，并在输出契约中定义终态字段时重开 D5。
 <!-- report-contract: RC-SCAN-COMPLETE -->
 - **记录扫描不完整仍是成功的只读运行。** JSON 的 `complete` 字段为 false，退出码仍为成功；机器消费方依据该字段决策。撤回条件：该字段不足以支撑消费方决策时重开 D6。
 <!-- report-contract: RC-POSTCONDITION-WRITTEN -->

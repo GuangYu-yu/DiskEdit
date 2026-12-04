@@ -210,6 +210,33 @@ fn a_recorded_table_write_is_completed_to_the_postimage() {
 }
 
 #[test]
+fn a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release() {
+    // 数据步已不可逆地搬过，记录里只有进度、没有表区写后字节：向前无从补完，
+    // 退回旧表又会丢掉唯一完整副本。这里必须给出专属提示，而不是通用的"无原像"。
+    let memory = Memory::with_target(vec![0xAAu8; SECTOR]);
+    let progress = Frame {
+        seq: 0,
+        kind: FrameKind::Progress,
+        completed: true,
+        irreversible: true,
+        intent: Vec::new(),
+        regions: Vec::new(),
+    };
+    memory.put(&record_path(), memory.record_bytes(&[progress]));
+    let plan = confirmed(RecoverMode::ReplayTableOnly, Vec::new());
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert!(!recovered(&outcome));
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|why| why.contains("rerun the same command")),
+        "应保留数据搬移的专属提示：{:?}",
+        outcome.reason()
+    );
+    assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
+}
+
+#[test]
 fn a_torn_record_prefix_is_decided_without_consulting_the_target() {
     // 记录停在原像帧中间：那一帧对应的写入尚未发生。目标里这段即使已被别的程序
     // 改过，也不能被当成"本工具写了一半"而回写；结论只由记录前缀给出。
