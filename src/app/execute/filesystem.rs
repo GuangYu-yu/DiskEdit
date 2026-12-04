@@ -2135,26 +2135,50 @@ mod tests {
         }
     }
 
-    impl Platform for Probe {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::TargetIo for Probe {
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             Err(PlatformError::not_supported("no target in this test"))
         }
+
         fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             Err(PlatformError::not_supported("no target in this test"))
         }
+
         fn path_kind(&self, _path: &Path) -> TargetKind {
             TargetKind::Other
         }
+
         fn is_partition_node(&self, _path: &Path) -> bool {
             false
         }
+
         fn identity(
             &self,
             _path: &Path,
         ) -> PlatformResult<diskedit_core::fingerprint::Fingerprint> {
             Err(PlatformError::not_supported("no identity in this test"))
         }
+
+        fn open_target_direct(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.open_target(path)
+        }
+
+        fn compare_devices(
+            &self,
+            _target: &Path,
+            _reported: &Path,
+        ) -> crate::platform::DeviceMatch {
+            crate::platform::DeviceMatch::Unknown(
+                "this host cannot compare device identities".to_owned(),
+            )
+        }
+    }
+
+    impl Platform for Probe {
+        crate::platform_unsupported_probes!();
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
             Ok(self
                 .occupancy
@@ -3200,23 +3224,47 @@ mod tests {
         }
     }
 
-    impl Platform for MountDir {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::TargetIo for MountDir {
         fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             self.inner.open_target(path)
         }
+
         fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             self.inner.open_target_read_only(path)
         }
+
         fn path_kind(&self, path: &Path) -> TargetKind {
             self.inner.path_kind(path)
         }
+
         fn is_partition_node(&self, _path: &Path) -> bool {
             false
         }
+
         fn identity(&self, path: &Path) -> PlatformResult<diskedit_core::fingerprint::Fingerprint> {
             self.inner.identity(path)
         }
+
+        fn open_target_direct(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.open_target(path)
+        }
+
+        fn compare_devices(
+            &self,
+            _target: &Path,
+            _reported: &Path,
+        ) -> crate::platform::DeviceMatch {
+            crate::platform::DeviceMatch::Unknown(
+                "this host cannot compare device identities".to_owned(),
+            )
+        }
+    }
+
+    impl Platform for MountDir {
+        crate::platform_unsupported_probes!();
         fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
             self.inner.occupancy(path)
         }

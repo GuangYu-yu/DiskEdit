@@ -113,7 +113,24 @@ impl crate::platform::ToolRunner for WindowsPlatform {
     }
 }
 
-impl Platform for WindowsPlatform {
+impl crate::platform::TargetIo for WindowsPlatform {
+    fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        WindowsHandle::open(path.to_path_buf(), file)
+    }
+
+    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        WindowsHandle::open(path.to_path_buf(), file)
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -123,6 +140,42 @@ impl Platform for WindowsPlatform {
         ))
     }
 
+    fn path_kind(&self, path: &Path) -> TargetKind {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => TargetKind::File,
+            _ => TargetKind::Other,
+        }
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        // 本宿主的块设备没有可按路径打开的分区节点；`\\.\PhysicalDriveN` 不是
+        // 分区视图，不能当作分区节点。
+        false
+    }
+
+    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        if !metadata.is_file() {
+            // 不是普通文件：目录、设备与管道都不该有记录身份。这里返回"不可比较"，
+            // 由上层按形态拒绝；不退回按路径派生身份，那会把不同的对象认成同一个。
+            return Ok(Fingerprint::unusable([0u8; 32]));
+        }
+        let file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
+        let (volume_serial, file_index) =
+            identity::file_id(&file).map_err(|error| PlatformError::io(path, error))?;
+        Ok(file_fingerprint(
+            u64::from(volume_serial),
+            file_index,
+            metadata.len(),
+        ))
+    }
+
+    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
+        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
+    }
+}
+
+impl Platform for WindowsPlatform {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -182,53 +235,6 @@ impl Platform for WindowsPlatform {
         Ok(None)
     }
 
-    fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        WindowsHandle::open(path.to_path_buf(), file)
-    }
-
-    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
-        WindowsHandle::open(path.to_path_buf(), file)
-    }
-
-    fn path_kind(&self, path: &Path) -> TargetKind {
-        match std::fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => TargetKind::File,
-            _ => TargetKind::Other,
-        }
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        // 本宿主的块设备没有可按路径打开的分区节点；`\\.\PhysicalDriveN` 不是
-        // 分区视图，不能当作分区节点。
-        false
-    }
-
-    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
-        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if !metadata.is_file() {
-            // 不是普通文件：目录、设备与管道都不该有记录身份。这里返回"不可比较"，
-            // 由上层按形态拒绝；不退回按路径派生身份，那会把不同的对象认成同一个。
-            return Ok(Fingerprint::unusable([0u8; 32]));
-        }
-        let file = File::open(path).map_err(|error| PlatformError::io(path, error))?;
-        let (volume_serial, file_index) =
-            identity::file_id(&file).map_err(|error| PlatformError::io(path, error))?;
-        Ok(file_fingerprint(
-            u64::from(volume_serial),
-            file_index,
-            metadata.len(),
-        ))
-    }
-
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         // 本宿主没有 loop 设备，也没有可枚举的持有者视图：镜像被别的进程打开时
         // 无从判定。返回未知而不是空闲，写路径据此拒绝而不是当作可以写。
@@ -255,10 +261,6 @@ impl Platform for WindowsPlatform {
         Err(PlatformError::not_supported(
             "this host has no partition device nodes",
         ))
-    }
-
-    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
-        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
     }
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {

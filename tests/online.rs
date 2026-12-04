@@ -164,7 +164,18 @@ impl diskedit::platform::ToolRunner for Fake {
     }
 }
 
-impl Platform for Fake {
+impl diskedit::platform::TargetIo for Fake {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Err(PlatformError::not_supported("no target in this test"))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        // 只读句柄提供磁盘的扇区事实；在线扩容经载体交接时宿主据此填写请求。
+        Ok(Box::new(MemHandle {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        }))
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -174,6 +185,30 @@ impl Platform for Fake {
         ))
     }
 
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.kind
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl Platform for Fake {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -216,39 +251,6 @@ impl Platform for Fake {
         _path: &std::path::Path,
     ) -> diskedit::platform::PlatformResult<Option<u64>> {
         Ok(None)
-    }
-
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> diskedit::platform::DeviceMatch {
-        diskedit::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Err(PlatformError::not_supported("no target in this test"))
-    }
-
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        // 只读句柄提供磁盘的扇区事实；在线扩容经载体交接时宿主据此填写请求。
-        Ok(Box::new(MemHandle {
-            bytes: Arc::new(Mutex::new(Vec::new())),
-        }))
-    }
-
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.kind
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
     }
 
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
@@ -1284,7 +1286,17 @@ impl diskedit::platform::ToolRunner for LivePlatform {
     }
 }
 
-impl Platform for LivePlatform {
+impl diskedit::platform::TargetIo for LivePlatform {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(MemHandle {
+            bytes: Arc::new(Mutex::new(self.image.lock().unwrap().clone())),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.open_target(_path)
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -1294,6 +1306,30 @@ impl Platform for LivePlatform {
         ))
     }
 
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.kind
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl Platform for LivePlatform {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -1307,35 +1343,8 @@ impl Platform for LivePlatform {
         Ok(None)
     }
 
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> diskedit::platform::DeviceMatch {
-        diskedit::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemHandle {
-            bytes: Arc::new(Mutex::new(self.image.lock().unwrap().clone())),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.open_target(_path)
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.kind
-    }
     fn filesystem_ready(&self, _path: &Path) -> bool {
         self.ready
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
     }
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(Occupancy::Idle)

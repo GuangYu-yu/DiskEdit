@@ -103,7 +103,7 @@ fn the_guard_flags_a_synthetic_bypass_outside_the_platform() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_platform_refuses_a_write_past_the_target_length() {
-    use diskedit::platform::{Platform, host};
+    use diskedit::platform::{TargetIo, host};
 
     let directory = PathBuf::from("target/fixtures/write-bounds");
     std::fs::create_dir_all(&directory).expect("夹具目录可建");
@@ -126,7 +126,7 @@ fn the_platform_refuses_a_write_past_the_target_length() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_platform_reads_the_current_length_before_writing() {
-    use diskedit::platform::{Platform, host};
+    use diskedit::platform::{TargetIo, host};
 
     let directory = PathBuf::from("target/fixtures/write-current-length");
     std::fs::create_dir_all(&directory).expect("夹具目录可建");

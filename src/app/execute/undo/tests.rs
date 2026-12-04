@@ -205,7 +205,23 @@ impl crate::platform::ToolRunner for Memory {
     }
 }
 
-impl Platform for Memory {
+impl crate::platform::TargetIo for Memory {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(MemoryTarget {
+            bytes: Arc::clone(&self.target),
+            fail_writes: Arc::clone(&self.fail_writes),
+            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(MemoryTarget {
+            bytes: Arc::clone(&self.target),
+            fail_writes: Arc::clone(&self.fail_writes),
+            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -215,6 +231,30 @@ impl Platform for Memory {
         ))
     }
 
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        TargetKind::File
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(self.identity.unwrap_or(IDENTITY))
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> crate::platform::DeviceMatch {
+        crate::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl Platform for Memory {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -274,39 +314,6 @@ impl Platform for Memory {
         Ok(None)
     }
 
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> crate::platform::DeviceMatch {
-        crate::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemoryTarget {
-            bytes: Arc::clone(&self.target),
-            fail_writes: Arc::clone(&self.fail_writes),
-            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemoryTarget {
-            bytes: Arc::clone(&self.target),
-            fail_writes: Arc::clone(&self.fail_writes),
-            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }))
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        TargetKind::File
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(self.identity.unwrap_or(IDENTITY))
-    }
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(Occupancy::Idle)
     }

@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::platform::{
-    DiskWriteRequest, OnlineReport, OnlineRequest, Platform, PlatformError, PlatformResult,
-    TargetHandle,
+    DiskWriteRequest, OnlineReport, OnlineRequest, PlatformError, PlatformResult, TargetHandle,
+    TargetIo,
 };
 
 use super::manifest::Bundle;

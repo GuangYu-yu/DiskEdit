@@ -314,7 +314,29 @@ impl diskedit::platform::ToolRunner for Memory {
     }
 }
 
-impl Platform for Memory {
+impl diskedit::platform::TargetIo for Memory {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(FaultTarget {
+            bytes: Arc::clone(&self.target),
+            faults: Arc::clone(&self.faults),
+            counts: Arc::clone(&self.counts),
+            sector: self.sector,
+            kind: self.kind,
+            identity: self.current_identity(),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(FaultTarget {
+            bytes: Arc::clone(&self.target),
+            faults: Arc::clone(&self.faults),
+            counts: Arc::clone(&self.counts),
+            sector: self.sector,
+            kind: self.kind,
+            identity: self.current_identity(),
+        }))
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -324,6 +346,38 @@ impl Platform for Memory {
         ))
     }
 
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.kind
+    }
+
+    /// 这个假端口模拟一台可写宿主；平台能力门只应被它放过，而不是被宿主决定。
+    fn supports_writes(&self) -> bool {
+        true
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        if self.identity_failure {
+            return Err(PlatformError::parse("injected identity read failure"));
+        }
+        Ok(self.current_identity())
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl Platform for Memory {
     fn mount_facts(
         &self,
         _path: &std::path::Path,
@@ -359,54 +413,8 @@ impl Platform for Memory {
         Ok(None)
     }
 
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> diskedit::platform::DeviceMatch {
-        diskedit::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(FaultTarget {
-            bytes: Arc::clone(&self.target),
-            faults: Arc::clone(&self.faults),
-            counts: Arc::clone(&self.counts),
-            sector: self.sector,
-            kind: self.kind,
-            identity: self.current_identity(),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(FaultTarget {
-            bytes: Arc::clone(&self.target),
-            faults: Arc::clone(&self.faults),
-            counts: Arc::clone(&self.counts),
-            sector: self.sector,
-            kind: self.kind,
-            identity: self.current_identity(),
-        }))
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.kind
-    }
     fn filesystem_ready(&self, _path: &Path) -> bool {
         self.kind == TargetKind::BlockDevice
-    }
-    /// 这个假端口模拟一台可写宿主；平台能力门只应被它放过，而不是被宿主决定。
-    fn supports_writes(&self) -> bool {
-        true
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        if self.identity_failure {
-            return Err(PlatformError::parse("injected identity read failure"));
-        }
-        Ok(self.current_identity())
     }
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
         Ok(PartitionMount::NotMounted)

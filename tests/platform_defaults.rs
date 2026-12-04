@@ -9,7 +9,7 @@ use std::path::Path;
 mod support;
 
 /// 只允许这两个方法保留默认体：它们只从本 trait 的其他方法派生，不回答宿主事实。
-const PURE_CONVENIENCE: &[&str] = &["supports_writes", "occupancy_for_lvm"];
+const PURE_CONVENIENCE: &[&str] = &["occupancy_for_lvm"];
 
 #[test]
 fn platform_trait_has_no_positive_host_defaults() {
@@ -17,7 +17,7 @@ fn platform_trait_has_no_positive_host_defaults() {
     let source = std::fs::read_to_string(&path).expect("读取 platform/mod.rs");
     let code = support::code_only(&source);
     let start = code
-        .find("pub trait Platform: RecordStore + ToolRunner {")
+        .find("pub trait Platform: RecordStore + ToolRunner + TargetIo {")
         .expect("Platform trait 应存在");
     let body = support::block_body(&code[start..]);
 
@@ -69,7 +69,7 @@ fn signature_has_body(after_name: &str) -> bool {
 
 #[test]
 fn the_scanner_detects_a_new_default_body() {
-    let sample = "pub trait Platform: RecordStore + ToolRunner { fn occupancy(&self) -> u8 { 1 } }";
+    let sample = "pub trait Platform: RecordStore + ToolRunner + TargetIo { fn occupancy(&self) -> u8 { 1 } }";
     let start = sample.find("pub trait Platform").expect("样例 trait");
     let body = support::block_body(&sample[start..]);
     let methods = method_signatures(body);

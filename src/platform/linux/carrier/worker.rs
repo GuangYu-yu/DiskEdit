@@ -10,7 +10,7 @@ use std::path::Path;
 use diskedit_core::fs::{FsKind, Program};
 use serde_json::Value;
 
-use crate::platform::{Platform, host, remove_empty_directory_best_effort};
+use crate::platform::{Platform, TargetIo, host, remove_empty_directory_best_effort};
 
 use super::protocol::{self, GrowRequest, Reply};
 use super::qemu::GUEST_DISK;

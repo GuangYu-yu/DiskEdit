@@ -204,7 +204,17 @@ impl diskedit::platform::ToolRunner for Memory {
     }
 }
 
-impl Platform for Memory {
+impl diskedit::platform::TargetIo for Memory {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        Ok(Box::new(MemoryTarget {
+            bytes: Arc::clone(&self.bytes),
+        }))
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.open_target(_path)
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -214,6 +224,34 @@ impl Platform for Memory {
         ))
     }
 
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        TargetKind::File
+    }
+
+    fn supports_writes(&self) -> bool {
+        true
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        Ok(IDENTITY)
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl Platform for Memory {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -253,36 +291,6 @@ impl Platform for Memory {
         Ok(None)
     }
 
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> diskedit::platform::DeviceMatch {
-        diskedit::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        Ok(Box::new(MemoryTarget {
-            bytes: Arc::clone(&self.bytes),
-        }))
-    }
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.open_target(_path)
-    }
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        TargetKind::File
-    }
-    fn supports_writes(&self) -> bool {
-        true
-    }
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        Ok(IDENTITY)
-    }
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Ok(self.occupancy.lock().unwrap().clone())
     }

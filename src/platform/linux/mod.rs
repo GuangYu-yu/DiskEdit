@@ -16,12 +16,12 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
 use sha2::{Digest, Sha256};
 
-use crate::platform::ToolRunner;
 use crate::platform::{
     Carrier, DeviceMatch, IndeterminateReason, LoopBinding, MountFacts, Occupancy, PartitionMount,
     Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetKind,
     ToolOutcome, ToolRun, execution, unix,
 };
+use crate::platform::{TargetIo, ToolRunner};
 
 mod record;
 mod tools;
@@ -178,7 +178,7 @@ impl crate::platform::ToolRunner for LinuxPlatform {
     }
 }
 
-impl Platform for LinuxPlatform {
+impl crate::platform::TargetIo for LinuxPlatform {
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         let file = OpenOptions::new()
             .read(true)
@@ -218,6 +218,67 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn is_partition_node(&self, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.file_type().is_block_device() {
+            return false;
+        }
+        let Ok(resolved) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let Some(name) = resolved.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        Path::new("/sys/class/block")
+            .join(name)
+            .join("partition")
+            .exists()
+    }
+
+    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        if metadata.file_type().is_block_device() {
+            return block_identity(path, &metadata);
+        }
+        Ok(file_fingerprint(&metadata))
+    }
+
+    fn compare_devices(&self, target: &Path, reported: &Path) -> DeviceMatch {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if target == reported {
+            return DeviceMatch::Same;
+        }
+        let left = match std::fs::metadata(target) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return DeviceMatch::Unknown(format!("cannot stat {}: {error}", target.display()));
+            }
+        };
+        let right = match std::fs::metadata(reported) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return DeviceMatch::Unknown(format!(
+                    "cannot stat {}: {error}",
+                    reported.display()
+                ));
+            }
+        };
+        let same = if left.file_type().is_block_device() && right.file_type().is_block_device() {
+            left.rdev() == right.rdev()
+        } else {
+            left.dev() == right.dev() && left.ino() == right.ino()
+        };
+        if same {
+            DeviceMatch::Same
+        } else {
+            DeviceMatch::Different
+        }
+    }
+}
+
+impl Platform for LinuxPlatform {
     fn filesystem_ready(&self, path: &Path) -> bool {
         match self.path_kind(path) {
             TargetKind::File => true,
@@ -251,33 +312,6 @@ impl Platform for LinuxPlatform {
 
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
         carrier::from_environment()
-    }
-
-    fn is_partition_node(&self, path: &Path) -> bool {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return false;
-        };
-        if !metadata.file_type().is_block_device() {
-            return false;
-        }
-        let Ok(resolved) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        let Some(name) = resolved.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        Path::new("/sys/class/block")
-            .join(name)
-            .join("partition")
-            .exists()
-    }
-
-    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
-        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if metadata.file_type().is_block_device() {
-            return block_identity(path, &metadata);
-        }
-        Ok(file_fingerprint(&metadata))
     }
 
     fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
@@ -355,38 +389,6 @@ impl Platform for LinuxPlatform {
                 "partition {number} of {} has no device node",
                 disk.display()
             )))
-        }
-    }
-
-    fn compare_devices(&self, target: &Path, reported: &Path) -> DeviceMatch {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        if target == reported {
-            return DeviceMatch::Same;
-        }
-        let left = match std::fs::metadata(target) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                return DeviceMatch::Unknown(format!("cannot stat {}: {error}", target.display()));
-            }
-        };
-        let right = match std::fs::metadata(reported) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                return DeviceMatch::Unknown(format!(
-                    "cannot stat {}: {error}",
-                    reported.display()
-                ));
-            }
-        };
-        let same = if left.file_type().is_block_device() && right.file_type().is_block_device() {
-            left.rdev() == right.rdev()
-        } else {
-            left.dev() == right.dev() && left.ino() == right.ino()
-        };
-        if same {
-            DeviceMatch::Same
-        } else {
-            DeviceMatch::Different
         }
     }
 

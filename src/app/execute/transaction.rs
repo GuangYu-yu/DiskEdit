@@ -524,23 +524,47 @@ mod tests {
         }
     }
 
-    impl Platform for Memory {
-        crate::platform_unsupported_probes!();
+    impl crate::platform::TargetIo for Memory {
         fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             Err(PlatformError::not_supported("no target handle"))
         }
+
         fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
             Err(PlatformError::not_supported("no target handle"))
         }
+
         fn path_kind(&self, _path: &Path) -> TargetKind {
             TargetKind::Other
         }
+
         fn is_partition_node(&self, _path: &Path) -> bool {
             false
         }
+
         fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
             Ok(IDENTITY)
         }
+
+        fn open_target_direct(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.open_target(path)
+        }
+
+        fn compare_devices(
+            &self,
+            _target: &Path,
+            _reported: &Path,
+        ) -> crate::platform::DeviceMatch {
+            crate::platform::DeviceMatch::Unknown(
+                "this host cannot compare device identities".to_owned(),
+            )
+        }
+    }
+
+    impl Platform for Memory {
+        crate::platform_unsupported_probes!();
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
             Ok(Occupancy::Idle)
         }

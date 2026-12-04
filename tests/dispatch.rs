@@ -116,7 +116,17 @@ impl diskedit::platform::ToolRunner for ReadOnlyHost {
     }
 }
 
-impl Platform for ReadOnlyHost {
+impl diskedit::platform::TargetIo for ReadOnlyHost {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.note();
+        Err(unwired())
+    }
+
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.note();
+        Err(unwired())
+    }
+
     fn open_target_direct(
         &self,
         _path: &std::path::Path,
@@ -126,6 +136,36 @@ impl Platform for ReadOnlyHost {
         ))
     }
 
+    fn path_kind(&self, _path: &Path) -> TargetKind {
+        self.note();
+        TargetKind::Other
+    }
+
+    fn supports_writes(&self) -> bool {
+        false
+    }
+
+    fn is_partition_node(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        self.note();
+        Err(unwired())
+    }
+
+    fn compare_devices(
+        &self,
+        _target: &std::path::Path,
+        _reported: &std::path::Path,
+    ) -> diskedit::platform::DeviceMatch {
+        diskedit::platform::DeviceMatch::Unknown(
+            "this host cannot compare device identities".to_owned(),
+        )
+    }
+}
+
+impl Platform for ReadOnlyHost {
     fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
         false
     }
@@ -185,40 +225,6 @@ impl Platform for ReadOnlyHost {
         Ok(None)
     }
 
-    fn compare_devices(
-        &self,
-        _target: &std::path::Path,
-        _reported: &std::path::Path,
-    ) -> diskedit::platform::DeviceMatch {
-        diskedit::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
-    }
-
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.note();
-        Err(unwired())
-    }
-
-    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.note();
-        Err(unwired())
-    }
-
-    fn path_kind(&self, _path: &Path) -> TargetKind {
-        self.note();
-        TargetKind::Other
-    }
-
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
-    }
-
-    fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-        self.note();
-        Err(unwired())
-    }
-
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
         Err(unwired())
     }
@@ -253,10 +259,6 @@ impl Platform for ReadOnlyHost {
     fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
         // 测试替身不落盘，没有目录位可收敛。
         Ok(())
-    }
-
-    fn supports_writes(&self) -> bool {
-        false
     }
 }
 

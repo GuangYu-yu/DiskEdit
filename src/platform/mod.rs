@@ -74,7 +74,6 @@ pub struct UnsupportedPlatform;
 macro_rules! platform_unsupported_probes {
     () => {
         $crate::platform_probe_methods!(
-            open_target_direct,
             filesystem_ready,
             mount_facts,
             partition_mount,
@@ -82,7 +81,6 @@ macro_rules! platform_unsupported_probes {
             resize_partition_live,
             carrier,
             minimum_content_bytes,
-            compare_devices,
         );
     };
 }
@@ -98,16 +96,6 @@ macro_rules! platform_probe_methods {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! platform_probe_method {
-    (open_target_direct) => {
-        fn open_target_direct(
-            &self,
-            _path: &std::path::Path,
-        ) -> $crate::platform::PlatformResult<Box<dyn $crate::platform::TargetHandle>> {
-            Err($crate::platform::PlatformError::not_supported(
-                "this platform has no direct-I/O target backend",
-            ))
-        }
-    };
     (filesystem_ready) => {
         fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
             false
@@ -172,17 +160,6 @@ macro_rules! platform_probe_method {
             _path: &std::path::Path,
         ) -> $crate::platform::PlatformResult<Option<u64>> {
             Ok(None)
-        }
-    };
-    (compare_devices) => {
-        fn compare_devices(
-            &self,
-            _target: &std::path::Path,
-            _reported: &std::path::Path,
-        ) -> $crate::platform::DeviceMatch {
-            $crate::platform::DeviceMatch::Unknown(
-                "this host cannot compare device identities".to_owned(),
-            )
         }
     };
 }
@@ -310,7 +287,7 @@ macro_rules! unsupported_platform {
             }
         }
 
-        impl $crate::platform::Platform for $ty {
+        impl $crate::platform::TargetIo for $ty {
             fn open_target(
                 &self,
                 _path: &std::path::Path,
@@ -340,6 +317,36 @@ macro_rules! unsupported_platform {
                 ))
             }
 
+            fn path_kind(&self, _path: &std::path::Path) -> $crate::platform::TargetKind {
+                $crate::platform::TargetKind::Other
+            }
+
+            fn is_partition_node(&self, _path: &std::path::Path) -> bool {
+                false
+            }
+
+            fn identity(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no target identity backend in this build"
+                )))
+            }
+
+            fn compare_devices(
+                &self,
+                _target: &std::path::Path,
+                _reported: &std::path::Path,
+            ) -> $crate::platform::DeviceMatch {
+                $crate::platform::DeviceMatch::Unknown(
+                    "this host cannot compare device identities".to_owned(),
+                )
+            }
+        }
+
+        impl $crate::platform::Platform for $ty {
             fn filesystem_ready(&self, _path: &std::path::Path) -> bool {
                 false
             }
@@ -397,34 +404,6 @@ macro_rules! unsupported_platform {
                 _path: &std::path::Path,
             ) -> $crate::platform::PlatformResult<Option<u64>> {
                 Ok(None)
-            }
-
-            fn compare_devices(
-                &self,
-                _target: &std::path::Path,
-                _reported: &std::path::Path,
-            ) -> $crate::platform::DeviceMatch {
-                $crate::platform::DeviceMatch::Unknown(
-                    "this host cannot compare device identities".to_owned(),
-                )
-            }
-
-            fn path_kind(&self, _path: &std::path::Path) -> $crate::platform::TargetKind {
-                $crate::platform::TargetKind::Other
-            }
-
-            fn is_partition_node(&self, _path: &std::path::Path) -> bool {
-                false
-            }
-
-            fn identity(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<diskedit_core::fingerprint::Fingerprint> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no target identity backend in this build"
-                )))
             }
 
             fn occupancy(
@@ -969,7 +948,19 @@ pub const PLATFORM_ROLES: &[(&str, &[&str])] = &[
             "entropy",
         ],
     ),
-    ("TargetIo", &[]),
+    (
+        "TargetIo",
+        &[
+            "open_target",
+            "open_target_read_only",
+            "open_target_direct",
+            "path_kind",
+            "supports_writes",
+            "is_partition_node",
+            "identity",
+            "compare_devices",
+        ],
+    ),
     ("OccupancyProbe", &[]),
     ("MountControl", &[]),
     ("CarrierHost", &[]),
@@ -1036,7 +1027,8 @@ pub trait ToolRunner: Send + Sync {
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;
 }
 
-pub trait Platform: RecordStore + ToolRunner {
+/// TargetIo 角色端口。
+pub trait TargetIo: Send + Sync {
     /// 以读写方式打开目标。
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>>;
 
@@ -1060,6 +1052,19 @@ pub trait Platform: RecordStore + ToolRunner {
         host_writes()
     }
 
+    /// 目标本身是不是块设备上的分区节点（`/dev/sda1`），而不是整盘。
+    fn is_partition_node(&self, path: &Path) -> bool;
+
+    /// 目标的稳定身份；镜像取文件对象，块设备取设备本身。
+    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint>;
+
+    /// LVM 报表里报出的设备与目标设备是不是同一段存储。
+    ///
+    /// 默认按"无法证明"返回：没有该能力的宿主不能让调用方把不确定当成不同。
+    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
+}
+
+pub trait Platform: RecordStore + ToolRunner + TargetIo {
     /// 本宿主能否对目标所在的块设备执行分区表与视图操作（BLKPG/BLKRRPART、挂载）。
     ///
     /// 普通文件经 loop 得到分区视图，不受该能力限制；缺能力的宿主不能假装能做，
@@ -1095,12 +1100,6 @@ pub trait Platform: RecordStore + ToolRunner {
     /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 
-    /// 目标本身是不是块设备上的分区节点（`/dev/sda1`），而不是整盘。
-    fn is_partition_node(&self, path: &Path) -> bool;
-
-    /// 目标的稳定身份；镜像取文件对象，块设备取设备本身。
-    fn identity(&self, path: &Path) -> PlatformResult<Fingerprint>;
-
     /// 目标的占用结论。
     fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy>;
 
@@ -1128,11 +1127,6 @@ pub trait Platform: RecordStore + ToolRunner {
 
     /// 整盘块设备上第 N 个分区的设备节点。
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf>;
-
-    /// LVM 报表里报出的设备与目标设备是不是同一段存储。
-    ///
-    /// 默认按"无法证明"返回：没有该能力的宿主不能让调用方把不确定当成不同。
-    fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch;
 
     /// 递归建立目录。
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()>;
