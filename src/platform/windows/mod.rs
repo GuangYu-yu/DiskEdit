@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::platform::{
     DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry,
-    RecordStore, StateLock, TargetHandle, TargetKind, ToolRun,
+    StateLock, TargetHandle, TargetKind, ToolRun, ToolRunner,
 };
 
 mod identity;
@@ -444,6 +444,8 @@ impl TargetHandle for WindowsHandle {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::{RecordStore, TargetIo};
+
     use super::*;
     use crate::platform::RecordEntry;
 
