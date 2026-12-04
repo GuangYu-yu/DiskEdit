@@ -11,7 +11,7 @@ use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
 use super::super::super::report_value::{Report, ResizePreview};
 use super::super::super::{Decision, Plan, Refusal};
 
-use super::table::*;
+use super::table::{EndContext, editable, free_right, resolve_end, table_step};
 use crate::app::decide::command::filesystem as command_fs;
 
 pub(super) struct FsGeometry {
@@ -332,7 +332,7 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(segments) => segments,
         Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
     };
-    super::super::super::repair::append_protective(&mut segments, protective_mbr);
+    super::super::repair::append_protective(&mut segments, protective_mbr);
     let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
     let refresh = Step::new(
         StepKind::RefreshKernelView {

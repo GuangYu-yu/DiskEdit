@@ -375,7 +375,7 @@ fn preimage(region: Region, before: &[u8], after: &[u8]) -> Preimage {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use diskedit_core::record::{PrefixEnd, RecoveryExpectation, RecoveryPlan, recover};
+    use diskedit_core::record::{Disposition, PrefixEnd, RecoveryExpectation, recover};
 
     use super::*;
     use crate::platform::testing::{FakePlatform, IDENTITY};
@@ -505,7 +505,7 @@ mod tests {
         assert!(!decoded.frames[0].completed, "外部动作尚未成功");
         assert_eq!(
             recover(&bytes, RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)),
-            RecoveryPlan::RollBack {
+            Disposition::Restore {
                 frames: decoded.frames.clone(),
                 end: PrefixEnd::Complete,
             },
@@ -586,9 +586,11 @@ mod tests {
         );
         let total = super::relocate_session::spec_total_bytes(b"diskedit-relocate-v1")
             .expect("规格携带目标大小");
-        assert_eq!(
-            recover(&memory.bytes(), RecoveryExpectation::new(IDENTITY, total)),
-            RecoveryPlan::Committed,
+        assert!(
+            matches!(
+                recover(&memory.bytes(), RecoveryExpectation::new(IDENTITY, total)),
+                Disposition::Discard { .. }
+            ),
             "记录未清理时盘上必须已经是完整的已提交记录"
         );
     }
@@ -664,12 +666,14 @@ mod tests {
             matches!(session.commit(), Commit::RecordLeft(_)),
             "终态帧已落盘、记录未清理是第三种结果"
         );
-        assert_eq!(
-            recover(
-                &memory.bytes(),
-                RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)
+        assert!(
+            matches!(
+                recover(
+                    &memory.bytes(),
+                    RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)
+                ),
+                Disposition::Discard { .. }
             ),
-            RecoveryPlan::Committed,
             "记录未清理时盘上必须已经是完整的已提交记录"
         );
     }

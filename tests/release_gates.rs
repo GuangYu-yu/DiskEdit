@@ -3,7 +3,8 @@
 //! 判定层用构造好的现场直接调用生产入口；命令行入口在 Linux 上以隔离的状态根
 //! 运行二进制，核对退出码、文案与记录文件是否仍在。
 
-use diskedit::app::decide::{Decision, Refusal, release, undo};
+use diskedit::app::decide::admission::{release, undo};
+use diskedit::app::decide::{Decision, Refusal};
 use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::{Command, RecoverSnapshot, Request, TargetFacts, TargetSpec};
 use diskedit::platform::{Occupancy, TargetKind};

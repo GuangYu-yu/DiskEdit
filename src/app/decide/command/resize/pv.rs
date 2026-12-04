@@ -12,8 +12,8 @@ use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
 use super::super::super::report_value::{Report, ResizePreview};
 use super::super::super::{Decision, PartitionUsageFacts, Plan, Refusal};
 
-use super::filesystem::*;
-use super::table::*;
+use super::filesystem::FsGeometry;
+use super::table::{EndContext, editable, free_right, resolve_end, table_step};
 
 pub(super) fn pv_chain_step(
     snapshot: &ResizeSnapshot,
@@ -373,7 +373,7 @@ pub(super) fn pv_online_decide(
         Ok(segments) => segments,
         Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
     };
-    super::super::super::repair::append_protective(&mut segments, protective_mbr);
+    super::super::repair::append_protective(&mut segments, protective_mbr);
     let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
     let refresh = Step::new(
         StepKind::RefreshKernelView {

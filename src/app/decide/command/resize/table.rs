@@ -20,9 +20,9 @@ use super::super::super::plan::step::{Step, StepKind, TableSegment, sectors_floo
 use super::super::super::report_value::{Report, ResizePreview};
 use super::super::super::{Decision, MIB, Plan, Refusal};
 
-use super::filesystem::*;
-use super::pv::*;
-use super::relocation::*;
+use super::filesystem::{FsGeometry, filesystem_step, online};
+use super::pv::{pv_chain_step, pv_online};
+use super::relocation::{Relocation, plan_relocations, relocation_tail};
 
 pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     let Command::Resize(resize) = request.command() else {
@@ -319,7 +319,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         Ok(segments) => segments,
         Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
     };
-    super::super::super::repair::append_protective(&mut segments, protective_mbr);
+    super::super::repair::append_protective(&mut segments, protective_mbr);
     let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
 
     let mut steps = Vec::new();
@@ -576,7 +576,7 @@ pub(super) fn align_down(end: u64, align: Option<u64>, sector: u64) -> Result<u6
     Ok(end / unit * unit)
 }
 
-/// 文件系统步骤的目标几何。
+/// 选中分区右侧到 last usable 的空隙；右侧第一个占用分区的起点截断它。
 pub(super) fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
     if old_end >= last_usable {
         return 0;
@@ -590,10 +590,7 @@ pub(super) fn free_right(used: &[(u64, u64)], old_end: u64, last_usable: u64) ->
     free
 }
 
-/// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
-/// 时余量即 last usable。
-///
-/// 占用末端不越过 last usable：该核对由 `last_usable()` 完成。
+/// 生成写分区表的步骤；执行端凭 `stamp` 在首个写步骤前复核表未被改动。
 pub(super) fn table_step(
     format: TableFormat,
     segment_size: u64,
@@ -789,7 +786,7 @@ pub(super) fn editable(snapshot: &ResizeSnapshot) -> Result<(Resizable, Option<V
                 sector_size: *sector_size,
                 total_bytes: *total_bytes,
             };
-            let repaired = super::super::super::repair::adopt(&mut gpt, *state, *pmbr, lba0)?;
+            let repaired = super::super::repair::adopt(&mut gpt, *state, *pmbr, lba0)?;
             Ok((Resizable::Gpt(gpt), repaired.protective_mbr))
         }
         TableFacts::Mbr { lba0, total_lba } => Ok((mbr_resizable(lba0, *total_lba)?, None)),

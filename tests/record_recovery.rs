@@ -19,7 +19,7 @@ use diskedit::platform::{
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{
-    Frame, FrameKind, ManualReason, RecordBody, RecoveryExpectation, RecoveryPlan, decode, encode,
+    Disposition, Frame, FrameKind, ManualReason, RecordBody, RecoveryExpectation, decode, encode,
     length_generation, recover,
 };
 use diskedit_core::region::Region;
@@ -608,12 +608,12 @@ fn a_record_whose_target_length_changed_is_refused() {
     assert!(
         !matches!(
             recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL)),
-            RecoveryPlan::NeedsManual { .. }
+            Disposition::Manual { .. }
         ),
         "长度未变时记录应按帧前缀给出结论"
     );
     let plan = recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL + SECTOR));
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("长度改动后必须拒绝，实际：{plan:?}");
     };
     assert_eq!(why, ManualReason::GenerationMismatch);
@@ -624,7 +624,7 @@ fn a_record_for_another_target_with_the_same_geometry_is_refused_by_identity() {
     let record = first_written_record();
     let other = Fingerprint::strong([0x99; 32]);
     let plan = recover(&record, RecoveryExpectation::new(other, TOTAL));
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("别的载体即使几何相同也必须拒绝，实际：{plan:?}");
     };
     assert_eq!(why, ManualReason::DifferentTarget);
@@ -648,10 +648,10 @@ fn a_record_without_a_length_generation_is_not_replayed() {
     let record = encode(&body, &frames).expect("记录应可编码");
     let plan = recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL));
     assert!(
-        !matches!(plan, RecoveryPlan::Replay { .. }),
+        !matches!(plan, Disposition::Resume { .. }),
         "代次为零的记录不得回放"
     );
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("代次为零的记录必须拒绝，实际：{plan:?}");
     };
     assert_eq!(why, ManualReason::GenerationMismatch);

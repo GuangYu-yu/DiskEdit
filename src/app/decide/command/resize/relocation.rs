@@ -9,6 +9,10 @@ use super::super::super::plan::step::{
 };
 use super::super::super::{DEFAULT_CHUNK, Refusal};
 
+/// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
+/// 时余量即 last usable。
+///
+/// 占用末端不越过 last usable：该核对由 `last_usable()` 完成。
 pub(super) fn relocation_tail(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
     let Some(max_end) = used
         .iter()

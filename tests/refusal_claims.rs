@@ -358,7 +358,7 @@ fn recovery_text_reports_the_possible_change_and_the_cause() {
 fn a_record_for_another_target_is_not_resumed() {
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::record::{
-        ManualReason, RecordBody, RecoveryExpectation, RecoveryPlan, encode, length_generation,
+        Disposition, ManualReason, RecordBody, RecoveryExpectation, encode, length_generation,
         recover,
     };
     const TOTAL: u64 = 4 * 1024 * 1024;
@@ -372,7 +372,7 @@ fn a_record_for_another_target_is_not_resumed() {
         &bytes,
         RecoveryExpectation::new(Fingerprint::strong([0x22; 32]), TOTAL),
     );
-    let RecoveryPlan::NeedsManual { why } = plan else {
+    let Disposition::Manual { why } = plan else {
         panic!("别人的记录不得续跑：{plan:?}");
     };
     assert_eq!(

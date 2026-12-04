@@ -215,7 +215,7 @@ fn production_source(source: &str) -> &str {
 }
 
 #[test]
-fn split_modules_name_their_dependencies_instead_of_globbing_the_parent() {
+fn split_modules_name_their_dependencies_instead_of_importing_globs() {
     let roots = [
         "src/app/execute/filesystem",
         "src/app/decide/command/resize",
@@ -228,10 +228,15 @@ fn split_modules_name_their_dependencies_instead_of_globbing_the_parent() {
                 continue;
             }
             let source = std::fs::read_to_string(&path).expect("模块可读");
+            let glob = production_source(&source).lines().find(|line| {
+                let line = line.trim_start();
+                line.starts_with("use super::") && line.contains("::*")
+            });
             assert!(
-                !production_source(&source).contains("use super::*;"),
-                "{} 的生产代码不得 `use super::*;`；请显式列出所依赖的父项，否则改父模块的导入会静默波及全部子模块",
-                path.display()
+                glob.is_none(),
+                "{} 的生产代码不得用 glob 导入父/姐妹模块（{}）；请显式列出所依赖的名字，否则一处导入变化会静默波及全部引用方",
+                path.display(),
+                glob.unwrap_or("").trim()
             );
             checked += 1;
         }

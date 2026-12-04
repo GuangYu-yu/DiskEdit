@@ -10,6 +10,10 @@ use super::resize::run_checked;
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::platform::{Platform, TargetIo};
 
+/// 换区重建之前从旧首部读出的身份。
+///
+/// swap 内容可弃，但 UUID 与卷标可能被 fstab/resume 引用：重建必须保住它们，
+/// 读不出来时在动表之前停止，而不是悄悄换成随机值。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SwapIdentity {
     pub(super) uuid: Option<String>,

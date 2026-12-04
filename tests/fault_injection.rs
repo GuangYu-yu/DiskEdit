@@ -24,7 +24,7 @@ use diskedit::platform::{
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{FrameKind, RecoveryExpectation, RecoveryPlan, decode, recover};
+use diskedit_core::record::{Disposition, FrameKind, RecoveryExpectation, decode, recover};
 use diskedit_core::region::Region;
 use diskedit_core::table::stamp::{stamp_regions, table_stamp};
 
@@ -1064,9 +1064,11 @@ fn a_commit_that_cannot_clear_its_record_leaves_a_terminal_record() {
         .get(&path)
         .cloned()
         .expect("清理失败后记录应留在原处");
-    assert_eq!(
-        recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL)),
-        RecoveryPlan::Committed,
+    assert!(
+        matches!(
+            recover(&record, RecoveryExpectation::new(IDENTITY, TOTAL)),
+            Disposition::Discard { .. }
+        ),
         "删除记录前盘上必须已经是完整的已提交记录"
     );
 }

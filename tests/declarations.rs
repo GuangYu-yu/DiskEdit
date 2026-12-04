@@ -77,6 +77,7 @@ const RESIDUALS: &[(&str, &[&str])] = &[
         &["src/platform/mod.rs", "src/platform/windows/mod.rs"],
     ),
     ("D-DECIDABLE", &["src/app/lvm/mod.rs"]),
+    ("D-TAIL", &["crates/core/src/record/recover.rs"]),
 ];
 
 #[test]

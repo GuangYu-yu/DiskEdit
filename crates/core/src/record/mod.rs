@@ -132,7 +132,10 @@ pub mod seal {
 pub use codec::{DecodedRecord, RecordError, decode, encode, encode_frame};
 pub use frame::{Frame, FrameKind, Preimage};
 pub use header::{HEADER_LEN, MAGIC, RecordHeader};
-pub use recover::{ManualReason, PrefixEnd, RecoveryExpectation, RecoveryPlan, recover};
+pub use recover::{
+    CleanupPermit, DiscardReason, Disposition, ManualReason, PrefixEnd, RecoveryExpectation,
+    recover,
+};
 
 use crate::fingerprint::Fingerprint;
 

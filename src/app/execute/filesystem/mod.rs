@@ -459,10 +459,7 @@ pub(super) fn target_sector_size<P: TargetIo + ?Sized>(
     })
 }
 
-/// 换区重建之前从旧首部读出的身份。
-///
-/// swap 内容可弃，但 UUID 与卷标可能被 fstab/resume 引用：重建必须保住它们，
-/// 读不出来时在动表之前停止，而不是悄悄换成随机值。
+/// 把执行错误归入终态：已碰过目标就报告待恢复，否则按错误类别报告未写。
 pub(super) fn failure(error: ExecError, touched: bool) -> Outcome {
     if touched {
         return Outcome::needs_recovery(error.to_string());

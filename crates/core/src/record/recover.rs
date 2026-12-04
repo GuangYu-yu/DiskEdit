@@ -16,20 +16,39 @@ use crate::fingerprint::Fingerprint;
 
 /// 恢复结论。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecoveryPlan {
+pub enum Disposition {
     /// 目标上没有本实现的记录。
     Absent,
-    /// 记录完整且事务已提交；只需清理记录。
-    Committed,
+    /// 记录可以在不回写目标的情况下删除；`permit` 是这项判断的凭据。
+    Discard {
+        permit: CleanupPermit,
+        reason: DiscardReason,
+    },
     /// 完整前缀要求写回原像。
-    RollBack { frames: Vec<Frame>, end: PrefixEnd },
+    Restore { frames: Vec<Frame>, end: PrefixEnd },
     /// 最后一个完整帧已落盘但事务未收尾，从该处继续。
-    Replay { frames: Vec<Frame>, end: PrefixEnd },
+    Resume { frames: Vec<Frame>, end: PrefixEnd },
     /// 记录不是本实现写下的，拒绝且不读后续帧。
     Foreign { magic: [u8; 4] },
     /// 结构损坏或证据冲突，需要人工。
-    NeedsManual { why: ManualReason },
+    Manual { why: ManualReason },
 }
+
+/// 记录为什么可以直接删除。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscardReason {
+    /// 事务已提交，目标早已写完；记录只是收尾。
+    Committed,
+    /// 记录字节证明目标写入尚未开始。
+    Unwritten,
+}
+
+/// 可以在不回写目标的情况下删除记录的凭据。
+///
+/// 字段私有，只有 [`recover`] 在证明目标未被写之后才能构造；调用方拿不到构造入口，
+/// 就无法绕开判据直接清理记录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanupPermit(());
 
 /// 完整帧序列之后的字节结局。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,29 +64,21 @@ pub enum PrefixEnd {
     TornInitialPayload,
 }
 
-impl RecoveryPlan {
-    /// 记录是否完全没有"目标写可能已经发生"的证据。
-    ///
-    /// 只有空帧序列，或初始登记区在唯一普通意图之后、原像帧之前截断时成立。
-    /// 完整记录里只剩一个意图并不在此列：数据搬移会先写目标、后追加进度，
-    /// 因此这种记录不能被当成"写前中断"清理。追加区残尾同样可能掩盖写后进度。
-    pub fn has_no_write_evidence(&self) -> bool {
-        let (frames, end) = match self {
-            Self::RollBack { frames, end } | Self::Replay { frames, end } => (frames, *end),
-            Self::Absent | Self::Committed | Self::Foreign { .. } | Self::NeedsManual { .. } => {
-                return false;
-            }
-        };
-        match frames.as_slice() {
-            [] => !matches!(end, PrefixEnd::TornAppend),
-            [frame] => {
-                frame.kind == FrameKind::Intent
-                    && !frame.completed
-                    && !frame.irreversible
-                    && end == PrefixEnd::TornInitialPayload
-            }
-            _ => false,
+/// 记录是否完全没有"目标写可能已经发生"的证据。
+///
+/// 只有空帧序列，或初始登记区在唯一普通意图之后、原像帧之前截断时成立。
+/// 完整记录里只剩一个意图并不在此列：数据搬移会先写目标、后追加进度，
+/// 因此这种记录不能被当成"写前中断"清理。追加区残尾同样可能掩盖写后进度。
+fn no_write_evidence(frames: &[Frame], end: PrefixEnd) -> bool {
+    match frames {
+        [] => !matches!(end, PrefixEnd::TornAppend),
+        [frame] => {
+            frame.kind == FrameKind::Intent
+                && !frame.completed
+                && !frame.irreversible
+                && end == PrefixEnd::TornInitialPayload
         }
+        _ => false,
     }
 }
 
@@ -136,13 +147,13 @@ impl RecoveryExpectation {
 }
 
 /// 由记录字节与当前目标推出恢复结论。
-pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
+pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> Disposition {
     if bytes.is_empty() {
-        return RecoveryPlan::Absent;
+        return Disposition::Absent;
     }
     let header = match RecordHeader::parse(bytes) {
         Ok(header) => header,
-        Err(HeaderError::ForeignFormat { magic }) => return RecoveryPlan::Foreign { magic },
+        Err(HeaderError::ForeignFormat { magic }) => return Disposition::Foreign { magic },
         Err(HeaderError::HeaderCrcMismatch) => return needs_manual(ManualReason::HeaderCrc),
         Err(HeaderError::TooShort { needed, actual }) => {
             return needs_manual(ManualReason::ShortHeader { needed, actual });
@@ -160,9 +171,9 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
     }
     if available.len() < BODY_LEN {
         // 初始登记连记录体都未写全：没有任何完整帧或目标写入证据。
-        return RecoveryPlan::RollBack {
-            frames: Vec::new(),
-            end: PrefixEnd::TornInitialPayload,
+        return Disposition::Discard {
+            permit: CleanupPermit(()),
+            reason: DiscardReason::Unwritten,
         };
     }
     // 前缀之后允许追加帧；头部 CRC 只认证到它声明的长度为止。前缀未写全时
@@ -200,12 +211,24 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> RecoveryPlan {
             Some(_) => PrefixEnd::TornInitialPayload,
         }
     };
+    let unwritten = no_write_evidence(&frames, end);
     match frames.last() {
-        None => RecoveryPlan::RollBack { frames, end },
-        Some(frame) if frame.kind == FrameKind::Committed => RecoveryPlan::Committed,
-        Some(frame) if frame.kind == FrameKind::Aborted => RecoveryPlan::RollBack { frames, end },
-        Some(frame) if frame.completed => RecoveryPlan::Replay { frames, end },
-        Some(_) => RecoveryPlan::RollBack { frames, end },
+        None if unwritten => Disposition::Discard {
+            permit: CleanupPermit(()),
+            reason: DiscardReason::Unwritten,
+        },
+        None => Disposition::Restore { frames, end },
+        Some(frame) if frame.kind == FrameKind::Committed => Disposition::Discard {
+            permit: CleanupPermit(()),
+            reason: DiscardReason::Committed,
+        },
+        Some(_) if unwritten => Disposition::Discard {
+            permit: CleanupPermit(()),
+            reason: DiscardReason::Unwritten,
+        },
+        Some(frame) if frame.kind == FrameKind::Aborted => Disposition::Restore { frames, end },
+        Some(frame) if frame.completed => Disposition::Resume { frames, end },
+        Some(_) => Disposition::Restore { frames, end },
     }
 }
 
@@ -267,8 +290,8 @@ fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, Option<usize>), String> {
     Ok((frames, None))
 }
 
-fn needs_manual(why: ManualReason) -> RecoveryPlan {
-    RecoveryPlan::NeedsManual { why }
+fn needs_manual(why: ManualReason) -> Disposition {
+    Disposition::Manual { why }
 }
 
 #[cfg(test)]
@@ -338,14 +361,14 @@ mod tests {
         let bytes = encode(&body_with_generation(0), &all_frames()).expect("编码应成立");
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual {
+            Disposition::Manual {
                 why: ManualReason::GenerationMismatch
             }
         ));
         let bytes = encode(&body_with_generation(3), &all_frames()).expect("编码应成立");
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual {
+            Disposition::Manual {
                 why: ManualReason::GenerationMismatch
             }
         ));
@@ -353,7 +376,7 @@ mod tests {
 
     #[test]
     fn empty_bytes_is_absent() {
-        assert_eq!(recover(&[], expectation(TARGET)), RecoveryPlan::Absent);
+        assert_eq!(recover(&[], expectation(TARGET)), Disposition::Absent);
     }
 
     #[test]
@@ -361,7 +384,10 @@ mod tests {
         let bytes = bytes_with(&all_frames());
         assert_eq!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::Committed
+            Disposition::Discard {
+                permit: CleanupPermit(()),
+                reason: DiscardReason::Committed,
+            }
         );
         let decoded = crate::record::decode(&bytes).expect("记录可解码");
         let expected = body();
@@ -375,12 +401,12 @@ mod tests {
         let all = all_frames();
         let bytes = bytes_with(&all[..2]);
         match recover(&bytes, expectation(TARGET)) {
-            RecoveryPlan::Replay { frames, .. } => assert_eq!(frames, all[..2].to_vec()),
-            RecoveryPlan::Absent
-            | RecoveryPlan::Committed
-            | RecoveryPlan::RollBack { .. }
-            | RecoveryPlan::Foreign { .. }
-            | RecoveryPlan::NeedsManual { .. } => panic!("expected replay"),
+            Disposition::Resume { frames, .. } => assert_eq!(frames, all[..2].to_vec()),
+            Disposition::Absent
+            | Disposition::Discard { .. }
+            | Disposition::Restore { .. }
+            | Disposition::Foreign { .. }
+            | Disposition::Manual { .. } => panic!("expected replay"),
         }
     }
 
@@ -389,12 +415,12 @@ mod tests {
         let all = all_frames();
         let bytes = bytes_with(&all[..1]);
         match recover(&bytes, expectation(TARGET)) {
-            RecoveryPlan::RollBack { frames, .. } => assert_eq!(frames, all[..1].to_vec()),
-            RecoveryPlan::Absent
-            | RecoveryPlan::Committed
-            | RecoveryPlan::Replay { .. }
-            | RecoveryPlan::Foreign { .. }
-            | RecoveryPlan::NeedsManual { .. } => panic!("expected rollback"),
+            Disposition::Restore { frames, .. } => assert_eq!(frames, all[..1].to_vec()),
+            Disposition::Absent
+            | Disposition::Discard { .. }
+            | Disposition::Resume { .. }
+            | Disposition::Foreign { .. }
+            | Disposition::Manual { .. } => panic!("expected rollback"),
         }
     }
 
@@ -407,7 +433,7 @@ mod tests {
             assert_eq!(first, second, "cut {cut} must be deterministic");
             if cut >= HEADER_LEN {
                 assert!(
-                    !matches!(first, RecoveryPlan::NeedsManual { .. }),
+                    !matches!(first, Disposition::Manual { .. }),
                     "cut {cut} is a record prefix and must not need manual repair: {first:?}"
                 );
             }
@@ -423,7 +449,7 @@ mod tests {
         frame::Frame::encode_into(&all[1], &mut appended).expect("编码应成立");
         bytes.extend_from_slice(&appended);
         let plan = recover(&bytes, expectation(TARGET));
-        let RecoveryPlan::Replay { frames, .. } = plan else {
+        let Disposition::Resume { frames, .. } = plan else {
             panic!("expected replay, got {plan:?}");
         };
         assert_eq!(frames, all[..2].to_vec());
@@ -439,26 +465,29 @@ mod tests {
         frame::Frame::encode_into(&all[2], &mut tail).expect("编码应成立");
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
         let plan = recover(&bytes, expectation(TARGET));
-        assert!(!plan.has_no_write_evidence());
-        let RecoveryPlan::RollBack { frames, end } = plan else {
-            panic!("expected rollback, got {plan:?}");
+        let Disposition::Restore { frames, end } = plan else {
+            panic!("expected restore, got {plan:?}");
         };
         assert_eq!(frames, all[..1].to_vec());
         assert_eq!(end, PrefixEnd::TornAppend);
     }
 
     #[test]
-    fn a_partial_initial_frame_is_not_a_torn_append() {
+    fn a_partial_initial_frame_is_discarded_as_unwritten() {
         let all = all_frames();
         let mut bytes = bytes_with(&all[..1]);
         bytes.truncate(bytes.len() - 1);
         let plan = recover(&bytes, expectation(TARGET));
-        assert!(plan.has_no_write_evidence());
-        let RecoveryPlan::RollBack { frames, end } = plan else {
-            panic!("expected rollback, got {plan:?}");
-        };
-        assert!(frames.is_empty());
-        assert_eq!(end, PrefixEnd::TornInitialPayload);
+        assert!(
+            matches!(
+                plan,
+                Disposition::Discard {
+                    reason: DiscardReason::Unwritten,
+                    ..
+                }
+            ),
+            "初始登记未写全时目标必然未写，可以直接清理：{plan:?}"
+        );
     }
 
     #[test]
@@ -479,7 +508,7 @@ mod tests {
         assert!(
             matches!(
                 plan,
-                RecoveryPlan::NeedsManual {
+                Disposition::Manual {
                     why: ManualReason::Frames(_)
                 }
             ),
@@ -498,7 +527,7 @@ mod tests {
         bytes.extend_from_slice(&tail);
         bytes[start + 8] ^= 0xFF;
         let plan = recover(&bytes, expectation(TARGET));
-        let RecoveryPlan::RollBack { frames, .. } = plan else {
+        let Disposition::Restore { frames, .. } = plan else {
             panic!("expected rollback, got {plan:?}");
         };
         assert_eq!(frames, all[..1].to_vec());
@@ -508,29 +537,35 @@ mod tests {
     fn the_target_and_generation_checks_apply_to_every_state() {
         // 四态各自成立时，目标指纹与长度代次的核对仍然独立生效：它们不是
         // "看到终态就跳过"的旁路。
-        let cases: Vec<(Vec<Frame>, RecoveryPlan)> = vec![
+        let cases: Vec<(Vec<Frame>, Disposition)> = vec![
             (
                 Vec::new(),
-                RecoveryPlan::RollBack {
-                    frames: Vec::new(),
-                    end: PrefixEnd::Complete,
+                Disposition::Discard {
+                    permit: CleanupPermit(()),
+                    reason: DiscardReason::Unwritten,
                 },
             ),
             (
                 vec![frame(0, FrameKind::Preimage, false)],
-                RecoveryPlan::RollBack {
+                Disposition::Restore {
                     frames: vec![frame(0, FrameKind::Preimage, false)],
                     end: PrefixEnd::Complete,
                 },
             ),
             (
                 vec![frame(0, FrameKind::Progress, true)],
-                RecoveryPlan::Replay {
+                Disposition::Resume {
                     frames: vec![frame(0, FrameKind::Progress, true)],
                     end: PrefixEnd::Complete,
                 },
             ),
-            (all_frames(), RecoveryPlan::Committed),
+            (
+                all_frames(),
+                Disposition::Discard {
+                    permit: CleanupPermit(()),
+                    reason: DiscardReason::Committed,
+                },
+            ),
         ];
         let other = Fingerprint::strong([0x99; 32]);
         for (frames, expected) in cases {
@@ -543,7 +578,7 @@ mod tests {
             assert!(
                 matches!(
                     recover(&bytes, expectation(other)),
-                    RecoveryPlan::NeedsManual { .. }
+                    Disposition::Manual { .. }
                 ),
                 "目标指纹不符时必须拒绝"
             );
@@ -551,7 +586,7 @@ mod tests {
             assert!(
                 matches!(
                     recover(&generation, expectation(TARGET)),
-                    RecoveryPlan::NeedsManual { .. }
+                    Disposition::Manual { .. }
                 ),
                 "长度代次不符时必须拒绝"
             );
@@ -564,7 +599,7 @@ mod tests {
         bytes[0] = b'Z';
         assert_eq!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::Foreign { magic: *b"ZREC" },
+            Disposition::Foreign { magic: *b"ZREC" },
             "首个字节被改写的记录按外来格式报告，且不读后续帧"
         );
     }
@@ -575,7 +610,7 @@ mod tests {
         let other = Fingerprint::strong([0x99; 32]);
         assert!(matches!(
             recover(&bytes, expectation(other)),
-            RecoveryPlan::NeedsManual { .. }
+            Disposition::Manual { .. }
         ));
     }
 
@@ -585,7 +620,7 @@ mod tests {
         let bytes = bytes_with(&gap);
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual { .. }
+            Disposition::Manual { .. }
         ));
     }
 
@@ -596,7 +631,7 @@ mod tests {
         let bytes = bytes_with(&all);
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual { .. }
+            Disposition::Manual { .. }
         ));
     }
 
@@ -610,7 +645,7 @@ mod tests {
         let bytes = encode(&body, &all_frames()).expect("编码应成立");
         assert!(matches!(
             recover(&bytes, expectation),
-            RecoveryPlan::Committed
+            Disposition::Discard { .. }
         ));
     }
 
@@ -621,7 +656,7 @@ mod tests {
         let bytes = encode(&body(), &all_frames()).expect("编码应成立");
         assert!(matches!(
             recover(&bytes, expectation(declared)),
-            RecoveryPlan::NeedsManual {
+            Disposition::Manual {
                 why: ManualReason::DifferentTarget
             }
         ));
@@ -631,7 +666,7 @@ mod tests {
         let bytes = encode(&body, &all_frames()).expect("编码应成立");
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual {
+            Disposition::Manual {
                 why: ManualReason::DifferentTarget
             }
         ));
@@ -644,58 +679,68 @@ mod tests {
         let bytes = encode(&body, &all_frames()).expect("编码应成立");
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            RecoveryPlan::NeedsManual {
+            Disposition::Manual {
                 why: ManualReason::DifferentTarget
             }
         ));
     }
 
-    /// 一帧的原始字节，供前缀破坏测试定位字段。
-    fn payload_of_all_frames() -> Vec<u8> {
-        let bytes = encode(&body(), &all_frames()).expect("编码应成立");
-        bytes[HEADER_LEN..].to_vec()
-    }
-
-    /// 把第一个帧（后面还有完整帧）的某个长度字段向上改大。
-    fn corrupt_first_frame(payload: &mut [u8], offset: usize, value: &[u8]) {
-        let at = BODY_LEN + offset;
-        payload[at..at + value.len()].copy_from_slice(value);
-    }
-
-    // 已知残区（DS-1 residual）：这些长度字段上翻与“尾部撕裂”在字节上不可区分，
-    // `Frame::parse` 返回 `Incomplete`，`parse_frames` 按截断停下，后续完整帧被
-    // 丢弃。测试钉住的是现状，不是正确结论；修复需要独立帧边界，届时这些用例
-    // 应改为断言 `NeedsManual`。
-    #[test]
-    fn a_corrupt_region_count_prefix_frame_is_a_known_residual() {
-        let mut payload = payload_of_all_frames();
-        corrupt_first_frame(&mut payload, 6, &[0xFF, 0xFF]);
-        let (frames, _) = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
-        assert!(
-            frames.is_empty(),
-            "已知残区：首个长度字段损坏时后面的完整帧被丢弃"
-        );
+    /// 把一帧编码成可追加到记录后面的字节。
+    fn appended(frame: &Frame) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        frame::Frame::encode_into(frame, &mut bytes).expect("编码应成立");
+        bytes
     }
 
     #[test]
-    fn a_corrupt_data_len_prefix_frame_is_a_known_residual() {
-        let mut payload = payload_of_all_frames();
-        corrupt_first_frame(&mut payload, 40, &[0xFF, 0xFF, 0xFF, 0xFF]);
-        let (frames, _) = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
-        assert!(
-            frames.is_empty(),
-            "已知残区：区域 data_len 上翻后后面的完整帧被丢弃"
-        );
+    fn corrupting_the_declared_prefix_fails_the_payload_crc() {
+        // 头部声明的初始载荷整体受载荷 CRC 保护：任何一个前缀字节被改，恢复器在
+        // 解析帧之前就判为需要人工，绝不会按前缀回滚。
+        let mut bytes = bytes_with(&all_frames());
+        bytes[HEADER_LEN + BODY_LEN + 8] ^= 0xFF;
+        assert!(matches!(
+            recover(&bytes, expectation(TARGET)),
+            Disposition::Manual {
+                why: ManualReason::PayloadCrc
+            }
+        ));
     }
 
     #[test]
-    fn a_corrupt_intent_len_prefix_frame_is_a_known_residual() {
-        let mut payload = payload_of_all_frames();
-        corrupt_first_frame(&mut payload, 48, &[0xFF, 0xFF]);
-        let (frames, _) = parse_frames(&payload).expect("Incomplete 仍按尾部截断处理");
-        assert!(
-            frames.is_empty(),
-            "已知残区：意图长度上翻后后面的完整帧被丢弃"
-        );
+    fn a_torn_appended_frame_stops_at_the_last_complete_frame() {
+        // 追加区没有覆盖整段的前缀校验和：一帧写到一半被打断时，恢复停在最后一个
+        // 完整帧，并把追加区残缺作为独立事实交给上层。
+        let all = all_frames();
+        let mut bytes = bytes_with(&all[..2]);
+        let mut tail = appended(&all[2]);
+        tail.truncate(tail.len() - 1);
+        bytes.extend_from_slice(&tail);
+        let plan = recover(&bytes, expectation(TARGET));
+        let Disposition::Resume { frames, end } = plan else {
+            panic!("expected resume, got {plan:?}");
+        };
+        assert_eq!(frames, all[..2].to_vec());
+        assert_eq!(end, PrefixEnd::TornAppend);
+    }
+
+    // accepted-residual: D-TAIL — 追加区帧的长度字段损坏与尾部撕裂在字节上不可区分。
+    // 一帧被算出"不完整"时恢复在上一帧停止，其后已落盘的追加帧（包括提交帧）
+    // 不会被看到；单帧 CRC 无法区分"截断"与"长度字段被改"。
+    #[test]
+    fn a_corrupt_appended_frame_length_hides_later_frames() {
+        let all = all_frames();
+        let mut bytes = bytes_with(&all[..2]);
+        // 区域数位于帧前缀第 6..8 字节；改大后 `Frame::parse` 判为不完整。
+        let mut progress = appended(&frame(2, FrameKind::Progress, true));
+        progress[6..8].copy_from_slice(&[0xFF, 0xFF]);
+        let committed = appended(&frame(3, FrameKind::Committed, true));
+        bytes.extend_from_slice(&progress);
+        bytes.extend_from_slice(&committed);
+        let plan = recover(&bytes, expectation(TARGET));
+        let Disposition::Resume { frames, end } = plan else {
+            panic!("expected resume, got {plan:?}");
+        };
+        assert_eq!(frames, all[..2].to_vec());
+        assert_eq!(end, PrefixEnd::TornAppend, "损坏的追加帧与撕裂不可区分");
     }
 }

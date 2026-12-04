@@ -8,7 +8,7 @@
 //! 复用这里的闸门。
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover};
+use diskedit_core::record::{DiscardReason, Disposition, Frame, RecoveryExpectation, recover};
 use diskedit_core::region::Region;
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
@@ -106,33 +106,40 @@ pub(crate) fn record_path(snapshot: &RecoverSnapshot) -> String {
 
 /// 已经提交或没有可回写区间的记录只清理；有原像的按记录回写。
 fn rollback(
-    plan: RecoveryPlan,
+    disposition: Disposition,
     mode: RecoverMode,
     identity: Fingerprint,
     path: &str,
     target_bytes: u64,
     command: &str,
 ) -> Decision {
-    let no_write_evidence = plan.has_no_write_evidence();
-    match plan {
-        RecoveryPlan::Absent => Decision::Refuse(Refusal::RecoveryRefused {
+    match disposition {
+        Disposition::Absent => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("no recovery record at {path} — nothing to {command}"),
         }),
-        RecoveryPlan::Committed => external_cleanup(
+        Disposition::Discard { reason, .. } => external_cleanup(
             mode,
             identity,
-            "the recorded operation had already committed — the recovery record was removed",
+            match reason {
+                DiscardReason::Committed => {
+                    "the recorded operation had already committed — the recovery record was removed"
+                }
+                DiscardReason::Unwritten => {
+                    "the record stopped before any restorable write was registered — \
+                     the recovery record was removed"
+                }
+            },
         ),
-        RecoveryPlan::Foreign { magic } => Decision::Refuse(Refusal::RecoveryRefused {
+        Disposition::Foreign { magic } => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!(
                 "the record at {path} was not written by this implementation (magic {:?}); only `diskedit release` may abandon it",
                 String::from_utf8_lossy(&magic)
             ),
         }),
-        RecoveryPlan::NeedsManual { why } => Decision::Refuse(Refusal::RecoveryRefused {
+        Disposition::Manual { why } => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("the record at {path} is not replayable: {why}"),
         }),
-        RecoveryPlan::RollBack { frames, .. } | RecoveryPlan::Replay { frames, .. } => {
+        Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
             if mode == RecoverMode::Undo && data_may_have_moved(&frames) {
                 return Decision::Refuse(Refusal::RecoveryRefused {
                     why: "the record holds data-region steps that may already have moved; \
@@ -145,16 +152,8 @@ fn rollback(
                 Err(why) => return Decision::Refuse(why),
             };
             if regions.is_empty() {
-                if no_write_evidence {
-                    return external_cleanup(
-                        mode,
-                        identity,
-                        "the record stopped before any restorable write was registered — \
-                         the recovery record was removed",
-                    );
-                }
-                // 其余空原像记录不能证明目标未被写过：数据搬移可能先写目标、
-                // 后落 checkpoint，残尾也可能吞掉后续帧。清记录会删掉唯一线索。
+                // 恢复器只把"证明未写"的空原像记录判成可清理；走到这里说明记录
+                // 无法证明目标未被写过。清记录会删掉唯一线索。
                 return Decision::Refuse(Refusal::RecoveryRefused {
                     why: "the record holds no restorable preimage; it may describe writes \
                           without an original image — inspect the target, then use `diskedit release` \

@@ -14,7 +14,6 @@ use super::super::plan::model::PartitionGeometry;
 use super::super::plan::step::{StepKind, span_sectors};
 use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
 
-/// 判定一次 `resize`。
 mod filesystem;
 mod pv;
 mod relocation;

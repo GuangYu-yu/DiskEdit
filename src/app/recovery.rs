@@ -4,7 +4,7 @@
 //! 判据。这里只做纯记录分类，不接触目标、文件系统或平台；两层因此不会各持一份
 //! “能不能放弃”的规则。
 
-use diskedit_core::record::{Frame, ManualReason, RecoveryPlan};
+use diskedit_core::record::{Disposition, Frame, ManualReason};
 
 /// 放弃记录被拒绝的具体类别。
 ///
@@ -45,19 +45,22 @@ impl ReleaseBlock {
 }
 
 /// 释放的四道准入：目标身份、布局归属、记录状态与可解码性。
-pub(crate) fn admit_release(plan: RecoveryPlan, discard_replay: bool) -> Result<(), ReleaseBlock> {
-    match plan {
+pub(crate) fn admit_release(
+    disposition: Disposition,
+    discard_replay: bool,
+) -> Result<(), ReleaseBlock> {
+    match disposition {
         // 记录文件为空：既没有可读的标识，也没有可读的目标身份。
-        RecoveryPlan::Absent => Err(ReleaseBlock::Empty),
-        RecoveryPlan::Committed | RecoveryPlan::Foreign { .. } => Ok(()),
-        RecoveryPlan::RollBack { frames, .. } | RecoveryPlan::Replay { frames, .. } => {
+        Disposition::Absent => Err(ReleaseBlock::Empty),
+        Disposition::Discard { .. } | Disposition::Foreign { .. } => Ok(()),
+        Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
             let replayable = replayable_ranges(&frames);
             if replayable > 0 && !discard_replay {
                 return Err(ReleaseBlock::ReplayableRanges(replayable));
             }
             Ok(())
         }
-        RecoveryPlan::NeedsManual { why } => match why {
+        Disposition::Manual { why } => match why {
             ManualReason::DifferentTarget => Err(ReleaseBlock::DifferentTarget(why)),
             ManualReason::HeaderCrc
             | ManualReason::ShortHeader { .. }

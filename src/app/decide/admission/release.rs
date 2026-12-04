@@ -4,7 +4,7 @@
 //! 身份一致、布局归属可确认、记录状态允许放弃、记录可完整解码。能确认是外来
 //! 布局的记录仍可显式释放；头部或载荷前缀读不出来时归属无从证明，拒绝动它。
 
-use diskedit_core::record::{RecoveryExpectation, RecoveryPlan};
+use diskedit_core::record::{Disposition, RecoveryExpectation};
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
 use crate::app::recovery::{ReleaseBlock, admit_release};
@@ -47,7 +47,7 @@ pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
 
 /// 放弃回滚：只建外部状态计划，目标字节不变。
 fn release(
-    plan: RecoveryPlan,
+    plan: Disposition,
     discard_replay: bool,
     identity: diskedit_core::fingerprint::Fingerprint,
     path: &str,

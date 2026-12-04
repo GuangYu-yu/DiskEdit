@@ -12,17 +12,6 @@ pub mod command;
 pub mod plan;
 pub mod report_value;
 
-pub use admission::check;
-pub use admission::release;
-pub use admission::replay;
-pub use admission::undo;
-pub use command::edit;
-pub use command::filesystem;
-pub use command::layout;
-pub use command::mkfs;
-pub use command::new;
-pub use command::repair;
-pub use command::resize;
 pub use plan::Plan;
 pub use plan::confirmed::{ConfirmedPlan, confirm};
 pub use plan::identity::{DeclaredIdentity, WriteIdentity};

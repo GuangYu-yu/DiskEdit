@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{Frame, RecoveryExpectation, RecoveryPlan, recover};
+use diskedit_core::record::{CleanupPermit, Disposition, Frame, RecoveryExpectation, recover};
 use diskedit_core::region::Region;
 
 use super::transaction::LOCK_FILE;
@@ -159,30 +159,29 @@ fn rollback(
     mode: RecoverMode,
     total_bytes: u64,
 ) -> Result<Outcome, (ExecError, bool)> {
-    let plan = recover(&bytes, RecoveryExpectation::new(identity, total_bytes));
-    let no_write_evidence = plan.has_no_write_evidence();
-    match plan {
+    match recover(&bytes, RecoveryExpectation::new(identity, total_bytes)) {
         // 文件存在而字节为空：不是"没有记录"，其布局与目标身份都读不出来。
-        RecoveryPlan::Absent => Err((
+        Disposition::Absent => Err((
             ExecError::Record(format!(
                 "the record at {} is empty — its layout and target cannot be read",
                 file.display()
             )),
             false,
         )),
-        RecoveryPlan::Committed => {
-            clear(platform, file, &bytes).map_err(|error| (error, false))?;
+        // `permit` 由恢复器在证明目标未被写后签发；这里只能凭它跳过回写。
+        Disposition::Discard { permit, .. } => {
+            discard(platform, file, &bytes, permit).map_err(|error| (error, false))?;
             Ok(Outcome::completed())
         }
-        RecoveryPlan::Foreign { magic } => Err((
+        Disposition::Foreign { magic } => Err((
             ExecError::Record(format!(
                 "record was not written by this implementation: {:?}",
                 String::from_utf8_lossy(&magic)
             )),
             false,
         )),
-        RecoveryPlan::NeedsManual { why } => Err((ExecError::Record(why.to_string()), false)),
-        RecoveryPlan::RollBack { frames, .. } | RecoveryPlan::Replay { frames, .. } => {
+        Disposition::Manual { why } => Err((ExecError::Record(why.to_string()), false)),
+        Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
@@ -197,9 +196,9 @@ fn rollback(
                 ));
             }
             let items = preimages(&frames).map_err(|error| (error, false))?;
-            // 决策层通常已拒绝空原像记录；这里是执行侧第二道闸，防止其他调用方
-            // 直接构造确认计划后把"无法证明未写"的记录清掉。
-            if items.is_empty() && !no_write_evidence {
+            // 能证明目标未写的空原像记录，恢复器已判成 `Discard`；走到这里的空
+            // 原像记录无法证明目标未被写，不能静默清掉。
+            if items.is_empty() {
                 return Err((
                     ExecError::Record(
                         "the record holds no restorable preimage; keep it for inspection and \
@@ -582,6 +581,18 @@ fn read_exact(handle: &dyn TargetHandle, offset: u64, len: usize) -> Result<Vec<
 }
 
 /// 清理：回读必须仍是同一份记录，才删除并对目录 `fsync`。
+/// 不回写目标，直接删除记录。
+///
+/// 只有恢复器签发的 [`CleanupPermit`] 才能调用，避免新增调用方绕过"证明未写"。
+fn discard(
+    platform: &dyn Platform,
+    file: &Path,
+    expected: &[u8],
+    _permit: CleanupPermit,
+) -> Result<(), ExecError> {
+    clear(platform, file, expected)
+}
+
 fn clear(platform: &dyn Platform, file: &Path, expected: &[u8]) -> Result<(), ExecError> {
     let current = crate::app::observe::records::read_bytes(platform, file)?;
     if current.as_deref() != Some(expected) {
