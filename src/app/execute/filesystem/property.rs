@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn ntfs_serial_has_both_a_write_and_a_read_back() {
         // ntfs 的随机写走 `ntfslabel --new-serial`，回读走同族的 `ntfslabel -v`：
-        // 写前拒绝的旧洞以"补上读回"而不是"保留拒绝"关闭。
+        // 缺读回出口的内容在写前拒绝，而不是写完不核对。
         //
         // 输出取自 ntfs-3g 2022.10.3 的真实回显；裸 `ntfsinfo` 不打印序列号、
         // 无参数还会以 "You must specify an inode to learn about." 失败，不能当

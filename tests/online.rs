@@ -1445,9 +1445,8 @@ impl diskedit::platform::TargetIo for LivePlatform {
         _target: &std::path::Path,
         _reported: &std::path::Path,
     ) -> diskedit::platform::DeviceMatch {
-        diskedit::platform::DeviceMatch::Unknown(
-            "this host cannot compare device identities".to_owned(),
-        )
+        // 夹具里的 `pvs` 行都描述同一个目标设备。
+        diskedit::platform::DeviceMatch::Same
     }
 }
 
@@ -2079,16 +2078,23 @@ fn pv_online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPla
 #[test]
 fn pv_online_runs_the_pv_chain_only_after_the_kernel_view() {
     let bytes = vec![0u8; DISK_BYTES as usize];
-    // Pvresize 失败：表与内核视图已成，PV 链失败应归档为待恢复。
-    let platform =
-        LivePlatform::new_block(bytes.clone(), vec![Call::Exits(Some(1), String::new())]);
+    // 写前读一次 PV 报表（吸收判据看增量），Pvresize 随后失败：表与内核视图
+    // 已成，PV 链失败应归档为待恢复。
+    let pvs_row = "/dev/sda1|3145728|2097152|1048576|1|0\n";
+    let platform = LivePlatform::new_block(
+        bytes.clone(),
+        vec![
+            Call::Exits(Some(0), pvs_row.to_string()),
+            Call::Exits(Some(1), String::new()),
+        ],
+    );
     let plan = pv_online_execution_plan(&bytes);
     let outcome = resize::run_pv_online(&platform, &plan);
     assert_eq!(platform.live_calls(), vec![(1, 2048 * 512, PV_NEW_BYTES)]);
     assert_eq!(
         platform.calls(),
-        vec![Program::Pvresize],
-        "PV 链在内核同步之后才跑"
+        vec![Program::Pvs, Program::Pvresize],
+        "PV 链（含写前读数）在内核同步之后才跑"
     );
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);

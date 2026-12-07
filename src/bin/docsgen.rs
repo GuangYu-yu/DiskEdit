@@ -91,6 +91,70 @@ fn is_machine_list(line: &str) -> bool {
     }
 }
 
+/// 表格里单个反引号包裹的标识符。
+fn backticked_spans(line: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        spans.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    spans
+}
+
+/// 选项行：首列恰好是一个反引号包裹的选项名（`--foo` / `-f`）。
+fn option_name(line: &str) -> Option<&str> {
+    let row = line.trim().strip_prefix('|')?;
+    let first = row.split('|').next()?.trim();
+    let name = first.strip_prefix('`')?.strip_suffix('`')?;
+    let is_option = name.starts_with('-')
+        && name.len() > 1
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    is_option.then_some(name)
+}
+
+/// 同一选项名在各命令表里可出现多次；按出现次序收集它的反引号标识符集合。
+fn option_rows(text: &str) -> std::collections::BTreeMap<&str, Vec<Vec<&str>>> {
+    let mut rows: std::collections::BTreeMap<&str, Vec<Vec<&str>>> =
+        std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Some(name) = option_name(line) {
+            rows.entry(name).or_default().push(backticked_spans(line));
+        }
+    }
+    rows
+}
+
+/// 选项表的逐行守卫：英文某行提到的每个标识符（旗标、子命令、字段名）都必须
+/// 出现在中文同名选项的同一行里。段落计数与机器清单都看不见这种漂移——少写
+/// 一句互斥约束、漏掉一个旗标，中文侧仍能全绿。
+fn audit_option_rows(zh_path: &str, en_path: &str, en_text: &str, zh_text: &str) {
+    let en = option_rows(en_text);
+    let zh = option_rows(zh_text);
+    for (name, en_occurrences) in &en {
+        let Some(zh_occurrences) = zh.get(name) else {
+            panic!("{zh_path} 缺少 {en_path} 里的选项行 `{name}`");
+        };
+        assert_eq!(
+            en_occurrences.len(),
+            zh_occurrences.len(),
+            "{zh_path} 的 `{name}` 行数与 {en_path} 不一致"
+        );
+        for (en_tokens, zh_tokens) in en_occurrences.iter().zip(zh_occurrences) {
+            for token in en_tokens {
+                assert!(
+                    zh_tokens.contains(token),
+                    "{zh_path} 的 `{name}` 行漏了 `{token}`——{en_path} 同一行提到了它"
+                );
+            }
+        }
+    }
+}
+
 /// 生成双语对照表：英文生成物与中文译本的每一段一一对应，段序与段落数一致。
 ///
 /// `pairs` 是 `(英文路径, 英文正文, 中文路径, 中文正文)`。不对齐即 panic——
@@ -142,6 +206,7 @@ pub fn i18n_catalogue(pairs: &[(&str, &str, &str, &str)]) -> String {
                     );
                 }
             }
+            audit_option_rows(zh_path, en_path, en_text, zh_text);
             out.push_str(&format!(
                 "        {{ \"en\": \"{}\", \"zh\": \"{}\", \"paragraphs\": {} }}{}\n",
                 json_escape(en.heading),

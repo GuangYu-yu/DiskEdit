@@ -299,12 +299,14 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
     } else {
         None
     };
+    let before = pv_size_report(platform, dev)?;
     tool_stdout(platform, Program::Pvresize, &[dev.to_string()])?;
     let report = pv_size_report(platform, dev)?;
-    // 吸收完成时 pv_size 恰为数据区的 extent 对齐上限：数据区从 pe_start 起、
-    // 到 dev_size 止，尾数不足一个 extent 的部分 LVM 不分配，所以 pv_size 天然
-    // 低于分区尺寸，那不是失败证据。拿不到合法 extent 说明报表不可信，按失败
-    // 处理而不是猜一个上限。
+    // 吸收判据只看这次设备增长：数据区从 `pe_start` 起，尾部可能还有一份固定
+    // 大小的元数据副本，用 `dev_size - pe_start` 推上限会把这份预留误判成
+    // "没吸收"。改按增量：设备长出 N 个 extent，`pv_size` 至少要多出
+    // `floor(增量 / extent) × extent`。拿不到合法 extent 说明报表自相矛盾，
+    // 按失败处理而不是猜一个上限。
     let Some(extent) = report
         .pv_size
         .checked_div(report.pv_pe_count)
@@ -315,12 +317,12 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
             report.pv_pe_count, report.pv_size
         )));
     };
-    let usable = report.dev_size.saturating_sub(report.pe_start);
-    let absorbable = usable - usable % extent;
-    if report.pv_size < absorbable {
+    let grown_bytes = report.dev_size.saturating_sub(before.dev_size);
+    let required = grown_bytes / extent * extent;
+    if report.pv_size < before.pv_size.saturating_add(required) {
         return Err(LvmError::Failed(format!(
-            "PV resize: {dev} reports pv_size {} bytes, below the {} bytes absorbable from the {}-byte device — the PV did not absorb the resize",
-            report.pv_size, absorbable, report.dev_size
+            "PV resize: {dev} grew from {} to {} bytes but reports pv_size {} bytes, below the {} bytes it must gain over the previous {} bytes — the PV did not absorb the resize",
+            before.dev_size, report.dev_size, report.pv_size, required, before.pv_size
         )));
     }
     let Some(selection) = selection else {
@@ -501,8 +503,8 @@ mod tests {
         platform
     }
 
-    fn pvs_row(dev_size: u64, pv_size: u64) -> String {
-        format!("fake-pv|{dev_size}|{pv_size}|1048576|2|0\n")
+    fn pvs_row(dev_size: u64, pv_size: u64, pe_count: u64) -> String {
+        format!("fake-pv|{dev_size}|{pv_size}|1048576|{pe_count}|0\n")
     }
 
     fn tool(outcome: crate::platform::ToolOutcome, stdout: &str) -> crate::platform::ToolRun {
@@ -515,14 +517,17 @@ mod tests {
 
     #[test]
     fn a_grow_chain_judges_the_pv_size_not_the_device_size() {
-        // dev_size 8388608、pe_start 1048576：数据区 7340032 字节，2 个 extent
-        // 每个 2097152，上限 6291456。pv_size 停在旧值 4194304 说明 pvresize
-        // 没有吸收新空间：必须判失败，哪怕 dev_size 已经覆盖新分区。
+        // 设备从 5242880 长到 8388608（+1 个 3145728 字节的 extent），pv_size
+        // 却停在旧值 3145728：pvresize 没有吸收新空间，必须判失败。
         let platform = pv_platform(vec![
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(5_242_880, 3_145_728, 1),
+            ),
             tool(crate::platform::ToolOutcome::Succeeded, ""),
             tool(
                 crate::platform::ToolOutcome::Succeeded,
-                &pvs_row(8_388_608, 4_194_304),
+                &pvs_row(8_388_608, 3_145_728, 1),
             ),
         ]);
         let error = grow_chain(
@@ -534,20 +539,23 @@ mod tests {
                 want_lv: None,
             },
         )
-        .expect_err("pv_size 低于吸收上限必须失败");
+        .expect_err("pv_size 没有随设备增长必须失败");
         assert!(error.to_string().contains("pv_size"), "{error}");
     }
 
     #[test]
     fn a_grow_chain_succeeds_only_when_the_pv_absorbed_the_resize() {
-        // 同一几何：数据区 7340032 字节，2 个 extent 每个 3145728，上限 6291456。
-        // pv_size 恰好达到上限——真内核里这就是 pvresize 的正常结果，比分区
-        // 尺寸小出的部分是 pe_start 与 extent 尾数，不是未吸收。
+        // 同一 extent（3145728）：设备 +1 个 extent，pv_size 也从 1 个涨到
+        // 2 个——比分区尺寸小出的部分是 pe_start 与 extent 尾数，不是未吸收。
         let platform = pv_platform(vec![
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(5_242_880, 3_145_728, 1),
+            ),
             tool(crate::platform::ToolOutcome::Succeeded, ""),
             tool(
                 crate::platform::ToolOutcome::Succeeded,
-                &pvs_row(8_388_608, 6_291_456),
+                &pvs_row(8_388_608, 6_291_456, 2),
             ),
         ]);
         grow_chain(
@@ -559,7 +567,35 @@ mod tests {
                 want_lv: None,
             },
         )
-        .expect("pv_size 达到吸收上限应成立");
+        .expect("pv_size 按增量吸收应成立");
+    }
+
+    #[test]
+    fn a_tail_metadata_area_is_not_counted_as_an_unabsorbed_extent() {
+        // 尾部还有一份 1 MiB 元数据副本：设备从 7340032 长到 9437184（+2 个
+        // 1 MiB extent），pv_size 从 5 个涨到 7 个。用 `dev_size - pe_start`
+        // 推上限会算出 8 个 extent 而误判失败；按增量只要求 +2 个。
+        let platform = pv_platform(vec![
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(7_340_032, 5_242_880, 5),
+            ),
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(9_437_184, 7_340_032, 7),
+            ),
+        ]);
+        grow_chain(
+            &platform,
+            &GrowRequest {
+                part_dev: Path::new("fake-pv"),
+                delta_bytes: 0,
+                grow_lv: false,
+                want_lv: None,
+            },
+        )
+        .expect("尾部元数据预留不得判成未吸收");
     }
 
     #[test]
@@ -568,7 +604,7 @@ mod tests {
             tool(crate::platform::ToolOutcome::Succeeded, ""),
             tool(
                 crate::platform::ToolOutcome::Succeeded,
-                &pvs_row(8_388_608, 5_242_880),
+                &pvs_row(8_388_608, 5_242_880, 2),
             ),
         ]);
         let error = shrink_pv(&too_large, Path::new("fake-pv"), 4_194_304)
@@ -588,7 +624,7 @@ mod tests {
             tool(crate::platform::ToolOutcome::Succeeded, ""),
             tool(
                 crate::platform::ToolOutcome::Succeeded,
-                &pvs_row(8_388_608, 4_194_304),
+                &pvs_row(8_388_608, 4_194_304, 2),
             ),
         ]);
         shrink_pv(&shrunk, Path::new("fake-pv"), 4_194_304).expect("pv_size 不超过目标应成立");

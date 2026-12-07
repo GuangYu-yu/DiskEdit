@@ -230,7 +230,7 @@ DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S
 | `--label` | `S` | 文件系统标签（省略即空标签，不是默认值） |
 | `--lv` | `NAME` | 要扩容的 LV（隐含 --grow-lv） |
 | `--name` | `S` | 该命令创建的条目名 |
-| `--no-fs` | — | 跳过扩容分区的文件系统步骤 |
+| `--no-fs` | — | 跳过扩容分区的文件系统步骤（与 `--fs-only` 互斥） |
 | `--overwrite-data` | — | 接受覆盖既有分区所占据的字节 |
 | `--part-number` | `N` | 条目槽位，从 1 起；必须为空 |
 | `--random` | — | 要求目标生成新值 |

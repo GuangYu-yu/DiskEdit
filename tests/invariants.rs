@@ -81,9 +81,10 @@ fn unknown_format_is_not_the_same_as_absence() {
 /// 计数会把它整个放过。经 glob 引入变体后用裸名匹配的写法这里看不见，属于
 /// 已知形态之外。
 ///
-/// 扫描范围是整个 `src` 与 `crates`，不只是 `src/app`：上一版的闸只扫 app，
-/// 而把三态折成 bool 的 `is_used` 写在 `src/platform`，等于把解释权搬到了闸外。
-/// 生产者（构造事实）与 enum 定义按文件登记豁免，新增豁免必须写理由。
+/// 扫描范围是整个 `src` 与 `crates`。另有一条针对复发形态的规则：在 `Occupancy`
+/// 上写固有 `impl`（`matches!(self, Self::Used { .. })` 这类折叠）同样算第二份
+/// 判据——`Self::` 前缀绕得过 `Occupancy::` 的字面量召回，但绕不过"只许有数据
+/// 定义"这条。
 #[test]
 fn occupancy_admission_is_decided_in_one_place() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -95,7 +96,6 @@ fn occupancy_admission_is_decided_in_one_place() {
     let decision = "src/app/decide/admission/usage.rs";
     // 只构造占用事实、不做放行/拒绝的文件；渲染层只把事实写成人读文本。
     let producers = [
-        "src/platform/mod.rs",
         "src/platform/linux/occupancy.rs",
         "src/platform/windows/mod.rs",
         "src/platform/testing.rs",
@@ -114,6 +114,11 @@ fn occupancy_admission_is_decided_in_one_place() {
         let code = support::code_only(&production_code(&text));
         if code.contains("Occupancy::") {
             offenders.push(format!("{relative} 又展开了一份额外三态匹配"));
+        }
+        if code.contains("impl Occupancy") {
+            offenders.push(format!(
+                "{relative} 在 Occupancy 上写了固有实现——三态折叠只许留在 {decision}"
+            ));
         }
     }
     assert!(

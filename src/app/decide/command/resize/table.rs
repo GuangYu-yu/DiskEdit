@@ -387,7 +387,7 @@ impl Resizable {
 
     /// 表的可用末端。
     ///
-    /// GPT 侧取自 [`GptArrayLayout`]：可用区间同时受头声明与当前容器约束，这是
+    /// GPT 侧取自 `GptArrayLayout`：可用区间同时受头声明与当前容器约束，这是
     /// 它唯一的推导处。解析出的占用末端越过它，说明表自身矛盾；按表损坏拒绝，
     /// 不把越界折成 0、也不当成空闲。下游只拿到已核对的末端，不再各自复核。
     pub(super) fn last_usable(&self) -> Result<u64, Refusal> {
