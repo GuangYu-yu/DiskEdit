@@ -5,10 +5,10 @@
 //! `diskedit::app::cli::declare`，文件系统能力读 `diskedit_core::fs::catalog`，
 //! 退出码读 `diskedit::app::report::exit`；本文件只负责排版，不新增事实。
 
-use diskedit::app::cli::declare::{self, Effect, Group, TargetSuffix};
-use diskedit::app::report::exit;
 use std::collections::BTreeMap;
 
+use diskedit::app::cli::declare::{self, Effect, Group, TargetSuffix};
+use diskedit::app::report::exit;
 use diskedit_core::fs::{ContentKind, Program, Support, Verb, catalog};
 
 /// 生成物：相对仓库根的路径与完整内容。

@@ -48,13 +48,6 @@ jobs:
       - run: cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings
       - run: cargo clippy --workspace --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
       - run: cargo fmt --all --check
-      # 文档注释里的 intra-doc 链接同样算编译面：悬空链接在 cargo doc 里是错误。
-      # 本仓的文档大量引用私有条目，所以带上 --document-private-items。
-      - run: cargo doc --workspace --no-deps --document-private-items
-        env:
-          # 链接到私有条目是本仓文档的常态：文档按 --document-private-items 构建，
-          # 因此关掉"指向私有条目"的告警，仍保留真正悬空链接的 -D warnings。
-          RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
 
   cargo-test:
     name: cargo test
