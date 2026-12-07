@@ -65,7 +65,7 @@ jobs:
         entry: ${{ fromJson(needs.matrix.outputs.include) }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.entry.target }}
       - uses: Swatinem/rust-cache@v2

@@ -4,7 +4,7 @@ use crate::platform::ToolRun;
 
 /// 写入区间 `[offset, offset + buf_len)` 是否落在目标长度之内。
 ///
-/// 越界或 u64 溢出时返回 `InvalidInput`；调用方把路径包成 [`PlatformError::Io`]。
+/// 越界或 u64 溢出时返回 `InvalidInput`；调用方把路径包成 [`crate::platform::PlatformError::Io`]。
 /// 文件与块设备两个分支共用这一条判据，差别只在长度取自此刻元数据还是打开时记下的值。
 pub fn write_range_end(
     offset: u64,

@@ -29,7 +29,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
     write_at(path, bytes).map_err(|error| PlatformError::io(path, error))
 }
 
-/// 以追加方式写记录位置；记录必须已由 [`write`] 建立。
+/// 以追加方式写记录位置；记录必须已由 [`fn@write`] 建立。
 pub fn append(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
     append_at(path, bytes).map_err(|error| PlatformError::io(path, error))
 }

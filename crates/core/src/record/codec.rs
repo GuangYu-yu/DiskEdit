@@ -4,7 +4,7 @@
 //! 与连续序号。边界因此是明确的：载荷 CRC 不覆盖追加帧，任何追加帧都由
 //! [`Frame::parse`] 逐帧校验自己的 CRC，损坏帧不会被当成完整帧接受。解码按前缀
 //! 校验、按帧线性解析到文件末尾：末尾的残片视为一次被打断的追加，而不是错误。
-//! 前缀恢复见 [`super::recover`]。
+//! 前缀恢复见 [`mod@super::recover`]。
 
 use super::frame::{Frame, FrameError};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};

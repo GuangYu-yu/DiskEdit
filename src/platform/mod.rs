@@ -1043,12 +1043,12 @@ pub trait Platform:
 // ③ 清理失败不上报；"清理失败可以忽略"这个决定只在这两个入口做一次。需要知道删除
 //    结果的调用点仍直接走端口方法。
 
-/// 尽力删除一个空临时目录；经端口 [`Platform::remove_directory`] 删除。
+/// 尽力删除一个空临时目录；经端口 [`CarrierHost::remove_directory`] 删除。
 pub fn remove_empty_directory_best_effort(platform: &dyn CarrierHost, path: &Path) {
     drop(platform.remove_directory(path));
 }
 
-/// 尽力删除一棵临时目录树；经端口 [`Platform::remove_directory_tree`] 删除，用于整棵
+/// 尽力删除一棵临时目录树；经端口 [`CarrierHost::remove_directory_tree`] 删除，用于整棵
 /// 自有临时根的清理。
 pub fn remove_tree_best_effort(platform: &dyn CarrierHost, path: &Path) {
     drop(platform.remove_directory_tree(path));

@@ -114,7 +114,7 @@ fn matches<P: TargetIo + ?Sized>(platform: &P, target: &str, reported: &str) -> 
     platform.compare_devices(Path::new(target), Path::new(reported))
 }
 
-/// 取 report[].<key>[] 数组，展平多个 report 元素。
+/// 取 `report[].<key>[]` 数组，展平多个 report 元素。
 fn report_rows(json: &str, key: &str) -> Result<Vec<serde_json::Value>, LvmError> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|error| LvmError::Failed(format!("LVM report is not valid JSON: {error}")))?;

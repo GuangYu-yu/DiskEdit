@@ -236,7 +236,7 @@ fn parse_copy(
 
 /// 一份 GPT 副本的完整校验入口：头几何 + 条目形状 + 条目区间/重叠。
 ///
-/// 解析侧（[`parse_copy`]）与写路径（`GptTable::segments` 对将要写出的主/备头）都
+/// 解析侧（`parse_copy`）与写路径（`GptTable::segments` 对将要写出的主/备头）都
 /// 只调用这一处，避免两处各写一套判据。`entries` 必须与头声明的条目数一致。
 pub fn validate_layout(
     header: &GptHeader,

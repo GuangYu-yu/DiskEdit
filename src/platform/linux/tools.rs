@@ -135,7 +135,7 @@ pub fn locate(program: Program) -> Option<PathBuf> {
 /// 候选所在目录与其链接落点的目录都必须在受信前缀内：只核落点会让
 /// `/tmp/x/evil -> /usr/bin/true` 这类“不受信目录里的链接”混进来。
 /// 返回候选而非落点，是因为 `pvs`、`pvresize`、`lvs` 同属一个多调用二进制，
-/// 行为由 argv[0] 决定，换成落点会跑成另一个子命令。
+/// 行为由 `argv[0]` 决定，换成落点会跑成另一个子命令。
 pub(super) fn trusted_executable(candidate: &Path) -> Option<PathBuf> {
     if !candidate
         .parent()
