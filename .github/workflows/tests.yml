@@ -34,7 +34,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.100.1"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -63,8 +62,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets --all-features
       - name: 校验本档证据
@@ -93,8 +90,6 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - name: 安装文件系统工具
         run: |
@@ -135,8 +130,6 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - name: 构建旧基线（固定提交）
         env:
@@ -178,8 +171,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - name: 安装内核、QEMU 与磁盘工具
         run: |

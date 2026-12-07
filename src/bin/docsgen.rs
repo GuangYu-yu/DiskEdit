@@ -7,6 +7,8 @@
 
 use diskedit::app::cli::declare::{self, Effect, Group, TargetSuffix};
 use diskedit::app::report::exit;
+use std::collections::BTreeMap;
+
 use diskedit_core::fs::{ContentKind, Program, Support, Verb, catalog};
 
 /// 生成物：相对仓库根的路径与完整内容。
@@ -118,9 +120,8 @@ fn option_name(line: &str) -> Option<&str> {
 }
 
 /// 同一选项名在各命令表里可出现多次；按出现次序收集它的反引号标识符集合。
-fn option_rows(text: &str) -> std::collections::BTreeMap<&str, Vec<Vec<&str>>> {
-    let mut rows: std::collections::BTreeMap<&str, Vec<Vec<&str>>> =
-        std::collections::BTreeMap::new();
+fn option_rows(text: &str) -> BTreeMap<&str, Vec<Vec<&str>>> {
+    let mut rows: BTreeMap<&str, Vec<Vec<&str>>> = BTreeMap::new();
     for line in text.lines() {
         if let Some(name) = option_name(line) {
             rows.entry(name).or_default().push(backticked_spans(line));
