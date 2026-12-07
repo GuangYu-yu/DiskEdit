@@ -42,6 +42,11 @@ jobs:
       # Windows/macOS 时 clippy 结构上看不到这些条目——交叉一次才检得到。
       - run: rustup target add x86_64-unknown-linux-musl
       - run: cargo clippy --workspace --target x86_64-unknown-linux-musl --all-targets --all-features -- -D warnings
+      # Windows 与 macOS 的 cfg 分支没有任何宿主编译到，缺失的导入、悬空的 trait
+      # 边界只有交叉检查才检得到；cargo check 不需要这两个平台的链接器。
+      - run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+      - run: cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
       - run: cargo fmt --all --check
 
   cargo-test:

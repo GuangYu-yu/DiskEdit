@@ -21,7 +21,10 @@ use std::sync::{Mutex, MutexGuard};
 
 #[cfg(target_os = "linux")]
 use diskedit::platform::remove_tree_best_effort;
-use diskedit::platform::{CarrierHost, OnlineRequest, TargetIo, host};
+use diskedit::platform::{CarrierHost, OnlineRequest, host};
+// `TargetIo` 只被 Linux 专属用例的方法调用带进作用域；macOS 上没有那些用例。
+#[cfg(target_os = "linux")]
+use diskedit::platform::TargetIo;
 use diskedit_core::fs::FsKind;
 
 mod support;

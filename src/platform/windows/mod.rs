@@ -14,8 +14,8 @@ use diskedit_core::fs::Program;
 use sha2::{Digest, Sha256};
 
 use crate::platform::{
-    DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry,
-    StateLock, TargetHandle, TargetKind, ToolRun, ToolRunner,
+    DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, PlatformRole,
+    RecordEntry, StateLock, TargetHandle, TargetKind, ToolRun, ToolRunner,
 };
 
 mod identity;
