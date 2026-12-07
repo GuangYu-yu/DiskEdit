@@ -65,8 +65,9 @@ jobs:
         entry: ${{ fromJson(needs.matrix.outputs.include) }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.entry.target }}
       - uses: Swatinem/rust-cache@v2
       - name: 安装 Zig（交叉链接器）
