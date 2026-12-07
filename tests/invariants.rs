@@ -128,6 +128,10 @@ fn occupancy_admission_is_decided_in_one_place() {
 }
 
 /// 裁掉测试夹具，只留生产代码；`mod tests` 与 `pub mod tests` 都算夹具起点。
+///
+/// 一旦遇到夹具起点就截到文件尾：写在测试模块之后的代码不会被扫描，生产代码
+/// 必须放在测试模块之前（本仓所有文件都如此）。收起顺序上的这个前提，而不是
+/// 假装扫了全文。
 fn production_code(source: &str) -> String {
     let mut kept = String::new();
     let mut in_tests = false;
