@@ -28,7 +28,6 @@ pub fn executable(program: Program) -> &'static str {
         Program::Tune2fs => "tune2fs",
         Program::Ntfsresize => "ntfsresize",
         Program::Ntfsfix => "ntfsfix",
-        Program::Ntfsinfo => "ntfsinfo",
         Program::Ntfslabel => "ntfslabel",
         Program::FsckF2fs => "fsck.f2fs",
         Program::ResizeF2fs => "resize.f2fs",
@@ -82,7 +81,6 @@ pub fn check_arguments(program: Program) -> &'static [&'static str] {
         | Program::Tune2fs
         | Program::Ntfsresize
         | Program::Ntfslabel
-        | Program::Ntfsinfo
         | Program::ResizeF2fs
         | Program::XfsGrowfs
         | Program::XfsAdmin

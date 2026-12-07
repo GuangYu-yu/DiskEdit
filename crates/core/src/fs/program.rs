@@ -40,7 +40,6 @@ pub enum Program {
     Tune2fs,
     Ntfsresize,
     Ntfsfix,
-    Ntfsinfo,
     Ntfslabel,
     FsckF2fs,
     ResizeF2fs,
@@ -77,7 +76,7 @@ pub enum Program {
 
 impl Program {
     /// 全部程序，用于名称唯一性检查与可执行名核对。
-    pub const ALL: [Program; 40] = [
+    pub const ALL: [Program; 39] = [
         Program::E2fsck,
         Program::Resize2fs,
         Program::Dumpe2fs,
@@ -85,7 +84,6 @@ impl Program {
         Program::Tune2fs,
         Program::Ntfsresize,
         Program::Ntfsfix,
-        Program::Ntfsinfo,
         Program::Ntfslabel,
         Program::FsckF2fs,
         Program::ResizeF2fs,
@@ -121,14 +119,12 @@ impl Program {
     ];
 
     /// 程序身份已登记齐全。
-    pub const COUNT: usize = 40;
+    pub const COUNT: usize = 39;
 
     /// 该程序对目标的访问方式。写类工具因此无法在不持写令牌的调用点被执行。
     pub const fn access(self) -> Access {
         match self {
-            Self::Dumpe2fs | Self::Blkid | Self::Ntfsinfo | Self::Pvs | Self::Lvs | Self::Vgs => {
-                Access::ReadOnly
-            }
+            Self::Dumpe2fs | Self::Blkid | Self::Pvs | Self::Lvs | Self::Vgs => Access::ReadOnly,
             Self::Losetup | Self::Sfdisk | Self::Partx | Self::Mount | Self::Umount => {
                 Access::WritesExternalState
             }
@@ -195,7 +191,6 @@ impl Program {
             | Self::Exfatlabel
             | Self::FsckExfat
             | Self::Swaplabel
-            | Self::Ntfsinfo
             | Self::Pvs
             | Self::Lvs
             | Self::Vgs

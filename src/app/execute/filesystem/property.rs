@@ -297,7 +297,7 @@ pub(super) fn uuid_read_invocation(
             Program::Btrfs,
             vec!["filesystem".into(), "show".into(), dev],
         )),
-        ContentKind::Filesystem(FsKind::Ntfs) => Some((Program::Ntfsinfo, vec![dev])),
+        ContentKind::Filesystem(FsKind::Ntfs) => Some((Program::Ntfslabel, vec!["-v".into(), dev])),
         ContentKind::Swap => Some((Program::Swaplabel, vec![dev])),
         ContentKind::Filesystem(_)
         | ContentKind::Lvm2Pv
@@ -350,10 +350,15 @@ pub(super) fn uuid_from_output(kind: ContentKind, text: &str) -> Option<String> 
                 .to_string()
         }
         ContentKind::Filesystem(FsKind::Ntfs) => {
-            // ntfsinfo 把 8 字节卷序列号打印在 `Serial Number:` 行；部分版本带
-            // `0x` 前缀，剥掉后交给统一规范化。
-            let raw = labelled_line(text, "Serial Number:")?;
-            raw.strip_prefix("0x").unwrap_or(raw).to_owned()
+            // `ntfslabel -v` 在 `Serial number : <hex>` 行打印 8 字节卷序列号
+            // （小写、无前缀）；裸 `ntfsinfo` 不打印序列号、无参数还会直接失败，
+            // 不能当读回出口。
+            let line = text.lines().find(|line| {
+                line.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("serial number")
+            })?;
+            line.split_once(':')?.1.trim().to_owned()
         }
         ContentKind::Filesystem(_)
         | ContentKind::Lvm2Pv
@@ -816,18 +821,24 @@ mod tests {
 
     #[test]
     fn ntfs_serial_has_both_a_write_and_a_read_back() {
-        // ntfs 的随机写走 `ntfslabel --new-serial`，回读走 `ntfsinfo`：写前拒绝
-        // 的旧洞以"补上读回"而不是"保留拒绝"关闭。
+        // ntfs 的随机写走 `ntfslabel --new-serial`，回读走同族的 `ntfslabel -v`：
+        // 写前拒绝的旧洞以"补上读回"而不是"保留拒绝"关闭。
+        //
+        // 输出取自 ntfs-3g 2022.10.3 的真实回显；裸 `ntfsinfo` 不打印序列号、
+        // 无参数还会以 "You must specify an inode to learn about." 失败，不能当
+        // 读回出口。
         let device = Path::new("fake1");
         let kind = ContentKind::Filesystem(FsKind::Ntfs);
         let (program, args) = uuid_read_invocation(kind, device).expect("ntfs 必须登记回读出口");
-        assert_eq!(program, Program::Ntfsinfo);
-        assert_eq!(args, vec!["fake1"]);
-        let text = "Volume Name: NLAB\nSerial Number: 0x4D4F4E4B00004000\n";
+        assert_eq!(program, Program::Ntfslabel);
+        assert_eq!(args, vec!["-v", "fake1"]);
+        let text = "Serial number : 73fb1cfc74d88ec4\nVolume label :  \n";
         assert_eq!(
             uuid_from_output(kind, text).as_deref(),
-            Some("4d4f4e4b00004000")
+            Some("73fb1cfc74d88ec4")
         );
+        // 读不出登记的那一行就不猜。
+        assert_eq!(uuid_from_output(kind, "Volume label : NLAB\n"), None);
     }
 
     #[test]
