@@ -322,6 +322,7 @@ pub(super) fn online_invocation(online: &Online<'_>) -> Option<(Program, Vec<Str
         | Program::Ntfsresize
         | Program::Ntfsfix
         | Program::Ntfslabel
+        | Program::Ntfsinfo
         | Program::FsckF2fs
         | Program::ResizeF2fs
         | Program::XfsRepair

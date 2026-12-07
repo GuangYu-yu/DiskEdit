@@ -215,7 +215,6 @@ pub(super) fn execute_plan(
             platform,
             &GrowRequest {
                 part_dev: device.device(),
-                expected_bytes: *new_bytes,
                 delta_bytes: new_bytes - old_bytes,
                 grow_lv: *grow_lv,
                 want_lv: lv.as_deref(),
@@ -237,9 +236,9 @@ fn lvm_exec_error(error: LvmError) -> ExecError {
 }
 
 /// 扩容方向的 PV 链：先让 PV 吸收全部新增空间，必要时再扩目标 LV。
+/// 目标尺寸不进这里——吸收上限由 PV 报表自身推出，判据不依赖计划里的旧数字。
 struct GrowRequest<'a> {
     part_dev: &'a Path,
-    expected_bytes: u64,
     delta_bytes: u64,
     grow_lv: bool,
     want_lv: Option<&'a str>,
@@ -302,10 +301,26 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
     };
     tool_stdout(platform, Program::Pvresize, &[dev.to_string()])?;
     let report = pv_size_report(platform, dev)?;
-    if report.pv_size < chain.expected_bytes {
+    // 吸收完成时 pv_size 恰为数据区的 extent 对齐上限：数据区从 pe_start 起、
+    // 到 dev_size 止，尾数不足一个 extent 的部分 LVM 不分配，所以 pv_size 天然
+    // 低于分区尺寸，那不是失败证据。拿不到合法 extent 说明报表不可信，按失败
+    // 处理而不是猜一个上限。
+    let Some(extent) = report
+        .pv_size
+        .checked_div(report.pv_pe_count)
+        .filter(|extent| *extent != 0)
+    else {
         return Err(LvmError::Failed(format!(
-            "PV resize: {dev} reports pv_size {} bytes, below the resized partition ({} bytes) — the PV did not absorb the resize",
-            report.pv_size, chain.expected_bytes
+            "{dev} reports {} extents over {} bytes — the PV report contradicts itself, so the absorbable size cannot be derived",
+            report.pv_pe_count, report.pv_size
+        )));
+    };
+    let usable = report.dev_size.saturating_sub(report.pe_start);
+    let absorbable = usable - usable % extent;
+    if report.pv_size < absorbable {
+        return Err(LvmError::Failed(format!(
+            "PV resize: {dev} reports pv_size {} bytes, below the {} bytes absorbable from the {}-byte device — the PV did not absorb the resize",
+            report.pv_size, absorbable, report.dev_size
         )));
     }
     let Some(selection) = selection else {
@@ -500,7 +515,9 @@ mod tests {
 
     #[test]
     fn a_grow_chain_judges_the_pv_size_not_the_device_size() {
-        // dev_size 已经覆盖新分区，但 pv_size 没吸收：必须以 pv_size 判失败。
+        // dev_size 8388608、pe_start 1048576：数据区 7340032 字节，2 个 extent
+        // 每个 2097152，上限 6291456。pv_size 停在旧值 4194304 说明 pvresize
+        // 没有吸收新空间：必须判失败，哪怕 dev_size 已经覆盖新分区。
         let platform = pv_platform(vec![
             tool(crate::platform::ToolOutcome::Succeeded, ""),
             tool(
@@ -512,36 +529,37 @@ mod tests {
             &platform,
             &GrowRequest {
                 part_dev: Path::new("fake-pv"),
-                expected_bytes: 8_388_608,
                 delta_bytes: 0,
                 grow_lv: false,
                 want_lv: None,
             },
         )
-        .expect_err("pv_size 低于新分区必须失败");
+        .expect_err("pv_size 低于吸收上限必须失败");
         assert!(error.to_string().contains("pv_size"), "{error}");
     }
 
     #[test]
     fn a_grow_chain_succeeds_only_when_the_pv_absorbed_the_resize() {
+        // 同一几何：数据区 7340032 字节，2 个 extent 每个 3145728，上限 6291456。
+        // pv_size 恰好达到上限——真内核里这就是 pvresize 的正常结果，比分区
+        // 尺寸小出的部分是 pe_start 与 extent 尾数，不是未吸收。
         let platform = pv_platform(vec![
             tool(crate::platform::ToolOutcome::Succeeded, ""),
             tool(
                 crate::platform::ToolOutcome::Succeeded,
-                &pvs_row(8_388_608, 8_388_608),
+                &pvs_row(8_388_608, 6_291_456),
             ),
         ]);
         grow_chain(
             &platform,
             &GrowRequest {
                 part_dev: Path::new("fake-pv"),
-                expected_bytes: 8_388_608,
                 delta_bytes: 0,
                 grow_lv: false,
                 want_lv: None,
             },
         )
-        .expect("pv_size 达到目标应成立");
+        .expect("pv_size 达到吸收上限应成立");
     }
 
     #[test]

@@ -25,6 +25,11 @@ pub(super) fn set_property(
     content: ContentKind,
     before: Option<&str>,
 ) -> Result<(), (ExecError, bool)> {
+    // 读回出口是第一道闸：没有它就无法证明目标上的值变了，任何属性都不进入
+    // 写流程。检查先于写命令的存在性，"不可确认"的语义不依赖工具表如何登记。
+    if !readback_available(property, content, device) {
+        return Err((no_readback_error(property, content), false));
+    }
     let (program, args) = attr_invocation(property, value, content, device).ok_or_else(|| {
         (
             ExecError::InvalidPlan(
@@ -33,11 +38,6 @@ pub(super) fn set_property(
             true,
         )
     })?;
-    // 任何属性写入都必须有读回出口，否则写完无法证明目标上的值已经变了。
-    // 在调用写工具之前就按内容类型拒绝，不能先写再当作成功返回。
-    if !readback_available(property, content, device) {
-        return Err((no_readback_error(property, content), false));
-    }
     run_checked(platform, program, &args)
         .map(|_| ())
         .map_err(|(error, _)| (error, true))?;
@@ -287,7 +287,7 @@ pub(super) fn attr_invocation(
     }
 }
 
-/// UUID 回读命令；ntfs 的 serial 没有回读出口，返回 `None`。
+/// UUID 回读命令；写命令与回读命令同源，写后才能证明目标上的值真的变了。
 pub(super) fn uuid_read_invocation(
     kind: ContentKind,
     device: &Path,
@@ -300,6 +300,7 @@ pub(super) fn uuid_read_invocation(
             Program::Btrfs,
             vec!["filesystem".into(), "show".into(), dev],
         )),
+        ContentKind::Filesystem(FsKind::Ntfs) => Some((Program::Ntfsinfo, vec![dev])),
         ContentKind::Swap => Some((Program::Swaplabel, vec![dev])),
         ContentKind::Filesystem(_)
         | ContentKind::Lvm2Pv
@@ -350,6 +351,12 @@ pub(super) fn uuid_from_output(kind: ContentKind, text: &str) -> Option<String> 
                 .split_whitespace()
                 .next()?
                 .to_string()
+        }
+        ContentKind::Filesystem(FsKind::Ntfs) => {
+            // ntfsinfo 把 8 字节卷序列号打印在 `Serial Number:` 行；部分版本带
+            // `0x` 前缀，剥掉后交给统一规范化。
+            let raw = labelled_line(text, "Serial Number:")?;
+            raw.strip_prefix("0x").unwrap_or(raw).to_owned()
         }
         ContentKind::Filesystem(_)
         | ContentKind::Lvm2Pv
@@ -732,26 +739,66 @@ mod tests {
 
     #[test]
     fn an_attribute_without_a_read_back_is_refused_before_any_write() {
-        // ntfs 的 serial 只有 `--new-serial` 写命令，没有回读出口：必须在动盘前
-        // 按"内容类型不支持读回"拒绝，而不是写完直接返回成功。
+        // vfat 的 UUID 连写命令都没有，回读出口同样为空：执行层必须在动盘前
+        // 按"内容类型不支持读回"拒绝，而不是写完假装成功。
         let probe = crate::platform::testing::FakePlatform::with_replies(Vec::new());
         let result = set_property(
             &probe,
             Path::new("fake1"),
             ContentProperty::Uuid,
             &PropertyValue::Generate,
-            ContentKind::Filesystem(FsKind::Ntfs),
+            ContentKind::Filesystem(FsKind::Vfat),
             None,
         );
         let Err((ExecError::InvalidPlan(why), _)) = result else {
             panic!("无可读回出口的属性写入必须在写前拒绝：{result:?}");
         };
         assert!(why.contains("read-back"), "{why}");
-        assert!(why.contains("ntfs"), "{why}");
+        assert!(why.contains("vfat"), "{why}");
         assert!(
             probe.calls().is_empty(),
             "拒绝发生在写入前，外部程序不得被调用：{:?}",
             probe.calls()
+        );
+    }
+
+    #[test]
+    fn every_writable_uuid_has_a_read_back() {
+        // 档案不变量：凡登记了 UUID 写命令的内容类型，必须同时有回读出口。
+        // 新工具只加写不加读时，这条会在单元层面拦下"写完假成功"的回归。
+        let device = Path::new("fake1");
+        for kind in FsKind::ALL
+            .into_iter()
+            .map(ContentKind::Filesystem)
+            .chain([ContentKind::Swap])
+        {
+            for value in [
+                PropertyValue::Text("00000000-0000-4000-8000-000000000000".to_owned()),
+                PropertyValue::Generate,
+            ] {
+                if attr_invocation(ContentProperty::Uuid, &value, kind, device).is_some() {
+                    assert!(
+                        uuid_read_invocation(kind, device).is_some(),
+                        "{kind:?} 可写 UUID 却没有回读出口"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ntfs_serial_has_both_a_write_and_a_read_back() {
+        // ntfs 的随机写走 `ntfslabel --new-serial`，回读走 `ntfsinfo`：写前拒绝
+        // 的旧洞以"补上读回"而不是"保留拒绝"关闭。
+        let device = Path::new("fake1");
+        let kind = ContentKind::Filesystem(FsKind::Ntfs);
+        let (program, args) = uuid_read_invocation(kind, device).expect("ntfs 必须登记回读出口");
+        assert_eq!(program, Program::Ntfsinfo);
+        assert_eq!(args, vec!["fake1"]);
+        let text = "Volume Name: NLAB\nSerial Number: 0x4D4F4E4B00004000\n";
+        assert_eq!(
+            uuid_from_output(kind, text).as_deref(),
+            Some("4d4f4e4b00004000")
         );
     }
 
