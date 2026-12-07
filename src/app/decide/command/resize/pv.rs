@@ -4,6 +4,7 @@ use super::{finish, refuse};
 
 use diskedit_core::fs::{ContentKind, Program};
 
+use crate::app::decide::admission::usage::held_by_someone;
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::{Probe, ResizeRequest, SizeSpec};
 
@@ -221,7 +222,7 @@ pub(super) fn pv_online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Op
         return None;
     }
     // 只有分区设备被 dm 持有才是在线；空闲走离线 PV 链，读不出交给占用闸。
-    if !matches!(occupancy, Probe::Known(occupied) if occupied.is_used()) {
+    if !matches!(occupancy, Probe::Known(occupied) if held_by_someone(occupied)) {
         return None;
     }
     Some(pv_online_decide(snapshot, resize, partition))

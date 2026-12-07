@@ -80,25 +80,35 @@ fn unknown_format_is_not_the_same_as_absence() {
 /// 可以写成只提 `Idle` 的形态（`Idle => 放行, _ => 拒绝`），按"提了几个拒绝态"
 /// 计数会把它整个放过。经 glob 引入变体后用裸名匹配的写法这里看不见，属于
 /// 已知形态之外。
+///
+/// 扫描范围是整个 `src` 与 `crates`，不只是 `src/app`：上一版的闸只扫 app，
+/// 而把三态折成 bool 的 `is_used` 写在 `src/platform`，等于把解释权搬到了闸外。
+/// 生产者（构造事实）与 enum 定义按文件登记豁免，新增豁免必须写理由。
 #[test]
 fn occupancy_admission_is_decided_in_one_place() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let app = root.join("src/app");
     let sources = support::collect_text(
-        std::slice::from_ref(&app),
+        &[root.join("src"), root.join("crates")],
         &support::WalkOptions::rust_text(),
     )
-    .expect("读取 app 源码失败");
-    let decision = "decide/admission/usage.rs";
+    .expect("读取源码失败");
+    let decision = "src/app/decide/admission/usage.rs";
+    // 只构造占用事实、不做放行/拒绝的文件；渲染层只把事实写成人读文本。
+    let producers = [
+        "src/platform/mod.rs",
+        "src/platform/linux/occupancy.rs",
+        "src/platform/windows/mod.rs",
+        "src/platform/testing.rs",
+        "src/app/report/text.rs",
+    ];
     let mut offenders = Vec::new();
     for (path, text) in sources {
         let relative = path
-            .strip_prefix(&app)
-            .expect("源码位于 app 下")
+            .strip_prefix(root)
+            .expect("源码位于仓库内")
             .to_string_lossy()
             .replace('\\', "/");
-        // 报告层只把占用事实渲染成人读文本，不做放行/拒绝。
-        if relative == decision || relative == "report/text.rs" {
+        if relative == decision || producers.contains(&relative.as_str()) {
             continue;
         }
         let code = support::code_only(&production_code(&text));

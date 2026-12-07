@@ -562,16 +562,6 @@ pub enum Occupancy {
     Unknown { why: String },
 }
 
-impl Occupancy {
-    /// 设备被某个持有者占用（挂载、swap 或 device-mapper）。
-    ///
-    /// 路径选择用它问"这台设备是否被持有"，不展开三态匹配；占用到
-    /// 放行/拒绝的判定只由 `decide::admission::usage` 做。
-    pub const fn is_used(&self) -> bool {
-        matches!(self, Self::Used { .. })
-    }
-}
-
 /// 报表里报出的设备与目标设备的关系。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceMatch {

@@ -43,6 +43,14 @@ impl UsageReading {
     }
 }
 
+/// 设备是否被某个持有者占用（挂载、swap 或 device-mapper）。
+///
+/// 只回答"被持有"，不回答准入：在线 PV 路径比较 `Probe` 时用它选择走哪条路径，
+/// 未命中就交回 [`admit_usage`]。三态的展开因此仍只在本模块发生。
+pub(crate) fn held_by_someone(occupancy: &Occupancy) -> bool {
+    matches!(occupancy, Occupancy::Used { .. })
+}
+
 /// 整目标占用与分区级使用合在一起的准入。
 ///
 /// 整目标先判；整目标空闲时再看涉及的分区。任一项不是明确空闲都拒绝。
