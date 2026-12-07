@@ -75,6 +75,12 @@ These are deliberate, user-visible changes; a build from before this release beh
 - **Corruption in a middle frame asks for a human.** When a complete frame in the middle of a record fails its CRC and bytes follow it, `undo` and `replay` now refuse with the needs-manual status (exit code 3) instead of continuing from the prefix and succeeding; damage at the very end is still treated as truncation.
 - **The note when an unwritten record is discarded was reworded.** A record still removed as proven-unwritten now reports that it stopped before any restorable write was registered, instead of saying it held no written ranges. The command and its exit status are unchanged.
 - **An offline btrfs shrink is completed by a temporary mount.** The target no longer has to be given as a mount point (`MountRequired` is no longer produced): the tool mounts it, runs `btrfs filesystem resize`, unmounts, and reads the filesystem size back while it is mounted. A multi-device btrfs member is refused in every form; that is a content-capability boundary, exit code 6.
+- **`--fs-only` and `--no-fs` cannot be combined.** Earlier builds accepted `resize --fs-only --no-fs` and silently dropped the `--no-fs`; the combination is now a usage error (exit code 2).
+- **UUID writes are confirmed by a read-back.** `set uuid` runs the family's registered read-back command after the write and compares the value (equal for an explicit UUID, different from the pre-write value for a generated one); a content kind without a registered read-back is refused before any byte is written. Earlier builds reported success from the tool's exit code alone.
+- **Alignment cannot reverse the requested direction.** When alignment moves a requested grow to before the current end, or would move a requested shrink past it, the run refuses (exit code 3) instead of executing the reversed change; a grow whose aligned end lands exactly on the current end is refused as a no-op, not reported as a shrink. Earlier builds executed the aligned — and thereby reversed — result.
+- **LVM results are judged by read-back facts.** A PV grow succeeds only when the PV has actually absorbed the size its own report allows, and a PV shrink reads `pv_size` back before reporting success. Earlier builds trusted the tools' exit codes, so a PV that had not absorbed the resize reported success.
+- **Online filesystem resizes leave a record.** The online path writes an irreversible intent frame before the external tool starts and a completion frame after the read-back confirms; the record shows up in `records list`, and a failure leaves it in place for recovery. Earlier builds ran the online path without a record.
+- **Occupancy that cannot be read is not treated as free.** When the procfs mount or swap tables cannot be read, the target is treated as occupancy-unknown and the write is refused; earlier builds skipped the unreadable source and continued as if the target were free.
 
 ## Accepted residuals
 
@@ -174,7 +180,7 @@ Which options a command accepts is defined by `DiskEdit help <CMD>`; the table b
 | `--label` | S | filesystem label written by `mkfs` (omitted: an empty label; no default value is invented) |
 | `--lv` | NAME | LV to grow with `--grow-lv` (omitted: the only LV on that PV) |
 | `--name` | S | partition name |
-| `--no-fs` | — | `resize` only: skip the filesystem step of the grown partition |
+| `--no-fs` | — | `resize` only: skip the filesystem step of the grown partition (mutually exclusive with `--fs-only`) |
 | `--overwrite-data` | — | `new` authorises overwriting bytes of old partitions that fall inside the new table's metadata area |
 | `--part-number` | N | entry slot for `add` (1-based, must be free; omitted: the first unused slot) |
 | `--random` | — | `set uuid` asks the target to generate a new value: ext uses `tune2fs -U random`, xfs `xfs_admin -U generate`, btrfs `btrfstune -u`; swap has no generate form, and the NTFS serial is not the Windows volume UUID |

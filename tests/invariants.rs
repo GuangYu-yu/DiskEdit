@@ -74,9 +74,12 @@ fn unknown_format_is_not_the_same_as_absence() {
 
 /// 占用三态到"放行/拒绝"的判据只允许有一个来源。
 ///
-/// 写入口（判定前置、恢复与回放、写前重探、btrfs 收缩）都必须经
-/// `decide::admission::usage` 的同一份判据；在别处重新展开 `Used`/`Member`/`Unknown`
-/// 就等于又写了一份准入逻辑，读失败容易再次被折成空闲。
+/// 生产代码里任何 `Occupancy::` 变体字样——包括 `Idle`——都只能出现在判据
+/// （`decide/admission/usage.rs`）或人读渲染（`report/text.rs`）里；在别处出现
+/// 就等于又写了一份准入逻辑。按变体字样而非 `match` 形状召回，是因为准入判据
+/// 可以写成只提 `Idle` 的形态（`Idle => 放行, _ => 拒绝`），按"提了几个拒绝态"
+/// 计数会把它整个放过。经 glob 引入变体后用裸名匹配的写法这里看不见，属于
+/// 已知形态之外。
 #[test]
 fn occupancy_admission_is_decided_in_one_place() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -99,15 +102,7 @@ fn occupancy_admission_is_decided_in_one_place() {
             continue;
         }
         let code = support::code_only(&production_code(&text));
-        let variants = [
-            "Occupancy::Used",
-            "Occupancy::MultiDeviceBtrfsMember",
-            "Occupancy::Unknown",
-        ]
-        .into_iter()
-        .filter(|needle| code.contains(needle))
-        .count();
-        if variants >= 2 {
+        if code.contains("Occupancy::") {
             offenders.push(format!("{relative} 又展开了一份额外三态匹配"));
         }
     }
@@ -117,13 +112,15 @@ fn occupancy_admission_is_decided_in_one_place() {
     );
 }
 
-/// 裁掉从 `mod tests` 开始的测试夹具，只留生产代码。
+/// 裁掉测试夹具，只留生产代码；`mod tests` 与 `pub mod tests` 都算夹具起点。
 fn production_code(source: &str) -> String {
     let mut kept = String::new();
     let mut in_tests = false;
     for line in source.lines() {
-        if !in_tests && line.trim_start().starts_with("mod tests") {
-            in_tests = true;
+        if !in_tests {
+            let declared = line.trim_start();
+            let declared = declared.strip_prefix("pub ").unwrap_or(declared);
+            in_tests = declared.starts_with("mod tests");
         }
         if !in_tests {
             kept.push_str(line);

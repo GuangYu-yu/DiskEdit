@@ -98,7 +98,9 @@ pub(super) fn no_readback_error(property: ContentProperty, content: ContentKind)
         ContentProperty::Label => "label",
         ContentProperty::Uuid => "UUID",
     };
-    ExecError::InvalidPlan(format!(
+    // 类别与卷标读回闸（判定层的 `ContentUnsupported`）同族：缺读回出口是能力边界，
+    // 不是计划不自洽。
+    ExecError::Unsupported(format!(
         "{} has no read-back command for a {what} write; refusing to write a value that cannot be confirmed",
         content.as_str()
     ))
@@ -118,12 +120,7 @@ pub(super) fn verify_label<P: ToolRunner + ?Sized>(
         ));
     };
     let Some((read_program, read_args, parse)) = label_read_invocation(content, device) else {
-        return Err((
-            ExecError::InvalidPlan(
-                "this content kind has no label read-back registered".to_owned(),
-            ),
-            true,
-        ));
+        return Err((no_readback_error(ContentProperty::Label, content), true));
     };
     let run = platform
         .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
@@ -317,7 +314,7 @@ pub(super) fn read_uuid<P: ToolRunner + ?Sized>(
     device: &Path,
 ) -> Result<String, ExecError> {
     let (program, args) = uuid_read_invocation(kind, device).ok_or_else(|| {
-        ExecError::InvalidPlan("this content kind has no uuid readback".to_owned())
+        ExecError::Unsupported("this content kind has no uuid readback".to_owned())
     })?;
     let run = platform
         .run(program, &args, crate::platform::TOOL_DEADLINE)
@@ -410,7 +407,7 @@ pub(super) fn uuid_verdict(
 mod tests {
     use std::path::Path;
 
-    use diskedit_core::fs::{ContentKind, FsKind, Program};
+    use diskedit_core::fs::{ContentKind, FsKind, Program, uuid_program};
 
     use super::super::testing::{Probe, tool_run};
     use super::*;
@@ -750,7 +747,7 @@ mod tests {
             ContentKind::Filesystem(FsKind::Vfat),
             None,
         );
-        let Err((ExecError::InvalidPlan(why), _)) = result else {
+        let Err((ExecError::Unsupported(why), _)) = result else {
             panic!("无可读回出口的属性写入必须在写前拒绝：{result:?}");
         };
         assert!(why.contains("read-back"), "{why}");
@@ -781,6 +778,37 @@ mod tests {
                         uuid_read_invocation(kind, device).is_some(),
                         "{kind:?} 可写 UUID 却没有回读出口"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_decide_layer_uuid_declaration_matches_the_execute_layer_tools() {
+        // 判定层按 `uuid_program`/`uuid_support` 放行，执行层按 `attr_invocation` 落地：
+        // 两份登记若漂移，判定层放行的请求会在执行层以"无工具"拒绝。这里逐类别逐
+        // 形态对齐，漂移在单元层面红。
+        let device = Path::new("fake1");
+        for kind in ContentKind::ALL {
+            for generate in [false, true] {
+                let value = if generate {
+                    PropertyValue::Generate
+                } else {
+                    PropertyValue::Text("00000000-0000-4000-8000-000000000000".to_owned())
+                };
+                let declared = uuid_program(kind, generate);
+                match attr_invocation(ContentProperty::Uuid, &value, kind, device) {
+                    Some((program, _)) => {
+                        assert_eq!(
+                            Some(program),
+                            declared,
+                            "{kind:?} generate={generate} 执行层与判定层登记不一致"
+                        );
+                    }
+                    None => assert_eq!(
+                        declared, None,
+                        "{kind:?} generate={generate} 判定层放行而执行层没有工具"
+                    ),
                 }
             }
         }

@@ -34,9 +34,9 @@ pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
 /// 在线扩缩：写表 → 内核视图 → 扩文件系统，或收缩时先让文件系统让出尾部。
 ///
 /// 在线文件系统步骤同样经记录会话登记：外部工具启动前落不可逆意图帧，工具返回
-/// 并回读确认后才落完成帧，因此在线改动和离线改动一样带有可恢复的记录。
+/// 并回读确认后才落完成帧，在线改动因此与离线改动一样带有可恢复的记录。
 // accepted-residual: D-ONLINE
-// 外部工具没有可回滚的原像：记录只承载意图与完成状态，恢复时只能提示人工复核。
+// 外部工具没有可回滚的原像：恢复时只能提示人工复核。
 fn execute_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,

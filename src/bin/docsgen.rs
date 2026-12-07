@@ -250,7 +250,7 @@ const OPTIONS: &[(&str, &str, &str)] = &[
     (
         "--no-fs",
         "—",
-        "skip the filesystem step of the grown partition",
+        "skip the filesystem step of the grown partition (mutually exclusive with --fs-only)",
     ),
     (
         "--overwrite-data",

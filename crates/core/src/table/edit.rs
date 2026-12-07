@@ -321,6 +321,9 @@ impl GptTable {
     /// 新增条目的槽位：显式槽位须在范围内且为空，否则取第一个空槽。
     pub fn add_slot(&self, slot: Option<u32>, start: u64, end: u64) -> Result<usize, EditError> {
         // 边界与序列化同源：都按当前最后 LBA 与当前数组长度计算，不读头里的旧快照。
+        // 布局计算对解析过的表不可失败：解析校验按同一公式拒绝跨度溢出、容器放不下
+        // 数组与末端越过备份数组的头，与 `GptArrayLayout::for_table` 的三个失败形态
+        // 一一对应；这个分支只为构造出矛盾头的调用方兜底，不承载独立成因。
         let Ok(layout) = self.array_layout() else {
             return Err(EditError::UnusableTable(
                 "the table geometry cannot describe a usable range",

@@ -50,23 +50,6 @@ pub fn metadata_regions(
     Ok(set)
 }
 
-/// 可供分区使用的 LBA 区间 `[first_usable_lba, last_usable_lba]`，转为半开区间。
-///
-/// `last_usable_lba` 是闭区间末端，因此结果终点为 `last_usable_lba + 1`；
-/// 越过 `u64` 上界时返回错误而不是回绕。
-pub fn usable_range(header: &GptHeader) -> Result<Region, TableError> {
-    if header.first_usable_lba > header.last_usable_lba {
-        return Err(TableError::InvalidGeometry(
-            "first_usable_lba exceeds last_usable_lba",
-        ));
-    }
-    let end = header
-        .last_usable_lba
-        .checked_add(1)
-        .ok_or(TableError::InvalidGeometry("usable range overflow"))?;
-    Region::new(header.first_usable_lba, end).map_err(region_error)
-}
-
 /// 校验两张表之间，仍然存在的分区没有改写类型 GUID。
 ///
 /// 以 `unique_partition_guid` 认定"同一个分区"；零 GUID 不参与比对，
@@ -363,20 +346,6 @@ mod tests {
     fn metadata_regions_reject_container_too_small_for_backup_array() {
         let error = metadata_regions(&header(), 10, 512).expect_err("容器放不下备份项数组");
         assert!(matches!(error, TableError::InvalidGeometry(_)));
-    }
-
-    #[test]
-    fn usable_range_is_half_open_and_inclusive_at_the_end() {
-        let range = usable_range(&header()).expect("可用区间应成立");
-        assert_eq!((range.start(), range.end()), (34, 968));
-    }
-
-    #[test]
-    fn usable_range_rejects_inverted_bounds() {
-        let mut bad = header();
-        bad.first_usable_lba = 968;
-        bad.last_usable_lba = 967;
-        assert!(usable_range(&bad).is_err());
     }
 
     #[test]

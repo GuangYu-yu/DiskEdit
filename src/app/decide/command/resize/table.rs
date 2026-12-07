@@ -387,11 +387,19 @@ impl Resizable {
 
     /// 表的可用末端。
     ///
-    /// 解析出的占用末端越过它，说明表自身矛盾；按表损坏拒绝，不把越界折成 0、也不当成空闲。
-    /// 这是"表自相矛盾"的唯一判定处：下游只拿到已核对的末端，不再各自复核。
+    /// GPT 侧取自 [`GptArrayLayout`]：可用区间同时受头声明与当前容器约束，这是
+    /// 它唯一的推导处。解析出的占用末端越过它，说明表自身矛盾；按表损坏拒绝，
+    /// 不把越界折成 0、也不当成空闲。下游只拿到已核对的末端，不再各自复核。
     pub(super) fn last_usable(&self) -> Result<u64, Refusal> {
         let last = match self {
-            Self::Gpt(table) => table.header.last_usable_lba,
+            Self::Gpt(table) => {
+                table
+                    .array_layout()
+                    .map_err(|error| Refusal::TableDamaged {
+                        why: error.to_string(),
+                    })?
+                    .last_usable_lba
+            }
             Self::Mbr { total_lba, .. } => {
                 total_lba
                     .checked_sub(1)
@@ -514,11 +522,20 @@ pub(super) fn resolve_end(resize: &ResizeRequest, context: EndContext) -> Result
     let requested = requested_end.cmp(&old_end);
     let end = align_down(end, resize.align, sector)?;
     if requested == std::cmp::Ordering::Greater && end <= old_end {
+        if end < old_end {
+            return Err(Refusal::TableEdit {
+                why: format!(
+                    "the requested grow to LBA {requested_end} cannot be aligned down without \
+                     landing before the current end {old_end} (aligned end {end}) — refusing \
+                     to shrink instead"
+                ),
+            });
+        }
         return Err(Refusal::TableEdit {
             why: format!(
-                "the requested grow to LBA {requested_end} cannot be aligned down without \
-                 landing at or before the current end {old_end} (aligned end {end}) — refusing \
-                 to shrink instead"
+                "the requested grow to LBA {requested_end} aligns down to the current end \
+                 {old_end} — the grow would not extend the partition; request a larger size \
+                 or pass a smaller --align"
             ),
         });
     }
@@ -1026,6 +1043,26 @@ mod tests {
         };
         assert!(why.contains("refusing to shrink"), "{why}");
         assert!(why.contains("5001"), "文案应给出用户请求的终点：{why}");
+    }
+
+    #[test]
+    fn a_grow_aligned_onto_the_old_end_is_refused_as_a_no_op_not_a_shrink() {
+        // 请求只增一个扇区（4096 -> 4097），2 MiB 对齐把它拉回旧终点本身：终点没有
+        // 前移，谈不上收缩。文案要按事实说"没有扩大"并给出路，不能谎称要收缩。
+        let mut context = context();
+        context.old_end = 4096;
+        context.current = (4096 - 2048 + 1) * 512;
+        let request = resize_request(Some(SizeSpec::Delta {
+            grow: true,
+            bytes: 512,
+        }));
+        let refusal = resolve_end(&request, context).expect_err("对齐拉回旧终点的扩容必须拒绝");
+        let Refusal::TableEdit { why } = refusal else {
+            panic!("应作为表编辑拒绝");
+        };
+        assert!(why.contains("would not extend"), "{why}");
+        assert!(!why.contains("refusing to shrink"), "{why}");
+        assert!(why.contains("4097"), "文案应给出用户请求的终点：{why}");
     }
 
     #[test]

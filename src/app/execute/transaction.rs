@@ -625,6 +625,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unstarted_intent_from_this_session_is_withdrawn() {
+        // 外部工具还没启动就放弃：撤回本会话刚写下的意图帧，盘面回到"没有记录"，
+        // 因为可以证明外部动作从未启动、目标字节没有改变。
+        let memory = Memory::default();
+        let plan = [0x36u8; 32];
+        let mut session =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        assert!(!session.resumed());
+        session
+            .begin_irreversible(plan, b"filesystem")
+            .expect("不可逆意图应落盘");
+        assert!(!memory.bytes().is_empty(), "意图帧应已落盘");
+
+        session.discard_unstarted().expect("本会话的意图帧应能撤回");
+        assert!(!memory.has_record(), "撤回后记录位置应回到'没有记录'");
+    }
+
+    #[test]
+    fn a_resumed_intent_is_left_for_recovery_not_withdrawn() {
+        // 续跑会话读到的记录来自上一次可能已经动过目标的执行：撤回它等于把"别人
+        // 是否已写"的证据丢掉。discard_unstarted 必须原样留记录，交给恢复流程。
+        let memory = Memory::default();
+        let plan = [0x37u8; 32];
+        let mut first = RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        first
+            .begin_irreversible(plan, b"filesystem")
+            .expect("不可逆意图应落盘");
+        drop(first);
+
+        let mut second =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        assert!(second.resumed(), "未终结的意图帧应判为续跑");
+        second
+            .begin_irreversible(plan, b"filesystem")
+            .expect("同计划续跑应被接受");
+
+        second
+            .discard_unstarted()
+            .expect("续跑会话放弃时不报错，只是不撤记录");
+        assert!(
+            !memory.bytes().is_empty(),
+            "续跑会话不得撤回上一次执行留下的记录"
+        );
+        let decoded = record::decode(&memory.bytes()).expect("记录应保持可解码");
+        assert_eq!(decoded.frames.len(), 1, "记录内容不得被改写");
+    }
+
+    #[test]
     fn checkpoints_append_frames_instead_of_rewriting_the_record() {
         // 每次 checkpoint 只写一帧；若退回"整条重写"，累计字节会随帧数平方增长。
         let memory = Memory::default();

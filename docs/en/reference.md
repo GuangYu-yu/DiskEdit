@@ -231,7 +231,7 @@ DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S
 | `--label` | `S` | filesystem label (omitted means an empty label, not a default) |
 | `--lv` | `NAME` | the LV to grow (implies --grow-lv) |
 | `--name` | `S` | entry name for the partition this command creates |
-| `--no-fs` | — | skip the filesystem step of the grown partition |
+| `--no-fs` | — | skip the filesystem step of the grown partition (mutually exclusive with --fs-only) |
 | `--overwrite-data` | — | accept overwriting bytes an existing partition holds |
 | `--part-number` | `N` | 1-based entry slot; it must be empty |
 | `--root` | `ROOT` | scan a record container directory instead of listing a target's record |

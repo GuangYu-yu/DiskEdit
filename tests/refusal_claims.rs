@@ -320,14 +320,6 @@ fn gpt_add_slot_rejects_bounds_overlap_slots_and_full_table() {
 }
 
 #[test]
-fn gpt_usable_range_rejects_inverted_bounds() {
-    let mut header = gpt_header();
-    header.first_usable_lba = 968;
-    header.last_usable_lba = 967;
-    assert!(diskedit_core::policy::gpt::usable_range(&header).is_err());
-}
-
-#[test]
 fn gpt_flag_names_reject_unknown_values() {
     assert!(GptFlag::parse("hidden").is_some());
     assert!(GptFlag::parse("no-such-flag").is_none());
