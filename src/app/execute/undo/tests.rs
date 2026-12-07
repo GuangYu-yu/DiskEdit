@@ -210,6 +210,60 @@ fn a_recorded_table_write_is_completed_to_the_postimage() {
 }
 
 #[test]
+fn replay_never_writes_a_data_area_postimage() {
+    // 数据区步骤的帧带不可逆标记：即使记录里带了区间字节，`replay` 也只补表区，
+    // 不得把数据区的写后字节当成表区原像写回。
+    let table_before = vec![0xAAu8; SECTOR];
+    let table_after = vec![0xBBu8; SECTOR];
+    let data_before = vec![0x11u8; SECTOR];
+    let data_after = vec![0x22u8; SECTOR];
+    let mut target = table_before.clone();
+    target.extend_from_slice(&data_before);
+    let memory = Memory::with_target(target);
+
+    let mut data_digest = Hasher::new();
+    data_digest.update(&data_before);
+    let data_frame = Frame {
+        seq: 1,
+        kind: FrameKind::Progress,
+        completed: true,
+        irreversible: true,
+        intent: b"move-partition".to_vec(),
+        regions: vec![RecordPreimage {
+            offset: SECTOR as u64,
+            len: SECTOR as u64,
+            digest: data_digest.finish(),
+            data: data_before.clone(),
+            after: data_after,
+        }],
+    };
+    let mut table = preimage_frame_with(&table_before, &table_after);
+    table.seq = 2;
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), data_frame, table]),
+    );
+    let plan = confirmed(
+        RecoverMode::ReplayTableOnly,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert!(recovered(&outcome), "{:?}", outcome.reason());
+    let target = memory.target_bytes();
+    assert_eq!(
+        &target[..SECTOR],
+        table_after.as_slice(),
+        "replay 只补表区，写到表区写后字节"
+    );
+    assert_eq!(
+        &target[SECTOR..],
+        data_before.as_slice(),
+        "数据区即使记录了写后字节也不得由 replay 写回"
+    );
+    assert!(memory.get(&record_path()).is_none());
+}
+
+#[test]
 fn a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release() {
     // 数据步已不可逆地搬过，记录里只有进度、没有表区写后字节：向前无从补完，
     // 退回旧表又会丢掉唯一完整副本。这里必须给出专属提示，而不是通用的"无原像"。

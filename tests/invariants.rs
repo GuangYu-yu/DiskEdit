@@ -3,12 +3,16 @@
 //! 各模块自身已有单位用例；这里从内核 crate 之外复核一次，让这些不变量也
 //! 出现在 `tests/` 下，而不是只贴在 core 内部。
 
+use std::path::Path;
+
 use diskedit_core::evidence::Evidence;
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, profile};
 use diskedit_core::record::{
     Disposition, Frame, FrameKind, RecordBody, RecoveryExpectation, encode, recover,
 };
+
+mod support;
 
 #[test]
 fn every_content_kind_has_exactly_one_catalog_row() {
@@ -66,6 +70,67 @@ fn unknown_format_is_not_the_same_as_absence() {
     let absent: Evidence<()> = Evidence::Absent;
     assert!(absent.is_absent());
     assert!(!absent.is_unknown_format());
+}
+
+/// 占用三态到"放行/拒绝"的判据只允许有一个来源。
+///
+/// 写入口（判定前置、恢复与回放、写前重探、btrfs 收缩）都必须经
+/// `decide::admission::usage` 的同一份判据；在别处重新展开 `Used`/`Member`/`Unknown`
+/// 就等于又写了一份准入逻辑，读失败容易再次被折成空闲。
+#[test]
+fn occupancy_admission_is_decided_in_one_place() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let app = root.join("src/app");
+    let sources = support::collect_text(
+        std::slice::from_ref(&app),
+        &support::WalkOptions::rust_text(),
+    )
+    .expect("读取 app 源码失败");
+    let decision = "decide/admission/usage.rs";
+    let mut offenders = Vec::new();
+    for (path, text) in sources {
+        let relative = path
+            .strip_prefix(&app)
+            .expect("源码位于 app 下")
+            .to_string_lossy()
+            .replace('\\', "/");
+        // 报告层只把占用事实渲染成人读文本，不做放行/拒绝。
+        if relative == decision || relative == "report/text.rs" {
+            continue;
+        }
+        let code = support::code_only(&production_code(&text));
+        let variants = [
+            "Occupancy::Used",
+            "Occupancy::MultiDeviceBtrfsMember",
+            "Occupancy::Unknown",
+        ]
+        .into_iter()
+        .filter(|needle| code.contains(needle))
+        .count();
+        if variants >= 2 {
+            offenders.push(format!("{relative} 又展开了一份额外三态匹配"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "占用准入必须只由 {decision} 判定：{offenders:#?}"
+    );
+}
+
+/// 裁掉从 `mod tests` 开始的测试夹具，只留生产代码。
+fn production_code(source: &str) -> String {
+    let mut kept = String::new();
+    let mut in_tests = false;
+    for line in source.lines() {
+        if !in_tests && line.trim_start().starts_with("mod tests") {
+            in_tests = true;
+        }
+        if !in_tests {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
 }
 
 #[test]

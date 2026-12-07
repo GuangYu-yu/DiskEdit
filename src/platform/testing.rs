@@ -54,6 +54,8 @@ pub(crate) struct FakePlatform {
     pub removed: Mutex<Vec<PathBuf>>,
     /// 目标形态。
     pub path_kind: TargetKind,
+    /// `compare_devices` 的答复；默认证明不了相同。
+    pub device_match: DeviceMatch,
 }
 
 impl Default for FakePlatform {
@@ -74,6 +76,9 @@ impl Default for FakePlatform {
             temp: None,
             removed: Mutex::new(Vec::new()),
             path_kind: TargetKind::Other,
+            device_match: DeviceMatch::Unknown(
+                "this host cannot compare device identities".to_owned(),
+            ),
         }
     }
 }
@@ -271,7 +276,7 @@ impl TargetIo for FakePlatform {
     }
 
     fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
-        DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
+        self.device_match.clone()
     }
 }
 

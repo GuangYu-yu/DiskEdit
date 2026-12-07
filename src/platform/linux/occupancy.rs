@@ -160,6 +160,11 @@ fn btrfs_occupancy(
     }
 }
 
+/// 本宿主记录挂载来源的 `/proc` 文件。
+const PROC_MOUNTS: &str = "/proc/self/mounts";
+/// 本宿主记录活动 swap 的 `/proc` 文件。
+const PROC_SWAPS: &str = "/proc/swaps";
+
 fn block_occupancy(
     path: &std::path::Path,
     _metadata: &std::fs::Metadata,
@@ -171,23 +176,48 @@ fn block_occupancy_in(
     sysfs: &std::path::Path,
     path: &std::path::Path,
 ) -> PlatformResult<Occupancy> {
+    block_occupancy_from(
+        sysfs,
+        std::path::Path::new(PROC_MOUNTS),
+        std::path::Path::new(PROC_SWAPS),
+        path,
+    )
+}
+
+/// 从给定的挂载表与交换表判定块设备占用。
+///
+/// 两份 `/proc` 文本各是一类占用证据；任一份读不出来都返回 [`Occupancy::Unknown`]，
+/// 不能跳过继续——跳过会把已挂载或已用作 swap 的设备判成空闲。生产路径固定读本宿主
+/// 的两份 `/proc` 文件；参数化只为让读失败路径可被测试直接覆盖。
+fn block_occupancy_from(
+    sysfs: &std::path::Path,
+    mounts_path: &std::path::Path,
+    swaps_path: &std::path::Path,
+    path: &std::path::Path,
+) -> PlatformResult<Occupancy> {
     let target = path.to_string_lossy();
-    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts")
-        && let Some(mount) = mounts
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .find(|source| mount_source_eq(source, &target))
+    let mounts = match read_occupancy_source(mounts_path, "mount table") {
+        Ok(text) => text,
+        Err(unknown) => return Ok(unknown),
+    };
+    if let Some(mount) = mounts
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|source| mount_source_eq(source, &target))
     {
         return Ok(Occupancy::Used {
             evidence: format!("mounted from {mount}"),
         });
     }
-    if let Ok(swaps) = std::fs::read_to_string("/proc/swaps")
-        && swaps
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_whitespace().next())
-            .any(|source| mount_source_eq(source, &target))
+    let swaps = match read_occupancy_source(swaps_path, "swap table") {
+        Ok(text) => text,
+        Err(unknown) => return Ok(unknown),
+    };
+    if swaps
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .any(|source| mount_source_eq(source, &target))
     {
         return Ok(Occupancy::Used {
             evidence: "active swap area".to_owned(),
@@ -215,6 +245,13 @@ fn block_occupancy_in(
             why: format!("cannot read the holders of {name}: {error}"),
         }),
     }
+}
+
+/// 读一份占用事实来源；读失败是 [`Occupancy::Unknown`]，不是"没有占用"。
+fn read_occupancy_source(path: &std::path::Path, what: &str) -> Result<String, Occupancy> {
+    std::fs::read_to_string(path).map_err(|error| Occupancy::Unknown {
+        why: format!("cannot read the {what} {}: {error}", path.display()),
+    })
 }
 
 /// btrfs superblock 的魔数。
@@ -613,10 +650,19 @@ mod tests {
         std::fs::create_dir_all(block_sysfs.join("class/block/sdz1")).expect("设备节点可建立");
         std::fs::write(block_sysfs.join("class/block/sdz1/holders"), b"x")
             .expect("写成普通文件使 read_dir 失败");
+        let no_matches = root.join("mounts-empty");
+        std::fs::write(&no_matches, b"").expect("空挂载表可写");
+        let no_swaps = root.join("swaps-empty");
+        std::fs::write(&no_swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
         assert!(
             matches!(
-                block_occupancy_in(&block_sysfs, std::path::Path::new("/dev/sdz1"))
-                    .expect("可判定"),
+                block_occupancy_from(
+                    &block_sysfs,
+                    &no_matches,
+                    &no_swaps,
+                    std::path::Path::new("/dev/sdz1")
+                )
+                .expect("可判定"),
                 Occupancy::Unknown { .. }
             ),
             "holders 读失败必须是未知，不能当成没有占用"
@@ -631,6 +677,47 @@ mod tests {
                 BtrfsMembers::Unreadable(_)
             ),
             "打不开的目标必须报未知"
+        );
+
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_unreadable_proc_occupancy_source_is_unknown_not_idle() {
+        let root = temporary_root("r24");
+        let sysfs = root.join("sysfs");
+        std::fs::create_dir_all(sysfs.join("block")).expect("空 sysfs 可建立");
+        let missing_mounts = root.join("no-mounts");
+        let missing_swaps = root.join("no-swaps");
+        assert!(
+            matches!(
+                block_occupancy_from(
+                    &sysfs,
+                    &missing_mounts,
+                    &missing_swaps,
+                    std::path::Path::new("/dev/sdz1")
+                )
+                .expect("可判定"),
+                Occupancy::Unknown { .. }
+            ),
+            "挂载表读不出时必须是未知，不能当成空闲"
+        );
+
+        // 挂载表可读但没有命中，交换表读不出：同样是未知。
+        let mounts = root.join("mounts");
+        std::fs::write(&mounts, b"/dev/other / ext4 rw 0 0\n").expect("挂载表可写");
+        assert!(
+            matches!(
+                block_occupancy_from(
+                    &sysfs,
+                    &mounts,
+                    &missing_swaps,
+                    std::path::Path::new("/dev/sdz1")
+                )
+                .expect("可判定"),
+                Occupancy::Unknown { .. }
+            ),
+            "交换表读不出时必须是未知，不能当成没有占用"
         );
 
         std::fs::remove_dir_all(&root).expect("清理临时根");

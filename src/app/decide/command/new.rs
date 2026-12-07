@@ -8,7 +8,6 @@ use diskedit_core::table::create::{self, PmbrSize, TableProbe};
 use crate::app::observe::new::{NewSnapshot, PriorState};
 use crate::app::observe::table::TableView;
 use crate::app::observe::{Command, Request, TableFormat};
-use crate::platform::Occupancy;
 
 use super::super::plan::digest::request_digest;
 use super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor};
@@ -97,22 +96,11 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
     }
 
     // 占用闸：目标上任一分区在用（镜像：任一绑定到它的 loop 在用）即拒绝。
-    match &snapshot.occupancy {
-        Occupancy::Idle => {}
-        Occupancy::Used { evidence } => {
-            return Decision::Refuse(Refusal::Occupied {
-                evidence: evidence.clone(),
-            });
-        }
-        Occupancy::MultiDeviceBtrfsMember { evidence } => {
-            return Decision::Refuse(super::super::multi_device_member_refusal(
-                "creating a table",
-                evidence,
-            ));
-        }
-        Occupancy::Unknown { why } => {
-            return Decision::Refuse(Refusal::OccupancyUnknown { why: why.clone() });
-        }
+    if let Some(refusal) = crate::app::decide::admission::usage::admit_whole_occupancy(
+        "creating a table",
+        &snapshot.occupancy,
+    ) {
+        return Decision::Refuse(refusal);
     }
 
     let total_lba = match sectors_floor(snapshot.target.bytes, snapshot.target.sector_size) {

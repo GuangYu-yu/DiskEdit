@@ -194,20 +194,20 @@ impl Plan {
 /// 这里不再维护第二份变体清单。
 fn validate_steps(steps: &[Step]) -> Result<(), super::super::Refusal> {
     if steps.is_empty() {
-        return Err(super::super::Refusal::PlanDigestMismatch);
+        return Err(super::super::Refusal::PlanEmpty);
     }
     // 一份计划至多一个 LVM 步骤：PV 缩链与 PV 增长链互斥，两个一起排会在锁内
     // 互相改对方刚动过的元数据。
     let lvm_count = steps.iter().filter(|step| step.kind.is_lvm()).count();
     if lvm_count > 1 {
-        return Err(super::super::Refusal::PlanDigestMismatch);
+        return Err(super::super::Refusal::PlanMultipleLvmSteps);
     }
     for (index, step) in steps.iter().enumerate() {
         if steps[..index].contains(step) {
-            return Err(super::super::Refusal::PlanDigestMismatch);
+            return Err(super::super::Refusal::PlanDuplicateStep);
         }
         if step.access().writes_target_bytes() && step.regions.is_empty() {
-            return Err(super::super::Refusal::PlanDigestMismatch);
+            return Err(super::super::Refusal::PlanWriteStepWithoutRegion);
         }
     }
     Ok(())
@@ -250,11 +250,11 @@ mod tests {
     fn an_empty_plan_is_refused_before_it_can_be_confirmed() {
         assert!(matches!(
             Plan::write(Vec::new(), identity(), [0; 32]),
-            Err(Refusal::PlanDigestMismatch)
+            Err(Refusal::PlanEmpty)
         ));
         assert!(matches!(
             Plan::external(Vec::new(), identity()),
-            Err(Refusal::PlanDigestMismatch)
+            Err(Refusal::PlanEmpty)
         ));
     }
 
@@ -263,7 +263,7 @@ mod tests {
         let step = write_step();
         assert!(matches!(
             Plan::write(vec![step.clone(), step], identity(), [0; 32]),
-            Err(Refusal::PlanDigestMismatch)
+            Err(Refusal::PlanDuplicateStep)
         ));
     }
 
@@ -294,7 +294,23 @@ mod tests {
         );
         assert!(matches!(
             Plan::write(vec![lvm_shrink_step(region), grow], identity(), [0; 32]),
-            Err(Refusal::PlanDigestMismatch)
+            Err(Refusal::PlanMultipleLvmSteps)
+        ));
+    }
+
+    #[test]
+    fn a_write_step_without_a_region_is_refused_with_its_own_cause() {
+        let step = Step::new(
+            StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: diskedit_core::fs::FsKind::Ext,
+                bytes: 512,
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            Plan::write(vec![step], identity(), [0; 32]),
+            Err(Refusal::PlanWriteStepWithoutRegion)
         ));
     }
 

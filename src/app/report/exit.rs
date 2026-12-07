@@ -42,7 +42,11 @@ pub fn exit_of(outcome: &Outcome) -> u8 {
 pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
     match refusal {
         Refusal::ConfirmationRequired | Refusal::ArgumentOutOfRange { .. } => USAGE,
-        Refusal::PlanDigestMismatch => INTERNAL,
+        Refusal::PlanDigestMismatch
+        | Refusal::PlanEmpty
+        | Refusal::PlanMultipleLvmSteps
+        | Refusal::PlanDuplicateStep
+        | Refusal::PlanWriteStepWithoutRegion => INTERNAL,
         Refusal::IdentityUnprovable { .. }
         | Refusal::GeometryUnknown { .. }
         | Refusal::ContentUnsupported { .. }

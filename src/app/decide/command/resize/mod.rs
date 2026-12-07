@@ -36,7 +36,10 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    super::super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
+    crate::app::decide::admission::usage::admit_usage(
+        &snapshot.occupancy,
+        snapshot.partition_usage.as_ref(),
+    )
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {

@@ -41,7 +41,9 @@ mod testing;
 
 use mkfs::mkfs_invocation;
 use online::execute_online;
-use property::{read_uuid, set_property, uuid_read_invocation};
+use property::{
+    no_readback_error, read_uuid, readback_available, set_property, uuid_read_invocation,
+};
 use resize::{grow, run_checked, shrink};
 use swap::rebuild as rebuild_swap;
 use wipe::erase_ranges;
@@ -59,8 +61,9 @@ pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outc
 
 /// 执行一份只含在线扩容步骤的计划。
 ///
-/// 在线形态直接在用户已有的挂载上运行工具，不写分区表、不登记原像、不卸载挂载。
-/// 工具一旦启动，目标字节就可能已经改变，失败按"已写、待恢复"报告。
+/// 在线形态直接在用户已有的挂载上运行工具，不写分区表、不登记原像、不卸载挂载；
+/// 工具启动前仍经记录会话落不可逆意图帧。工具一旦启动，目标字节就可能已经改变，
+/// 失败按"已写、待恢复"报告。
 pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
     match execute_online(platform, plan) {
         Ok(()) => Outcome::completed(),
@@ -167,6 +170,16 @@ pub(super) fn execute_plan(
         | FsAction::RebuildSwap { .. }
         | FsAction::Set { .. } => None,
     };
+
+    // 属性写入必须先有读回出口：缺了就在落不可逆记录之前拒绝，既不调用写工具，
+    // 也不留下一条需要恢复的记录。`set_property` 内部还有同一判据作为调用边界。
+    if let FsAction::Set {
+        property, content, ..
+    } = &action
+        && !readback_available(*property, *content, device.device())
+    {
+        return Err((no_readback_error(*property, *content), false));
+    }
 
     session
         .begin_irreversible(plan.request_digest(), FS_INTENT)

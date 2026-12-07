@@ -10,7 +10,9 @@
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{CleanupPermit, Disposition, Frame, RecoveryExpectation, recover};
+use diskedit_core::record::{
+    CleanupPermit, Disposition, Frame, FrameKind, RecoveryExpectation, recover,
+};
 use diskedit_core::region::Region;
 
 use super::transaction::LOCK_FILE;
@@ -269,10 +271,16 @@ struct Preimage {
     after: Vec<u8>,
 }
 
-/// 从记录帧里取出携带原像字节的区间；合法性由 core 的同一条谓词判定。
+/// 从记录帧里取出表写步骤登记的原像。
+///
+/// 不可逆帧来自文件系统或数据搬移步骤：它们的区间即使携带写后字节，也不是表区
+/// 原像，回放时必须跳过。合法性由 core 的同一条谓词判定。
 fn preimages(frames: &[Frame]) -> Result<Vec<Preimage>, ExecError> {
     let mut out = Vec::new();
-    for frame in frames {
+    for frame in frames
+        .iter()
+        .filter(|frame| frame.kind == FrameKind::Preimage && !frame.irreversible)
+    {
         for region in &frame.regions {
             if region.data.is_empty() {
                 continue;

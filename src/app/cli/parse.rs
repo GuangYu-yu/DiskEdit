@@ -263,7 +263,16 @@ pub(super) fn parse_release(args: &[String]) -> Result<Request, UsageError> {
 /// `--fs-only` 走文件系统形态：离线 `<TARGET>:N`，或挂载点在线 `<MOUNTPOINT> [BYTES]`。
 pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
     let tokens = command_tokens(args, "resize")?;
-    if tokens.has("--fs-only") {
+    let fs_only = tokens.has("--fs-only");
+    let no_fs = tokens.has("--no-fs");
+    // 两者一起给出时用户意图自相矛盾：一个只动文件系统，一个又要求不动文件系统。
+    // 收下旗标再静默丢弃其中一个会让命令行与实际行为不一致，按用法错误拒绝。
+    if fs_only && no_fs {
+        return Err(UsageError::new(
+            "--fs-only and --no-fs are mutually exclusive",
+        ));
+    }
+    if fs_only {
         return parse_resize_fs_only(&tokens);
     }
     let dry_run = tokens.has("--dry-run");
@@ -382,7 +391,7 @@ fn parse_resize_fs_only(tokens: &Tokens) -> Result<Request, UsageError> {
         chunk: None,
         grow_lv: false,
         lv: None,
-        no_fs: false,
+        no_fs: tokens.has("--no-fs"),
         fs_only: true,
         dry_run: false,
     });
@@ -998,15 +1007,13 @@ mod tests {
     }
 
     #[test]
-    fn fs_only_accepts_no_fs_and_keeps_it_false() {
-        // DS-2 既有结论：`--no-fs` 在 fs-only 形态被收下但恒为 false，不改变行为。
-        let request =
-            parse_words(&["resize", "disk.img:1", "--fs-only", "--no-fs", "--yes"]).expect("合法");
-        let Command::Resize(resize) = request.command() else {
-            panic!("应走 resize");
-        };
-        assert!(resize.fs_only);
-        assert!(!resize.no_fs);
+    fn fs_only_and_no_fs_are_mutually_exclusive() {
+        // 两个旗标一个要求只动文件系统、一个要求不动文件系统：必须拒绝，
+        // 不能收下 `--no-fs` 后在 fs-only 分支里静默丢掉用户意图。
+        let error = parse_words(&["resize", "disk.img:1", "--fs-only", "--no-fs", "--yes"])
+            .expect_err("互斥旗标必须拒绝");
+        assert!(error.message.contains("--fs-only"), "{}", error.message);
+        assert!(error.message.contains("--no-fs"), "{}", error.message);
     }
 
     #[test]

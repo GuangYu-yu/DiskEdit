@@ -10,12 +10,12 @@ use crate::region::Region;
 use crate::table::create::Segment;
 use crate::table::gpt::entries::{PartitionEntry, PartitionName, serialize_entries};
 use crate::table::gpt::header::GptHeader;
-use crate::table::gpt::parse::{GptCopyKind, entry_array_span, validate_layout};
+use crate::table::gpt::parse::{GptArrayLayout, GptCopyKind, validate_layout};
 use crate::table::mbr::primary::{
     MBR_ENTRY_BASE, MBR_ENTRY_BYTES, MBR_SIGNATURE_OFFSET, MbrEntry, TYPE_EXTENDED,
     TYPE_EXTENDED_LBA, TYPE_EXTENDED_LINUX, TYPE_PROTECTIVE,
 };
-use crate::table::{Guid, PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA, TableError};
+use crate::table::{Guid, PRIMARY_HEADER_LBA, TableError};
 
 /// 新 GPT 条目的默认类型：Linux filesystem data。
 pub const LINUX_FS_TYPE_GUID: Guid = Guid([
@@ -313,10 +313,21 @@ impl GptTable {
         Ok(usize::try_from(number - 1).expect("上面已确认可表示"))
     }
 
+    /// 当前几何下的条目数组位置与可落位区间。
+    pub fn array_layout(&self) -> Result<GptArrayLayout, TableError> {
+        GptArrayLayout::for_table(&self.header, self.last_lba()?, self.sector_size)
+    }
+
     /// 新增条目的槽位：显式槽位须在范围内且为空，否则取第一个空槽。
     pub fn add_slot(&self, slot: Option<u32>, start: u64, end: u64) -> Result<usize, EditError> {
-        let first = self.header.first_usable_lba;
-        let last = self.header.last_usable_lba;
+        // 边界与序列化同源：都按当前最后 LBA 与当前数组长度计算，不读头里的旧快照。
+        let Ok(layout) = self.array_layout() else {
+            return Err(EditError::UnusableTable(
+                "the table geometry cannot describe a usable range",
+            ));
+        };
+        let first = layout.first_usable_lba;
+        let last = layout.last_usable_lba;
         if start > end || start < first || end > last {
             return Err(EditError::OutsideUsable {
                 start,
@@ -366,10 +377,9 @@ impl GptTable {
         let entry_size = self.header.size_of_partition_entry;
         let sector = self.sector_size;
         let last_lba = self.last_lba()?;
-        let span = entry_array_span(count, entry_size, sector)?;
-        let backup_array_lba = last_lba
-            .checked_sub(span)
-            .ok_or(TableError::InvalidGeometry("no room for the backup array"))?;
+        let layout = GptArrayLayout::for_table(&self.header, last_lba, sector)?;
+        let primary_array_lba = layout.primary_array_lba;
+        let backup_array_lba = layout.backup_array_lba;
         let logical = (count as usize)
             .checked_mul(entry_size as usize)
             .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
@@ -378,7 +388,7 @@ impl GptTable {
         let primary = GptHeader {
             primary_lba: PRIMARY_HEADER_LBA,
             backup_lba: last_lba,
-            partition_entry_lba: PRIMARY_ARRAY_LBA,
+            partition_entry_lba: primary_array_lba,
             // serialize 会按实际数组重算；这里只是占位。
             entry_array_crc32: 0,
             ..self.header.clone()
@@ -405,7 +415,7 @@ impl GptTable {
                 bytes: backup_header,
             },
             Segment {
-                region: region(PRIMARY_ARRAY_LBA * sector, array.len() as u64)?,
+                region: region(primary_array_lba * sector, array.len() as u64)?,
                 bytes: array,
             },
             Segment {
@@ -1010,6 +1020,43 @@ mod tests {
             fixed_start(&used, 34, 8189, 1, 10, 3000),
             Err(EditError::Overlaps { .. })
         ));
+    }
+
+    #[test]
+    fn add_slot_stays_inside_a_shrunk_container() {
+        let header = GptHeader {
+            revision: 0x0001_0000,
+            primary_lba: 1,
+            backup_lba: 1000,
+            first_usable_lba: 34,
+            last_usable_lba: 967,
+            disk_guid: Guid::ZERO,
+            partition_entry_lba: 2,
+            number_of_partition_entries: 128,
+            size_of_partition_entry: 128,
+            header_size: 92,
+            entry_array_crc32: 0,
+        };
+        let mut entries = vec![PartitionEntry::EMPTY; 128];
+        entries[0] = new_entry(100, 110, Guid([1; 16]), Guid([2; 16]), "keep");
+        let mut table = GptTable {
+            header,
+            entries,
+            sector_size: 512,
+            total_bytes: 1001 * 512,
+        };
+        assert_eq!(table.add_slot(None, 900, 950), Ok(1));
+        // 容器缩到 800 个扇区后末 LBA 为 799，备份数组从 767 起，可用末端收到 766。
+        table.total_bytes = 800 * 512;
+        assert_eq!(
+            table.add_slot(None, 780, 790),
+            Err(EditError::OutsideUsable {
+                start: 780,
+                end: 790,
+                first: 34,
+                last: 766,
+            })
+        );
     }
 
     #[test]

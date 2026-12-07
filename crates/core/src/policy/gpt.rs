@@ -8,7 +8,7 @@ use std::fmt;
 use crate::region::{Region, RegionSet};
 use crate::table::create::PmbrSize;
 use crate::table::gpt::entries::occupies_range;
-use crate::table::gpt::parse::{GptState, HeaderIssue, entry_array_span};
+use crate::table::gpt::parse::{GptArrayLayout, GptState, HeaderIssue, entry_array_span};
 use crate::table::{GptHeader, Guid, PRIMARY_HEADER_LBA, PartitionEntry, TableError};
 
 /// 一个已有分区的类型 GUID 被改写。
@@ -28,23 +28,15 @@ pub fn metadata_regions(
     last_lba: u64,
     sector_size: u64,
 ) -> Result<RegionSet, TableError> {
-    let span = entry_array_span(
-        header.number_of_partition_entries,
-        header.size_of_partition_entry,
-        sector_size,
-    )?;
+    // 与编辑/读取路径同一来源：数组位置与跨度由头字段加当前几何算出。
+    let layout = GptArrayLayout::for_table(header, last_lba, sector_size)?;
     let primary_end =
-        header
-            .partition_entry_lba
-            .checked_add(span)
+        layout
+            .primary_array_lba
+            .checked_add(layout.span)
             .ok_or(TableError::InvalidGeometry(
                 "primary entry array range overflow",
             ))?;
-    let backup_start = last_lba
-        .checked_sub(span)
-        .ok_or(TableError::InvalidGeometry(
-            "backup entry array underflows the container",
-        ))?;
     let backup_header_end = last_lba
         .checked_add(1)
         .ok_or(TableError::InvalidGeometry("backup header range overflow"))?;
@@ -52,8 +44,8 @@ pub fn metadata_regions(
     let mut set = RegionSet::new();
     set.insert(lba_region(0, 1)?);
     set.insert(lba_region(PRIMARY_HEADER_LBA, 1)?);
-    set.insert(Region::new(header.partition_entry_lba, primary_end).map_err(region_error)?);
-    set.insert(Region::new(backup_start, last_lba).map_err(region_error)?);
+    set.insert(Region::new(layout.primary_array_lba, primary_end).map_err(region_error)?);
+    set.insert(Region::new(layout.backup_array_lba, last_lba).map_err(region_error)?);
     set.insert(Region::new(last_lba, backup_header_end).map_err(region_error)?);
     Ok(set)
 }
@@ -347,6 +339,16 @@ mod tests {
         assert!(set.contains_offset(1000));
         assert!(!set.contains_offset(34));
         assert!(!set.contains_offset(967));
+    }
+
+    #[test]
+    fn metadata_regions_follow_the_header_array_position() {
+        // 主数组位置取头字段而不是常量：换个位置，保护区跟着换。
+        let mut moved = header();
+        moved.partition_entry_lba = 4;
+        let set = metadata_regions(&moved, 1000, 512).expect("几何应可计算");
+        assert!(!set.contains_offset(2), "LBA 2 不再是数组起点");
+        assert!(set.contains_offset(4), "保护区应从头的数组位置开始");
     }
 
     #[test]

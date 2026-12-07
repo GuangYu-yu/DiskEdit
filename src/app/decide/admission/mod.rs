@@ -4,3 +4,4 @@ pub mod check;
 pub mod release;
 pub mod replay;
 pub mod undo;
+pub(crate) mod usage;

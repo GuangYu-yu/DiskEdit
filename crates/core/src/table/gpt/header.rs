@@ -81,6 +81,16 @@ impl GptHeader {
         {
             return Err(TableError::InvalidHeaderSize(self.header_size));
         }
+        // 头声明的条目数与数组载荷必须一致：写出前就拒绝自相矛盾的头，
+        // 而不是让落盘的 CRC 覆盖一段与条目数不符的字节。
+        let expected = (self.number_of_partition_entries as usize)
+            .checked_mul(self.size_of_partition_entry as usize)
+            .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
+        if entry_array.len() != expected {
+            return Err(TableError::InvalidGeometry(
+                "entry array length does not match the partition entry count",
+            ));
+        }
         let mut out = vec![0u8; sector_len];
         out[..SIGNATURE.len()].copy_from_slice(SIGNATURE);
         write_u32(&mut out, OFFSET_REVISION, self.revision);
@@ -128,7 +138,12 @@ fn write_u64(buffer: &mut [u8], offset: usize, value: u64) {
 mod tests {
     use super::*;
 
+    fn entry_array() -> Vec<u8> {
+        vec![0u8; 128 * 128]
+    }
+
     fn sample() -> GptHeader {
+        let array = entry_array();
         GptHeader {
             revision: 0x0001_0000,
             primary_lba: 1,
@@ -140,15 +155,14 @@ mod tests {
             number_of_partition_entries: 128,
             size_of_partition_entry: 128,
             header_size: 92,
-            // serialize 会按传入的数组重算，空数组的 CRC 为 0。
-            entry_array_crc32: 0,
+            entry_array_crc32: crate::table::crc32(&array),
         }
     }
 
     #[test]
     fn round_trip_preserves_fields() {
         let header = sample();
-        let bytes = header.serialize(512, &[]).expect("序列化应成功");
+        let bytes = header.serialize(512, &entry_array()).expect("序列化应成功");
         assert_eq!(GptHeader::parse(&bytes), Ok(header));
     }
 
@@ -157,15 +171,28 @@ mod tests {
         // 头里的旧值必须被实际数组的 CRC 覆盖，避免写出与数组脱节的头。
         let mut header = sample();
         header.entry_array_crc32 = 0xDEAD_BEEF;
-        let array = [0xABu8; 16];
+        let array = vec![0xABu8; 128 * 128];
         let bytes = header.serialize(512, &array).expect("序列化应成功");
         let parsed = GptHeader::parse(&bytes).expect("应可解析");
         assert_eq!(parsed.entry_array_crc32, crate::table::crc32(&array));
     }
 
     #[test]
+    fn serialize_rejects_an_entry_array_shorter_than_the_declared_entries() {
+        let header = sample();
+        assert_eq!(
+            header.serialize(512, &[]),
+            Err(TableError::InvalidGeometry(
+                "entry array length does not match the partition entry count"
+            ))
+        );
+    }
+
+    #[test]
     fn detects_signature_and_size_damage() {
-        let bytes = sample().serialize(512, &[]).expect("序列化应成功");
+        let bytes = sample()
+            .serialize(512, &entry_array())
+            .expect("序列化应成功");
         let mut no_signature = bytes.clone();
         no_signature[0] = b'X';
         assert_eq!(
@@ -183,7 +210,9 @@ mod tests {
 
     #[test]
     fn detects_crc_damage() {
-        let bytes = sample().serialize(512, &[]).expect("序列化应成功");
+        let bytes = sample()
+            .serialize(512, &entry_array())
+            .expect("序列化应成功");
         let mut damaged = bytes.clone();
         damaged[OFFSET_FIRST_USABLE] ^= 0xFF;
         assert_eq!(
@@ -195,7 +224,9 @@ mod tests {
     #[test]
     fn crc_covers_header_size_not_whole_sector() {
         let header = sample();
-        let bytes = header.serialize(4096, &[]).expect("序列化应成功");
+        let bytes = header
+            .serialize(4096, &entry_array())
+            .expect("序列化应成功");
         let mut changed_tail = bytes.clone();
         changed_tail[200] = 0xAA;
         assert_eq!(GptHeader::parse(&changed_tail), Ok(header));

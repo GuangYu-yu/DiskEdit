@@ -85,6 +85,34 @@ pub const CASES: &[Case] = &[
         stderr: "unknown filesystem",
     },
     Case {
+        name: "resize --fs-only and --no-fs are mutually exclusive",
+        argv: &[
+            "resize",
+            "target/fixtures/s2/blank.img:1",
+            "--fs-only",
+            "--no-fs",
+            "--yes",
+        ],
+        exit: 2,
+        stdout: "",
+        stderr: "mutually exclusive",
+    },
+    Case {
+        name: "resize refuses a grow that alignment would turn into a shrink",
+        argv: &[
+            "resize",
+            "target/fixtures/s1/gpt.img:1",
+            "--end",
+            "3072",
+            "--align",
+            "mib",
+            "--dry-run",
+        ],
+        exit: 3,
+        stdout: "",
+        stderr: "refusing to shrink",
+    },
+    Case {
         name: "resize --fs-only size only applies to the mountpoint form",
         argv: &[
             "resize",

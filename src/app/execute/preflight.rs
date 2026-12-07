@@ -18,6 +18,7 @@ use diskedit_core::fingerprint::Fingerprint;
 
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
+use crate::app::decide::admission::usage::UsageReading;
 use crate::app::decide::{Access, OccupancyScope, Step};
 use crate::app::observe::new::stamp_of;
 use crate::app::observe::table;
@@ -220,11 +221,20 @@ fn verify_occupancy(
     let observed = reprobe(platform, target, snapshot.scope.clone()).map_err(|error| {
         ExecError::IdentityChanged(format!("the target's usage could not be probed: {error}"))
     })?;
-    if matches!(observed, Occupancy::Unknown { .. }) {
-        return Err(ExecError::IdentityChanged(format!(
-            "the target's usage is unknown: {}",
-            usage_summary(&observed)
-        )));
+    match UsageReading::of(&observed) {
+        UsageReading::Idle => {}
+        UsageReading::Unknown(why) => {
+            return Err(ExecError::IdentityChanged(format!(
+                "the target's usage is unknown: {why}"
+            )));
+        }
+        UsageReading::Occupied(_) | UsageReading::MultiDeviceMember(_) => {
+            return Err(ExecError::IdentityChanged(format!(
+                "the target's usage changed after planning: {}, now {}",
+                usage_summary(&snapshot.occupancy),
+                usage_summary(&observed)
+            )));
+        }
     }
     if observed != snapshot.occupancy {
         return Err(ExecError::IdentityChanged(format!(
@@ -247,7 +257,7 @@ fn verify_occupancy(
                 platform.content_occupancy_at(target, *offset),
                 "the partition content usage",
             );
-            if inner_unknown(&occupancy) {
+            if occupancy_is_unknown(&occupancy) {
                 return Err(ExecError::IdentityChanged(format!(
                     "partition #{number} content usage is unknown before the write"
                 )));
@@ -280,7 +290,7 @@ fn verify_occupancy(
                     .and_then(|device| platform.occupancy(&device)),
                 "the partition usage",
             );
-            if is_unknown(&mount) || is_unknown(&swap_active) || inner_unknown(&occupancy) {
+            if is_unknown(&mount) || is_unknown(&swap_active) || occupancy_is_unknown(&occupancy) {
                 return Err(ExecError::IdentityChanged(format!(
                     "partition #{number} usage is unknown before the write"
                 )));
@@ -309,12 +319,12 @@ fn is_unknown<T>(probe: &Probe<T>) -> bool {
     matches!(probe, Probe::Unknown { .. })
 }
 
-fn inner_unknown(probe: &Probe<Occupancy>) -> bool {
+fn occupancy_is_unknown(probe: &Probe<Occupancy>) -> bool {
     match probe {
         Probe::Unknown { .. } => true,
-        Probe::Known(Occupancy::Unknown { .. }) => true,
-        Probe::Known(Occupancy::Idle | Occupancy::Used { .. }) => false,
-        Probe::Known(Occupancy::MultiDeviceBtrfsMember { .. }) => false,
+        Probe::Known(occupancy) => {
+            matches!(UsageReading::of(occupancy), UsageReading::Unknown(_))
+        }
     }
 }
 
@@ -329,7 +339,7 @@ fn reprobe(
         OccupancyScope::TargetLvm => platform.occupancy_for_lvm(target),
         OccupancyScope::TargetThenPartition { number } => {
             let base = platform.occupancy_for_lvm(target)?;
-            if !matches!(base, Occupancy::Idle) {
+            if !UsageReading::of(&base).admits() {
                 return Ok(base);
             }
             let device = platform.partition_device(target, number)?;
@@ -339,12 +349,12 @@ fn reprobe(
 }
 
 fn usage_summary(occupancy: &Occupancy) -> String {
-    match occupancy {
-        Occupancy::Idle => "idle".to_owned(),
-        Occupancy::Used { evidence } => format!("in use ({evidence})"),
-        Occupancy::MultiDeviceBtrfsMember { evidence } => {
+    match UsageReading::of(occupancy) {
+        UsageReading::Idle => "idle".to_owned(),
+        UsageReading::Occupied(evidence) => format!("in use ({evidence})"),
+        UsageReading::MultiDeviceMember(evidence) => {
             format!("multi-device btrfs member ({evidence})")
         }
-        Occupancy::Unknown { why } => format!("unknown ({why})"),
+        UsageReading::Unknown(why) => format!("unknown ({why})"),
     }
 }

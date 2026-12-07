@@ -12,10 +12,10 @@ use diskedit_core::record::{DiscardReason, Disposition, Frame, RecoveryExpectati
 use diskedit_core::region::Region;
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
-use crate::platform::Occupancy;
 
 use super::super::plan::step::{Step, StepKind};
 use super::super::{Decision, Plan, Refusal};
+use super::usage::admit_whole_occupancy;
 
 /// 判定 `undo` 的一次调用。
 pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
@@ -43,22 +43,8 @@ pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerp
     };
     let identity = super::super::write_identity(identity)?.inner();
     // 回滚、表区回放与放弃都不豁免占用闸。
-    match &snapshot.occupancy {
-        Occupancy::Idle => {}
-        Occupancy::Used { evidence } => {
-            return Err(Refusal::Occupied {
-                evidence: evidence.clone(),
-            });
-        }
-        Occupancy::MultiDeviceBtrfsMember { evidence } => {
-            return Err(super::super::multi_device_member_refusal(
-                "recovering this target",
-                evidence,
-            ));
-        }
-        Occupancy::Unknown { why } => {
-            return Err(Refusal::OccupancyUnknown { why: why.clone() });
-        }
+    if let Some(refusal) = admit_whole_occupancy("recovering this target", &snapshot.occupancy) {
+        return Err(refusal);
     }
     Ok(identity)
 }

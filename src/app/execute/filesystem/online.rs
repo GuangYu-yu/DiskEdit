@@ -5,9 +5,12 @@
 
 use super::{check_identity, target_sector_size};
 use crate::app::execute::ExecError;
+use crate::app::execute::transaction::RecordSession;
+use crate::app::observe::records::hex16;
 
 use std::path::Path;
 
+use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, OnlineGrow, Program, online_grow, profile};
 
 use super::resize::btrfs_size;
@@ -57,6 +60,11 @@ pub(crate) fn verify_online(
 }
 
 /// 执行一个已确认计划里的在线步骤；调用方负责保证表阶段已成功。
+///
+/// 外部工具启动即可能改写挂载分区上的字节，因此先把一条不可逆意图帧落盘：
+/// 意图里写明目标身份、目标字节数与即将运行的步骤/工具。工具返回且回读确认
+/// 之后才追加完成帧并提交记录；工具没能启动时撤回这条刚写下的意图，工具已经
+/// 启动后的任何失败都把意图留在原处交给恢复流程。
 pub(crate) fn execute_online_step(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
@@ -66,15 +74,81 @@ pub(crate) fn execute_online_step(
     confirm_mount(platform, &online).map_err(|error| (error, false))?;
     check_identity(platform, online.disk, plan).map_err(|error| (error, false))?;
 
-    match online_invocation(&online) {
-        Some((program, args)) if platform.tool_available(program) => {
-            run_online_native(platform, &online, program, &args)
+    let Some((program, args)) = online_invocation(&online) else {
+        // 在线能力表说这个内容没有在线方式：直接按表给出的理由拒绝，不去试探载体，
+        // 也不会启动任何工具，因此不需要写下意图帧。
+        return Err((ExecError::Unsupported(online_refusal(&online)), false));
+    };
+    let (native, tool) = if platform.tool_available(program) {
+        (
+            true,
+            format!("{} {}", platform.tool_name(program), args.join(" ")),
+        )
+    } else {
+        (false, "vm-carrier".to_owned())
+    };
+    let intent = online_intent(plan.identity(), &online, &tool);
+    let probe = platform
+        .open_target_read_only(online.disk)
+        .map_err(|error| (ExecError::from(error), false))?;
+    let total_bytes = probe.len();
+    drop(probe);
+    let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
+        .map_err(|error| (error, false))?;
+    session
+        .begin_irreversible(plan.request_digest(), &intent)
+        .map_err(|error| (error, false))?;
+
+    let result = if native {
+        run_online_native(platform, &online, program, &args)
+    } else {
+        run_online_carrier(platform, &online)
+    };
+    match result {
+        Ok(()) => {
+            session
+                .complete_irreversible()
+                .map_err(|error| (error, true))?;
+            session.commit().into_exec(true)?;
+            Ok(())
         }
-        // 在线能力表给出了程序，本机却没有：交给载体，载体也不接受时按不支持报告。
-        Some(_) => run_online_carrier(platform, &online),
-        // 在线能力表说这个内容没有在线方式：直接按表给出的理由拒绝，不去试探载体。
-        None => Err((ExecError::Unsupported(online_refusal(&online)), false)),
+        Err((error, started)) => {
+            if !started {
+                // 工具没能启动：证明目标字节未变，撤回本次刚写下的意图帧。
+                session.discard_unstarted().map_err(|cleanup| {
+                    (
+                        ExecError::Record(format!(
+                            "{error}; the intent record could not be removed after the online \
+                             tool did not start: {cleanup}"
+                        )),
+                        false,
+                    )
+                })?;
+            }
+            Err((error, started))
+        }
     }
+}
+
+/// 在线扩缩在记录里的不可逆意图：目标身份、目标字节数、方向与步骤/工具。
+///
+/// 记录体同样携带身份与长度代次；意图帧再写一份完整描述，让单独一帧就能说明
+/// 将要对谁、改多大、用哪个工具动手。
+fn online_intent(identity: Fingerprint, online: &Online<'_>, tool: &str) -> Vec<u8> {
+    let direction = if online.shrink { "shrink" } else { "grow" };
+    format!(
+        "online-filesystem-resize\ntarget={}\nbytes={}\ndirection={}\nfilesystem={}\n\
+         partition={}\nmount={}\ndevice={}\ntool={}\n",
+        hex16(identity),
+        online.bytes,
+        direction,
+        online.filesystem.as_str(),
+        online.partition,
+        online.mount_point.display(),
+        online.device.display(),
+        tool,
+    )
+    .into_bytes()
 }
 
 /// 计划里的在线步骤；必须恰好一个。

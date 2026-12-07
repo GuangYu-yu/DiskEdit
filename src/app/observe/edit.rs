@@ -6,12 +6,12 @@
 
 use diskedit_core::fs::{Program, label_program, uuid_program};
 use diskedit_core::region::Region;
+use diskedit_core::table::PRIMARY_HEADER_LBA;
 use diskedit_core::table::create::{MBR_SECTOR_BYTES, PmbrSize, pmbr_size_state};
 use diskedit_core::table::gpt::entries::PartitionEntry;
 use diskedit_core::table::gpt::header::GptHeader;
 use diskedit_core::table::gpt::parse::entry_array_span;
 use diskedit_core::table::gpt::parse::{self, GptEvidence, GptState};
-use diskedit_core::table::{PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA};
 
 use crate::platform::{
     MountControl, Occupancy, OccupancyProbe, RecordStore, TargetHandle, TargetIo, ToolRunner,
@@ -217,37 +217,26 @@ pub(super) fn capture_gpt(
     let last_lba = last_lba - 1;
     let primary_header = read_region(handle, sector(PRIMARY_HEADER_LBA, sector_size))?;
     let backup_header = read_region(handle, sector(last_lba, sector_size))?;
-    let shape = GptHeader::parse(&primary_header)
-        .or_else(|_| GptHeader::parse(&backup_header))
-        .map_err(|error| CaptureError::Unreadable {
-            why: format!("GPT header: {error}"),
-        })?;
-    let span = entry_array_span(
-        shape.number_of_partition_entries,
-        shape.size_of_partition_entry,
-        sector_size,
-    )
-    .map_err(|error| CaptureError::Unreadable {
-        why: format!("GPT entry array: {error}"),
-    })?;
-    let array_bytes = span
-        .checked_mul(sector_size)
-        .ok_or_else(|| CaptureError::Unreadable {
-            why: "GPT entry array size overflows".to_owned(),
-        })?;
-    let primary_array = read_region(
-        handle,
-        Region::sized(PRIMARY_ARRAY_LBA * sector_size, array_bytes).expect("区间自洽"),
-    )?;
-    let backup_array_lba = last_lba
-        .checked_sub(span)
-        .ok_or_else(|| CaptureError::Unreadable {
-            why: "no room for the backup GPT entry array".to_owned(),
-        })?;
-    let backup_array = read_region(
-        handle,
-        Region::sized(backup_array_lba * sector_size, array_bytes).expect("区间自洽"),
-    )?;
+    let (primary_shape, backup_shape) = match (
+        GptHeader::parse(&primary_header),
+        GptHeader::parse(&backup_header),
+    ) {
+        (Err(error), Err(_)) => {
+            return Err(CaptureError::Unreadable {
+                why: format!("GPT header: {error}"),
+            });
+        }
+        (primary, backup) => (primary.ok(), backup.ok()),
+    };
+    // 每份条目数组都按它自己的头字段定位与定长；头不可解析时那份数组不参与判定。
+    let primary_array = match &primary_shape {
+        Some(header) => read_entry_array(handle, header, sector_size)?,
+        None => Vec::new(),
+    };
+    let backup_array = match &backup_shape {
+        Some(header) => read_entry_array(handle, header, sector_size)?,
+        None => Vec::new(),
+    };
     let lba0 = read_region(
         handle,
         Region::sized(0, sector_size.max(MBR_SECTOR_BYTES as u64)).map_err(|_| {
@@ -282,6 +271,48 @@ pub(super) fn capture_gpt(
     }
 }
 
+/// 按头字段读取一份条目数组：位置与长度都取自该副本自己的头。
+///
+/// 头给出的区间越出介质时不在这里报错，而是交出空数组让分类判为这一份损坏——
+/// 另一份副本仍可能可用，不能因为一份头不可信就放弃整张表。
+fn read_entry_array(
+    handle: &dyn TargetHandle,
+    header: &GptHeader,
+    sector_size: u64,
+) -> Result<Vec<u8>, CaptureError> {
+    let span = entry_array_span(
+        header.number_of_partition_entries,
+        header.size_of_partition_entry,
+        sector_size,
+    )
+    .map_err(|error| CaptureError::Unreadable {
+        why: format!("GPT entry array: {error}"),
+    })?;
+    let bytes = span
+        .checked_mul(sector_size)
+        .ok_or_else(|| CaptureError::Unreadable {
+            why: "GPT entry array size overflows".to_owned(),
+        })?;
+    let start = header
+        .partition_entry_lba
+        .checked_mul(sector_size)
+        .ok_or_else(|| CaptureError::Unreadable {
+            why: "GPT entry array offset overflows".to_owned(),
+        })?;
+    let Some(end) = start.checked_add(bytes) else {
+        return Ok(Vec::new());
+    };
+    if end > handle.len() {
+        return Ok(Vec::new());
+    }
+    read_region(
+        handle,
+        Region::sized(start, bytes).map_err(|_| CaptureError::Unreadable {
+            why: "GPT entry array does not fit the target address space".to_owned(),
+        })?,
+    )
+}
+
 pub(super) fn capture_mbr(
     handle: &dyn TargetHandle,
     total_bytes: u64,
@@ -307,4 +338,42 @@ pub(super) fn capture_mbr(
 
 fn sector(lba: u64, sector_size: u64) -> Region {
     Region::sized(lba * sector_size, sector_size).expect("扇区区间自洽")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::TargetIo;
+    use crate::platform::testing::{FakePlatform, SECTOR};
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::gpt_content;
+
+    /// 现场采集的数组位置来自头字段：有效的规范 GPT 能被完整读出。
+    #[test]
+    fn capture_reads_both_arrays_through_the_header_positions() {
+        let total = 1 << 20;
+        let sector_size = SECTOR as u64;
+        let content = gpt_content(total, sector_size, Guid([9; 16])).expect("GPT 内容可生成");
+        let mut bytes = vec![0u8; total as usize];
+        for segment in &content.segments {
+            let start = usize::try_from(segment.region.start()).expect("起点可表示");
+            let end = usize::try_from(segment.region.end()).expect("终点可表示");
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let platform = FakePlatform::with_target(bytes);
+        let handle = platform
+            .open_target_read_only(std::path::Path::new("memory"))
+            .expect("内存目标可打开");
+        let TableFacts::Gpt {
+            header, entries, ..
+        } = capture_gpt(handle.as_ref(), total, sector_size).expect("应读出 GPT")
+        else {
+            panic!("应得到 GPT 事实");
+        };
+        assert_eq!(
+            header.partition_entry_lba,
+            diskedit_core::table::PRIMARY_ARRAY_LBA
+        );
+        assert_eq!(entries.len(), header.number_of_partition_entries as usize);
+    }
 }

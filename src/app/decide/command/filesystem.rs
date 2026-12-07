@@ -27,7 +27,10 @@ pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal
         }
         TableView::Gpt(_) | TableView::Mbr(_) => {}
     }
-    super::super::admit_usage(&snapshot.occupancy, snapshot.partition_usage.as_ref())
+    crate::app::decide::admission::usage::admit_usage(
+        &snapshot.occupancy,
+        snapshot.partition_usage.as_ref(),
+    )
 }
 
 /// 选择器在表里的落点。

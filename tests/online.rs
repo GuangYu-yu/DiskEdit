@@ -26,6 +26,7 @@ use diskedit::platform::{
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, Program};
+use diskedit_core::record::decode;
 use diskedit_core::region::Region;
 use diskedit_core::table::stamp::{stamp_regions, table_stamp};
 
@@ -56,6 +57,11 @@ struct Fake {
     carrier_calls: Mutex<usize>,
     native: bool,
     kind: TargetKind,
+    files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    /// 每次外部工具启动时，记录位置上已有的字节。
+    records_at_tool: Mutex<Vec<Vec<u8>>>,
+    /// 记录被清理前的最后一份字节。
+    finished_record: Mutex<Option<Vec<u8>>>,
 }
 
 impl Fake {
@@ -67,6 +73,9 @@ impl Fake {
             carrier_calls: Mutex::new(0),
             native: true,
             kind: TargetKind::Other,
+            files: Mutex::new(BTreeMap::new()),
+            records_at_tool: Mutex::new(Vec::new()),
+            finished_record: Mutex::new(None),
         }
     }
 
@@ -84,38 +93,79 @@ impl Fake {
     fn carrier_calls(&self) -> usize {
         *self.carrier_calls.lock().unwrap()
     }
+
+    fn records_at_tool(&self) -> Vec<Vec<u8>> {
+        self.records_at_tool.lock().unwrap().clone()
+    }
+
+    fn finished_record(&self) -> Option<Vec<u8>> {
+        self.finished_record.lock().unwrap().clone()
+    }
+
+    fn remaining_record(&self) -> Option<Vec<u8>> {
+        self.files.lock().unwrap().get(&record_path()).cloned()
+    }
+}
+
+/// 在线计划绑定的记录位置。
+fn record_path() -> PathBuf {
+    PathBuf::from("/state")
+        .join("images")
+        .join(diskedit::app::observe::records::hex16(IDENTITY))
+        .join(diskedit::app::observe::records::RECORD_FILE)
 }
 
 impl diskedit::platform::RecordStore for Fake {
     fn state_root(&self) -> Option<PathBuf> {
-        None
+        Some(PathBuf::from("/state"))
     }
 
     fn is_directory(&self, _path: &Path) -> bool {
-        false
+        true
     }
 
     fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
         Ok(Vec::new())
     }
 
-    fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
-        Ok(RecordEntry::Absent)
+    fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
+        Ok(match self.files.lock().unwrap().get(path).cloned() {
+            Some(bytes) => RecordEntry::Contents(bytes),
+            None => RecordEntry::Absent,
+        })
     }
 
-    fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+    fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
     }
 
-    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
         Ok(())
     }
 
-    fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
+    fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        let bytes = self.files.lock().unwrap().remove(path);
+        if let Some(bytes) = bytes {
+            *self.finished_record.lock().unwrap() = Some(bytes);
+        }
         Ok(())
     }
 
-    fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
+    fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+        let mut files = self.files.lock().unwrap();
+        if let Some(bytes) = files.remove(from) {
+            files.insert(to.to_path_buf(), bytes);
+        }
         Ok(())
     }
 
@@ -132,6 +182,10 @@ impl diskedit::platform::ToolRunner for Fake {
         _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         self.calls.lock().unwrap().push(program);
+        // 工具启动的那一刻记录里必须已有内容；把它原样留作断言依据。
+        if let Some(bytes) = self.files.lock().unwrap().get(&record_path()).cloned() {
+            self.records_at_tool.lock().unwrap().push(bytes);
+        }
         let reply = self
             .replies
             .lock()
@@ -371,11 +425,11 @@ fn an_online_filesystem_step_without_declared_regions_is_refused() {
     );
     assert!(matches!(
         Plan::external(vec![step.clone()], IDENTITY.try_strong().expect("强身份")),
-        Err(Refusal::PlanDigestMismatch)
+        Err(Refusal::PlanWriteStepWithoutRegion)
     ));
     assert!(matches!(
         Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), [0; 32]),
-        Err(Refusal::PlanDigestMismatch)
+        Err(Refusal::PlanWriteStepWithoutRegion)
     ));
 }
 
@@ -392,12 +446,71 @@ fn online_grow_succeeds_only_after_the_read_back_reaches_the_partition() {
 }
 
 #[test]
+fn an_online_tool_starts_only_after_the_irreversible_intent_is_recorded() {
+    let fake = Fake::new(vec![
+        Call::Exits(Some(0), String::new()),
+        Call::Exits(Some(0), geometry(65536, 1024)),
+    ]);
+    let outcome = filesystem::run_online(&fake, &plan());
+    assert_eq!(outcome.state(), ExecutionState::Committed);
+
+    let seen = fake.records_at_tool();
+    assert_eq!(seen.len(), 2, "两次外部工具启动前都必须已有记录");
+    for record in &seen {
+        let decoded = decode(record).expect("工具启动前的记录应可解码");
+        assert!(
+            decoded.body.target.matches(IDENTITY),
+            "记录必须绑定目标身份"
+        );
+        assert_eq!(decoded.frames.len(), 1, "回读确认之前不得出现完成帧");
+        let intent = &decoded.frames[0];
+        assert!(
+            intent.irreversible && !intent.completed,
+            "首帧必须是不完整的不可逆意图"
+        );
+        let text = String::from_utf8_lossy(&intent.intent);
+        assert!(text.contains("online-filesystem-resize"), "{text}");
+        assert!(
+            text.contains("bytes=67108864"),
+            "意图必须写明目标字节数：{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("tool=") && line.len() > "tool=".len()),
+            "意图必须写明将要运行的工具：{text}"
+        );
+    }
+
+    let finished = fake.finished_record().expect("完成并提交后应清理记录");
+    let decoded = decode(&finished).expect("清理前的记录应可解码");
+    assert_eq!(
+        decoded
+            .frames
+            .iter()
+            .filter(|frame| frame.irreversible && frame.completed)
+            .count(),
+        1,
+        "外部动作成功后只追加一条完成帧：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
 fn a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery() {
     let fake = Fake::new(vec![Call::Exits(None, String::new())]);
     let outcome = filesystem::run_online(&fake, &plan());
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
     assert_eq!(fake.calls(), vec![Program::Resize2fs]);
+    let record = fake
+        .remaining_record()
+        .expect("工具已启动但没有结局时，不可逆意图记录必须留在原处");
+    let decoded = decode(&record).expect("留下的记录应可解码");
+    assert!(
+        decoded.frames.last().is_some_and(|frame| !frame.completed),
+        "外部动作结局不明时不得落完成帧：{:?}",
+        decoded.frames
+    );
 }
 
 #[test]

@@ -46,6 +46,63 @@ pub struct GptCopy {
     pub state: GptState,
 }
 
+/// 一张 GPT 的条目数组位置与当前几何下的可落位区间。
+///
+/// 主数组位置直接取头字段 `partition_entry_lba`（解析已保证主副本该字段恰为 LBA 2），
+/// 备份数组按规范紧贴容器末端的备份头之前。可用区间同时受头声明与当前容器约束：
+/// 容器缩短后末 LBA 随之收紧，不会放行越过当前盘末的条目。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptArrayLayout {
+    /// 主条目数组起点 LBA。
+    pub primary_array_lba: u64,
+    /// 备份条目数组起点 LBA。
+    pub backup_array_lba: u64,
+    /// 条目数组占用的 LBA 数。
+    pub span: u64,
+    /// 首个可落位 LBA：不早于头声明的起点，也不早于主数组末端。
+    pub first_usable_lba: u64,
+    /// 最后可落位 LBA：不晚于头声明的末端，也不越过当前容器的备份数组。
+    pub last_usable_lba: u64,
+}
+
+impl GptArrayLayout {
+    /// 按头字段与当前容器几何算出数组位置与可落位区间。
+    pub fn for_table(
+        header: &GptHeader,
+        last_lba: u64,
+        sector_size: u64,
+    ) -> Result<Self, TableError> {
+        let span = entry_array_span(
+            header.number_of_partition_entries,
+            header.size_of_partition_entry,
+            sector_size,
+        )?;
+        let backup_array_lba = last_lba
+            .checked_sub(span)
+            .ok_or(TableError::InvalidGeometry(
+                "container too small for the backup entry array",
+            ))?;
+        let array_end = header
+            .partition_entry_lba
+            .checked_add(span)
+            .ok_or(TableError::InvalidGeometry("entry array range overflow"))?;
+        let first_usable_lba = header.first_usable_lba.max(array_end);
+        let capacity_last = backup_array_lba
+            .checked_sub(1)
+            .ok_or(TableError::InvalidGeometry(
+                "container too small for the usable range",
+            ))?;
+        let last_usable_lba = header.last_usable_lba.min(capacity_last);
+        Ok(Self {
+            primary_array_lba: header.partition_entry_lba,
+            backup_array_lba,
+            span,
+            first_usable_lba,
+            last_usable_lba,
+        })
+    }
+}
+
 /// 单份副本的解析结论。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedCopy {
@@ -109,6 +166,9 @@ pub fn parse_backup(
             }
             copy.header.primary_lba = PRIMARY_HEADER_LBA;
             copy.header.backup_lba = last_lba;
+            // 返回的副本描述规范的主表布局：主数组固定在 LBA 2。备份数组的位置在
+            // 野值校验中已确认为 `last_lba - span`，写回时按当前几何重新推导。
+            copy.header.partition_entry_lba = PRIMARY_ARRAY_LBA;
             copy.state = GptState::NeedsRepair {
                 cause: HeaderIssue::PrimaryUnreadable,
             };
@@ -262,6 +322,11 @@ pub fn validate_geometry(
     }
     match view {
         GptCopyKind::Primary => {
+            // 主数组只允许在 LBA 2：头里其余位置虽大于保护区，却不是规范布局，
+            // 按几何不成立拒绝，而不是接受后按别处读取。
+            if header.partition_entry_lba != PRIMARY_ARRAY_LBA {
+                return Err(invalid("primary entry array is not at LBA 2"));
+            }
             if array_end > header.first_usable_lba {
                 return Err(invalid("primary entry array overlaps the usable range"));
             }
@@ -441,6 +506,56 @@ mod tests {
             .serialize(SECTOR, &array[..128 * 128])
             .expect("序列化应成功");
         (primary, array.clone(), backup, array)
+    }
+
+    #[test]
+    fn a_primary_entry_array_off_lba_2_is_rejected() {
+        let last = 2047;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut header = primary_header(last, last, crc);
+        // 位置 3 仍越过保护区，但不是规范的主数组位置。
+        header.partition_entry_lba = 3;
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
+        assert_eq!(
+            parse_primary(&sector, &array, last, SS),
+            ParsedCopy::Damaged(TableError::InvalidGeometry(
+                "primary entry array is not at LBA 2"
+            ))
+        );
+    }
+
+    #[test]
+    fn the_array_layout_tracks_the_header_and_the_current_container() {
+        let header = primary_header(2047, 2047, 0);
+        let layout = GptArrayLayout::for_table(&header, 2047, SS).expect("几何应可计算");
+        assert_eq!(layout.primary_array_lba, PRIMARY_ARRAY_LBA);
+        assert_eq!(layout.backup_array_lba, 2047 - 32);
+        assert_eq!(layout.first_usable_lba, 34);
+        // 头声明的上界 2013 比容器允许的 2014 更紧，取较小者。
+        assert_eq!(layout.last_usable_lba, 2013);
+
+        // 容器缩小时，可用末端跟着收紧，不沿用头里的旧上界。
+        let shrunk = GptArrayLayout::for_table(&header, 800, SS).expect("几何应可计算");
+        assert_eq!(shrunk.backup_array_lba, 768);
+        assert_eq!(shrunk.last_usable_lba, 767);
+    }
+
+    #[test]
+    fn a_backup_copy_describes_the_canonical_primary_array_position() {
+        let last = 2047;
+        let (_, array, backup, backup_array) = pair(last);
+        let ParsedCopy::Usable(copy) = parse_backup(&backup, &backup_array, last, SS) else {
+            panic!("备份副本应可用");
+        };
+        // 返回的表以主布局描述：主数组固定在 LBA 2，备份数组位置写回时按几何重算。
+        assert_eq!(copy.header.partition_entry_lba, PRIMARY_ARRAY_LBA);
+        assert_eq!(
+            copy.entries,
+            parse_entries(&array, 128, 128).expect("条目应可解析")
+        );
     }
 
     #[test]

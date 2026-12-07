@@ -2,6 +2,7 @@
 //!
 //! 尺寸判据在 [`super::verify`]；swap 前提在 [`super::swap`]。
 
+use crate::app::decide::admission::usage::UsageReading;
 use crate::app::execute::ExecError;
 
 use std::path::Path;
@@ -9,9 +10,7 @@ use std::path::Path;
 use diskedit_core::fs::{FsKind, Program};
 
 use super::verify::{SizeDirection, ToolDisposition, run_outcome, verify_size};
-use crate::platform::{
-    Occupancy, Platform, ToolRun, ToolRunner, remove_empty_directory_best_effort,
-};
+use crate::platform::{Platform, ToolRun, ToolRunner, remove_empty_directory_best_effort};
 
 pub(super) fn btrfs_size(bytes: u64) -> String {
     format!("{}k", bytes / 1024)
@@ -137,11 +136,12 @@ pub(super) fn shrink(
         // 多设备 btrfs 收缩不受支持：任何成员设备都不能单独改小。占用证据在挂载前
         // 由目标自己的 superblock 给出，所以未挂载也能拒绝，且不写任何字节。
         FsKind::Btrfs => {
-            let evidence = match platform
+            let occupancy = platform
                 .occupancy(device)
-                .map_err(|error| (ExecError::from(error), false))?
-            {
-                Occupancy::Used { evidence } => {
+                .map_err(|error| (ExecError::from(error), false))?;
+            match UsageReading::of(&occupancy) {
+                UsageReading::Idle => {}
+                UsageReading::Occupied(evidence) => {
                     return Err((
                         ExecError::Occupied(format!(
                             "the btrfs filesystem is in use: {evidence}; unmount it first"
@@ -149,11 +149,17 @@ pub(super) fn shrink(
                         false,
                     ));
                 }
-                Occupancy::MultiDeviceBtrfsMember { evidence } => Some(evidence),
-                Occupancy::Idle => None,
+                UsageReading::MultiDeviceMember(evidence) => {
+                    return Err((
+                        ExecError::Unsupported(format!(
+                            "cannot shrink this btrfs filesystem: {evidence}"
+                        )),
+                        false,
+                    ));
+                }
                 // Unknown 不是空闲：无法证明安全时按拒绝处理，不能让"没看到占用"
                 // 冒充"没有占用"。
-                Occupancy::Unknown { why } => {
+                UsageReading::Unknown(why) => {
                     return Err((
                         ExecError::UsageUnknown(format!(
                             "cannot shrink this btrfs filesystem: {why}"
@@ -161,14 +167,6 @@ pub(super) fn shrink(
                         false,
                     ));
                 }
-            };
-            if let Some(evidence) = evidence {
-                return Err((
-                    ExecError::Unsupported(format!(
-                        "cannot shrink this btrfs filesystem: {evidence}"
-                    )),
-                    false,
-                ));
             }
             run_while_mounted(
                 platform,

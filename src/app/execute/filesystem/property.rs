@@ -13,9 +13,10 @@ use crate::platform::{Platform, ToolOutcome, ToolRunner};
 
 /// 写一次内容属性：按内容与请求形态选工具，写入后按档案登记的回读出口核对。
 ///
-/// 工具退 0 不等于写了盘：卷标写后用同族读回命令读出目标上的实际标签并与请求值比对；
-/// UUID 同样读回比对（显式值相等，生成值与写前不同）。回读程序、旗标与解析策略全部来自
-/// 档案；回读失败、输出解析不出或比对不一致，都按事后条件不成立交回，不宣布成功。
+/// 没有登记回读出口的内容类别在写入前就拒绝；有回读出口时，工具退 0 也不等于写了盘：
+/// 卷标写后用同族读回命令读出目标上的实际标签并与请求值比对；UUID 同样读回比对
+/// （显式值相等，生成值与写前不同）。回读程序、旗标与解析策略全部来自档案；
+/// 回读失败、输出解析不出或比对不一致，都按事后条件不成立交回，不宣布成功。
 pub(super) fn set_property(
     platform: &dyn Platform,
     device: &Path,
@@ -32,6 +33,11 @@ pub(super) fn set_property(
             true,
         )
     })?;
+    // 任何属性写入都必须有读回出口，否则写完无法证明目标上的值已经变了。
+    // 在调用写工具之前就按内容类型拒绝，不能先写再当作成功返回。
+    if !readback_available(property, content, device) {
+        return Err((no_readback_error(property, content), false));
+    }
     run_checked(platform, program, &args)
         .map(|_| ())
         .map_err(|(error, _)| (error, true))?;
@@ -39,9 +45,8 @@ pub(super) fn set_property(
         verify_label(platform, device, content, value)?;
         return Ok(());
     }
-    let Some((read_program, read_args)) = uuid_read_invocation(content, device) else {
-        return Ok(());
-    };
+    let (read_program, read_args) = uuid_read_invocation(content, device)
+        .ok_or_else(|| (no_readback_error(property, content), true))?;
     let run = platform
         .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| (ExecError::from(error), true))?;
@@ -73,6 +78,30 @@ pub(super) fn set_property(
             true,
         )
     })
+}
+
+/// 该属性在内容类型上是否有读回出口；没有就不能开始写。
+pub(super) fn readback_available(
+    property: ContentProperty,
+    content: ContentKind,
+    device: &Path,
+) -> bool {
+    match property {
+        ContentProperty::Label => label_read_invocation(content, device).is_some(),
+        ContentProperty::Uuid => uuid_read_invocation(content, device).is_some(),
+    }
+}
+
+/// 缺读回出口时的拒绝：点名内容类型与属性，说明拒绝发生在写入之前。
+pub(super) fn no_readback_error(property: ContentProperty, content: ContentKind) -> ExecError {
+    let what = match property {
+        ContentProperty::Label => "label",
+        ContentProperty::Uuid => "UUID",
+    };
+    ExecError::InvalidPlan(format!(
+        "{} has no read-back command for a {what} write; refusing to write a value that cannot be confirmed",
+        content.as_str()
+    ))
 }
 
 /// 卷标写后核对：走档案登记的同族读回命令，读出目标上的实际标签并与请求值比对。
@@ -699,6 +728,31 @@ mod tests {
             Some("4d4f4e4b000040008000000000000000")
         );
         assert!(uuid_from_output(ContentKind::Filesystem(FsKind::Ntfs), "").is_none());
+    }
+
+    #[test]
+    fn an_attribute_without_a_read_back_is_refused_before_any_write() {
+        // ntfs 的 serial 只有 `--new-serial` 写命令，没有回读出口：必须在动盘前
+        // 按"内容类型不支持读回"拒绝，而不是写完直接返回成功。
+        let probe = crate::platform::testing::FakePlatform::with_replies(Vec::new());
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Uuid,
+            &PropertyValue::Generate,
+            ContentKind::Filesystem(FsKind::Ntfs),
+            None,
+        );
+        let Err((ExecError::InvalidPlan(why), _)) = result else {
+            panic!("无可读回出口的属性写入必须在写前拒绝：{result:?}");
+        };
+        assert!(why.contains("read-back"), "{why}");
+        assert!(why.contains("ntfs"), "{why}");
+        assert!(
+            probe.calls().is_empty(),
+            "拒绝发生在写入前，外部程序不得被调用：{:?}",
+            probe.calls()
+        );
     }
 
     #[test]

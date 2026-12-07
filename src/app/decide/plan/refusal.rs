@@ -16,6 +16,14 @@ pub enum Refusal {
     IdentityChanged,
     /// 计划摘要与步骤不符，内部不一致。
     PlanDigestMismatch,
+    /// 计划为空，没有任何可执行步骤。
+    PlanEmpty,
+    /// 计划里有多个 LVM 步骤，收缩链与增长链会互相改写元数据。
+    PlanMultipleLvmSteps,
+    /// 计划里重复出现同一步骤，执行时会重复写同一区间。
+    PlanDuplicateStep,
+    /// 写目标字节的步骤没有声明区间，计划说不清要写到哪里。
+    PlanWriteStepWithoutRegion,
     /// 占用状态未知，不能证明目标空闲。
     OccupancyUnknown { why: String },
     /// 目标被占用。
@@ -100,6 +108,12 @@ impl Refusal {
             }
             Self::IdentityChanged => "target changed after planning; rerun to observe it again",
             Self::PlanDigestMismatch => "plan mismatch; abandon this run and regenerate the plan",
+            Self::PlanEmpty => "regenerate the plan with at least one executable step",
+            Self::PlanMultipleLvmSteps => "regenerate the plan with a single LVM step",
+            Self::PlanDuplicateStep => "regenerate the plan without repeating a step",
+            Self::PlanWriteStepWithoutRegion => {
+                "regenerate the plan with the region each target-write step covers"
+            }
             Self::OccupancyUnknown { .. } => {
                 "unmount or release the usage first, then inspect the usage source and retry"
             }
@@ -205,8 +219,19 @@ impl Refusal {
                 "the target is not the object the plan was made for".to_owned()
             }
             Self::PlanDigestMismatch => {
-                "the plan is not self-consistent: it is empty, repeats a step, or no longer matches \
-                 its digest"
+                "the plan no longer matches its digest".to_owned()
+            }
+            Self::PlanEmpty => "the plan is empty: there is nothing to execute".to_owned(),
+            Self::PlanMultipleLvmSteps => {
+                "the plan carries more than one LVM step; PV shrink and grow chains must not run together"
+                    .to_owned()
+            }
+            Self::PlanDuplicateStep => {
+                "the plan repeats a step; executing it twice would write the same region twice"
+                    .to_owned()
+            }
+            Self::PlanWriteStepWithoutRegion => {
+                "a step that writes target bytes declares no region, so the plan cannot say where it writes"
                     .to_owned()
             }
             Self::OccupancyUnknown { why } => format!("usage of the target is unknown: {why}"),

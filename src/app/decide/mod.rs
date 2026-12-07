@@ -23,8 +23,8 @@ pub use report_value::Report;
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::{Region, RegionError};
 
-use crate::app::observe::{PartitionUsageFacts, Probe};
-use crate::platform::{Occupancy, PartitionMount};
+use crate::app::observe::PartitionUsageFacts;
+use crate::platform::Occupancy;
 
 /// 1 MiB 的字节数。
 pub(crate) const MIB: u64 = 1024 * 1024;
@@ -85,128 +85,6 @@ pub enum OccupancyScope {
     TargetLvm,
     /// 目标本身优先；其结论为空闲时取该分区的设备节点（PV 的分区级持有者）。
     TargetThenPartition { number: u32 },
-}
-
-/// 占用三态的统一准入：只有确定空闲放行。
-///
-/// 整目标 `Used` 与 `Unknown`、分区挂载/swap/holders 的 `Used` 与 `Unknown` 都拒绝；
-/// 只有 `Idle`/`Known(NotMounted|false|Idle)` 才继续。所有写入口都走这里，不各写一份。
-pub(crate) fn admit_usage(
-    occupancy: &Occupancy,
-    partition: Option<&PartitionUsageFacts>,
-) -> Option<Refusal> {
-    admit_whole_occupancy(occupancy).or_else(|| partition.and_then(admit_partition_usage))
-}
-
-/// 整目标占用：`Used`、多设备 btrfs 成员与 `Unknown` 都拒绝。
-pub(crate) fn admit_whole_occupancy(occupancy: &Occupancy) -> Option<Refusal> {
-    match occupancy {
-        Occupancy::Idle => None,
-        Occupancy::Used { evidence } => Some(Refusal::Occupied {
-            evidence: evidence.clone(),
-        }),
-        Occupancy::MultiDeviceBtrfsMember { evidence } => {
-            Some(multi_device_member_refusal("writing this target", evidence))
-        }
-        Occupancy::Unknown { why } => Some(Refusal::OccupancyUnknown { why: why.clone() }),
-    }
-}
-
-/// 多设备 btrfs 成员：能力边界，按内容不支持拒绝（退出码 6），不是使用拒绝。
-pub(crate) fn multi_device_member_refusal(what: &str, evidence: &str) -> Refusal {
-    Refusal::ContentUnsupported {
-        what: what.to_owned(),
-        why: format!("a multi-device btrfs member cannot be written alone: {evidence}"),
-    }
-}
-
-/// 分区级使用：`Device` 核挂载、swap、holders 三项，`ImageContent` 只核内容占用。
-pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<Refusal> {
-    match usage {
-        PartitionUsageFacts::Device {
-            number,
-            mount,
-            swap_active,
-            occupancy,
-        } => admit_partition_mount(*number, mount, false)
-            .or_else(|| admit_partition_swap(*number, swap_active))
-            .or_else(|| admit_partition_occupancy(*number, occupancy)),
-        PartitionUsageFacts::ImageContent {
-            number, occupancy, ..
-        } => admit_partition_occupancy(*number, occupancy),
-    }
-}
-
-/// 分区挂载：`Unknown` 拒绝；`Elsewhere`/`Ambiguous` 拒绝；`Here` 仅在线路径允许。
-pub(crate) fn admit_partition_mount(
-    number: u32,
-    mount: &Probe<PartitionMount>,
-    allow_here: bool,
-) -> Option<Refusal> {
-    match mount {
-        Probe::Unknown { why } => Some(Refusal::OccupancyUnknown {
-            why: format!("partition #{number} mount state is unknown: {why}"),
-        }),
-        Probe::Known(PartitionMount::NotMounted) => None,
-        Probe::Known(PartitionMount::Here { .. }) if allow_here => None,
-        Probe::Known(PartitionMount::Here { mount_point }) => Some(Refusal::Occupied {
-            evidence: format!(
-                "partition #{number} is mounted at {}",
-                mount_point.display()
-            ),
-        }),
-        Probe::Known(PartitionMount::Elsewhere { mount_point, pid }) => Some(Refusal::TableEdit {
-            why: format!(
-                "partition {number} is mounted at {} in another mount namespace{} — it cannot be \
-                 resized from this one; unmount it there or run inside that namespace",
-                mount_point.display(),
-                match pid {
-                    Some(pid) => format!(" (pid {pid})"),
-                    None => " (the namespace id could not be determined)".to_owned(),
-                }
-            ),
-        }),
-        Probe::Known(PartitionMount::Ambiguous) => Some(Refusal::TableEdit {
-            why: "the partition has more than one mount record in this namespace — unmount the \
-                  stacked layers and retry"
-                .to_owned(),
-        }),
-    }
-}
-
-/// 分区活动 swap：`Unknown` 与活动 swap 都拒绝。
-pub(crate) fn admit_partition_swap(number: u32, swap_active: &Probe<bool>) -> Option<Refusal> {
-    match swap_active {
-        Probe::Unknown { why } => Some(Refusal::OccupancyUnknown {
-            why: format!("partition #{number} swap state is unknown: {why}"),
-        }),
-        Probe::Known(true) => Some(Refusal::Occupied {
-            evidence: format!("partition #{number} is active swap"),
-        }),
-        Probe::Known(false) => None,
-    }
-}
-
-/// 分区设备占用：`Unknown`、`Used`、以及内层 `Unknown` 都拒绝。
-pub(crate) fn admit_partition_occupancy(
-    number: u32,
-    occupancy: &Probe<Occupancy>,
-) -> Option<Refusal> {
-    match occupancy {
-        Probe::Unknown { why } => Some(Refusal::OccupancyUnknown {
-            why: format!("partition #{number} usage is unknown: {why}"),
-        }),
-        Probe::Known(Occupancy::Idle) => None,
-        Probe::Known(Occupancy::Used { evidence }) => Some(Refusal::Occupied {
-            evidence: evidence.clone(),
-        }),
-        Probe::Known(Occupancy::MultiDeviceBtrfsMember { evidence }) => {
-            Some(multi_device_member_refusal("writing this target", evidence))
-        }
-        Probe::Known(Occupancy::Unknown { why }) => {
-            Some(Refusal::OccupancyUnknown { why: why.clone() })
-        }
-    }
 }
 
 /// 一次判定的结果。

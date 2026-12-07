@@ -302,10 +302,10 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
     };
     tool_stdout(platform, Program::Pvresize, &[dev.to_string()])?;
     let report = pv_size_report(platform, dev)?;
-    if report.dev_size < chain.expected_bytes {
+    if report.pv_size < chain.expected_bytes {
         return Err(LvmError::Failed(format!(
-            "PV resize: {dev} reports dev_size {} bytes, below the resized partition ({} bytes) — the PV did not absorb the resize",
-            report.dev_size, chain.expected_bytes
+            "PV resize: {dev} reports pv_size {} bytes, below the resized partition ({} bytes) — the PV did not absorb the resize",
+            report.pv_size, chain.expected_bytes
         )));
     }
     let Some(selection) = selection else {
@@ -367,7 +367,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
 }
 
 /// 缩容方向的 PV 链：把 PV 元数据缩到 `bytes` 字节（调用方先证明已分配 extent 都在其内）。
-fn shrink_pv<P: ToolRunner + ?Sized>(
+fn shrink_pv<P: ToolRunner + TargetIo + ?Sized>(
     platform: &P,
     part_dev: &Path,
     bytes: u64,
@@ -385,6 +385,15 @@ fn shrink_pv<P: ToolRunner + ?Sized>(
             dev.to_string(),
         ],
     )?;
+    // 工具退 0 只说明它接受了请求；PV 元数据是否真的缩到目标以内，必须重读
+    // `pvs` 的 pv_size 才能证明。读回失败或仍大于目标都不能宣布成功。
+    let report = pv_size_report(platform, dev)?;
+    if report.pv_size > bytes {
+        return Err(LvmError::Failed(format!(
+            "PV shrink: {dev} reports pv_size {} bytes, above the shrink target {bytes} bytes — the PV did not shrink",
+            report.pv_size
+        )));
+    }
     Ok(())
 }
 
@@ -467,5 +476,103 @@ mod tests {
         assert!(!growth_reached(1023, 1024));
         assert!(growth_reached(1024, 1024));
         assert!(growth_reached(2048, 1024));
+    }
+
+    fn pv_platform(
+        replies: Vec<crate::platform::ToolRun>,
+    ) -> crate::platform::testing::FakePlatform {
+        let mut platform = crate::platform::testing::FakePlatform::with_replies(replies);
+        platform.device_match = crate::platform::DeviceMatch::Same;
+        platform
+    }
+
+    fn pvs_row(dev_size: u64, pv_size: u64) -> String {
+        format!("fake-pv|{dev_size}|{pv_size}|1048576|2|0\n")
+    }
+
+    fn tool(outcome: crate::platform::ToolOutcome, stdout: &str) -> crate::platform::ToolRun {
+        crate::platform::ToolRun {
+            outcome,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_grow_chain_judges_the_pv_size_not_the_device_size() {
+        // dev_size 已经覆盖新分区，但 pv_size 没吸收：必须以 pv_size 判失败。
+        let platform = pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(8_388_608, 4_194_304),
+            ),
+        ]);
+        let error = grow_chain(
+            &platform,
+            &GrowRequest {
+                part_dev: Path::new("fake-pv"),
+                expected_bytes: 8_388_608,
+                delta_bytes: 0,
+                grow_lv: false,
+                want_lv: None,
+            },
+        )
+        .expect_err("pv_size 低于新分区必须失败");
+        assert!(error.to_string().contains("pv_size"), "{error}");
+    }
+
+    #[test]
+    fn a_grow_chain_succeeds_only_when_the_pv_absorbed_the_resize() {
+        let platform = pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(8_388_608, 8_388_608),
+            ),
+        ]);
+        grow_chain(
+            &platform,
+            &GrowRequest {
+                part_dev: Path::new("fake-pv"),
+                expected_bytes: 8_388_608,
+                delta_bytes: 0,
+                grow_lv: false,
+                want_lv: None,
+            },
+        )
+        .expect("pv_size 达到目标应成立");
+    }
+
+    #[test]
+    fn a_shrink_reads_the_pv_size_back_before_reporting_success() {
+        let too_large = pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(8_388_608, 5_242_880),
+            ),
+        ]);
+        let error = shrink_pv(&too_large, Path::new("fake-pv"), 4_194_304)
+            .expect_err("写工具退 0 但 pv_size 仍大于目标必须失败");
+        assert!(error.to_string().contains("did not shrink"), "{error}");
+
+        let read_back_failed = pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(crate::platform::ToolOutcome::Failed(1), ""),
+        ]);
+        assert!(
+            shrink_pv(&read_back_failed, Path::new("fake-pv"), 4_194_304).is_err(),
+            "读回失败不得当作成功"
+        );
+
+        let shrunk = pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(8_388_608, 4_194_304),
+            ),
+        ]);
+        shrink_pv(&shrunk, Path::new("fake-pv"), 4_194_304).expect("pv_size 不超过目标应成立");
     }
 }

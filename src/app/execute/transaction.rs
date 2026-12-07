@@ -94,6 +94,10 @@ pub struct RecordSession<'a> {
     /// 复用的记录已有这么多帧。
     sequence: u32,
     registered: bool,
+    /// 记录由本会话新建；续跑读到的记录为假，不能被当成"本次尚未开始"的证据。
+    fresh: bool,
+    /// 已经落过不可逆完成帧；重复调用不再追加第二帧。
+    completed_irreversible: bool,
 }
 
 impl<'a> RecordSession<'a> {
@@ -118,6 +122,8 @@ impl<'a> RecordSession<'a> {
         let expected_generation = length_generation(total_bytes);
         let mut pending = None;
         let mut sequence = 0;
+        let mut fresh = true;
+        let mut completed_irreversible = false;
         if let Some(bytes) =
             crate::app::observe::records::read_bytes(platform, &file).map_err(ExecError::from)?
             && !bytes.is_empty()
@@ -149,6 +155,13 @@ impl<'a> RecordSession<'a> {
                 pending = Some(decoded.body.plan_digest);
                 sequence = u32::try_from(decoded.frames.len())
                     .map_err(|_| ExecError::Record("record has too many frames".to_owned()))?;
+                fresh = false;
+                // 续跑的记录可能已经带着上一次外部动作成功后的完成帧；再调
+                // `complete_irreversible` 时不能追加第二个。
+                completed_irreversible = decoded
+                    .frames
+                    .iter()
+                    .any(|frame| frame.irreversible && frame.completed);
             }
         }
         Ok(Self {
@@ -163,6 +176,8 @@ impl<'a> RecordSession<'a> {
             pending,
             sequence,
             registered: false,
+            fresh,
+            completed_irreversible,
         })
     }
 
@@ -272,13 +287,38 @@ impl<'a> RecordSession<'a> {
     /// `begin_irreversible` 落下的意图帧是 `completed:false`：中断时恢复器无法
     /// 判断外部动作是否已发生。驱动在外部动作成功后调用本方法把完成标记落盘，
     /// 恢复器据此把"已完成的不可逆步骤"与"未完成的不可逆步骤"分开。
+    ///
+    /// 完成帧只能出现一次：重复调用是无操作，续跑读到的记录若已带完成帧也同样
+    /// 不再追加，避免同一条记录里出现多个完成帧。
     pub fn complete_irreversible(&mut self) -> Result<(), ExecError> {
         if !self.registered {
             return Err(ExecError::Record(
                 "no irreversible step was declared".to_owned(),
             ));
         }
-        self.append_frame(FrameKind::Progress, true, true, Vec::new())
+        if self.completed_irreversible {
+            return Ok(());
+        }
+        self.append_frame(FrameKind::Progress, true, true, Vec::new())?;
+        self.completed_irreversible = true;
+        Ok(())
+    }
+
+    /// 外部动作尚未开始时撤回本会话刚写下的意图帧。
+    ///
+    /// 只有本会话新建的记录才能撤回；续跑读到的记录可能来自上一次已经动过目标的
+    /// 执行，必须原样留给恢复流程。撤回后记录位置回到"没有记录"，因为可以证明
+    /// 这次外部动作从未启动、目标字节没有改变。
+    pub fn discard_unstarted(&mut self) -> Result<(), ExecError> {
+        if !self.fresh || !self.registered {
+            return Ok(());
+        }
+        self.platform
+            .remove_record(&self.file)
+            .map_err(ExecError::from)?;
+        self.registered = false;
+        self.pending = None;
+        Ok(())
     }
 
     /// 追加一帧并同步记录文件；头部前缀保持不变。
@@ -529,6 +569,59 @@ mod tests {
             "外部成功后必须留下已完成的不可逆标记：{:?}",
             decoded.frames
         );
+    }
+
+    #[test]
+    fn completing_an_irreversible_step_twice_records_exactly_one_frame() {
+        let memory = Memory::default();
+        let plan = [0x34u8; 32];
+        let mut session =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        session
+            .begin_irreversible(plan, b"filesystem")
+            .expect("不可逆意图应落盘");
+        session.complete_irreversible().expect("完成标记应落盘");
+        let after_first = memory.bytes();
+
+        session
+            .complete_irreversible()
+            .expect("重复调用必须幂等，不得追加第二个完成帧");
+        assert_eq!(memory.bytes(), after_first, "重复调用不得改写记录字节");
+        let decoded = record::decode(&memory.bytes()).expect("记录应可解码");
+        assert_eq!(
+            decoded.frames.len(),
+            2,
+            "记录里只能有一条意图帧和一条完成帧：{:?}",
+            decoded.frames
+        );
+        assert!(
+            decoded.frames[1].completed && decoded.frames[1].irreversible,
+            "唯一完成帧必须标记为已完成且不可逆"
+        );
+    }
+
+    #[test]
+    fn resuming_after_a_completion_does_not_append_a_second_one() {
+        let memory = Memory::default();
+        let plan = [0x35u8; 32];
+        let mut first = RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        first
+            .begin_irreversible(plan, b"filesystem")
+            .expect("不可逆意图应落盘");
+        first.complete_irreversible().expect("完成标记应落盘");
+        drop(first);
+
+        let mut second =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+        assert!(second.resumed(), "完成帧仍在记录里，应判为续跑");
+        second
+            .begin_irreversible(plan, b"filesystem")
+            .expect("同计划续跑应被接受");
+        second
+            .complete_irreversible()
+            .expect("记录已带完成帧时不得再追加");
+        let decoded = record::decode(&memory.bytes()).expect("记录应可解码");
+        assert_eq!(decoded.frames.len(), 2, "续跑不得追加第二个完成帧");
     }
 
     #[test]

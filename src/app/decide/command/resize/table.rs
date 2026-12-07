@@ -507,7 +507,38 @@ pub(super) fn resolve_end(resize: &ResizeRequest, context: EndContext) -> Result
             "`resize` needs a size, --end or --grow-to-end",
         ));
     };
+    // 方向由用户在未对齐的终点上请求的方向决定；对齐只能在不改变方向的前提下
+    // 调整终点。下取整可能把扩容拉回旧终点、把收缩推到旧终点之外，若照对齐结果
+    // 反推 grow/shrink，用户请求扩容会被静默执行成收缩。
+    let requested_end = end;
+    let requested = requested_end.cmp(&old_end);
     let end = align_down(end, resize.align, sector)?;
+    if requested == std::cmp::Ordering::Greater && end <= old_end {
+        return Err(Refusal::TableEdit {
+            why: format!(
+                "the requested grow to LBA {requested_end} cannot be aligned down without \
+                 landing at or before the current end {old_end} (aligned end {end}) — refusing \
+                 to shrink instead"
+            ),
+        });
+    }
+    if requested == std::cmp::Ordering::Less && end >= old_end {
+        return Err(Refusal::TableEdit {
+            why: format!(
+                "the requested shrink below LBA {old_end} cannot be aligned down without \
+                 landing at or after the current end {old_end} (aligned end {end}) — refusing to \
+                 grow instead"
+            ),
+        });
+    }
+    if requested == std::cmp::Ordering::Equal && end != old_end {
+        return Err(Refusal::TableEdit {
+            why: format!(
+                "the request lands on the current end {old_end}, but alignment moves it to \
+                 {end}; refusing to change the partition size in either direction"
+            ),
+        });
+    }
     if end > last_usable {
         return Err(Refusal::TableEdit {
             why: format!("the requested end {end} is past the last usable LBA {last_usable}"),
@@ -620,7 +651,10 @@ pub(super) fn table_step(
 /// 无分区表（superfloppy）的 resize：文件系统占整盘，唯一有意义的动作是把它撑到
 /// 容器末端；缩与"超过容器"都无分区边界可依，拒绝。
 pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
-    if let Some(refusal) = super::super::super::admit_whole_occupancy(&snapshot.occupancy) {
+    if let Some(refusal) = crate::app::decide::admission::usage::admit_whole_occupancy(
+        "writing this target",
+        &snapshot.occupancy,
+    ) {
         return Decision::Refuse(refusal);
     }
     if let Some(selector) = resize.partition {
@@ -838,16 +872,19 @@ pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> 
     // 下面两条成因的文案写明被占用的分区号；选中分区读不到时不在这里判断，
     // 交给调用方按既有的"分区缺失/无表"拒绝路径。
     let number = selected.map(|partition| partition.number)?;
-    super::super::super::admit_whole_occupancy(&snapshot.occupancy)?;
+    crate::app::decide::admission::usage::admit_whole_occupancy(
+        "writing this target",
+        &snapshot.occupancy,
+    )?;
     match usage {
         Some(usage) => {
             // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
             // swap 与未知都拒绝。
             if let Some(mount) = usage.mount() {
-                super::super::super::admit_partition_mount(number, mount, true)?;
+                crate::app::decide::admission::usage::admit_partition_mount(number, mount, true)?;
             }
             if let Some(swap_active) = usage.swap_active() {
-                super::super::super::admit_partition_swap(number, swap_active)?;
+                crate::app::decide::admission::usage::admit_partition_swap(number, swap_active)?;
             }
         }
         // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。
@@ -944,5 +981,73 @@ mod tests {
             "不整倍的对齐单位不能悄悄降级"
         );
         assert!(align_down(1000, Some(MIB), 0).is_err(), "零扇区必须拒绝");
+    }
+
+    fn resize_request(size: Option<SizeSpec>) -> ResizeRequest {
+        ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size,
+            end: None,
+            grow_to_end: false,
+            align: Some(2 * MIB),
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: true,
+            fs_only: false,
+            dry_run: false,
+        }
+    }
+
+    fn context() -> EndContext {
+        EndContext {
+            start: 2048,
+            old_end: 5000,
+            current: (5000 - 2048 + 1) * 512,
+            free: 0,
+            sector: 512,
+            last_usable: 10_000,
+            grow_ceiling: None,
+        }
+    }
+
+    #[test]
+    fn a_grow_aligned_back_onto_the_old_end_is_refused_instead_of_shrinking() {
+        // 请求只增一个扇区（5000 -> 5001），但 2 MiB 对齐把它下取整到 4096，
+        // 落在旧终点之前。方向必须按未对齐的请求判定，不能静默改判成收缩。
+        let request = resize_request(Some(SizeSpec::Delta {
+            grow: true,
+            bytes: 512,
+        }));
+        let refusal = resolve_end(&request, context()).expect_err("扩容被对齐成收缩必须拒绝");
+        let Refusal::TableEdit { why } = refusal else {
+            panic!("应作为表编辑拒绝");
+        };
+        assert!(why.contains("refusing to shrink"), "{why}");
+        assert!(why.contains("5001"), "文案应给出用户请求的终点：{why}");
+    }
+
+    #[test]
+    fn a_grow_that_stays_above_the_old_end_after_alignment_is_accepted() {
+        let mut request = resize_request(None);
+        request.end = Some(8193);
+        assert_eq!(
+            resolve_end(&request, context()).expect("对齐后仍大于旧终点应成立"),
+            8192
+        );
+    }
+
+    #[test]
+    fn an_unchanged_end_moved_by_alignment_is_refused() {
+        // 请求落在旧终点上，对齐却把它挪到别处：既不是扩容也不是收缩，不能静默
+        // 变成一次改尺寸。
+        let mut request = resize_request(None);
+        request.end = Some(5000);
+        let refusal = resolve_end(&request, context()).expect_err("无改动的终点被对齐挪走必须拒绝");
+        let Refusal::TableEdit { why } = refusal else {
+            panic!("应作为表编辑拒绝");
+        };
+        assert!(why.contains("either direction"), "{why}");
     }
 }
