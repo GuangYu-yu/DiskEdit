@@ -69,6 +69,28 @@ fn json_escape(text: &str) -> String {
     out
 }
 
+/// 一行只由反引号标识符与逗号分隔符组成时，它是机器清单（如程序名录），
+/// 不属于译文：两侧必须逐字相同，语言无关。
+fn is_machine_list(line: &str) -> bool {
+    let mut rest = line.trim();
+    loop {
+        let Some(after_open) = rest.strip_prefix('`') else {
+            return false;
+        };
+        let Some(close) = after_open.find('`') else {
+            return false;
+        };
+        rest = after_open[close + 1..].trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(after_comma) = rest.strip_prefix(',') else {
+            return false;
+        };
+        rest = after_comma.trim_start();
+    }
+}
+
 /// 生成双语对照表：英文生成物与中文译本的每一段一一对应，段序与段落数一致。
 ///
 /// `pairs` 是 `(英文路径, 英文正文, 中文路径, 中文正文)`。不对齐即 panic——
@@ -111,6 +133,15 @@ pub fn i18n_catalogue(pairs: &[(&str, &str, &str, &str)]) -> String {
                 en.paragraphs.len(),
                 zh.paragraphs.len()
             );
+            for (en_paragraph, zh_paragraph) in en.paragraphs.iter().zip(&zh.paragraphs) {
+                if is_machine_list(en_paragraph) {
+                    assert_eq!(
+                        en_paragraph, zh_paragraph,
+                        "{} 的机器清单与 {} 不一致——这类行不翻译，必须逐字抄成同一行",
+                        zh_path, en_path
+                    );
+                }
+            }
             out.push_str(&format!(
                 "        {{ \"en\": \"{}\", \"zh\": \"{}\", \"paragraphs\": {} }}{}\n",
                 json_escape(en.heading),

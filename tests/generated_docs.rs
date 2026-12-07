@@ -65,7 +65,11 @@ fn i18n_catalogue(pairs: &[(&str, &str, &str, &str)]) -> String {
         .write_all(payload.as_bytes())
         .expect("写入对照对");
     let output = child.wait_with_output().expect("等待 docsgen");
-    assert!(output.status.success(), "docsgen --i18n 失败");
+    assert!(
+        output.status.success(),
+        "docsgen --i18n 失败：{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     String::from_utf8(output.stdout).expect("目录应为 UTF-8")
 }
 
