@@ -1,7 +1,7 @@
 {
   "generated_by": "docsgen",
   "note": "Bilingual section ledger: every English section needs a Chinese section in the same order with the same paragraph count. Generated file; do not edit by hand.",
-  "regenerate": "DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs",
+  "regenerate": "cargo run --bin docsgen -- --write",
   "documents": [
     {
       "en": "docs/en/reference.md",
@@ -27,15 +27,6 @@
         { "en": "### `new`", "zh": "### `new`", "paragraphs": 3 },
         { "en": "### `add`", "zh": "### `add`", "paragraphs": 3 },
         { "en": "## options", "zh": "## 选项", "paragraphs": 1 }
-      ]
-    },
-    {
-      "en": "docs/en/capability-matrix.md",
-      "zh": "docs/zh/capability-matrix.md",
-      "sections": [
-        { "en": "# DiskEdit capability matrix", "zh": "# DiskEdit 能力矩阵", "paragraphs": 2 },
-        { "en": "## Programs", "zh": "## 程序", "paragraphs": 2 },
-        { "en": "## Runtime gate", "zh": "## Runtime gate", "paragraphs": 2 }
       ]
     },
     {

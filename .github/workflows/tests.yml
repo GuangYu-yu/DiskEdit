@@ -47,6 +47,13 @@ jobs:
       - run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
       - run: cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings
       - run: cargo clippy --workspace --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
+      # 文档内联链接可解析闸：文档内联链接必须可解析。RUSTDOCFLAGS 把 broken_intra_doc_links 升为错误；
+      # 私有项不对外，公开文档不链私有项；补 --document-private-items 会把私有项纳入
+      # 文档构建、扩大文档面，故不补该开关，也不在这里把 private_intra_doc_links 一并升级。
+      - name: 文档链接检查
+        env:
+          RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links"
+        run: cargo doc --no-deps --workspace
       - run: cargo fmt --all --check
 
   cargo-test:

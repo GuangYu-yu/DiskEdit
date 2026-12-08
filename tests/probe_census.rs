@@ -1,4 +1,4 @@
-//! R9 探测裸 bool 的消费方向 Census。
+//! 探测裸 `bool` 的消费方向 Census。
 //!
 //! `tool_available` / `filesystem_ready` / `is_directory` / `is_partition_node` 仍返回
 //! 裸 `bool`：探测失败折成 `false`。本闸登记 `src/` 里每一个消费点及其允许的形态，

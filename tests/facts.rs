@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 
 use diskedit::app::cli::declared_entries;
 use diskedit::app::report::LayoutField;
-use diskedit_core::fs::{ContentKind, FsKind};
+use diskedit_core::fs::{ContentKind, FsKind, Program};
 
 mod support;
-
 /// 可枚举的面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Face {
@@ -721,4 +720,73 @@ fn enumerated_names_are_unique() {
             .collect(),
     );
     assert_unique("Command", declared_entries().map(str::to_owned).collect());
+}
+
+/// 从净化器后的源码文本抽取所有 `ProgramKind::<名称>` 中的名称。
+fn program_kind_tokens(code: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("ProgramKind::") {
+        rest = &rest[at + "ProgramKind::".len()..];
+        let end = rest
+            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .unwrap_or(rest.len());
+        names.push(rest[..end].to_owned());
+        rest = &rest[end..];
+    }
+    names
+}
+
+#[test]
+fn tools_table_covers_every_program_identity_exactly_once() {
+    let base = root();
+    let tools = base.join("src/platform/linux/tools.rs");
+    let text = std::fs::read_to_string(&tools).expect("linux/tools.rs 可读");
+    // 只扫 TOOLS 表声明区域；表外的计数断言引用 `ProgramKind::COUNT`，不是身份行。
+    let start = text.find("const TOOLS:").expect("缺少 TOOLS 表");
+    let end = text[start..].find("];").expect("TOOLS 表右括号") + start;
+    let rows = program_kind_tokens(&support::code_only(&text[start..end]));
+
+    let expected: BTreeSet<String> = Program::ALL
+        .iter()
+        .map(|program| format!("{:?}", program.kind()))
+        .collect();
+
+    let mut actual: BTreeSet<String> = BTreeSet::new();
+    let mut duplicates: Vec<String> = Vec::new();
+    for name in &rows {
+        if !actual.insert(name.clone()) {
+            duplicates.push(name.clone());
+        }
+    }
+
+    let missing: Vec<&str> = expected
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !actual.contains(*name))
+        .collect();
+    let extra: Vec<&str> = actual
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !expected.contains(*name))
+        .collect();
+
+    let mut errors = Vec::new();
+    if rows.len() != Program::COUNT {
+        errors.push(format!(
+            "TOOLS 表行数 {} 与登记身份数 {} 不一致",
+            rows.len(),
+            Program::COUNT
+        ));
+    }
+    if !missing.is_empty() {
+        errors.push(format!("TOOLS 表缺少身份：{}", missing.join("、")));
+    }
+    if !extra.is_empty() {
+        errors.push(format!("TOOLS 表登记了不存在的身份：{}", extra.join("、")));
+    }
+    if !duplicates.is_empty() {
+        errors.push(format!("TOOLS 表身份重复：{}", duplicates.join("、")));
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }

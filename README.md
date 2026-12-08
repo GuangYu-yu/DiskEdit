@@ -86,21 +86,9 @@ The target is edited in place; no new whole-disk copy is made. A relayout is a s
 
 ## Supported filesystems
 
-Identification (`layout`): ext, xfs, btrfs, f2fs, ntfs, vfat, exfat, swap, squashfs, erofs, hfsplus, apfs, lvm2_pv, luks, bitlocker, bcachefs, jfs, reiserfs, udf; anything else is `unknown`. The last six are identified only — none of their `mkfs`/`check`/`resize` steps is wired (bcachefs may span several devices, so its member list is not read either).
+Identification (`layout`): ext, xfs, btrfs, f2fs, ntfs, vfat, exfat, swap, squashfs, erofs, hfsplus, apfs, lvm2_pv, luks, bitlocker, bcachefs, jfs, reiserfs, udf; anything else is `unknown`. The last six are identified only — none of their `mkfs`/`check`/`resize` steps is wired (bcachefs may span several devices, so its member list is not read either). The per-family capability for each command is in the [capability matrix](docs/en/capability-matrix.md).
 
-| FS | mkfs | grow | shrink | check | label | UUID |
-|---|---|---|---|---|---|---|
-| ext2/3/4 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| xfs | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| btrfs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| ntfs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| f2fs | ✓ | ✓ | — | ✓ | — | — |
-| vfat | ✓ | ✓ | — | ✓ | ✓ | — |
-| exfat | ✓ | — | — | ✓ | ✓ | — |
-| swap | ✓ | ✓ | — | — | ✓ | ✓ |
-| lvm2_pv | — | ✓ | ✓ | — | — | — |
-
-- `check` runs a read-only consistency check for every type except f2fs (`e2fsck -n`, `ntfsfix -n`, `xfs_repair -n`, `btrfs check`, `fsck.vfat -n`, `fsck.exfat -n`, `fsck.f2fs`); a non-zero tool exit is a failed check, exit 3 — or exit 5 for f2fs, which can rewrite global metadata even without `-f`.
+- `check` runs a read-only consistency check for the types the catalogue wires (`e2fsck -n`, `ntfsfix -n`, `xfs_repair -n`, `btrfs check`, `fsck.vfat -n`, `fsck.exfat -n`); a non-zero tool exit is a failed check, exit 3. f2fs has no read-only checker, so `check` on f2fs is refused as unsupported, exit 6.
 - `resize` grows or shrinks a GPT or MBR primary partition from a size expression (`+2G`, `-500M`, `10G`, `grow`); a shrink runs the filesystem step offline first. MBR covers partitions 1..4 — extended containers and logical partitions are out of scope. `resize --dry-run` prints the plan and writes nothing. `resize --fs-only` only grows the filesystem (offline into its partition, or online through a mountpoint), except the online btrfs form, which can also shrink. If the filesystem cannot shrink, the table is left alone.
 - `mkfs` refuses an LVM PV; use `pvcreate(8)` / `wipefs(8)`.
 - `ntfs` UUID can only be regenerated (`ntfslabel --new-serial`), not set; that serial is not the Windows volume UUID.

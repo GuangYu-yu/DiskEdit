@@ -163,7 +163,8 @@ pub(super) fn filesystem_step(
     Ok(Some(Step::new(kind, vec![region])))
 }
 
-/// 已挂载分区的几何调整：只扩、只吃右侧连续空闲、必须带文件系统步。
+/// 已挂载分区的几何调整：只吃右侧连续空闲、必须带文件系统步；收缩只对档案
+/// 提供在线收缩方式的族开放。
 pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
     let Some(online) = &snapshot.online else {
         return refuse("resize reached the online path without mount facts");

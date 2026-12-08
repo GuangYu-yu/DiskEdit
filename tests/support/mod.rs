@@ -51,12 +51,65 @@ pub fn comments_only(source: &str) -> String {
     String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8")
 }
 
+/// 只保留注释：代码与字符串、字符字面量替换成空格，换行保持不变。
+///
+/// 与 [`code_only`]、[`comments_only`] 共用同一对词法器；注释里引用的旗标与
+/// 命令名在这个视图里单独对账，代码与字面量内容不会混进来。
+pub fn comment_text(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = comment(bytes, index) {
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
+        } else if let Some(end) = literal(bytes, index) {
+            blank(&mut out, &bytes[index..end]);
+            index = end;
+        } else {
+            blank(&mut out, &bytes[index..index + 1]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8")
+}
+
 fn blank(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(
         bytes
             .iter()
             .map(|byte| if *byte == b'\n' { b'\n' } else { b' ' }),
     );
+}
+
+/// 只保留字符串与字符字面量：注释与代码替换成空格，换行保持不变。
+///
+/// 与 [`code_only`]、[`comments_only`]、[`comment_text`] 共用同一对词法器。
+/// 内部编号只允许活在注释记号里，用户可见文本（字面量内容）不得携带编号，
+/// 因此这个视图单独把字面量交出来对账。返回 `(视图文本, 字面量跨度数)`，
+/// 跨度数在同一次遍历里累计，用例用它防空转。
+pub fn literal_text(source: &str) -> (String, usize) {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    let mut spans = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = comment(bytes, index) {
+            blank(&mut out, &bytes[index..end]);
+            index = end;
+        } else if let Some(end) = literal(bytes, index) {
+            spans += 1;
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
+        } else {
+            blank(&mut out, &bytes[index..index + 1]);
+            index += 1;
+        }
+    }
+    (
+        String::from_utf8(out).expect("整段替换为空格后仍应是 UTF-8"),
+        spans,
+    )
 }
 
 /// 从 `start` 起的注释结束位置（不含）。
@@ -415,31 +468,132 @@ pub fn rust_sources(
 
 /// 去掉所有 `#[cfg(test)]` 块，只留生产代码。
 ///
-/// 按花括号配深跳过整块，而不是见到 `mod tests` 就截断：被测函数之后可能仍有
-/// 生产项，测试模块也可能不在文件末尾。
+/// 先对源码做 [`code_only`] 投影（注释与字符串、字符字面量抹成空格），再在投影上
+/// 数花括号配深，字符串与注释里的花括号不干扰。按「属性行 + 下一个 item」定位：
+/// 属性组（含隔着空行、文档注释的后续属性行）之后第一个 item 行；从该 item 起在
+/// 投影上走深度——尚未开块（深度 0、未遇到 `{`）时遇到 `;` 按声明跳过该行，遇到
+/// `{` 则按配平跳到收尾行。签名跨多行的项（函数、impl 等）也由配平兜住；属性与
+/// item 同行的情形同样处理。文件末尾就是 `#[cfg(test)]` 块时一直跳到文件末，
+/// 不 panic。
+///
+/// 同一个 item 的文档注释与前序属性也算这个 item 的一部分，随它一起切掉：只切属性
+/// 与 item 会留下挂在空处的 `///`，投影就不再是可解析的 Rust 文本。
 pub fn non_test_code(source: &str) -> String {
-    let mut out = String::new();
-    let mut skipping = false;
-    let mut depth = 0i32;
-    for line in source.lines() {
-        if !skipping {
-            if line.trim() == "#[cfg(test)]" {
-                skipping = true;
-                depth = 0;
-                continue;
-            }
-            out.push_str(line);
-            out.push('\n');
+    let projection = code_only(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let proj: Vec<&str> = projection.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut index = 0usize;
+    while index < lines.len() {
+        if !attr_is_cfg_test(proj[index]) {
+            out.push(lines[index]);
+            index += 1;
+            continue;
+        }
+        while out.last().is_some_and(|line| belongs_to_item(line)) {
+            out.pop();
+        }
+        let item_start = item_start(&proj, index);
+        index = skip_test_item(&proj, item_start);
+    }
+    let mut kept = String::new();
+    for line in out {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// 这一行是否属于紧随其后的 item：外层文档注释或属性行。
+///
+/// `//!` 是内层文档注释，属于模块而不是下一个 item，不参与回退。
+fn belongs_to_item(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("///") || trimmed.starts_with("#[")
+}
+
+/// 定位属性组后第一个 item 行；属性与 item 同行时起点就是当前行。
+fn item_start(proj: &[&str], index: usize) -> usize {
+    if inline_after_attr(proj[index]).is_some() {
+        return index;
+    }
+    let mut cursor = index;
+    while cursor < proj.len() {
+        let code = proj[cursor].trim();
+        if code.is_empty() || is_attr_line(proj[cursor]) || is_doc_line(code) {
+            cursor += 1;
         } else {
-            let opens = line.matches('{').count() as i32;
-            let closes = line.matches('}').count() as i32;
-            depth += opens - closes;
-            if depth == 0 && closes > 0 {
-                skipping = false;
-            }
+            return cursor;
         }
     }
-    out
+    index
+}
+
+/// 从 `start` 行起跳过一个 `#[cfg(test)]` item，返回下一行号。
+///
+/// 尚未开块时深度 0 遇到 `;` 按声明只跳该行；开过块后按配平跳到收尾行；
+/// 走到文件末仍未配平时退到文件末。
+fn skip_test_item(proj: &[&str], start: usize) -> usize {
+    let mut depth = 0i32;
+    let mut opened = false;
+    for (idx, line) in proj.iter().enumerate().skip(start) {
+        let opens = line.matches('{').count() as i32;
+        let closes = line.matches('}').count() as i32;
+        depth += opens - closes;
+        if opens > 0 {
+            opened = true;
+        }
+        let semi_at_depth_zero = depth == 0 && line.contains(';');
+        if !opened && semi_at_depth_zero {
+            return idx + 1;
+        }
+        if opened && depth == 0 {
+            return idx + 1;
+        }
+    }
+    proj.len()
+}
+
+/// 一行是否为属性行（`#[...]`；内部属性 `#![...]` 不参与 item 属性组）。
+fn is_attr_line(code: &str) -> bool {
+    code.trim_start().starts_with("#[")
+}
+
+/// 该行属性是否携带 `#[cfg(test)]`。
+fn attr_is_cfg_test(code: &str) -> bool {
+    is_attr_line(code) && code.contains("cfg(test)")
+}
+
+/// 一行是否为文档注释（`///` / `//!`）。
+fn is_doc_line(code: &str) -> bool {
+    code.starts_with("///") || code.starts_with("//!")
+}
+
+/// 属性与 item 同行时，返回 `#[...]` 之后的 item 片段；纯属性行返回 `None`。
+fn inline_after_attr(code: &str) -> Option<&str> {
+    let trimmed = code.trim_start();
+    if !trimmed.starts_with("#[") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut at = 1; // 跳过 `#`
+    while at < bytes.len() {
+        match bytes[at] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    at += 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    let rest = trimmed[at..].trim();
+    if rest.is_empty() { None } else { Some(rest) }
 }
 
 /// 各 crate 的 `src/` 子目录；读不到 `crates/` 时把失败记进 `errors`。
@@ -516,14 +670,6 @@ pub fn residual_marker_tokens(text: &str) -> impl Iterator<Item = &str> {
 /// 一段文本里所有 residual 记号的编号集合（单一抽取实现）。
 pub fn residual_ids_in_text(text: &str) -> BTreeSet<String> {
     text.lines().filter_map(residual_id).collect()
-}
-
-/// 源码注释记号 `accepted-residual: D-XXX` 里的编号集合。
-pub fn marked_residual_ids(sources: &[(PathBuf, String)]) -> BTreeSet<String> {
-    sources
-        .iter()
-        .flat_map(|(_, text)| residual_ids_in_text(text))
-        .collect()
 }
 
 /// 从一份 internals 文档文本里抽 HTML 注释 `<!-- accepted-residual: D-XXX -->` 的编号集合。

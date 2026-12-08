@@ -94,6 +94,9 @@ pub fn append(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
 }
 
 /// 删除记录位置；不存在视为成功。
+///
+/// 本后端没有目录项落盘的原语：不做目录 fsync，掉电后目录项可能回退（删掉的记录
+/// 重新出现）；POSIX 后端在返回前同步父目录。
 pub fn remove(path: &Path) -> PlatformResult<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -103,6 +106,9 @@ pub fn remove(path: &Path) -> PlatformResult<()> {
 }
 
 /// 在同一目录内改名；目标已存在时原子替换。
+///
+/// 目录项落盘同 [`remove`]：本后端不做目录 fsync，掉电后目录项可能回退（刚换上的
+/// 名字退回旧名，或新名消失）；POSIX 后端在返回前同步父目录。
 pub fn rename(from: &Path, to: &Path) -> PlatformResult<()> {
     std::fs::rename(from, to).map_err(|error| PlatformError::io(from, error))
 }

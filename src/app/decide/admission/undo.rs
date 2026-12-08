@@ -167,7 +167,7 @@ fn rollback(
                 Ok(strong) => strong,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
-            // D6 豁免：回滚写入的凭据是记录链（帧摘要与前像核对已在写入路径）。
+            // 回滚写入的凭据是记录链（帧摘要与前像核对已在写入路径）。
             match Plan::recover_write(vec![step], strong) {
                 Ok(plan) => Decision::Execute {
                     plan,

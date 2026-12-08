@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+mod support;
+
 /// 六个平台角色及其唯一实现文件；路径相对 `src/platform/linux`。
 const ROLE_FILES: &[(&str, &str)] = &[
     ("TargetIo", "target.rs"),
@@ -45,15 +47,6 @@ fn read_source(path: &Path) -> String {
     std::fs::read_to_string(path)
         .expect("源文件可读")
         .replace("\r\n", "\n")
-}
-
-/// 去掉注释：注释里写出同样字样不应满足"已登记"或"未出现"的文本断言。
-fn without_comments(source: &str) -> String {
-    source
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// 一段代码里出现的 glob 导入路径；注释与字符串不参与，跨行写法也能识别。
@@ -164,7 +157,7 @@ fn the_linux_role_guard_rejects_synthetic_duplicates_and_wrong_owners() {
 fn the_filesystem_dispatcher_has_no_capability_literals() {
     let path = manifest_dir().join("src/app/execute/filesystem/mod.rs");
     let source = read_source(&path);
-    let production = without_comments(production_source(&source));
+    let production = support::comments_only(&support::non_test_code(&source));
     for literal in ["FsKind::", "Program::"] {
         assert!(
             !production.contains(literal),
@@ -189,7 +182,7 @@ fn every_filesystem_declares_a_size_readback() {
 fn the_resize_dispatcher_has_no_filesystem_literals() {
     let path = manifest_dir().join("src/app/decide/command/resize/mod.rs");
     let source = read_source(&path);
-    let production = without_comments(production_source(&source));
+    let production = support::comments_only(&support::non_test_code(&source));
     for literal in ["FsKind::", "Program::", "ContentKind::Filesystem"] {
         assert!(
             !production.contains(literal),
@@ -236,7 +229,7 @@ fn every_filesystem_capability_keeps_its_tests_next_to_it() {
         }
         let source = read_source(&path);
         assert!(
-            source.contains("#[cfg(test)]\nmod tests {"),
+            keeps_its_own_tests(&source),
             "{} 必须把测试留在自己文件里；能力与用例分居两处会让拆分假成立",
             path.display()
         );
@@ -260,7 +253,7 @@ fn every_resize_capability_keeps_its_tests_next_to_it() {
         }
         let source = read_source(&path);
         assert!(
-            source.contains("#[cfg(test)]\nmod tests {"),
+            keeps_its_own_tests(&source),
             "{} 必须把测试留在自己文件里；判定与用例分居两处会让拆分假成立",
             path.display()
         );
@@ -269,15 +262,15 @@ fn every_resize_capability_keeps_its_tests_next_to_it() {
     assert!(checked >= 4, "至少应检查全部判定模块，实际 {checked}");
 }
 
-/// 去掉文件末尾的测试模块，只留生产代码。
+/// 文件必须自带测试模块：`mod tests` 出现在代码里，却不在测试代码被切掉之后的生产视图里。
 ///
-/// 测试模块统一写作 `#[cfg(test)]\nmod tests {`，且在文件中位于最后；`mod.rs` 里
-/// 另有 `#[cfg(test)] mod testing;` 声明，因为不匹配该串而保留在生产前缀中，
-/// 但它只是一行声明，不构成依赖隐藏。
-fn production_source(source: &str) -> &str {
-    source
-        .find("#[cfg(test)]\nmod tests {")
-        .map_or(source, |index| &source[..index])
+/// 判据只看 [`support::non_test_code`] 的行为，不认测试模块写在文件哪一行、前面有没有
+/// 空行、是不是 `pub mod tests`、是不是 `mod tests;` 声明；写死某一种排布会让换一种
+/// 写法就静默通过。
+fn keeps_its_own_tests(source: &str) -> bool {
+    let all = support::code_only(source);
+    let production = support::code_only(&support::non_test_code(source));
+    all.contains("mod tests") && !production.contains("mod tests")
 }
 
 #[test]
@@ -294,7 +287,7 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
                 continue;
             }
             let source = read_source(&path);
-            let globs = glob_imports(production_source(&source));
+            let globs = glob_imports(&support::non_test_code(&source));
             let parent = globs
                 .iter()
                 .find(|path| *path == "super" || path.starts_with("super::"));
@@ -322,7 +315,7 @@ fn execute_production_has_no_glob_imports() {
             continue;
         }
         let source = read_source(&path);
-        let globs = glob_imports(production_source(&source));
+        let globs = glob_imports(&support::non_test_code(&source));
         assert!(
             globs.is_empty(),
             "{} 用 glob 导入（{}）：判定与写入调用会绕过按名门禁，请显式导入",

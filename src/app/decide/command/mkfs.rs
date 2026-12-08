@@ -12,7 +12,9 @@ use super::super::{Decision, Plan, Refusal};
 use super::filesystem::{admission, finish, identity, region, selected};
 
 /// 判定 `mkfs`。
-// accepted-residual: D-MKFS — 不探测目标分区内既有文件系统/数据，建卷直接覆盖；撤回条件是批准新增覆盖确认旗标或扩展 --yes 语义。
+///
+/// 本步不探测分区内既有文件系统或数据，建卷直接覆盖分区内容。
+// accepted-residual: D-MKFS — 建卷不探测分区既有内容，直接覆盖；可观察行为是目标分区原有数据不可恢复。
 pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     let Command::Mkfs {
         filesystem, label, ..

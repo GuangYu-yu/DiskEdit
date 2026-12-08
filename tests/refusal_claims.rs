@@ -11,6 +11,13 @@ use diskedit_core::table::{
     PartitionName, TableError, first_fit, fixed_start,
 };
 
+// contract-sample: EditError — 16 个 EditError 变体散落在多个 matches!(..) 与 Err(..) 预期形态断言里，
+// 逐变体核对各编辑入口（add_mbr/delete_mbr/resize_mbr/set_mbr_type/set_mbr_hidden/add_slot/first_fit/fixed_start 等）
+// 的拒绝形状；属构造/行为契约样本，不是单份集中清单。不能从全集派生：每条断言绑定具体入口与触发输入，
+// 变体名是行为覆盖的落点，枚举清单本身表达不了「哪个入口在什么输入下返回哪个错误」。
+// 失效条件：某变体在本文件不再被任何行为断言覆盖（覆盖缺口）、或变体从生产消失后标记应删除；
+// 生产新增变体而本文件未补对应案例，成员核对与覆盖差集会报警。
+
 const SIGNATURE: usize = 510;
 const ENTRY_BASE: usize = 446;
 const ENTRY_BYTES: usize = 16;

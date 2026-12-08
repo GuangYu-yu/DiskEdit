@@ -569,7 +569,7 @@ pub(super) fn resolve_end(resize: &ResizeRequest, context: EndContext) -> Result
     Ok(end)
 }
 
-/// SIZE → 目标字节数（绝对值，不是增量）。
+/// SIZE 解析为目标字节数：`Absolute` 是绝对值，`Delta` 与 `Percent` 在当前尺寸上换算。
 pub(super) fn resolve_bytes(size: SizeSpec, current: u64) -> Result<u64, Refusal> {
     match size {
         SizeSpec::Grow => Ok(current),

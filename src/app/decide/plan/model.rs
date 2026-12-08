@@ -44,7 +44,7 @@ impl Plan {
     /// 构造会写目标的计划；身份必须是可写计划身份（设备事实或受控声明名）。
     ///
     /// 整表摘要由判定层在构造期一并给出，执行端据此在首个写步骤前拒绝已被改写的
-    /// 目标。没有摘要的写计划只有 [`Self::recover_write`] 一个出口（D6）。
+    /// 目标。没有摘要的写计划只有 [`Self::recover_write`] 一个出口。
     pub fn write(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
@@ -53,7 +53,7 @@ impl Plan {
         Self::build(steps, identity, Some(stamp))
     }
 
-    /// 构造以恢复记录为凭据的写计划（D6 豁免）。
+    /// 构造以恢复记录为凭据的写计划。
     ///
     /// 回滚与表区回放的写入凭据是记录链本身：帧摘要与前像核对已在写入路径完成，
     /// 再要求一份计划期整表摘要就是第二份表示。除此之外的写计划必须走
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn only_the_record_chain_constructor_omits_the_table_stamp() {
-        // D6：写计划默认携带整表摘要；恢复写计划是唯一豁免，凭据在记录链。
+        // 写计划默认携带整表摘要；恢复写计划是唯一豁免，凭据在记录链。
         let step = write_step();
         let planned = Plan::write(vec![step.clone()], identity(), [0x11; 32]).expect("写计划");
         assert_eq!(planned.stamp(), Some([0x11; 32]));

@@ -1,5 +1,5 @@
 Generated from `app/cli/declare.rs`, `app/report/exit.rs` and `diskedit_core::fs::catalog` by `docsgen`.
-Regenerate with `DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.
+Regenerate with `cargo run --bin docsgen -- --write`.
 CI compares the working tree with the generator output. Do not edit by hand.
 
 # DiskEdit capability matrix
@@ -8,28 +8,28 @@ One row per content kind the tool identifies. A cell is the support class
 reported by the filesystem catalogue; the steps each class runs are declared
 there as well.
 
-| content | grow | shrink | attributes | check | mkfs |
-|---|---|---|---|---|---|
-| `squashfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `erofs` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `ext` | supported | supported | supported | supported | supported |
-| `xfs` | supported | unsupported | supported | supported | supported |
-| `btrfs` | supported | supported | supported | supported | supported |
-| `f2fs` | supported | unsupported | unsupported | unsupported | supported |
-| `exfat` | unsupported | unsupported | supported | supported | supported |
-| `vfat` | unsupported | unsupported | supported | supported | supported |
-| `ntfs` | supported | supported | supported | supported | supported |
-| `hfsplus` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `apfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `bcachefs` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `jfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `reiserfs` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `udf` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `swap` | supported | unsupported | supported | unsupported | supported |
-| `lvm2_pv` | not applicable | supported | unsupported | unsupported | unsupported |
-| `luks` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `bitlocker` | unsupported | unsupported | unsupported | unsupported | unsupported |
-| `unknown` | unsupported | unsupported | unsupported | unsupported | unsupported |
+| content | grow | shrink | attributes | check | mkfs | label | UUID |
+|---|---|---|---|---|---|---|---|
+| `squashfs` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `erofs` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `ext` | supported | supported | supported | supported | supported | ✓ | ✓ |
+| `xfs` | supported | unsupported | supported | supported | supported | ✓ | ✓ |
+| `btrfs` | supported | supported | supported | supported | supported | ✓ | ✓ |
+| `f2fs` | supported | unsupported | unsupported | unsupported | supported | — | — |
+| `exfat` | unsupported | unsupported | supported | supported | supported | ✓ | — |
+| `vfat` | unsupported | unsupported | supported | supported | supported | ✓ | — |
+| `ntfs` | supported | supported | supported | supported | supported | ✓ | ✓ |
+| `hfsplus` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `apfs` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `bcachefs` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `jfs` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `reiserfs` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `udf` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `swap` | supported | unsupported | supported | unsupported | supported | ✓ | ✓ |
+| `lvm2_pv` | not applicable | supported | unsupported | unsupported | unsupported | — | — |
+| `luks` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `bitlocker` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
+| `unknown` | unsupported | unsupported | unsupported | unsupported | unsupported | — | — |
 
 ## Programs
 

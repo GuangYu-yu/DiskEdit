@@ -9,7 +9,7 @@ use crate::table::crc32;
 /// 记录文件的格式标识。
 ///
 /// 名字里不带版本号：布局或语义变化就换一个新标识，旧标识的记录按外来格式
-/// 拒绝，只允许 `recover --release`。
+/// 拒绝；清理只能走 `diskedit release`，能归属本实现布局的归档，归属不了的拒绝。
 pub const MAGIC: [u8; 4] = *b"DREC";
 
 /// 记录头长度，字节。
@@ -131,8 +131,8 @@ mod tests {
 
     #[test]
     fn a_non_current_magic_is_refused_as_a_foreign_format() {
-        // 头字段自洽但标识不是当前值的记录只能按外来格式拒绝，交给
-        // `recover --release` 处理，不能被当成本实现的记录解析。
+        // 头字段自洽但标识不是当前值的记录只能按外来格式拒绝，不能被当成本
+        // 实现的记录解析；清理走 `diskedit release`。
         let mut bytes = RecordHeader::of_payload(b"x")
             .expect("载荷应可编码")
             .to_bytes();

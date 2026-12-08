@@ -8,8 +8,9 @@
 //! 裸 `+`/`-`/`*` 不在本扫描内：当前差值只在比较确定方向或区间包含后计算，
 //! 计数与字节常量也有解析边界；对所有裸算术做文本扫描会把这些已证明安全的
 //! 表达式与真正的溢出混为一谈。新增无法由前置不变量证明的区间运算时，应直接
-//! 使用 checked_* 并补充边界行为测试，而不是扩张成高误报的符号扫描。
+//! 使用 checked_* 并补充边界行为测试，而不是扩张成噪音很大、把安全表达式也拦下的符号扫描。
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use diskedit::app::decide::{Plan, PropertyValue, Step, StepKind};
@@ -22,7 +23,6 @@ use diskedit_core::table::Guid;
 mod support;
 
 use support::code_only;
-
 /// 受守卫的判定层：判定与它直接消费的 LVM 决策代码。
 const LAYERS: [&str; 2] = ["src/app/decide", "src/app/lvm/mod.rs"];
 
@@ -90,6 +90,26 @@ fn the_guard_flags_a_synthetic_saturating_expression() {
     );
 }
 
+/// 夹具：`unwrap_or_default()` 折零值同样必须被守卫报红。
+#[test]
+fn the_guard_flags_other_banned_silent_default_forms() {
+    let root = PathBuf::from("target/fixtures/arithmetic-guard-other");
+    drop(std::fs::remove_dir_all(&root));
+    let file = root.join("src/app/decide/bypass2.rs");
+    std::fs::create_dir_all(file.parent().expect("有父目录")).expect("夹具目录可建");
+    std::fs::write(
+        &file,
+        "fn h() -> Vec<u8> { Vec::new().unwrap_or_default() }\n",
+    )
+    .expect("夹具可写");
+    let found = offences(&root);
+    assert_eq!(found.len(), 1, "折默认值写法应被报红：{found:#?}");
+    assert!(
+        found[0].ends_with("bypass2.rs: unwrap_or_default()"),
+        "{found:#?}"
+    );
+}
+
 /// 判定层的薄包装与 core 的换算必须逐点一致：0、未对齐、整除与 `u64` 边界。
 #[test]
 fn app_sector_helpers_delegate_to_the_core_implementation() {
@@ -129,6 +149,10 @@ fn sector_rounding_brackets_every_boundary() {
         assert_eq!(ceil - floor, step, "{bytes} 的 floor/ceil 间距不对");
     }
 }
+
+// contract-sample: StepKind — every_step_kind() 为每个 StepKind 变体造一份代表构造值，供访问方式一致性遍历；
+// 属构造契约样本。测试内已与 step.rs 源码抽取的生产全集做双向差集（生产−清单与清单−生产都断言为空）：
+// 新增变体漏补代表值、或代表值改名失效，闸即红。
 
 /// 每个步骤种类一份代表，供访问方式一致性闸门遍历。
 fn every_step_kind() -> Vec<StepKind> {
@@ -245,6 +269,49 @@ fn every_step_kind() -> Vec<StepKind> {
             lv: None,
         },
     ]
+}
+
+/// 取一个已构造 `StepKind` 的变体名：Debug 输出首段（`Check { .. }` / `Inspect` 的头部）。
+fn step_variant_name(kind: &StepKind) -> String {
+    let debug = format!("{kind:?}");
+    debug
+        .split(['{', '('])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// 代表清单与 `StepKind` 生产全集双向对账：生产有而清单漏一个、清单有而生产不存在
+/// 多一个，都必须红。变体全集从 `step.rs` 源码文本抽取（`StepKind` 没有 `ALL` 常量）。
+#[test]
+fn every_step_kind_covers_the_enum_bidirectionally() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(base.join("src/app/decide/plan/step.rs"))
+        .unwrap_or_else(|error| panic!("读 step.rs 失败: {error}"));
+    let enumerated = support::enum_variants(&support::code_only(&source), "StepKind");
+    assert!(
+        !enumerated.is_empty(),
+        "未能从 step.rs 解析出任何 StepKind 变体"
+    );
+
+    let sample: BTreeSet<String> = every_step_kind().iter().map(step_variant_name).collect();
+
+    let missing: Vec<&String> = enumerated.difference(&sample).collect();
+    let stale: Vec<&String> = sample.difference(&enumerated).collect();
+    assert!(
+        missing.is_empty(),
+        "every_step_kind() 漏了 StepKind 变体（新增变体必须补代表构造值）：{missing:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "every_step_kind() 引用了生产里不存在的 StepKind 变体：{stale:?}"
+    );
+    assert_eq!(
+        sample.len(),
+        every_step_kind().len(),
+        "代表清单里有重复的 StepKind 变体"
+    );
 }
 
 /// 计划是否要求声明区间必须与 `Access::writes_target_bytes` 完全一致。

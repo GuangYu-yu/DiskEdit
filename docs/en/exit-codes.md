@@ -1,5 +1,5 @@
 Generated from `app/cli/declare.rs`, `app/report/exit.rs` and `diskedit_core::fs::catalog` by `docsgen`.
-Regenerate with `DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.
+Regenerate with `cargo run --bin docsgen -- --write`.
 CI compares the working tree with the generator output. Do not edit by hand.
 
 # DiskEdit exit status

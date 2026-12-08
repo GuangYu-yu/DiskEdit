@@ -3,14 +3,14 @@
 //! 档案是"该内容能做什么、需要哪些程序、要不要探针、搬移时要修哪张表"的唯一承载。
 //! 判定层与执行层都只消费档案，不得再按文件系统族名重新判断能力。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use diskedit_core::fs::{ContentKind, Support, Verb, catalog};
 
 mod support;
-
-/// 判定/执行层允许保留的族名引用。当前为空：NTFS 的 HiddenSectors 随平移修复
-/// 也已作为档案字段登记。新增条目必须挂靠一条缺口卡，只减不增。
+/// 判定/执行层允许保留的族名引用。当前为空：NTFS 的 HiddenSectors 已作为档案
+/// 移动修复字段登记。新增条目必须先在档案登记对应字段，例外表只减不增。
 const FAMILY_EXCEPTIONS: &[(&str, &str)] = &[];
 
 /// 框架程序：临时挂载的 mount/umount 不属于文件系统族能力。
@@ -285,13 +285,7 @@ fn capability_execution_files_do_not_name_programs() {
 fn catalog_rows_are_internally_consistent() {
     for kind in ContentKind::ALL {
         let row = catalog::profile(kind);
-        for verb in [
-            Verb::Grow,
-            Verb::Shrink,
-            Verb::Attrs,
-            Verb::Check,
-            Verb::Mkfs,
-        ] {
+        for verb in Verb::ALL {
             match row.support(verb) {
                 Support::Tools(steps) => {
                     assert!(!steps.is_empty(), "{kind:?} {verb:?} 登记为可用却没有步骤");
@@ -318,6 +312,32 @@ fn catalog_rows_are_internally_consistent() {
             assert!(row.uuid_read.is_some(), "{kind:?} 写 UUID 却没有回读出口");
         }
     }
+}
+
+/// `Verb::ALL` 与从 catalog.rs 源码抽取的枚举变体集双向对账：漏一个变体或多一个不存在的变体都必须红。
+#[test]
+fn verb_array_matches_the_verb_enum_bidirectionally() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(base.join("crates/core/src/fs/catalog.rs"))
+        .unwrap_or_else(|error| panic!("读 catalog.rs 失败: {error}"));
+    let enumerated = support::enum_variants(&support::code_only(&source), "Verb");
+    assert!(
+        !enumerated.is_empty(),
+        "未能从 catalog.rs 解析出任何 Verb 变体"
+    );
+
+    let sample: BTreeSet<String> = Verb::ALL.iter().map(|verb| format!("{verb:?}")).collect();
+
+    let missing: Vec<&String> = enumerated.difference(&sample).collect();
+    let stale: Vec<&String> = sample.difference(&enumerated).collect();
+    assert!(
+        missing.is_empty(),
+        "Verb::ALL 漏了枚举变体（新增动词必须补进 ALL）：{missing:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "Verb::ALL 引用了生产里不存在的 Verb 变体：{stale:?}"
+    );
 }
 
 /// 写类程序序列只有一份：执行层不得再自行声明 resize 工具身份或参数。

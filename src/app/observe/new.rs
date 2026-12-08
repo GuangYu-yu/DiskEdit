@@ -57,7 +57,7 @@ pub struct NewSnapshot {
     pub is_partition_node: bool,
     /// 覆盖探测与冲突判定共享的比较区间，按起点升序。
     pub captured: Vec<CapturedRegion>,
-    /// 写前首/次/末三扇区的摘要。
+    /// 写前表区摘要；取样窗口见 [`stamp::stamp_regions`]，与执行层同源。
     pub stamp: [u8; 32],
     /// 当 `new` 的目标格式为 MBR 时，额外需要清掉的 GPT 签名绝对偏移。
     pub signature_sites: Vec<u64>,

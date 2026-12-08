@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 mod support;
-
 /// 报告契约：ID、源码锚点文件与中英文文档必须同时存在。
 const REPORT_CONTRACTS: &[(&str, &str)] = &[
     ("RC-ROLLBACK-SUCCESS", "src/app/report/exit.rs"),

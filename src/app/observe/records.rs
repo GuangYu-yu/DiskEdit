@@ -9,7 +9,7 @@ use diskedit_core::fingerprint::Fingerprint;
 
 use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore};
 
-/// 记录目录的文件名。
+/// 记录文件的文件名。
 pub const RECORD_FILE: &str = "record";
 
 /// 状态根下存放记录目录的那一级名字；`<state_root>/images/<key>/record`。

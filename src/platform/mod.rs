@@ -18,10 +18,16 @@ pub(crate) mod testing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix;
 
+/// 非 Unix 宿主取不到页大小时的回退值：所有支持架构共有的 4 KiB。
+///
+/// 与使用它的回退函数同受一个 `cfg`：只在非 Unix 目标编译，Unix 目标下不留死常量。
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const FALLBACK_PAGE_SIZE: u64 = 4096;
+
 /// 非 Unix 宿主的页大小回退。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn page_size() -> u64 {
-    4096
+    FALLBACK_PAGE_SIZE
 }
 
 /// Unix 宿主的页大小查询。
@@ -859,7 +865,8 @@ pub trait RecordStore: PlatformRole {
     /// [`RecordEntry::NotARecoveryFile`]；只有真的读不到才是 `Err`。
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry>;
 
-    /// 以覆盖方式写记录位置：父目录 fd 锚定，同目录临时名落盘后原子改名。
+    /// 以覆盖方式写记录位置：同目录临时名落盘并同步后原子改名，半成品不会以
+    /// 正式名出现。
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
 
     /// 以追加方式把一段帧写到已存在的记录位置，并同步文件。
@@ -867,10 +874,12 @@ pub trait RecordStore: PlatformRole {
     /// 记录的前缀由 [`Self::write_record`] 一次写下，之后的帧只追加，不重写头部。
     fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
 
-    /// 删除记录位置：父目录 fd 锚定，删除后同步目录；不存在视为成功。
+    /// 删除记录位置；不存在视为成功。目录项是否随之落盘由后端决定：POSIX 后端
+    /// 同步父目录，Windows 只保证返回时文件已不可见。
     fn remove_record(&self, path: &Path) -> PlatformResult<()>;
 
-    /// 在同一目录内改名：两个父目录 fd 锚定，改名后同步目录。
+    /// 在同一目录内改名：新名要么完整出现，要么完全不出现；目录项落盘同
+    /// [`Self::remove_record`]。
     fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()>;
 
     /// 对状态文件取独占锁；离开作用域即释放。
@@ -899,7 +908,7 @@ pub trait ToolRunner: PlatformRole {
     /// 程序在宿主上的可执行名，用于提示文案。
     fn tool_name(&self, program: Program) -> &'static str;
 
-    /// 宿主随机字节，用于新表的 GUID。
+    /// 宿主随机字节：新表 GUID、临时名后缀等需要不可预测性的位置。
     fn entropy(&self, len: usize) -> PlatformResult<Vec<u8>>;
 }
 

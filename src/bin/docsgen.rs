@@ -1,7 +1,7 @@
 //! 文档生成器：参考、能力矩阵、退出码与程序清单的唯一来源。
 //!
-//! 生成物入库，`tests/generated_docs.rs` 逐字比对；手改生成物或用 `DISKEDIT_WRITE_DOCS=1`
-//! 重新生成后未提交，都会让守卫用例失败。命令面读
+//! 生成物入库，`tests/generated_docs.rs` 逐字比对；手改生成物、或改了事实却没跑
+//! `cargo run --bin docsgen -- --write` 重新生成，都会让守卫用例失败。命令面读
 //! `diskedit::app::cli::declare`，文件系统能力读 `diskedit_core::fs::catalog`，
 //! 退出码读 `diskedit::app::report::exit`；本文件只负责排版，不新增事实。
 
@@ -17,6 +17,7 @@ pub fn files() -> Vec<(&'static str, String)> {
         ("docs/en/reference.md", reference()),
         ("docs/en/capability-matrix.md", capability_matrix()),
         ("docs/en/exit-codes.md", exit_codes()),
+        ("docs/zh/capability-matrix.md", capability_matrix_zh()),
     ]
 }
 
@@ -25,6 +26,18 @@ pub fn files() -> Vec<(&'static str, String)> {
 /// 双语目录（`docs/en`、`docs/zh`）只放 Markdown；对照表单独放 `docs/` 下，
 /// 由本函数生成、`tests/generated_docs.rs` 逐字比对——任何一侧增删段都会红。
 pub const I18N_CATALOGUE: &str = "docs/catalogue.json";
+
+/// 登记的 en/zh 双语对：登记表的唯一书写位置。
+///
+/// 测试侧不另存一份同表：`tests/generated_docs.rs` 通过 `--pairs` 读本表作为
+/// 「登记了哪些双语对」的唯一来源；`--write` 落盘对照表时也按这张表读回两侧
+/// 文档逐段核对。新增一对必须只改这里。
+const BILINGUAL_PAIRS: &[(&str, &str)] = &[
+    ("docs/en/reference.md", "docs/zh/reference.md"),
+    ("docs/en/exit-codes.md", "docs/zh/exit-codes.md"),
+    ("docs/en/internals.md", "docs/zh/internals.md"),
+    ("docs/en/interop.md", "docs/zh/interop.md"),
+];
 
 /// 一段：标题行与它下面的段落（按空行分段，每段取首行作识读标签）。
 struct DocSection<'a> {
@@ -162,7 +175,7 @@ fn audit_option_rows(zh_path: &str, en_path: &str, en_text: &str, zh_text: &str)
 /// 生成器本身就是守卫，失败消息指出缺哪一段，写盘不会发生。
 pub fn i18n_catalogue(pairs: &[(&str, &str, &str, &str)]) -> String {
     let mut out = String::from(
-        "{\n  \"generated_by\": \"docsgen\",\n  \"note\": \"Bilingual section ledger: every English section needs a Chinese section in the same order with the same paragraph count. Generated file; do not edit by hand.\",\n  \"regenerate\": \"DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs\",\n  \"documents\": [\n",
+        "{\n  \"generated_by\": \"docsgen\",\n  \"note\": \"Bilingual section ledger: every English section needs a Chinese section in the same order with the same paragraph count. Generated file; do not edit by hand.\",\n  \"regenerate\": \"cargo run --bin docsgen -- --write\",\n  \"documents\": [\n",
     );
     for (index, (en_path, en_text, zh_path, zh_text)) in pairs.iter().enumerate() {
         let en_sections = sections_of(en_text);
@@ -276,8 +289,14 @@ const SWITCH_DISPLAY: &str = "—";
 
 const HEADER: &str = "Generated from `app/cli/declare.rs`, `app/report/exit.rs` and \
                       `diskedit_core::fs::catalog` by `docsgen`.\nRegenerate with \
-                      `DISKEDIT_WRITE_DOCS=1 cargo test --test generated_docs`.\nCI compares the \
+                      `cargo run --bin docsgen -- --write`.\nCI compares the \
                       working tree with the generator output. Do not edit by hand.\n\n";
+
+/// 中文生成物抬头：事实来源与重生成方式同英文，措辞面向中文用户。
+const HEADER_ZH: &str = "由 `app/cli/declare.rs`、`app/report/exit.rs` 与 \
+                         `diskedit_core::fs::catalog` 经 `docsgen` 生成。\n用 \
+                         `cargo run --bin docsgen -- --write` 重新生成。\n\
+                         CI 将工作树与生成器输出逐字比对；请勿手改。\n\n";
 
 /// 选项的展示值与说明；顺序即文档顺序，生成前会按声明核对完整性。
 const OPTIONS: &[(&str, &str, &str)] = &[
@@ -450,17 +469,112 @@ fn options_of(command: &declare::CommandDef) -> String {
         .join(", ")
 }
 
-fn capability_matrix() -> String {
-    let mut out = String::from(HEADER);
+/// 能力矩阵的语言标签：行序、列顺序、段结构与走表逻辑全部由渲染器固定，
+/// 本结构只提供各语言的措辞。新增一列要改 `columns` 与行单元格两处，
+/// 渲染器用等长断言把两者绑在一起，漏改一处即 panic。
+struct MatrixLabels {
+    header: &'static str,
+    /// 标题中程序名之后的部分。
+    title: &'static str,
+    intro: &'static str,
+    row_label: &'static str,
+    columns: [&'static str; 7],
+    support: fn(Support) -> &'static str,
+    programs_heading: &'static str,
+    programs_intro: &'static str,
+    gate_heading: &'static str,
+    gate_intro: fn(writable: &str) -> String,
+    gate_row_label: &'static str,
+    gate_columns: [&'static str; 3],
+    gate_cells: fn(Effect) -> [&'static str; 3],
+}
+
+const MATRIX_EN: MatrixLabels = MatrixLabels {
+    header: HEADER,
+    title: "capability matrix",
+    intro: "One row per content kind the tool identifies. A cell is the support class\n\
+            reported by the filesystem catalogue; the steps each class runs are declared\n\
+            there as well.",
+    row_label: "content",
+    columns: [
+        "grow",
+        "shrink",
+        "attributes",
+        "check",
+        "mkfs",
+        "label",
+        "UUID",
+    ],
+    support: |support| match support {
+        Support::Tools(_) => "supported",
+        Support::NotApplicable => "not applicable",
+        Support::Unsupported(_) => "unsupported",
+    },
+    programs_heading: "Programs",
+    programs_intro: "External programs the catalogue refers to, by identity:",
+    gate_heading: "Runtime gate",
+    gate_intro: |writable| {
+        format!(
+            "Writing is supported on {writable} only. Elsewhere the dispatch gate refuses\n\
+             any command whose effect is to write; read-only entries are admitted and run\n\
+             where the host has a backend for them. Image files never need root for table writes;\n\
+             block devices do."
+        )
+    },
+    gate_row_label: "command",
+    gate_columns: ["image file", "block device", "other platforms"],
+    gate_cells: |effect| match effect {
+        Effect::ReadOnly => ["yes", "yes", "yes"],
+        Effect::Write => ["yes", "yes (root)", "refused (6)"],
+    },
+};
+
+const MATRIX_ZH: MatrixLabels = MatrixLabels {
+    header: HEADER_ZH,
+    title: "能力矩阵",
+    intro: "本工具可识别的每一种内容各占一行。单元格给出文件系统档案表报告的支持类别；\n\
+            每类能力执行的步骤序列同样由该表声明。",
+    row_label: "内容",
+    columns: ["扩容", "收缩", "属性", "检查", "建卷", "标签", "UUID"],
+    support: |support| match support {
+        Support::Tools(_) => "支持",
+        Support::NotApplicable => "不适用",
+        Support::Unsupported(_) => "不支持",
+    },
+    programs_heading: "程序",
+    programs_intro: "档案表引用到的外部程序（按身份）：",
+    gate_heading: "Runtime gate",
+    gate_intro: |writable| {
+        format!(
+            "写入只在 {writable} 上支持；其他平台的分派闸门拒绝效果为写入的命令，\
+             只读入口放行，并在宿主具备后端时运行。镜像的表区写入从不需要 root，块设备需要。"
+        )
+    },
+    gate_row_label: "命令",
+    gate_columns: ["镜像文件", "块设备", "其他平台"],
+    gate_cells: |effect| match effect {
+        Effect::ReadOnly => ["可以", "可以", "可以"],
+        Effect::Write => ["可以", "可以（需 root）", "拒绝（6）"],
+    },
+};
+
+/// 双语共用的矩阵渲染器：内容行序、七列能力顺序、程序名录与闸门命令序都在这里走表。
+///
+/// 列标题（[`MatrixLabels::columns`]）与每行的单元格是两处手写；两者数量相等由本函数
+/// 断言，表头分隔行也按列数生成，所以宽度不会和内容错开。
+fn render_capability_matrix(labels: &MatrixLabels) -> String {
+    let mut out = String::from(labels.header);
+    let separator = format!("|{}", "---|".repeat(labels.columns.len() + 1));
     out.push_str(&format!(
-        "# {PROGRAM} capability matrix\n\nOne row per content kind the tool identifies. A cell is \
-         the support class\nreported by the filesystem catalogue; the steps each class runs are \
-         declared\nthere as well.\n\n| content | grow | shrink | attributes | check | mkfs \
-         |\n|---|---|---|---|---|---|\n"
+        "# {PROGRAM} {title}\n\n{intro}\n\n| {row_label} | {columns} |\n{separator}\n",
+        title = labels.title,
+        intro = labels.intro,
+        row_label = labels.row_label,
+        columns = labels.columns.join(" | "),
     ));
     for kind in ContentKind::ALL {
         let profile = catalog::profile(kind);
-        let cells: Vec<&str> = [
+        let mut cells: Vec<&str> = [
             Verb::Grow,
             Verb::Shrink,
             Verb::Attrs,
@@ -468,19 +582,28 @@ fn capability_matrix() -> String {
             Verb::Mkfs,
         ]
         .into_iter()
-        .map(|verb| match profile.support(verb) {
-            Support::Tools(_) => "supported",
-            Support::NotApplicable => "not applicable",
-            Support::Unsupported(_) => "unsupported",
-        })
+        .map(|verb| (labels.support)(profile.support(verb)))
         .collect();
+        // 标签 / UUID 写能力只有「可用 / 不可用」两档，事实取自写模板是否登记。
+        let mark = |writable: bool| if writable { "✓" } else { SWITCH_DISPLAY };
+        cells.push(mark(profile.label_write.is_some()));
+        cells.push(mark(profile.uuid_write.is_some()));
+        assert_eq!(
+            cells.len(),
+            labels.columns.len(),
+            "列标题与行单元格数量不一致：新增一列要同时改 columns 与该行的 cells"
+        );
         out.push_str(&format!(
             "| `{}` | {} |\n",
             kind.as_str(),
             cells.join(" | ")
         ));
     }
-    out.push_str("\n## Programs\n\nExternal programs the catalogue refers to, by identity:\n\n");
+    out.push_str(&format!(
+        "\n## {programs_heading}\n\n{programs_intro}\n\n",
+        programs_heading = labels.programs_heading,
+        programs_intro = labels.programs_intro
+    ));
     let programs: Vec<String> = Program::ALL
         .iter()
         .map(|program| format!("`{:?}`", program.kind()))
@@ -488,23 +611,31 @@ fn capability_matrix() -> String {
     out.push_str(&programs.join(", "));
     let writable = diskedit::platform::WRITING_HOSTS.join(", ");
     out.push_str(&format!(
-        "\n\n## Runtime gate\n\nWriting is supported on {writable} only. Elsewhere the dispatch \
-         gate refuses\nany command whose effect is to write; read-only entries are admitted and run\nwhere the \
-         host has a backend for them. Image files never need root for table writes;\nblock \
-         devices do.\n\n| command | image file | block device | other platforms \
-         |\n|---|---|---|---|\n"
+        "\n\n## {gate_heading}\n\n{gate_intro}\n\n| {gate_row_label} | {gate_columns} \
+         |\n{gate_separator}\n",
+        gate_heading = labels.gate_heading,
+        gate_intro = (labels.gate_intro)(&writable),
+        gate_row_label = labels.gate_row_label,
+        gate_columns = labels.gate_columns.join(" | "),
+        gate_separator = "|---|---|---|---|"
     ));
     for command in declare::COMMANDS {
-        let (image, block, other) = match command.effect {
-            Effect::ReadOnly => ("yes", "yes", "yes"),
-            Effect::Write => ("yes", "yes (root)", "refused (6)"),
-        };
+        let [image, block, other] = (labels.gate_cells)(command.effect);
         out.push_str(&format!(
             "| `{}` | {image} | {block} | {other} |\n",
             command.name
         ));
     }
     out
+}
+
+fn capability_matrix() -> String {
+    render_capability_matrix(&MATRIX_EN)
+}
+
+/// 中文能力矩阵：事实与走表逻辑同英文版，仅标签取自 `MATRIX_ZH`。
+fn capability_matrix_zh() -> String {
+    render_capability_matrix(&MATRIX_ZH)
 }
 
 fn exit_codes() -> String {
@@ -544,14 +675,76 @@ fn exit_codes() -> String {
     out
 }
 
+/// 用法说明：四个模式互斥；不带参数打印本说明并以 exit 0 退出。
+fn usage() {
+    println!(
+        "用法: cargo run --bin docsgen -- <模式>\n\
+         --dump    把生成物清单（路径 + 内容 JSON）打印到 stdout\n\
+         --pairs   把登记的 en/zh 双语对打印到 stdout\n\
+         --i18n    从 stdin 读入四元组数组，把双语对照表打印到 stdout\n\
+         --write   把生成物与双语对照表落盘\n\n\
+         四个模式互斥；除上述四种模式外不接受任何参数。"
+    );
+}
+
+/// 四种模式互斥：`--write` 把生成物与对照表落盘；`--dump`、`--i18n`、`--pairs`
+/// 只打印到 stdout，不写盘。参数解析分四个独立分支：
+///
+/// 1. 未知参数：不在模式名单里的参数一律 exit 2，并在 stderr 点名那个未知项；
+/// 2. 混用：同时选中两个及以上模式 exit 2；
+/// 3. 无参数：独立分支，打印用法、exit 0，不是兜底；
+/// 4. 恰好一个模式：进入对应分发。
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--dump") => {
+    let modes = ["--dump", "--i18n", "--pairs", "--write"];
+
+    // 分支 1：未知参数——点名未知项，不允许静默掉进「无参数」兜底。
+    let unknown: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !modes.contains(arg))
+        .collect();
+    if !unknown.is_empty() {
+        eprintln!(
+            "错误: 未知参数 {:?}；已知模式为 --dump / --i18n / --pairs / --write。",
+            unknown
+        );
+        usage();
+        std::process::exit(2);
+    }
+
+    let selected: Vec<&str> = modes
+        .iter()
+        .copied()
+        .filter(|mode| args.iter().any(|arg| arg == mode))
+        .collect();
+
+    // 分支 2：模式混用——写盘目的与打印目的混在一起，本次运行的副作用就不可判读。
+    if selected.len() > 1 {
+        eprintln!(
+            "错误: 同时指定了 {:?}；--write 写盘，--dump/--i18n/--pairs 只打印，四种模式互斥，混用会让副作用不可判读。",
+            selected
+        );
+        std::process::exit(2);
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 分支 3：无参数——独立分支，打印用法、exit 0；不是「匹配不上」的兜底。
+    let Some(mode) = selected.first().copied() else {
+        usage();
+        return;
+    };
+    match mode {
+        "--dump" => {
             let json = serde_json::to_string(&files()).expect("序列化生成文件");
             print!("{json}");
         }
-        Some("--i18n") => {
+        "--pairs" => {
+            let json = serde_json::to_string(BILINGUAL_PAIRS).expect("序列化对照对");
+            print!("{json}");
+        }
+        "--i18n" => {
             let mut input = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).expect("读入对照对");
             let pairs: Vec<(String, String, String, String)> =
@@ -564,14 +757,32 @@ fn main() {
                 .collect();
             print!("{}", i18n_catalogue(&refs));
         }
-        _ if std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1") => {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            for (relative, text) in files() {
-                std::fs::write(root.join(relative), text).expect("写生成文档");
-            }
-        }
-        _ => {}
+        "--write" => write_docs(root),
+        _ => unreachable!("模式仅由上面的 modes 列表登记"),
     }
+}
+
+/// `--write` 落盘流程：先写生成物，再读回双语对算对照表，最后落对照表。
+fn write_docs(root: &std::path::Path) {
+    for (relative, text) in files() {
+        std::fs::write(root.join(relative), text).expect("写生成文档");
+    }
+    let texts: Vec<(String, String, String, String)> = BILINGUAL_PAIRS
+        .iter()
+        .map(|(en, zh)| {
+            let en_text = std::fs::read_to_string(root.join(en)).expect("读取英文文档");
+            let zh_text = std::fs::read_to_string(root.join(zh)).expect("读取中文文档");
+            (en.to_string(), en_text, zh.to_string(), zh_text)
+        })
+        .collect();
+    let refs: Vec<(&str, &str, &str, &str)> = texts
+        .iter()
+        .map(|(en, en_text, zh, zh_text)| {
+            (en.as_str(), en_text.as_str(), zh.as_str(), zh_text.as_str())
+        })
+        .collect();
+    let catalogue = i18n_catalogue(&refs);
+    std::fs::write(root.join(I18N_CATALOGUE), catalogue).expect("写对照表");
 }
 
 #[cfg(test)]

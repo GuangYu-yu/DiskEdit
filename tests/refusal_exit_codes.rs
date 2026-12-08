@@ -13,6 +13,9 @@ use diskedit_core::fs::{Program, ProgramKind};
 
 mod support;
 
+// contract-sample: Refusal — REGISTRY 为每个 Refusal 变体登记最小构造值并交给退出码映射；
+// 测试内已做双向差集核对（enumerated−registered 与反向差集都断言为空），属「每个变体 → 最小构造值 → 退出码」的构造契约样本，不是纯转述。
+
 /// 登记表条目：变体名与其最小构造值。
 type RegistryEntry = (&'static str, fn() -> Refusal);
 

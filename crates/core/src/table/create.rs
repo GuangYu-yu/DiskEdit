@@ -8,7 +8,7 @@ use crate::region::Region;
 use crate::table::gpt::entries::{PartitionEntry, PartitionName, serialize_entries};
 use crate::table::gpt::header::GptHeader;
 use crate::table::gpt::parse::entry_array_span;
-use crate::table::mbr::primary::{MbrEntry, TYPE_PROTECTIVE, size_in_lba};
+use crate::table::mbr::primary::{TYPE_PROTECTIVE, size_in_lba};
 use crate::table::{
     ENTRY_MIN_BYTES, GPT_MIN_HEADER_SIZE, Guid, MAX_ENTRIES, PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA,
     TableError,
@@ -546,16 +546,6 @@ pub fn signature_sites(total_bytes: u64, sector_size: u64) -> Vec<u64> {
     sites
 }
 
-/// 旧 MBR 记录（仅供测试构造夹具时复用）。
-pub fn protective_entry(total_lba: u64) -> MbrEntry {
-    MbrEntry {
-        boot: 0,
-        part_type: TYPE_PROTECTIVE,
-        start_lba: 1,
-        size_lba: size_in_lba(total_lba),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,7 +585,7 @@ mod tests {
     fn protective_mbr_is_rewritten_only_when_non_canonical() {
         let canonical = protective_mbr_image(&[0u8; 512], 2048);
         // CHS 两字段写 UEFI 2.10 §5.2.3 Table 5.4 的推荐占位：
-        // StartCHS 0x000200、EndCHS 0xFFFFFF（固件按 GPT-009 不使用 CHS）
+        // StartCHS 0x000200、EndCHS 0xFFFFFF（GPT 下固件不使用 CHS）
         assert_eq!(
             &canonical[MBR_ENTRY_BASE + 1..MBR_ENTRY_BASE + 4],
             &[0x00, 0x02, 0x00]

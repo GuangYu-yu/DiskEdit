@@ -3,6 +3,7 @@
 //! 各模块自身已有单位用例；这里从内核 crate 之外复核一次，让这些不变量也
 //! 出现在 `tests/` 下，而不是只贴在 core 内部。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use diskedit_core::evidence::Evidence;
@@ -13,6 +14,18 @@ use diskedit_core::record::{
 };
 
 mod support;
+// contract-sample: ContentKind — 档案全集断言的非文件系统补集五类（Swap/Lvm2Pv/Luks/BitLocker/Unknown）；
+// 文件系统半边取自 FsKind::ALL。非文件系统半边已与 ContentKind::ALL 派生补集双向对账：
+// 新增非文件系统类别漏进 NON_FILESYSTEM、或补集列出 ALL 之外的类别，闸即红。
+
+/// 非文件系统内容类别：`ContentKind::ALL` 去掉 `Filesystem(_)` 半边后的固定补集。
+const NON_FILESYSTEM: [ContentKind; 5] = [
+    ContentKind::Swap,
+    ContentKind::Lvm2Pv,
+    ContentKind::Luks,
+    ContentKind::BitLocker,
+    ContentKind::Unknown,
+];
 
 #[test]
 fn every_content_kind_has_exactly_one_catalog_row() {
@@ -31,17 +44,7 @@ fn every_content_kind_has_exactly_one_catalog_row() {
     let mut expected: Vec<&str> = FsKind::ALL
         .iter()
         .map(|kind| ContentKind::Filesystem(*kind).as_str())
-        .chain(
-            [
-                ContentKind::Swap,
-                ContentKind::Lvm2Pv,
-                ContentKind::Luks,
-                ContentKind::BitLocker,
-                ContentKind::Unknown,
-            ]
-            .into_iter()
-            .map(|kind| kind.as_str()),
-        )
+        .chain(NON_FILESYSTEM.iter().map(|kind| kind.as_str()))
         .collect();
     expected.sort_unstable();
     expected.dedup();
@@ -58,6 +61,65 @@ fn every_content_kind_has_exactly_one_catalog_row() {
         let row = profile(kind);
         let _ = (row.grow, row.shrink, row.attrs, row.check, row.mkfs);
     }
+}
+
+/// 补集双向对账：固定五类与 `ContentKind::ALL` 去掉文件系统半边后的补集必须一一对应；
+/// 生产补集漏列（缺一个非文件系统类别）或固定清单多列（ALL 之外的类别）都必须红。
+/// 文件系统半边同样与 `FsKind::ALL` 双向对账。
+#[test]
+fn non_filesystem_complement_matches_all_bidirectionally() {
+    let all: Vec<ContentKind> = ContentKind::ALL.to_vec();
+    let all_fs: BTreeSet<String> = all
+        .iter()
+        .filter_map(|kind| match kind {
+            ContentKind::Filesystem(fs) => Some(fs.as_str().to_owned()),
+            ContentKind::Swap
+            | ContentKind::Lvm2Pv
+            | ContentKind::Luks
+            | ContentKind::BitLocker
+            | ContentKind::Unknown => None,
+        })
+        .collect();
+    let complement: BTreeSet<String> = all
+        .iter()
+        .filter_map(|kind| {
+            // 通配是派生的一部分：新增变体由 other 收进 complement，再由 missing/stale
+            // 断言点名，编译器穷尽匹配在这里不适用。
+            #[allow(clippy::wildcard_enum_match_arm)]
+            match kind {
+                ContentKind::Filesystem(_) => None,
+                other => Some(other.as_str().to_owned()),
+            }
+        })
+        .collect();
+
+    let expected_fs: BTreeSet<String> = FsKind::ALL
+        .iter()
+        .map(|fs| fs.as_str().to_owned())
+        .collect();
+    let sample_non_fs: BTreeSet<String> = NON_FILESYSTEM
+        .iter()
+        .map(|kind| kind.as_str().to_owned())
+        .collect();
+
+    let fs_missing: Vec<&String> = expected_fs.difference(&all_fs).collect();
+    let fs_stale: Vec<&String> = all_fs.difference(&expected_fs).collect();
+    assert!(
+        fs_missing.is_empty(),
+        "ALL 的文件系统半边缺了 FsKind 族：{fs_missing:?}"
+    );
+    assert!(
+        fs_stale.is_empty(),
+        "ALL 的文件系统半边有 FsKind::ALL 之外的族：{fs_stale:?}"
+    );
+
+    let missing: Vec<&String> = complement.difference(&sample_non_fs).collect();
+    let stale: Vec<&String> = sample_non_fs.difference(&complement).collect();
+    assert!(
+        missing.is_empty(),
+        "非文件系统补集漏了类别（新增非文件系统类别必须补进 NON_FILESYSTEM）：{missing:?}"
+    );
+    assert!(stale.is_empty(), "固定补集列出了 ALL 之外的类别：{stale:?}");
 }
 
 #[test]
@@ -111,7 +173,7 @@ fn occupancy_admission_is_decided_in_one_place() {
         if relative == decision || producers.contains(&relative.as_str()) {
             continue;
         }
-        let code = support::code_only(&production_code(&text));
+        let code = support::code_only(&support::non_test_code(&text));
         if code.contains("Occupancy::") {
             offenders.push(format!("{relative} 又展开了一份额外三态匹配"));
         }
@@ -125,28 +187,6 @@ fn occupancy_admission_is_decided_in_one_place() {
         offenders.is_empty(),
         "占用准入必须只由 {decision} 判定：{offenders:#?}"
     );
-}
-
-/// 裁掉测试夹具，只留生产代码；`mod tests` 与 `pub mod tests` 都算夹具起点。
-///
-/// 一旦遇到夹具起点就截到文件尾：写在测试模块之后的代码不会被扫描，生产代码
-/// 必须放在测试模块之前（本仓所有文件都如此）。收起顺序上的这个前提，而不是
-/// 假装扫了全文。
-fn production_code(source: &str) -> String {
-    let mut kept = String::new();
-    let mut in_tests = false;
-    for line in source.lines() {
-        if !in_tests {
-            let declared = line.trim_start();
-            let declared = declared.strip_prefix("pub ").unwrap_or(declared);
-            in_tests = declared.starts_with("mod tests");
-        }
-        if !in_tests {
-            kept.push_str(line);
-            kept.push('\n');
-        }
-    }
-    kept
 }
 
 #[test]

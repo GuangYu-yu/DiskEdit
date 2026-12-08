@@ -18,9 +18,8 @@ help: `WriteIdentity` implements trait `From<T>`
 note: required by a bound in `Plan::write`
  --> src/app/decide/plan/model.rs
   |
-  | impl Plan {
-...
   |     pub fn write(
+  |            ----- required by a bound in this associated function
   |         steps: Vec<Step>,
   |         identity: impl Into<WriteIdentity>,
   |                        ^^^^^^^^^^^^^^^^^^^ required by this bound in `Plan::write`

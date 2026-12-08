@@ -4,9 +4,14 @@
 //!
 //! 文档归属：`docs/` 根下的每个条目必须能归入三类之一——由 docsgen 生成、登记为
 //! en/zh 双语对、登记为允许单语并写明理由；靠"不在清单里"获得豁免的情况不允许存在。
+//!
+//! 能力事实只有一处：README 只能链到生成矩阵，不得自己再摆一张按内容类别的表。
+//! 判据用 [`ContentKind::ALL`] 当键集合，不维护文件系统名单。
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+
+use diskedit_core::fs::ContentKind;
 
 mod support;
 
@@ -21,17 +26,39 @@ fn read(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()))
 }
 
-/// 登记为 en/zh 双语对的文档：英文侧与中文侧段落一一对应，任一增删段都会红。
-const BILINGUAL_PAIRS: &[(&str, &str)] = &[
-    ("docs/en/reference.md", "docs/zh/reference.md"),
-    (
-        "docs/en/capability-matrix.md",
-        "docs/zh/capability-matrix.md",
-    ),
-    ("docs/en/exit-codes.md", "docs/zh/exit-codes.md"),
-    ("docs/en/internals.md", "docs/zh/internals.md"),
-    ("docs/en/interop.md", "docs/zh/interop.md"),
-];
+/// 写盘入口哨兵：`DISKEDIT_WRITE_DOCS` 不被读取，写盘只由 `docsgen --write` 触发。
+///
+/// 环境里若出现 `DISKEDIT_WRITE_DOCS=1`，说明有人以为它还在控制写盘；此时用例在入口
+/// 直接 panic 红出，而不是当作没有设置。其余取值（`0`、空串、`true`、乱码）都不表达
+/// 写盘请求，一律不拦。需要重新生成文档请走 `cargo run --bin docsgen -- --write`。
+fn reject_legacy_write_env() {
+    reject_legacy_write_env_value(std::env::var_os("DISKEDIT_WRITE_DOCS").as_deref());
+}
+
+/// 纯判据：只有取值逐字为 `1` 才代表旧写盘请求；其余取值（`0`、空串、`true`、乱码等）
+/// 都不拦。抽出取值入参，便于夹具用例直接覆盖哨兵分支。
+fn reject_legacy_write_env_value(value: Option<&std::ffi::OsStr>) {
+    if let Some(value) = value
+        && value == "1"
+    {
+        panic!(
+            "检测到旧写盘环境变量 DISKEDIT_WRITE_DOCS={value:?}；该入口已删除，\
+             本测试只做只读比对，不写盘。\n\
+             需要重新生成文档时运行：cargo run --bin docsgen -- --write"
+        );
+    }
+}
+
+/// 登记表的唯一来源是 docsgen：`--pairs` 打印登记的 en/zh 双语对，本测试不另存一份
+/// 同表。英文侧与中文侧段落一一对应，任一增删段都会红。
+fn bilingual_pairs() -> Vec<(String, String)> {
+    let output = docsgen()
+        .arg("--pairs")
+        .output()
+        .expect("运行 docsgen --pairs");
+    assert!(output.status.success(), "docsgen --pairs 失败");
+    serde_json::from_slice(&output.stdout).expect("docsgen --pairs 输出应为二元组数组")
+}
 
 /// 登记为允许单语的根级文档及理由：它不是面向双语用户的指南，因此不要求译文。
 const MONOLINGUAL: &[(&str, &str)] = &[(
@@ -77,23 +104,14 @@ const I18N_CATALOGUE: &str = "docs/catalogue.json";
 
 #[test]
 fn generated_docs_match_their_sources() {
-    let write = std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1");
+    reject_legacy_write_env();
     let mut expected = generated_files();
 
-    // 先把生成物落盘，再读回文件计算双语对照表：否则对照表描述的是上一版内容，
-    // 一次写模式运行后仍与新版不一致。
-    if write {
-        for (relative, text) in &expected {
-            let path = root().join(relative);
-            std::fs::write(&path, text)
-                .unwrap_or_else(|error| panic!("写入 {} 失败: {error}", path.display()));
-        }
-    }
-
     // 双语逐段对照表：英文与中文一侧的任何增删段都会让这里失败。
-    let texts: Vec<(String, String, String, String)> = BILINGUAL_PAIRS
+    let pairs = bilingual_pairs();
+    let texts: Vec<(String, String, String, String)> = pairs
         .iter()
-        .map(|(en, zh)| (en.to_string(), read(en), zh.to_string(), read(zh)))
+        .map(|(en, zh)| (en.clone(), read(en), zh.clone(), read(zh)))
         .collect();
     let pairs: Vec<(&str, &str, &str, &str)> = texts
         .iter()
@@ -104,11 +122,6 @@ fn generated_docs_match_their_sources() {
     expected.push((I18N_CATALOGUE.to_owned(), i18n_catalogue(&pairs)));
 
     for (relative, expected) in expected {
-        if write && relative == I18N_CATALOGUE {
-            let path = root().join(&relative);
-            std::fs::write(&path, &expected)
-                .unwrap_or_else(|error| panic!("写入 {} 失败: {error}", path.display()));
-        }
         let path = root().join(&relative);
         let actual = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()));
@@ -125,6 +138,7 @@ fn generated_docs_match_their_sources() {
 /// 而新路径只存在于 `--dump` 输出里。
 #[test]
 fn root_docs_belong_to_a_registered_class() {
+    reject_legacy_write_env();
     let root = root();
     let docs = root.join("docs");
 
@@ -134,26 +148,21 @@ fn root_docs_belong_to_a_registered_class() {
         .map(|(path, _)| path.as_str())
         .chain(std::iter::once(I18N_CATALOGUE))
         .collect();
-    let write = std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1");
-    let mut errors: Vec<String> = if write {
-        // 写模式由 generated_docs_match_their_sources 落盘；此时新登记路径可能
-        // 尚不存在，不能与生成过程竞速。
-        Vec::new()
-    } else {
-        files
-            .iter()
-            .map(|(path, _)| path.as_str())
-            .chain(std::iter::once(I18N_CATALOGUE))
-            .filter(|relative| !root.join(relative).is_file())
-            .map(|relative| format!("docsgen 登记的生成文件不存在: {relative}"))
-            .collect()
-    };
+    // 生成物缺失一律红：不存在的路径不能靠「写模式还没落盘」获得豁免。
+    let mut errors: Vec<String> = files
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .chain(std::iter::once(I18N_CATALOGUE))
+        .filter(|relative| !root.join(relative).is_file())
+        .map(|relative| format!("docsgen 登记的生成文件不存在: {relative}"))
+        .collect();
 
+    let registered_pairs = bilingual_pairs();
     let mut bilingual_en: BTreeSet<&str> = BTreeSet::new();
     let mut bilingual_zh: BTreeSet<&str> = BTreeSet::new();
-    for (en, zh) in BILINGUAL_PAIRS {
-        bilingual_en.insert(*en);
-        bilingual_zh.insert(*zh);
+    for (en, zh) in &registered_pairs {
+        bilingual_en.insert(en.as_str());
+        bilingual_zh.insert(zh.as_str());
         assert!(root.join(en).is_file(), "双语对英文侧缺失: {en}");
         assert!(root.join(zh).is_file(), "双语对中文侧缺失: {zh}");
     }
@@ -186,7 +195,7 @@ fn root_docs_belong_to_a_registered_class() {
         }
     }
 
-    // en/zh 目录内每个 Markdown 都必须登记在双语对里。
+    // en/zh 目录内每个 Markdown 都必须登记：生成物或双语对成员二者居一。
     for language in ["docs/en", "docs/zh"] {
         let directory = root.join(language);
         for entry in support::top_level_entries(&directory) {
@@ -195,13 +204,14 @@ fn root_docs_belong_to_a_registered_class() {
                 .expect("条目位于 docs 之下")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let registered = if language == "docs/en" {
+            let bilingual = if language == "docs/en" {
                 bilingual_en.contains(relative.as_str())
             } else {
                 bilingual_zh.contains(relative.as_str())
             };
+            let registered = generated.contains(relative.as_str()) || bilingual;
             if !registered {
-                errors.push(format!("{relative} 未登记为双语对成员"));
+                errors.push(format!("{relative} 既不是生成物，也未登记为双语对成员"));
             }
         }
     }
@@ -213,6 +223,7 @@ fn root_docs_belong_to_a_registered_class() {
 /// 任何把 JSON/其他产物塞进 `docs/en`、`docs/zh` 的行为都会被这条挡下。
 #[test]
 fn bilingual_docs_hold_only_markdown() {
+    reject_legacy_write_env();
     for language in ["docs/en", "docs/zh"] {
         let directory = root().join(language);
         let entries = support::top_level_entries(&directory);
@@ -232,4 +243,81 @@ fn bilingual_docs_hold_only_markdown() {
         "双语对照表应位于 docs/ 下：{}",
         catalogue.display()
     );
+}
+
+/// 表格首格的归一形：只留字母并小写，`ext2/3/4` 归一成 `ext`。
+fn cell_key(cell: &str) -> String {
+    cell.chars()
+        .filter(char::is_ascii_alphabetic)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// 首格指向某个内容类别的表格行——这类行就是在复述能力表。
+fn capability_rows(markdown: &str, kinds: &[&str]) -> Vec<String> {
+    markdown
+        .lines()
+        .filter_map(|line| {
+            let first = line
+                .trim()
+                .strip_prefix('|')?
+                .split('|')
+                .next()?
+                .replace('`', "");
+            let key = cell_key(&first);
+            kinds
+                .contains(&key.as_str())
+                .then(|| line.trim().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn readme_does_not_restate_the_capability_table() {
+    let kinds: Vec<String> = ContentKind::ALL
+        .iter()
+        .map(|kind| cell_key(kind.as_str()))
+        .collect();
+    let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+    let mut offenders = Vec::new();
+    for readme in ["README.md", "README.zh-CN.md"] {
+        for row in capability_rows(&read(readme), &kinds) {
+            offenders.push(format!("{readme}: {row}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "README 不得复述按内容类别的能力表，能力事实只在生成矩阵里：{offenders:?}"
+    );
+}
+
+/// 夹具：判定只认「首格是内容类别」的行，操作表与退出码表必须放过。
+#[test]
+fn the_capability_row_detector_separates_unrelated_tables() {
+    let kinds = ["ext", "xfs", "ntfs"];
+    let capability = "| FS | mkfs | grow |\n|---|---|---|\n| ext2/3/4 | ✓ | ✓ |\n| xfs | ✓ | ✓ |\n";
+    assert_eq!(capability_rows(capability, &kinds).len(), 2);
+
+    let operations = "| Operation | Image file |\n|---|---|\n| `layout` / `records` | no root |\n";
+    assert!(
+        capability_rows(operations, &kinds).is_empty(),
+        "操作表不得被当成能力表"
+    );
+
+    let exit_codes = "| Code | Meaning |\n|---|---|\n| 0 | success |\n";
+    assert!(capability_rows(exit_codes, &kinds).is_empty());
+}
+
+/// 夹具：旧写盘哨兵只在取值逐字为 `1` 时红出；其余取值与未设置都不拦。
+#[test]
+fn legacy_write_env_sentinel_panics_only_on_one() {
+    let one = std::ffi::OsStr::new("1");
+    assert!(
+        std::panic::catch_unwind(|| reject_legacy_write_env_value(Some(one))).is_err(),
+        "DISKEDIT_WRITE_DOCS=1 必须红出"
+    );
+    for other in ["0", "", "true", "yes"] {
+        reject_legacy_write_env_value(Some(std::ffi::OsStr::new(other)));
+    }
+    reject_legacy_write_env_value(None);
 }

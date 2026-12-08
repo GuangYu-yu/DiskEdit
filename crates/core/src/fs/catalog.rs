@@ -120,6 +120,17 @@ pub enum Verb {
     Mkfs,
 }
 
+impl Verb {
+    /// 全部操作方向，顺序与档案列一致。
+    pub const ALL: [Verb; 5] = [
+        Verb::Grow,
+        Verb::Shrink,
+        Verb::Attrs,
+        Verb::Check,
+        Verb::Mkfs,
+    ];
+}
+
 /// 挂载要求。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountNeed {
@@ -660,9 +671,9 @@ const XFS_SIZE_READ: SizeReadback = SizeReadback::Probe {
     parse: SizeParse::XfsDataGeometry,
     target: ProbeTarget::MountPoint,
 };
-/// F2fs 的尺寸工具没有只读查询；写后以工具退出码为结果，见残留 `D-DECIDABLE`。
+/// F2fs 的尺寸工具没有只读查询；写后以工具退出码为结果。
 const F2FS_SIZE_READ: SizeReadback = SizeReadback::ExitCode(
-    "f2fs exposes no read-only size query; the resize tool's exit code is the result (D-DECIDABLE)",
+    "f2fs exposes no read-only size query; the resize tool's exit code is the result",
 );
 const NO_SIZE_READ: SizeReadback =
     SizeReadback::ExitCode("this content has no read-back size probe");

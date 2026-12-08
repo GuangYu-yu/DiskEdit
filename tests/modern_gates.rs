@@ -135,6 +135,9 @@ fn persistent_write_primitives_stay_in_the_platform() {
     );
 }
 
+/// 只允许在 `tests/support` 定义的扫描原语。
+///
+/// 名单按名字判，只挡同名重写；换个名字重写一份不会被这里挡住，那种情况靠评审。
 const SCANNER_PRIMITIVES: &[&str] = &[
     "fn code_only(",
     "fn non_test_code(",
@@ -396,4 +399,62 @@ fn partition_number(node: &Path) -> Result<u32, Error> {
         lossy_sysfs_partition_casts(parsed).is_empty(),
         "显式 parse 并处理失败不是 as 截断"
     );
+}
+
+// `non_test_code` 的控制用例：三份闸共用这个切法，它退回旧行为时最先在这里红。
+
+/// 独立成行的 `#[cfg(test)] mod x;` 只跳自己那一行，后面的生产项必须还在。
+#[test]
+fn a_declaration_only_test_module_does_not_swallow_following_items() {
+    let source = "pub fn before() {}\n#[cfg(test)]\nmod testutil;\npub fn after() {}\n";
+    let production = non_test_code(source);
+    assert!(production.contains("pub fn before"), "{production}");
+    assert!(production.contains("pub fn after"), "{production}");
+    assert!(!production.contains("mod testutil"), "{production}");
+}
+
+/// 属性与声明写在同一行时，同样只跳这一行。
+#[test]
+fn an_inline_declaration_only_test_module_keeps_following_items() {
+    let source = "pub fn before() {}\n#[cfg(test)] mod testutil;\npub fn after() {}\n";
+    let production = non_test_code(source);
+    assert!(production.contains("pub fn after"), "{production}");
+    assert!(!production.contains("testutil"), "{production}");
+}
+
+/// 属性与 item 之间夹着文档注释，item 整段（含文档）一起切掉。
+#[test]
+fn a_test_item_behind_a_doc_comment_is_removed_whole() {
+    let source = concat!(
+        "pub fn visible() {}\n",
+        "#[cfg(test)]\n",
+        "/// 只给测试用的构造器。\n",
+        "pub fn for_test() {}\n",
+        "pub fn tail() {}\n",
+    );
+    let production = non_test_code(source);
+    assert!(production.contains("pub fn visible"), "{production}");
+    assert!(production.contains("pub fn tail"), "{production}");
+    assert!(!production.contains("for_test"), "{production}");
+    assert!(
+        !production.contains("只给测试用"),
+        "测试项的文档注释必须随项切掉，否则投影不是可解析的 Rust：{production}"
+    );
+}
+
+/// 测试项前面的文档注释与属性属于该项，不能留在空处。
+#[test]
+fn a_doc_comment_above_the_test_attribute_is_removed_with_the_item() {
+    let source = concat!(
+        "pub fn keep() {}\n",
+        "/// 仅供测试模块构造。\n",
+        "#[cfg(test)]\n",
+        "pub(crate) const fn for_test() -> u8 { 0 }\n",
+        "pub fn also_keep() {}\n",
+    );
+    let production = non_test_code(source);
+    assert!(production.contains("pub fn keep"), "{production}");
+    assert!(production.contains("pub fn also_keep"), "{production}");
+    assert!(!production.contains("for_test"), "{production}");
+    assert!(!production.contains("仅供测试模块构造"), "{production}");
 }

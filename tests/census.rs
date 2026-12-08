@@ -1,4 +1,4 @@
-//! M11 身份判定 Census：指纹身份不得走派生 `==`。
+//! 身份判定 Census：指纹身份不得走派生 `==`。
 //!
 //! 身份是否指向同一目标只由 [`Fingerprint::matches`]（以及
 //! [`StrongFingerprint`]/[`DeclaredIdentity`] 上的同名方法）判定；两个不可用等级
@@ -414,9 +414,9 @@ fn external_tool_outcomes_are_three_state_and_deadline_bound() {
 
 /// 写计划的整表摘要只能由构造口强制，豁免口只有记录链一处。
 ///
-/// D6：判定层产出的写计划在构造期携带整表摘要；回滚/回放的写计划以记录链为凭据，
-/// 由 `Plan::recover_write` 一个出口表达。`with_stamp` 这类事后补绑定的构造口一旦
-/// 复活，判定层就能再次产出"先有写计划、凭据后补"的中间态。
+/// 判定层产出的写计划在构造期携带整表摘要；回滚/回放的写计划以记录链为凭据，
+/// 由 `Plan::recover_write` 一个出口表达。任何事后补绑定整表摘要的构造口若重新
+/// 出现，判定层就能再次产出"先有写计划、凭据后补"的中间态。
 #[test]
 fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));

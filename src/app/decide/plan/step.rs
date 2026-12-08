@@ -66,7 +66,8 @@ pub enum StepKind {
     WriteTable {
         format: TableFormat,
         segment_size: u64,
-        /// 写前表区摘要：执行前重读首/中/末三扇区必须得到同一个值。
+        /// 写前表区摘要：执行前重读同一组取样窗口必须得到同一个值；取样点是
+        /// [`diskedit_core::table::stamp::stamp_regions`]。
         stamp: [u8; 32],
         /// 按落盘顺序排列的写段；`regions` 是本步声明的全部区间。
         segments: Vec<TableSegment>,

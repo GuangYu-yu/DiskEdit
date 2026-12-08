@@ -1,7 +1,7 @@
 //! `release` 的唯一执行器：持锁、锁内重探身份、归档记录。
 //!
 //! 放弃不写目标字节：记录同目录归档为 `record.<N>.abandoned`，编号顺延
-//! 不覆盖，目录 `fsync`。锁内现场与错误归档与 `undo` 共用。
+//! 不覆盖。锁内现场与错误归档与 `undo` 共用。
 
 use std::path::Path;
 
@@ -82,7 +82,7 @@ fn release(
     Ok(Outcome::completed())
 }
 
-/// 放弃：同目录归档为 `record.<N>.abandoned`，编号顺延不覆盖，目录 `fsync`。
+/// 放弃：同目录归档为 `record.<N>.abandoned`，编号顺延不覆盖。
 fn abandon(
     platform: &dyn Platform,
     directory: &Path,

@@ -12,10 +12,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use diskedit_core::fs::catalog;
-use diskedit_core::fs::{ContentKind, Verb};
+use diskedit_core::fs::{ContentKind, Program, Verb};
 
 mod support;
-
 /// 待删的非动词列；移除后从此清单删除，闸随之收紧。
 const PENDING_REMOVAL: &[&str] = &[];
 
@@ -77,18 +76,41 @@ fn every_audited_non_verb_column_type_is_named_in_src() {
     }
 }
 
+/// 每个族的每个动词列：步骤里的程序都要出现在 [`Profile::required_programs`] 的结果里。
+///
+/// 只读每一格、不断言任何东西的遍历不会失败——`support` 是对 `Verb` 的穷尽 match，
+/// 类型系统已经保证它可读，所以那样的用例是空转。这里改成比对同一格的两处派生：
+/// 步骤清单与必需程序清单不一致（去重把某个程序吃掉、或多出步骤之外的一个以上
+/// 程序）就红。
 #[test]
-fn support_reaches_every_verb_column_for_every_family() {
+fn every_verb_cell_agrees_with_its_required_programs() {
     for kind in ContentKind::ALL {
         let row = catalog::profile(kind);
-        for verb in [
-            Verb::Grow,
-            Verb::Shrink,
-            Verb::Attrs,
-            Verb::Check,
-            Verb::Mkfs,
-        ] {
-            let _ = row.support(verb);
+        for verb in Verb::ALL {
+            let programs = row.required_programs(verb);
+            let mut distinct: Vec<Program> = Vec::new();
+            if let catalog::Support::Tools(steps) = row.support(verb) {
+                assert!(
+                    !steps.is_empty(),
+                    "{kind:?} 的 {verb:?} 列声称可用却没有步骤"
+                );
+                for step in steps {
+                    if !distinct.contains(&step.program) {
+                        distinct.push(step.program);
+                    }
+                }
+            }
+            for program in &distinct {
+                assert!(
+                    programs.contains(program),
+                    "{kind:?} 的 {verb:?} 步骤程序 {program:?} 不在必需程序里",
+                );
+            }
+            // 步骤之外只允许一个写后尺寸回读探针，且它只挂在扩缩两个方向上。
+            assert!(
+                programs.len() <= distinct.len() + 1,
+                "{kind:?} 的 {verb:?} 必需程序多出步骤之外不止一个：{programs:?}",
+            );
         }
     }
 }

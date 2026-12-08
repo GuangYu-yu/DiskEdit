@@ -1,7 +1,7 @@
 //! 只读诊断的执行：把检查请求变成一个可检查的设备节点并运行外部程序。
 //!
-//! 检查不写目标字节；镜像分区先绑定临时块设备视图，诊断结束即解除。结果只分
-//! 四类，由报告层映射成退出码。
+//! 检查不写目标字节；镜像分区先绑定临时块设备视图，诊断结束即解除。结论由
+//! [`DiagnoseResult`] 的变体表达，报告层据此映射成退出码。
 
 use std::path::PathBuf;
 
@@ -163,7 +163,7 @@ fn is_pre_run_refusal(output: &str) -> bool {
     MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
-/// 检查句柄：块设备视图或既有分区设备。#[derive(Debug)]
+/// 检查句柄：块设备视图或既有分区设备。
 struct Device {
     path: PathBuf,
     binding: Option<crate::platform::LoopBinding>,

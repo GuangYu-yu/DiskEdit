@@ -500,7 +500,7 @@ fn write(
 /// 身份的唯一判定入口是 [`observe::snapshot::probe_identity`]：`--alias` 声明的名字
 /// 只在目标自身无法给出 Strong 身份时生效，且此时它就是这个目标的身份。探测本身
 /// 失败时结果是"未知"，不能被声明名填成已知事实——否则读故障会被当成可继续写入
-/// 的依据。块设备上的确认也不会因自动身份不适用而误报"身份不可证明"。
+/// 的依据。块设备上的确认也不会因自动身份不适用而错报"身份不可证明"。
 fn observe_identity(
     platform: &dyn TargetIo,
     path: &std::path::Path,
@@ -526,7 +526,7 @@ fn observe_identity(
     }
 }
 
-/// 只读检查：执行层给出四类结论，这里映射退出码。
+/// 只读检查：执行层给出结论变体，这里映射退出码。
 fn check<P: ToolRunner + MountControl + ?Sized>(
     platform: &P,
     query: &decide::report_value::CheckQuery,

@@ -18,96 +18,76 @@ use crate::platform::{
     IndeterminateReason, PlatformError, PlatformResult, ToolOutcome, ToolRun, ToolRunner, unix,
 };
 
+/// 身份到可执行名与只读检查固定前缀参数的唯一映射。
+///
+/// 每行：身份种类、可执行名、只读检查必须带上的固定前缀参数；目标路径由调用方
+/// 追加在末尾。身份先在 core 的声明表登记，再在本表补一行。
+const TOOLS: &[(ProgramKind, &str, &[&str])] = &[
+    (ProgramKind::E2fsck, "e2fsck", &["-f", "-n"]),
+    (ProgramKind::Resize2fs, "resize2fs", &[]),
+    (ProgramKind::Dumpe2fs, "dumpe2fs", &[]),
+    (ProgramKind::Mke2fs, "mke2fs", &[]),
+    (ProgramKind::Tune2fs, "tune2fs", &[]),
+    (ProgramKind::Ntfsresize, "ntfsresize", &[]),
+    (ProgramKind::Ntfsfix, "ntfsfix", &["-n"]),
+    (ProgramKind::Ntfslabel, "ntfslabel", &[]),
+    (ProgramKind::FsckF2fs, "fsck.f2fs", &[]),
+    (ProgramKind::ResizeF2fs, "resize.f2fs", &[]),
+    (ProgramKind::XfsGrowfs, "xfs_growfs", &[]),
+    (ProgramKind::XfsRepair, "xfs_repair", &["-n"]),
+    (ProgramKind::XfsAdmin, "xfs_admin", &[]),
+    (ProgramKind::Btrfs, "btrfs", &["check", "--readonly"]),
+    (ProgramKind::Btrfstune, "btrfstune", &[]),
+    (ProgramKind::Fatresize, "fatresize", &[]),
+    (ProgramKind::Fatlabel, "fatlabel", &[]),
+    (ProgramKind::FsckVfat, "fsck.vfat", &["-n"]),
+    (ProgramKind::Exfatlabel, "exfatlabel", &[]),
+    (ProgramKind::FsckExfat, "fsck.exfat", &["-n"]),
+    (ProgramKind::Mkswap, "mkswap", &[]),
+    (ProgramKind::Swaplabel, "swaplabel", &[]),
+    (ProgramKind::Pvs, "pvs", &[]),
+    (ProgramKind::Lvs, "lvs", &[]),
+    (ProgramKind::Vgs, "vgs", &[]),
+    (ProgramKind::Pvresize, "pvresize", &[]),
+    (ProgramKind::Lvextend, "lvextend", &[]),
+    (ProgramKind::MkfsVfat, "mkfs.vfat", &[]),
+    (ProgramKind::MkfsExfat, "mkfs.exfat", &[]),
+    (ProgramKind::MkfsNtfs, "mkfs.ntfs", &[]),
+    (ProgramKind::MkfsXfs, "mkfs.xfs", &[]),
+    (ProgramKind::MkfsBtrfs, "mkfs.btrfs", &[]),
+    (ProgramKind::MkfsF2fs, "mkfs.f2fs", &[]),
+    (ProgramKind::Mount, "mount", &[]),
+    (ProgramKind::Umount, "umount", &[]),
+    (ProgramKind::Losetup, "losetup", &[]),
+    (ProgramKind::Sfdisk, "sfdisk", &[]),
+    (ProgramKind::Partx, "partx", &[]),
+    (ProgramKind::Blkid, "blkid", &[]),
+];
+
+/// 表行数必须与纯核登记的身份数一致：缺行先由 `facts` 的全射用例在本机扫出，
+/// 在 Linux target 下再由下面的 const 断言编译失败；重复行由 `facts` 的唯一性用例兜住。
+///
+/// 平台层只消费 core 给出的身份种类，不构造程序句柄，因此计数取 `ProgramKind::COUNT`。
+const _: () = assert!(TOOLS.len() == ProgramKind::COUNT);
+
+/// 按身份在表中取一行；身份来自纯核全集，表与全集由上面的计数断言对齐。
+fn tool_row(program: Program) -> &'static (ProgramKind, &'static str, &'static [&'static str]) {
+    TOOLS
+        .iter()
+        .find(|(kind, _, _)| *kind == program.kind())
+        .expect("程序身份已在 TOOLS 表登记")
+}
+
 /// 可执行名。
 pub fn executable(program: Program) -> &'static str {
-    match program.kind() {
-        ProgramKind::E2fsck => "e2fsck",
-        ProgramKind::Resize2fs => "resize2fs",
-        ProgramKind::Dumpe2fs => "dumpe2fs",
-        ProgramKind::Mke2fs => "mke2fs",
-        ProgramKind::Tune2fs => "tune2fs",
-        ProgramKind::Ntfsresize => "ntfsresize",
-        ProgramKind::Ntfsfix => "ntfsfix",
-        ProgramKind::Ntfslabel => "ntfslabel",
-        ProgramKind::FsckF2fs => "fsck.f2fs",
-        ProgramKind::ResizeF2fs => "resize.f2fs",
-        ProgramKind::XfsGrowfs => "xfs_growfs",
-        ProgramKind::XfsRepair => "xfs_repair",
-        ProgramKind::XfsAdmin => "xfs_admin",
-        ProgramKind::Btrfs => "btrfs",
-        ProgramKind::Btrfstune => "btrfstune",
-        ProgramKind::Fatresize => "fatresize",
-        ProgramKind::Fatlabel => "fatlabel",
-        ProgramKind::FsckVfat => "fsck.vfat",
-        ProgramKind::Exfatlabel => "exfatlabel",
-        ProgramKind::FsckExfat => "fsck.exfat",
-        ProgramKind::Mkswap => "mkswap",
-        ProgramKind::Swaplabel => "swaplabel",
-        ProgramKind::Pvs => "pvs",
-        ProgramKind::Lvs => "lvs",
-        ProgramKind::Vgs => "vgs",
-        ProgramKind::Pvresize => "pvresize",
-        ProgramKind::Lvextend => "lvextend",
-        ProgramKind::MkfsVfat => "mkfs.vfat",
-        ProgramKind::MkfsExfat => "mkfs.exfat",
-        ProgramKind::MkfsNtfs => "mkfs.ntfs",
-        ProgramKind::MkfsXfs => "mkfs.xfs",
-        ProgramKind::MkfsBtrfs => "mkfs.btrfs",
-        ProgramKind::MkfsF2fs => "mkfs.f2fs",
-        ProgramKind::Mount => "mount",
-        ProgramKind::Umount => "umount",
-        ProgramKind::Losetup => "losetup",
-        ProgramKind::Sfdisk => "sfdisk",
-        ProgramKind::Partx => "partx",
-        ProgramKind::Blkid => "blkid",
-    }
+    tool_row(program).1
 }
 
 /// 只读检查的固定前缀参数。
 ///
 /// 只放"这项检查必须带上、与目标无关"的旗标；目标路径由调用方追加在末尾。
 pub fn check_arguments(program: Program) -> &'static [&'static str] {
-    match program.kind() {
-        ProgramKind::E2fsck => &["-f", "-n"],
-        ProgramKind::XfsRepair => &["-n"],
-        ProgramKind::Btrfs => &["check", "--readonly"],
-        ProgramKind::FsckVfat => &["-n"],
-        ProgramKind::FsckExfat => &["-n"],
-        ProgramKind::Ntfsfix => &["-n"],
-        ProgramKind::Resize2fs
-        | ProgramKind::FsckF2fs
-        | ProgramKind::Dumpe2fs
-        | ProgramKind::Mke2fs
-        | ProgramKind::Tune2fs
-        | ProgramKind::Ntfsresize
-        | ProgramKind::Ntfslabel
-        | ProgramKind::ResizeF2fs
-        | ProgramKind::XfsGrowfs
-        | ProgramKind::XfsAdmin
-        | ProgramKind::Btrfstune
-        | ProgramKind::Fatresize
-        | ProgramKind::Fatlabel
-        | ProgramKind::Exfatlabel
-        | ProgramKind::Mkswap
-        | ProgramKind::Swaplabel
-        | ProgramKind::Pvs
-        | ProgramKind::Lvs
-        | ProgramKind::Vgs
-        | ProgramKind::Pvresize
-        | ProgramKind::Lvextend
-        | ProgramKind::MkfsVfat
-        | ProgramKind::MkfsExfat
-        | ProgramKind::MkfsNtfs
-        | ProgramKind::MkfsXfs
-        | ProgramKind::MkfsBtrfs
-        | ProgramKind::MkfsF2fs
-        | ProgramKind::Mount
-        | ProgramKind::Umount
-        | ProgramKind::Losetup
-        | ProgramKind::Sfdisk
-        | ProgramKind::Partx
-        | ProgramKind::Blkid => &[],
-    }
+    tool_row(program).2
 }
 
 /// 在受信目录中查找可执行文件。

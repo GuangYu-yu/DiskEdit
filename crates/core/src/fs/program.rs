@@ -34,11 +34,55 @@ pub enum Determinism {
     Nondeterministic,
 }
 
-/// 外部程序身份的种类。
+/// 程序身份声明表：一行一个身份，由这一张表派生种类枚举、句柄常量、全集与计数。
 ///
-/// 只是身份标签，不携带可执行名与参数；平台按它做名称翻译，测试按它核对。
+/// 新增程序只在 [`declare_programs!`] 的调用处加一行；枚举变体、`Program` 常量、
+/// `ALL` 与 `COUNT` 都从这一行生成，不允许在别处另抄一份。
+macro_rules! declare_programs {
+    ($($name:ident),+ $(,)?) => {
+        /// 外部程序身份的种类。
+        ///
+        /// 只是身份标签，不携带可执行名与参数；平台按它做名称翻译，测试按它核对。
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ProgramKind {
+            $($name),+
+        }
+
+        impl ProgramKind {
+            /// 身份种类总数；由声明表的行数算出，不写字面数量。
+            pub const COUNT: usize = declare_programs!(@count $($name),+);
+        }
+
+        #[allow(non_upper_case_globals)]
+        impl Program {
+            $(pub(crate) const $name: Self = Self(ProgramKind::$name);)+
+
+            /// 全部程序，用于名称唯一性检查与可执行名核对。
+            pub const ALL: [Program; ProgramKind::COUNT] = [
+                $(Self::$name),+
+            ];
+
+            /// 程序身份已登记齐全；计数由全集表的行数算出。
+            pub const COUNT: usize = ProgramKind::COUNT;
+        }
+    };
+    (@count $($name:ident),+) => {
+        declare_programs!(@count_step 0usize, $($name),+)
+    };
+    (@count_step $n:expr,) => { $n };
+    (@count_step $n:expr, $_:ident $(, $rest:ident)*) => {
+        declare_programs!(@count_step $n + 1, $($rest),*)
+    };
+}
+
+/// 档案表引用的外部程序身份。
+///
+/// 字段私有：外部不能直接构造，只能从 core 的档案步骤或 [`Program::from_kind`]
+/// 取得。这样"按内容种类选哪个程序"的能力事实只有 core 一处能形成。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ProgramKind {
+pub struct Program(ProgramKind);
+
+declare_programs! {
     E2fsck,
     Resize2fs,
     Dumpe2fs,
@@ -80,101 +124,7 @@ pub enum ProgramKind {
     Blkid,
 }
 
-/// 档案表引用的外部程序身份。
-///
-/// 字段私有：外部不能直接构造，只能从 core 的档案步骤或 [`Program::from_kind`]
-/// 取得。这样"按内容种类选哪个程序"的能力事实只有 core 一处能形成。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Program(ProgramKind);
-
-#[allow(non_upper_case_globals)]
 impl Program {
-    pub(crate) const E2fsck: Self = Self(ProgramKind::E2fsck);
-    pub(crate) const Resize2fs: Self = Self(ProgramKind::Resize2fs);
-    pub(crate) const Dumpe2fs: Self = Self(ProgramKind::Dumpe2fs);
-    pub(crate) const Mke2fs: Self = Self(ProgramKind::Mke2fs);
-    pub(crate) const Tune2fs: Self = Self(ProgramKind::Tune2fs);
-    pub(crate) const Ntfsresize: Self = Self(ProgramKind::Ntfsresize);
-    pub(crate) const Ntfsfix: Self = Self(ProgramKind::Ntfsfix);
-    pub(crate) const Ntfslabel: Self = Self(ProgramKind::Ntfslabel);
-    pub(crate) const FsckF2fs: Self = Self(ProgramKind::FsckF2fs);
-    pub(crate) const ResizeF2fs: Self = Self(ProgramKind::ResizeF2fs);
-    pub(crate) const XfsGrowfs: Self = Self(ProgramKind::XfsGrowfs);
-    pub(crate) const XfsRepair: Self = Self(ProgramKind::XfsRepair);
-    pub(crate) const XfsAdmin: Self = Self(ProgramKind::XfsAdmin);
-    pub(crate) const Btrfs: Self = Self(ProgramKind::Btrfs);
-    pub(crate) const Btrfstune: Self = Self(ProgramKind::Btrfstune);
-    pub(crate) const Fatresize: Self = Self(ProgramKind::Fatresize);
-    pub(crate) const Fatlabel: Self = Self(ProgramKind::Fatlabel);
-    pub(crate) const FsckVfat: Self = Self(ProgramKind::FsckVfat);
-    pub(crate) const Exfatlabel: Self = Self(ProgramKind::Exfatlabel);
-    pub(crate) const FsckExfat: Self = Self(ProgramKind::FsckExfat);
-    pub(crate) const Mkswap: Self = Self(ProgramKind::Mkswap);
-    pub(crate) const Swaplabel: Self = Self(ProgramKind::Swaplabel);
-    pub(crate) const Pvs: Self = Self(ProgramKind::Pvs);
-    pub(crate) const Lvs: Self = Self(ProgramKind::Lvs);
-    pub(crate) const Vgs: Self = Self(ProgramKind::Vgs);
-    pub(crate) const Pvresize: Self = Self(ProgramKind::Pvresize);
-    pub(crate) const Lvextend: Self = Self(ProgramKind::Lvextend);
-    pub(crate) const MkfsVfat: Self = Self(ProgramKind::MkfsVfat);
-    pub(crate) const MkfsExfat: Self = Self(ProgramKind::MkfsExfat);
-    pub(crate) const MkfsNtfs: Self = Self(ProgramKind::MkfsNtfs);
-    pub(crate) const MkfsXfs: Self = Self(ProgramKind::MkfsXfs);
-    pub(crate) const MkfsBtrfs: Self = Self(ProgramKind::MkfsBtrfs);
-    pub(crate) const MkfsF2fs: Self = Self(ProgramKind::MkfsF2fs);
-    pub(crate) const Mount: Self = Self(ProgramKind::Mount);
-    pub(crate) const Umount: Self = Self(ProgramKind::Umount);
-    pub(crate) const Losetup: Self = Self(ProgramKind::Losetup);
-    pub(crate) const Sfdisk: Self = Self(ProgramKind::Sfdisk);
-    pub(crate) const Partx: Self = Self(ProgramKind::Partx);
-    pub(crate) const Blkid: Self = Self(ProgramKind::Blkid);
-
-    /// 全部程序，用于名称唯一性检查与可执行名核对。
-    pub const ALL: [Program; 39] = [
-        Self::E2fsck,
-        Self::Resize2fs,
-        Self::Dumpe2fs,
-        Self::Mke2fs,
-        Self::Tune2fs,
-        Self::Ntfsresize,
-        Self::Ntfsfix,
-        Self::Ntfslabel,
-        Self::FsckF2fs,
-        Self::ResizeF2fs,
-        Self::XfsGrowfs,
-        Self::XfsRepair,
-        Self::XfsAdmin,
-        Self::Btrfs,
-        Self::Btrfstune,
-        Self::Fatresize,
-        Self::Fatlabel,
-        Self::FsckVfat,
-        Self::Exfatlabel,
-        Self::FsckExfat,
-        Self::Mkswap,
-        Self::Swaplabel,
-        Self::Pvs,
-        Self::Lvs,
-        Self::Vgs,
-        Self::Pvresize,
-        Self::Lvextend,
-        Self::MkfsVfat,
-        Self::MkfsExfat,
-        Self::MkfsNtfs,
-        Self::MkfsXfs,
-        Self::MkfsBtrfs,
-        Self::MkfsF2fs,
-        Self::Mount,
-        Self::Umount,
-        Self::Losetup,
-        Self::Sfdisk,
-        Self::Partx,
-        Self::Blkid,
-    ];
-
-    /// 程序身份已登记齐全。
-    pub const COUNT: usize = 39;
-
     /// 身份种类。
     pub const fn kind(self) -> ProgramKind {
         self.0

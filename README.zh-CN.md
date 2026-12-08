@@ -86,21 +86,9 @@ DiskEdit undo /dev/sdb --yes
 
 ## 支持的文件系统
 
-识别（`layout`）：ext、xfs、btrfs、f2fs、ntfs、vfat、exfat、swap、squashfs、erofs、hfsplus、apfs、lvm2_pv、luks、bitlocker、bcachefs、jfs、reiserfs、udf；都不匹配则为 `unknown`。后六种只做识别，`mkfs`/`check`/`resize` 均未接线（bcachefs 可跨多块设备，成员列表也不读取）。
+识别（`layout`）：ext、xfs、btrfs、f2fs、ntfs、vfat、exfat、swap、squashfs、erofs、hfsplus、apfs、lvm2_pv、luks、bitlocker、bcachefs、jfs、reiserfs、udf；都不匹配则为 `unknown`。后六种只做识别，`mkfs`/`check`/`resize` 均未接线（bcachefs 可跨多块设备，成员列表也不读取）。每条命令按族的能力答案见[能力矩阵](docs/zh/capability-matrix.md)。
 
-| FS | mkfs | 扩容 | 缩容 | check | label | uuid |
-|---|---|---|---|---|---|---|
-| ext2/3/4 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| xfs | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| btrfs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| ntfs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| f2fs | ✓ | ✓ | — | ✓ | — | — |
-| vfat | ✓ | ✓ | — | ✓ | ✓ | — |
-| exfat | ✓ | — | — | ✓ | ✓ | — |
-| swap | ✓ | ✓ | — | — | ✓ | ✓ |
-| lvm2_pv | — | ✓ | ✓ | — | — | — |
-
-- `check` 一律只读（`e2fsck -n`、`ntfsfix -n`、`xfs_repair -n`、`btrfs check`、`fsck.vfat -n`、`fsck.exfat -n`、`fsck.f2fs`）；工具退出非零即检查失败（退出码 3）。
+- `check` 对档案表接线的类型做只读检查（`e2fsck -n`、`ntfsfix -n`、`xfs_repair -n`、`btrfs check`、`fsck.vfat -n`、`fsck.exfat -n`）；工具退出非零即检查失败（退出码 3）。f2fs 没有只读检查模式，对 f2fs 执行 `check` 会被拒为不支持（退出码 6）。
 - `resize` 按尺寸表达式扩缩 GPT 或 MBR 主分区（`+2G`、`-500M`、`10G`、`grow`）；收缩先离线跑文件系统步。MBR 覆盖 1..4，扩展容器与逻辑分区不在此列。`resize --dry-run` 只打印计划，不写盘。`resize --fs-only` 只扩文件系统（离线长满分区，或经挂载点在线扩容），在线 btrfs 形式也能缩。文件系统缩不动就不动表。
 - `mkfs` 拒绝 LVM PV，重建请用 `pvcreate(8)` / `wipefs(8)`。
 - `ntfs` 的 UUID 只能重新生成（`ntfslabel --new-serial`），不能指定；该序号不是 Windows 卷 UUID。
