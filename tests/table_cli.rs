@@ -1,5 +1,8 @@
 //! 表编辑与记录目录的进程级契约：选择器等价、外部改动可见、只读零写与记录归属。
 
+// 用例核对目录权限位与 inode 变化，只有 unix 提供；本档在其它平台为空。
+#![cfg(unix)]
+
 mod fixtures;
 
 use std::os::unix::fs::MetadataExt;

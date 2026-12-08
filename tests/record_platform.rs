@@ -1,5 +1,8 @@
 //! 记录位置的宿主分类：普通文件（含硬链接）是可读记录，socket/符号链接不是。
 
+// AF_UNIX 套接字与符号链接只有 unix 有；本档在其它平台为空。
+#![cfg(unix)]
+
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
