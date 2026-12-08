@@ -3,7 +3,8 @@
 //! 判定层用构造好的现场直接调用生产入口：记录字节在场、确实缺席、读不到三种
 //! 形态必须给出三个不同的结论——列出、未找到、拒绝并保留现场。
 
-use diskedit::app::decide::{Decision, Refusal, Report, records};
+use diskedit::app::decide::plan::records;
+use diskedit::app::decide::{Decision, Refusal, Report};
 use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::{RecordSnapshot, TargetFacts};
 use diskedit::platform::TargetKind;

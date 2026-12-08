@@ -294,9 +294,9 @@ pub(super) fn online_invocation(online: &Online<'_>) -> Option<(Program, Vec<Str
     };
     let device = online.device.display().to_string();
     let mount = online.mount_point.display().to_string();
-    let args = step
-        .expand(Some(&device), Some(&mount), online.bytes)
-        .expect("catalog online steps carry a template for the device/mount operands");
+    // 在线步骤缺少设备/挂载点模板时，与载体侧同一处置：当作档案没有在线参数
+    // 形态拒绝，不在执行路径上 panic。
+    let args = step.expand(Some(&device), Some(&mount), online.bytes)?;
     Some((step.program, args))
 }
 

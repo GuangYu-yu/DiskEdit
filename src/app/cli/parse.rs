@@ -76,12 +76,9 @@ fn command_tokens(args: &[String], name: &str) -> Result<Tokens, UsageError> {
             }
         }
     }
-    let hyphen_slots: &[usize] = match name {
-        // SIZE 槽位接受以 `-` 开头的相对尺寸；其余位置上的单横线记号是旗标笔误。
-        "resize" => &[1],
-        _ => &[],
-    };
-    Tokens::scan(args, &values, &switches, hyphen_slots)
+    // 哪些位置参数按值收下以 `-` 开头的相对尺寸，由命令声明给出；其余位置上的
+    // 单横线记号是旗标笔误。
+    Tokens::scan(args, &values, &switches, command.hyphen_values)
 }
 
 /// 解析一条命令：路由与解析器都取自命令面声明。
@@ -1005,6 +1002,25 @@ mod tests {
     fn parse_words(words: &[&str]) -> Result<Request, UsageError> {
         let args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
         parse(&args)
+    }
+
+    /// 只有声明过的 SIZE 槽位按值收下 `-1G`；其余位置上的单横线记号仍是旗标笔误。
+    #[test]
+    fn a_declared_size_slot_keeps_a_negative_sign() {
+        let request =
+            parse_words(&["resize", "disk.img:1", "-1G", "--yes"]).expect("shrink parses");
+        let crate::app::observe::Command::Resize(resize) = request.command() else {
+            panic!("resize 走到了别的命令");
+        };
+        assert_eq!(
+            resize.size,
+            Some(SizeSpec::Delta {
+                grow: false,
+                bytes: 1 << 30,
+            })
+        );
+        let error = parse_words(&["layout", "-x"]).expect_err("a stray hyphen is a flag typo");
+        assert_eq!(error.message, "unknown flag `-x`");
     }
 
     #[test]

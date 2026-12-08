@@ -168,6 +168,8 @@ pub struct CommandDef {
     pub summary: &'static str,
     pub variants: &'static [Variant],
     pub common_options: &'static [&'static str],
+    /// 位置参数里按值收下、即使以 `-` 开头也不当旗标的槽位（SIZE 的 `-1G` 形态）。
+    pub hyphen_values: &'static [usize],
     pub effect: Effect,
 }
 
@@ -218,6 +220,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--sector-size"],
+        hyphen_values: &[],
         effect: Effect::ReadOnly,
     },
     CommandDef {
@@ -233,6 +236,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias"],
+        hyphen_values: &[],
         effect: Effect::ReadOnly,
     },
     CommandDef {
@@ -248,6 +252,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias"],
+        hyphen_values: &[],
         effect: Effect::ReadOnly,
     },
     CommandDef {
@@ -257,6 +262,7 @@ pub const COMMANDS: &[CommandDef] = &[
         summary: "show the recovery record site of a target",
         variants: &[variant("<TARGET>", &[], &[], TargetSuffix::Whole, true)],
         common_options: &["--alias"],
+        hyphen_values: &[],
         effect: Effect::ReadOnly,
     },
     CommandDef {
@@ -272,6 +278,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -287,6 +294,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -302,6 +310,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -347,6 +356,7 @@ pub const COMMANDS: &[CommandDef] = &[
             ),
         ],
         common_options: &["--no-fs", "--alias", "--sector-size", "--yes"],
+        hyphen_values: &[1],
         effect: Effect::Write,
     },
     CommandDef {
@@ -362,6 +372,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -377,6 +388,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -392,6 +404,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -452,6 +465,7 @@ pub const COMMANDS: &[CommandDef] = &[
             ),
         ],
         common_options: &["--alias", "--random", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -467,6 +481,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--sector-size"],
+        hyphen_values: &[],
         effect: Effect::ReadOnly,
     },
     CommandDef {
@@ -482,6 +497,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -497,6 +513,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
     CommandDef {
@@ -519,6 +536,7 @@ pub const COMMANDS: &[CommandDef] = &[
             true,
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
+        hyphen_values: &[],
         effect: Effect::Write,
     },
 ];
