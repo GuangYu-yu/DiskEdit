@@ -16,7 +16,6 @@ diskedit 本体：MIT（见 Cargo.toml `license`）
 | serde_json | MIT OR Apache-2.0 | 根 crate 直接依赖；JSON 解析 |
 | sha2 | MIT OR Apache-2.0 | 根 crate 与 crates/core 直接依赖；根 dev-dependencies 同名重复声明 |
 | syn | MIT OR Apache-2.0 | 根 crate dev-dependencies（features: full, visit） |
-| trybuild | MIT OR Apache-2.0 | 根 crate dev-dependencies；编译失败样例夹具 |
 
 传递依赖不单列：`crc-catalog` 是 `crc` 的传递依赖；block-buffer、digest、
 generic-array 等其余传递包同理，均不由本仓库的 Cargo.toml 直接声明。

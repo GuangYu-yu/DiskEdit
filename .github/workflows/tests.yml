@@ -12,6 +12,8 @@ name: 测试
 #   carrier       —— 载体语义：只有这一档在 job 内启动 QEMU；有 KVM 用 KVM，没有则用 TCG
 env:
   CARRIER_BUNDLE_DIR: ${{ github.workspace }}/target/carrier-bundle
+  # 同一作业的测试二进制与证据闸共享运行标识，旧证据不能闭合本次运行。
+  DISKEDIT_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
 
 on:
   push:
@@ -101,7 +103,7 @@ jobs:
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "DISKEDIT_RUN_ID=$DISKEDIT_RUN_ID" \
             "DISKEDIT_ROOT=1" "DISKEDIT_REQUIRE_ROOT=1" \
             cargo test --workspace --all-targets --all-features -- --nocapture --test-threads=1
       - name: 校验本档证据
@@ -113,7 +115,7 @@ jobs:
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "DISKEDIT_RUN_ID=$DISKEDIT_RUN_ID" \
             "DISKEDIT_EXPECT=$DISKEDIT_EXPECT" \
             cargo test --test evidence_gate -- --nocapture
 
@@ -145,7 +147,7 @@ jobs:
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "DISKEDIT_RUN_ID=$DISKEDIT_RUN_ID" \
             "DISKEDIT_BASELINE=/tmp/baseline/DiskEdit" \
             "DISKEDIT_REQUIRE_EQUIVALENCE=1" \
             cargo test --test equivalence -- --nocapture --test-threads=1
@@ -157,7 +159,7 @@ jobs:
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "DISKEDIT_RUN_ID=$DISKEDIT_RUN_ID" \
             "DISKEDIT_EXPECT=$DISKEDIT_EXPECT" \
             cargo test --test evidence_gate -- --nocapture
 
@@ -306,7 +308,7 @@ jobs:
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "DISKEDIT_RUN_ID=$DISKEDIT_RUN_ID" \
             "DISKEDIT_REQUIRE_CARRIER=1" "DISKEDIT_VM_BUNDLE=$DISKEDIT_VM_BUNDLE" \
             cargo test --test carrier -- --nocapture --test-threads=1
       - name: 校验本档证据
@@ -317,6 +319,6 @@ jobs:
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" \
+          sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "DISKEDIT_RUN_ID=$DISKEDIT_RUN_ID" \
             "DISKEDIT_EXPECT=$DISKEDIT_EXPECT" \
             cargo test --test evidence_gate -- --nocapture

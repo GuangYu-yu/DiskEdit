@@ -2,8 +2,8 @@
 //!
 //! 证据只有工作树干净时才落盘：它描述的是某个提交的行为，工作树与提交不一致时
 //! 写出的结论没有意义。文件名带随机 nonce，避免"不适用"证据覆盖此前的通过证据；
-//! 审计与 CI 都按锚点指纹查找，换锚点、换提交或工作树脏了都会自动失效。制品落在
-//! 被 git 忽略的 `tmp/evidence/`，不污染仓库。
+//! 审计按锚点指纹查找，CI 还要求所属运行一致；换锚点、换提交、重跑前的旧证据
+//! 或脏工作树都不能闭合。制品落在被 git 忽略的 `tmp/evidence/`，不污染仓库。
 
 use std::fs;
 use std::io::Read;
@@ -16,6 +16,13 @@ pub const DIR: &str = "tmp/evidence";
 
 static CLEAN_CHECK: OnceLock<Result<(), String>> = OnceLock::new();
 static HEAD_SNAPSHOT: OnceLock<Option<String>> = OnceLock::new();
+static RUN_ID: OnceLock<String> = OnceLock::new();
+
+/// 本次测试进程的标识。每个测试二进制各有一个值，因此证据闸不能跨二进制
+/// 比较进程内值；CI 用 `DISKEDIT_RUN_ID` 把同一作业的所有二进制串起来。
+pub fn run_id() -> &'static str {
+    RUN_ID.get_or_init(|| std::env::var("DISKEDIT_RUN_ID").unwrap_or_else(|_| nonce()))
+}
 
 /// 一次已执行（或明确不适用）的门。
 pub struct Run<'a> {
@@ -67,13 +74,14 @@ pub fn record(run: &Run<'_>) -> Option<Vec<PathBuf>> {
         );
         let body = format!(
             "{{\"gate\":\"{}\",\"commit\":\"{}\",\"anchor\":\"{}\",\"anchor_text\":\"{}\",\
-\"nonce\":\"{}\",\"executor\":\"{}\",\"acceleration\":\"{}\",\"exit\":{},\
+\"run_id\":\"{}\",\"nonce\":\"{}\",\"executor\":\"{}\",\"acceleration\":\"{}\",\"exit\":{},\
 \"passed\":{},\"failed\":{},\"skipped\":{},\"not_applicable\":{},\"required\":{},\
 \"no_network\":{}{}}}\n",
             escape(run.gate),
             escape(&commit),
             fingerprint,
             escape(anchor),
+            run_id(),
             nonce,
             escape(run.executor),
             escape(run.acceleration),
@@ -105,8 +113,13 @@ pub fn head(root: &Path) -> Option<String> {
 /// 在 `tmp/evidence/` 里找出一份属于 `anchor`、绑定 `commit` 且通过判定的证据。
 ///
 /// 找到任意一份有效证据即可：同一锚点可能有多份（通过之后的"不适用"运行会另写
-/// 一份而不覆盖），只要有一份绑定当前提交、工作树又干净，结论就成立。
-pub fn find_valid(root: &Path, anchor: &str, commit: &str) -> Result<Verified, String> {
+/// 一份而不覆盖）；给出 `run` 时还必须属于本次运行，防止重跑被旧证据闭合。
+pub fn find_valid(
+    root: &Path,
+    anchor: &str,
+    commit: &str,
+    run: Option<&str>,
+) -> Result<Verified, String> {
     worktree_status(root)?;
     let fingerprint = sha256(anchor).ok_or("缺少计算摘要的工具（sha256sum/shasum）")?;
     let dir = root.join(DIR);
@@ -127,7 +140,7 @@ pub fn find_valid(root: &Path, anchor: &str, commit: &str) -> Result<Verified, S
         if string(&value, "anchor") != fingerprint {
             continue;
         }
-        match verify(&value, commit) {
+        match verify(&value, commit, run) {
             Ok(verified) => return Ok(verified),
             Err(why) => reason = format!("{}：{why}", path.display()),
         }
@@ -137,7 +150,12 @@ pub fn find_valid(root: &Path, anchor: &str, commit: &str) -> Result<Verified, S
 
 /// 按门的类别校验一份证据：重档必须真实执行、不得以不适用闭合；载体还必须
 /// 来自 KVM 或 TCG 且没有网络。
-fn verify(value: &serde_json::Value, commit: &str) -> Result<Verified, String> {
+fn verify(value: &serde_json::Value, commit: &str, run: Option<&str>) -> Result<Verified, String> {
+    if let Some(expected) = run
+        && string(value, "run_id") != expected
+    {
+        return Err("证据不属于本次测试运行".to_owned());
+    }
     if string(value, "nonce").is_empty() {
         return Err("缺少 nonce".to_owned());
     }

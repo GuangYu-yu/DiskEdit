@@ -15,6 +15,8 @@ fn the_expected_evidence_is_valid() {
     };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let head = support::evidence::head(&root).expect("读取当前提交失败");
+    // 设置 DISKEDIT_EXPECT 即视为流水线闸：只接受本次运行写出的证据。
+    let run = support::evidence::run_id();
     let expected = expected.to_string_lossy();
     let mut checked = 0;
     let mut problems = Vec::new();
@@ -24,7 +26,7 @@ fn the_expected_evidence_is_valid() {
         .filter(|anchor| !anchor.is_empty())
     {
         checked += 1;
-        if let Err(why) = support::evidence::find_valid(&root, anchor, &head) {
+        if let Err(why) = support::evidence::find_valid(&root, anchor, &head, Some(run)) {
             problems.push(format!("{anchor}: {why}"));
         }
     }

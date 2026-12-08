@@ -12,14 +12,6 @@ const RS_PATHS: support::WalkOptions = support::WalkOptions {
     exclude_dirs: &[],
 };
 
-/// 全仓遍历：跳过构建产物与 VCS 内部目录，收集其余全部文件路径。
-const ALL_FILES: support::WalkOptions = support::WalkOptions {
-    extension: None,
-    read_text: false,
-    collect_errors: false,
-    exclude_dirs: &["target", ".git"],
-};
-
 /// 不得以同名文件重新出现的旧路径。
 const RETIRED: &[&str] = &[
     "src/app/carrier",
@@ -106,9 +98,13 @@ fn production_sources_have_no_temporary_markers() {
 #[test]
 fn no_backup_or_patch_files_are_left_behind() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = support::collect_paths(&[root.to_owned()], &ALL_FILES).expect("全仓遍历失败");
-    for file in files {
-        let name = file
+    for path in delivery_candidates(root) {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("读取 {} 失败：{error}", path.display()),
+        }
+        let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
@@ -116,8 +112,35 @@ fn no_backup_or_patch_files_are_left_behind() {
             || name.ends_with(".bak")
             || name.ends_with(".orig")
             || name.ends_with(".rej");
-        assert!(!stale, "{} 是编辑残留", file.display());
+        assert!(!stale, "{} 是编辑残留", path.display());
     }
+}
+
+/// 会进入交付的文件：已跟踪文件，加上未被忽略的新文件。`tmp/`、`target/`
+/// 等本地工作目录不参与判定；已跟踪的备份文件仍然会被拦下。
+fn delivery_candidates(root: &Path) -> Vec<std::path::PathBuf> {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+        .expect("git 可执行");
+    assert!(
+        output.status.success(),
+        "列出交付文件失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let paths = std::str::from_utf8(&output.stdout).expect("git 路径应为 UTF-8");
+    paths
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(|path| root.join(path))
+        .collect()
 }
 
 #[test]
