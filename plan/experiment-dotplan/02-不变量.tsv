@@ -1,0 +1,8 @@
+# 编号	内容	机制	拒侧入口
+I1	占用结论只有确定空闲才放行	唯一判据 admit_whole_occupancy_for；/proc 读失败返回 Unknown	platform::linux::occupancy::tests::an_unreadable_occupancy_source_is_unknown_not_idle
+I2	GPT 主数组与备份数组各自只在规范位置被接受	parse.rs 的类型化几何校验 + 唯一常量 PRIMARY_ARRAY_LBA	crates/core/src/table/gpt/parse.rs::tests::a_backup_entry_array_off_its_canonical_position_is_rejected
+I3	在线不可逆动作之前先落意图帧	RecordSession::begin_irreversible 在工具启动之前执行，complete 只允许一次	app::execute::transaction::tests::preimage_digest_covers_the_bytes
+I4	回放只写表区原像	preimages 只接受非不可逆的 Preimage 帧	app::execute::undo::tests::replay_ignores_postimages_that_are_not_table_preimages
+I5	对齐不得反转请求方向	grow_requested + resolve_end 的终点比较	app::decide::command::resize::table::tests::an_aligned_grow_that_would_shrink_is_refused
+I6	没有回读出口的属性在写入前拒绝	set_property 先解析回读能力，再执行写命令	app::execute::filesystem::property::tests::an_attribute_without_readback_is_refused_before_writing
+I7	计划装配错误各有独立拒绝变体	Refusal 新变体 + 拒绝面满射门禁	tests/refusal_surface.rs::every_refusal_variant_is_constructed_outside_the_declaration

@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.08s
+[1m[92m     Running[0m tests/modern_gates.rs (target/debug/deps/modern_gates-2ab838270ec01a7c)
+
+running 1 test
+test persistent_write_primitives_stay_in_the_platform ... FAILED
+
+failures:
+
+---- persistent_write_primitives_stay_in_the_platform stdout ----
+
+thread 'persistent_write_primitives_stay_in_the_platform' (64078) panicked at tests/modern_gates.rs:132:5:
+持久化写原语越出平台层：["src/app/mod.rs 使用 fs::write("]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    persistent_write_primitives_stay_in_the_platform
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.09s
+
+[1m[91merror[0m: test failed, to rerun pass `--test modern_gates`

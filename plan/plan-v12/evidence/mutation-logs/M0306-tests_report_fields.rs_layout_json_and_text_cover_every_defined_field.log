@@ -1,0 +1,9 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.20s
+[1m[92m     Running[0m tests/report_fields.rs (target/debug/deps/report_fields-0530962bbdeac09d)
+
+running 1 test
+test layout_json_and_text_cover_every_defined_field ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

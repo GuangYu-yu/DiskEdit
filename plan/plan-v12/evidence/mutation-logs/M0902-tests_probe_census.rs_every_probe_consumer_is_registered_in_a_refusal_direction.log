@@ -1,0 +1,23 @@
+[1m[92m   Compiling[0m diskedit-core v0.0.0 (/tmp/mutant-tree/crates/core)
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.21s
+[1m[92m     Running[0m tests/probe_census.rs (target/debug/deps/probe_census-d1468273f4417bcf)
+
+running 1 test
+test every_probe_consumer_is_registered_in_a_refusal_direction ... FAILED
+
+failures:
+
+---- every_probe_consumer_is_registered_in_a_refusal_direction stdout ----
+
+thread 'every_probe_consumer_is_registered_in_a_refusal_direction' (38645) panicked at tests/probe_census.rs:243:51:
+src/app/cli/mod.rs 的 is_directory 登记形态 NegatedErr，但代码里找不到锚点 `!platform.is_directory(root)`
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    every_probe_consumer_is_registered_in_a_refusal_direction
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+[1m[91merror[0m: test failed, to rerun pass `--test probe_census`

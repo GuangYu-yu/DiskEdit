@@ -1,0 +1,80 @@
+id	verdict	oracle	notes
+T0001	gap		gpt 夹具已有 p1 2048-3071、p2 3072-4095，add 1M 落在 4096 恰好也是 MiB 边界，无法区分"默认 1MiB 对齐"与"首个空闲 LBA"。最小补测：new 空镜像后 add 1M，layout --json 断言 first_lba=2048。
+T0002	gap		当前无任何 --align none 成功用例；cases 只有 add --align gib 被拒。最小补测：空 GPT 上 add 1M --align none，断言 first_lba=34。
+T0003	mapped	tests/case_runner.rs::add_delete_and_set_rewrite_both_copies	add --start 5000 --align mib 后断言 "first_lba":6144，即按扇区把起点上对齐到 MiB 边界；与原"1MiB 按声明扇区换算"同类。缺 4096 扇区（1MiB/4096=256）的换算用例。
+T0004	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases 表 "add refuses an unknown alignment"：add ... --align gib --yes，exit:2；与原"值域之外一律 2"同一行为（文案由 invalid alignment 改为通用 usage）。
+T0005	gap		cases 与 dispatch 均无 new --align 被拒用例。最小补测：new img --align none --yes 断言 exit=2 且 stderr 走 usage。
+T0103	gap		layout 只读放行有覆盖（case "layout on a GPT image" exit 0），但旧用例还断言 recover --release 在无记录镜像上退 0；当前 release 在记录目录缺失时路径不同，无对应断言。最小补测：对无记录镜像跑 release --yes 断言 0 且 nothing to release。
+T0104	gap		records show 在键目录存在但没有 record 时走 RecordVerdict::Absent 并应退 0；当前无该组合用例（cases 只有"无锚点目录→3"）。最小补测：建键目录后 records show img，断言 exit 0 且输出 absent。
+T0105	residual		旧用例 cfg(not(target_os="linux"))：只读 layout 在非 Linux 上放行且不改字节，只能在非 Linux 宿主观察；Linux 侧由 case_runner::read_only_commands_leave_the_target_bytes_unchanged 覆盖只读零写。
+T0106	obsolete		旧用例列举 inspect/resizefs/recover 等已不存在的命令面，无法逐条对应；当前等价闸是 tests/dispatch.rs::a_write_is_refused_before_the_target_is_opened 与 refusal_exit_codes 中 PlatformCannotRunTools→6 的映射。
+T0107	obsolete		旧用例含 records scan（现改为 records list --root），命令面已变；当前等价闸是 tests/dispatch.rs::a_write_is_refused_before_the_target_is_opened 与 PlatformCannotRunTools→6 映射。
+T0108	mapped	tests/case_runner.rs::add_delete_and_set_rewrite_both_copies	断言 add/delete 在 Linux 上 exit 0（同文件另 new_writes_a_readable_table_and_refuses_to_clobber 覆盖 new=0）；旧用例"无历史可 recover→3"现由 release/undo 的 nothing to release 语义承接。
+T0197	obsolete		旧机制要求测试里带 cli-surface: refused 标记并读 src/cli.rs 的 CommandDef 表；两者均已不存在。当前等价闸是 tests/cases/mod.rs 的 argv+exit 数据表（由 every_case_matches_its_observable_result 执行）与 contract::command_surface_has_sixteen_named_entries。
+T0198	obsolete		tests/wsl 目录与 cli-surface 标记机制均已删除；等价闸同上（cases 数据表 + contract 声明面）。
+T0199	obsolete		反向标记校验针对 src/cli.rs CommandDef 与 tests/*.rs 调用扫描，源已不存在；等价闸为 cases 表逐条 argv/exit 与 residue::cli_sources_have_no_retired_face_tokens。
+T0200	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "check needs a partition"：check target/fixtures/s1/gpt.img，exit:2；与原"缺 :N 是用法错误"同一行为（当前文案为通用 usage，未断言 needs a partition）。
+T0201	gap		无 check :99 空槽退 3 的用例；refusal_claims::partition_lookup_rejects_empty_and_missing_entries 只在判定层断言空槽被拒，不含进程退出码。最小补测：check img:99 断言 3 且 stderr 指 partition empty。
+T0202	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "check without an identified filesystem"：check gpt.img:1，exit:6，stderr "unsupported:"；另 case_runner::check_reports_the_reason_it_cannot_act 断言 "filesystem type unrecognized"。
+T0203	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "check on a missing target"：check missing.img:1，exit:3，stderr "refused:"。
+T0204	gap		check 三条拒绝路径（空槽/无已知 fs/目标不存在）前后的目标字节与目录条目一致性无当前用例；case_runner::read_only_commands_leave_the_target_bytes_unchanged 只覆盖 layout。最小补测：check 上述三类后比对镜像字节与目录 listing。
+T0205	residual		成功 check 需 root+loop+e2fsprogs，仅在真实内核环境可判；tests/real_kernel.rs::real_kernel_behaviour_suite（DISKEDIT_ROOT=1）覆盖真实 ext4 等 check 成功，但未断言零写。
+T0206	mapped	tests/report_fields.rs::layout_json_and_text_cover_every_defined_field	断言 JSON 键集合 == LayoutField::ALL，且每字段在 TEXT 中有前缀；覆盖 label/damaged/sector_size/size_bytes/disk_guid/partitions 的字段集稳定性。
+T0207	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout rejects a bare partition selector"：layout gpt.img:1，exit:2。
+T0208	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout on a missing target"：layout missing.img，exit:3，stderr "refused:"；旧用例的 stdout JSON error 信封已不存在（现走 stderr 拒绝）。
+T0209	mapped	tests/case_runner.rs::layout_reports_an_empty_table_without_crashing	断言 table-less 镜像 exit 0、stdout 含 "label":"none" 与 "partitions":[]，且不写盘；另 read_only_layout_emits_one_structured_json_document 断言单对象 JSON。
+T0210	obsolete		info --grow 已被删除；当前表级增长预览是 resize --grow-to-end/--allow-move，缺少 GPT 的拒绝由 GptRequired 承接并在 refusal_exit_codes::every_refusal_variant_is_registered_and_maps_to_a_non_success_code 中映射。
+T0211	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "records show without a target" 与 "records show refuses a partition selector" 均 exit:2；inspect 已改名为 records show。--sector-size 属未声明旗标类（exit 2），无单独 case。
+T0212	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "records show on a missing target"：records show missing.img，exit:3，stderr "refused:"。
+T0213	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "records show refuses without an anchor directory"：records show gpt.img，exit:3，stderr "refused:"；对应 RecordStoreMissing。
+T0214	gap		键目录可读但无 record 时应退 0 并报 absent；当前 records show 无此组合用例。最小补测：先建记录键目录，再 records show，断言 exit 0 且输出 absent。
+T0215	obsolete		旧记录载荷的 commit 状态（Committed）在现记录格式中不存在；records show 只报 Present/Absent/Unresolved，验证入口见 case_runner::records_show_refuses_a_damaged_or_foreign_record。
+T0216	obsolete		retention/NeverUnverified 概念已在现记录模型删除；无等价断言，现状由 records_four_states 的"读不到不等于没有"承接。
+T0217	obsolete		prepared 记录态已删除；旧引导文本 "diskedit recover --release" 对应现 release 命令，见 release_gates::release_honours_the_replayable_boundary 与 residue::cli_sources_have_no_retired_face_tokens。
+T0218	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	断言外来记录 records show exit 3 且 stderr 含 "belongs to a different target"。
+T0219	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	翻转载荷字节后断言 exit 3 且 stderr 含 "CRC does not match"。
+T0220	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	截断记录断言 exit 3 且 stderr 含 "shorter than its declared length"。
+T0221	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	记录路径被目录占住时断言 exit 3 且 stderr 含 "cannot be decoded"。
+T0222	obsolete		旧输出的 state/backend/commit 字段随 DRE2 提交态模型一起删除；现 records list 只报 id/path/bytes/decoded，见 src/app/decide/plan/records.rs。
+T0223	mapped	tests/records_four_states.rs::list_reports_an_absent_record_as_empty	断言缺席记录列出为空列表（report.records.is_empty()），对应旧 "records":[]；目标级空列表另见 cases "records list without a target"。
+T0224	obsolete		"未完成/unfinished" 基于旧 commit 字节，现记录模型无此状态；等价语义改由 undo/release 的可回放边界表达（release_gates::release_honours_the_replayable_boundary）。
+T0225	obsolete		现 records list 不判断身份、也不再输出 state=identity_mismatch；身份不符改由 records show 拒绝，见 case_runner::records_show_refuses_a_damaged_or_foreign_record。
+T0226	gap		entry() 对解码失败仍生成条目（decoded="record is unreadable: ..."），但无测试断言损坏记录仍出现在 records list 中。最小补测：写入损坏 record 后 records list，断言 exit 0 且列表含该 id 与 unreadable。
+T0227	obsolete		.abandoned 隔离与 quarantine 字段已不存在；现等价路径是 release 把无法归属的记录归档为 record.<N>.abandoned，见 release_gates::a_foreign_layout_is_released_only_as_an_explicit_abandon。
+T0228	obsolete		现记录目录固定文件名 record，不存在任意条目名/非 UTF-8 名列表语义；列表按单目标单记录读取（plan/records.rs::list）。
+T0229	obsolete		旧行为"未知格式不入列表"已改变：现 list 仍列出并把 decoded 标成不可读，show 才按 ForeignFormat 拒绝；见 case_runner::records_show_refuses_a_damaged_or_foreign_record。
+T0230	gap		无 verify 成功路径用例：records_four_states 只覆盖 absent/unreadable 两态，cases 的 verify 用例均为拒绝。最小补测：写入合法 record 后用其 SHA-256 前缀 id 调 records verify，断言 exit 0 且列出该条。
+T0231	gap		cases 只覆盖 "records verify with a malformed id (zz)"，未覆盖 target/id 顺序颠倒（首位置给 32-hex）。最小补测：records verify <ID> <img> 断言 exit 2。
+T0232	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "records verify without a record"：id=0000...0000，exit:3；判定层另有 records_four_states::verify_reports_an_absent_record_as_not_found 断言 RecordNotFound。
+T0233	obsolete		旧输出的 verdict/hits/unverified 聚合行已不存在；现 RecordsReport 只有 root/records/scanned/complete，见 src/app/decide/report_value.rs。
+T0234	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "records verify on an unreadable target"（target 为目录），exit:3，stderr "refused:"。
+T0235	obsolete		"主机仓库枚举/complete"旧概念已删除；现扫描失败的等价闸是 tests/record_site.rs::scanning_reports_a_linked_record_as_not_a_recovery_file（exit 4 "is not a recovery file"，不谎报完整）。
+T0236	mapped	tests/record_site.rs::scanning_reports_a_regular_record	records list --root 指向含 images/aa/record 的容器，断言 exit 0；对应旧 scan 报出 sidecar。非普通条目见同文件 scanning_reports_a_linked_record_as_not_a_recovery_file。
+T0237	obsolete		旧 scan 对"记录目录"退 3 的语义已变：现 records list --root 接受任意目录并按扫描处理；无同名等价闸，拒绝面由 cases "records list --root refuses a file"（3）承接。
+T0238	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "records list refuses a partition selector"：records list gpt.img:1，exit:2。
+T0339	obsolete		快照文本描述已删除的命令面（info/inspect/records scan/resizefs/recover）与 exit status 图例，且现 help 结构完全改写（Commands/Low-level 分组，无 usage/examples/legend）；无 usage.txt 资产。现等价闸为 generated_docs::generated_docs_match_their_sources（docs/en/reference.md 与 exit-codes.md 由声明表生成）与 ascii_output。
+T0328	gap		ascii_output::every_command_help_is_ascii_only 会遍历 COMMANDS 并跑 <cmd> --help（只断言 exit 0 + ASCII），未断言首行以 "diskedit <name>" 开头，也未覆盖全部入口等价；cases 只覆盖 layout 与 records list。最小补测：对每条 COMMANDS 断言 help <name> 首行 starts_with "diskedit <name>"。
+T0329	gap		contract::command_surface_has_sixteen_named_entries 校验的是 declared_entries 声明表，不是顶层 help 的实际输出；无测试断言 print_help 列出每个命令。最小补测：解析 help stdout 的命令行集合，与 declared_entries 全等。
+T0330	gap		现源码与测试均无 cyl/chs/cylinder 字样，也没有断言帮助不含柱面几何的用例。最小补测：拼接 help 与每条 help <cmd> 输出，断言不含 cyl/chs。
+T0331	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "unknown help topic is a usage error"：help bogus，exit:2；contract::help_and_usage_choose_the_documented_process_codes 亦断言 run(["help","bogus"])==USAGE。
+T0262	gap		当前没有顶层 help 的逐字快照（tests/snapshots 已不存在）；ascii_output/cases 只查片段。最小补测：把 help 输出存为 tests/snapshots/usage.txt 并逐字比对 help/--help/-h。
+T0263	obsolete		print_help 现在只列命令与形态，不含 usage/examples/exit legend；退出码图例迁到 docs/en/exit-codes.md 并由 generated_docs::generated_docs_match_their_sources 逐字闸住。
+T0264	obsolete		该用例自检的是测试内 parse_usage_surface 帮助函数（喂文本得集合），随旧 help_snapshot 一起删除；无产品行为可对照。
+T0265	gap		cases 只断言 help/--help 各自包含 "diskedit layout"，未断言 help <cmd> 与 <cmd> --help、--help <cmd> 三种入口逐字相同。最小补测：对每条命令比较三种入口 stdout 相等。
+T0266	gap		无"帮助不含柱面几何"的断言（源码本身也无 cyl/chs）。最小补测：对所有 help 文本断言 !lower.contains("cyl"/"chs")。
+T0267	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "unknown help topic is a usage error"（help bogus，2）与 "unknown command is a usage error"（bogus，2），stderr 均含 "diskedit"。
+T0268	gap		help 文档化各命令旗标无当前断言；docs/en/reference.md 由声明表生成并受 generated_docs 闸住，但 CLI help 输出的 options 列表无测试。最小补测：对每条命令断言 help 输出含其声明的每个 --flag。
+T0276	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "unknown command is a usage error"（bogus，2）与 "layout with an unknown option"（--bogus，2）、"unknown help topic"（2）。
+T0277	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	未声明旗标一律退 2：cases "layout with an unknown option"、"move refuses a chunk outside one through sixty-four MiB"、"version refuses an extra option"；旧用例里的 resize --start/add --end 等旗标面已改名，属部分覆盖。
+T0278	gap		cases 只覆盖 layout --sector-size 缺值（"layout with a missing option value"，2）；旧用例对 move/resize/add/mkfs/new 的十个取值班逐一断言。最小补测：对每条命令补一条"取值班缺值 → 2"用例。
+T0279	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	已覆盖多类值域拒绝：sector-size 123（"layout rejects a non-power-of-two sector size"，2）、align gib、type-guid not-a-guid、uuid not-a-uuid、chunk 128；旧矩阵中的 513/131072、resizefs 等未逐条覆盖。
+T0280	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout with a repeated value option"（--sector-size 两次，2）、"layout with a value on a bare flag"（--json=1，2）、"version refuses an extra option"（--yes，2）、"set uuid refuses a value with --random"（2）。
+T0281	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout with an extra argument"（exit 2）与 "add refuses a relative size"（+1M，exit 2）；顺带 "add refuses a zero size"（0，2）。
+T0254	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout on a GPT image"（layout --json，exit 0），另 case_runner::read_only_layout_emits_one_structured_json_document 断言 exit 0。
+T0255	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases 多条 exit:2：no arguments / unknown command / mkfs without type / version extra 等；contract::help_and_usage_choose_the_documented_process_codes 断言 run([])==USAGE。
+T0256	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout on a missing target"：layout missing.img，exit:3；旧用例另断言的 "this run changed no persistent state" 尾注在现测试中无断言。
+T0257	residual		同一旧测试的 cfg(not(target_os="linux")) 分支（与本表 T0256 同名的重复行）：只读 info 对缺失目标退 3，只能在非 Linux 宿主观察；Linux 分支见 T0256。
+T0258	mapped	tests/fault_injection.rs::a_failed_source_read_changes_nothing_and_reports_no_mutation	注入第二次读失败（fail_read）后断言 exit_of(&outcome)==ENVIRONMENT（=4）且目标字节仍等于 initial_bytes()；与原"读故障→4 且零写"同一行为（旧用 DISKEDIT_FAULT=read-at，现用进程内 Faults）。
+T0259	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "delete refuses an empty entry"：delete gpt.img:5 --yes，exit:3（旧用 :99，同类空槽拒绝）。
+T0260	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases "layout on a damaged GPT image"：layout damaged.img --json，exit:3；旧用例的 stdout JSON error 键已不存在，改走 stderr refused。
+T0261	residual		旧用例 cfg(not(target_os="linux"))：只读 layout=0、写命令 delete=6，只能在非 Linux 宿主观察；判定层映射由 refusal_exit_codes::every_refusal_variant_is_registered_and_maps_to_a_non_success_code 与 contract::outcomes_and_refusals_map_to_the_seven_codes 覆盖。

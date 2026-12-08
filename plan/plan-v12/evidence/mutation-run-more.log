@@ -1,0 +1,3 @@
+COMPILE_ERROR M0801 tests/cli_guards.rs::the_hidden_worker_requires_a_token_and_is_not_in_help exit=101 466 ms contracts=0
+KILLED M0802 src/platform/linux/carrier/mod.rs::state_files_are_private_and_written_atomically exit=101 756 ms contracts=1
+M0803: old 片段命中 2 次，要求恰好 1 次：src/app/execute/table.rs

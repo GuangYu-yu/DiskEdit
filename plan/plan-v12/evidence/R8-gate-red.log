@@ -1,0 +1,51 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.28s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 1 test
+
+thread 'app_does_not_hardcode_family_capability' (57751) panicked at tests/capability_single_source.rs:51:5:
+能力单点闸发现回潮：[
+    "table.rs:208 按族名 `Ntfs` 做能力判断：partition.content == ContentKind::Filesystem(FsKind::Ntfs)",
+    "edit.rs:129 按族名 `Ntfs` 做能力判断：.is_some_and(|partition| partition.content == ContentKind::Filesystem(FsKind::Ntfs));",
+    "filesystem.rs:96 在应用层重声明程序序列：for program in [Program::Mount, Program::Umount] {",
+    "resize.rs:353 在应用层重声明程序序列：let mut programs = vec![Program::Pvs, Program::Pvresize];",
+    "resize.rs:447 按族名 `Ext` 做能力判断：ContentKind::Filesystem(FsKind::Ext) => {",
+    "resize.rs:448 在应用层重声明程序序列：for program in [Program::Resize2fs, Program::Dumpe2fs] {",
+    "resize.rs:455 按族名 `Ntfs` 做能力判断：ContentKind::Filesystem(FsKind::Ntfs) => {",
+    "resize.rs:461 按族名 `Btrfs` 做能力判断：ContentKind::Filesystem(FsKind::Btrfs) => {",
+    "resize.rs:119 按族名 `Btrfs` 做能力判断：if matches!(kind, FsKind::Btrfs) {",
+    "property.rs:229 按族名 `Ext` 做能力判断：ContentKind::Filesystem(FsKind::Ext) => {",
+    "property.rs:232 按族名 `Xfs` 做能力判断：ContentKind::Filesystem(FsKind::Xfs) => {",
+    "property.rs:235 按族名 `Btrfs` 做能力判断：ContentKind::Filesystem(FsKind::Btrfs) => (",
+    "property.rs:239 按族名 `Ntfs` 做能力判断：ContentKind::Filesystem(FsKind::Ntfs) => (Program::Ntfslabel, vec![dev, label]),",
+    "property.rs:240 按族名 `Vfat` 做能力判断：ContentKind::Filesystem(FsKind::Vfat) => (Program::Fatlabel, vec![dev, label]),",
+    "property.rs:241 按族名 `Exfat` 做能力判断：ContentKind::Filesystem(FsKind::Exfat) => (Program::Exfatlabel, vec![dev, label]),",
+    "property.rs:251 按族名 `Ext` 做能力判断：(ContentKind::Filesystem(FsKind::Ext), PropertyValue::Text(uuid)) => {",
+    "property.rs:254 按族名 `Ext` 做能力判断：(ContentKind::Filesystem(FsKind::Ext), PropertyValue::Generate) => {",
+    "property.rs:257 按族名 `Xfs` 做能力判断：(ContentKind::Filesystem(FsKind::Xfs), PropertyValue::Text(uuid)) => {",
+    "property.rs:260 按族名 `Xfs` 做能力判断：(ContentKind::Filesystem(FsKind::Xfs), PropertyValue::Generate) => {",
+    "property.rs:263 按族名 `Btrfs` 做能力判断：(ContentKind::Filesystem(FsKind::Btrfs), PropertyValue::Text(uuid)) => (",
+    "property.rs:267 按族名 `Btrfs` 做能力判断：(ContentKind::Filesystem(FsKind::Btrfs), PropertyValue::Generate) => {",
+    "property.rs:273 按族名 `Ntfs` 做能力判断：(ContentKind::Filesystem(FsKind::Ntfs), PropertyValue::Generate) => {",
+    "property.rs:293 按族名 `Ext` 做能力判断：ContentKind::Filesystem(FsKind::Ext) => Some((Program::Tune2fs, vec![    .into(), dev])),",
+    "property.rs:294 按族名 `Xfs` 做能力判断：ContentKind::Filesystem(FsKind::Xfs) => Some((Program::XfsAdmin, vec![    .into(), dev])),",
+    "property.rs:295 按族名 `Btrfs` 做能力判断：ContentKind::Filesystem(FsKind::Btrfs) => Some((",
+    "property.rs:299 按族名 `Ntfs` 做能力判断：ContentKind::Filesystem(FsKind::Ntfs) => Some((Program::Ntfslabel, vec![    .into(), dev])),",
+    "property.rs:341 按族名 `Ext` 做能力判断：ContentKind::Filesystem(FsKind::Ext) => labelled_line(text,                   )?.to_owned(),",
+    "property.rs:342 按族名 `Xfs` 做能力判断：ContentKind::Filesystem(FsKind::Xfs) => labelled_line(text,         )?.to_owned(),",
+    "property.rs:344 按族名 `Btrfs` 做能力判断：ContentKind::Filesystem(FsKind::Btrfs) => {",
+    "property.rs:351 按族名 `Ntfs` 做能力判断：ContentKind::Filesystem(FsKind::Ntfs) => {",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test app_does_not_hardcode_family_capability ... FAILED
+
+failures:
+
+failures:
+    app_does_not_hardcode_family_capability
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.03s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`
+EXIT=101

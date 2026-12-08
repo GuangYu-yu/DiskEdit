@@ -1,0 +1,39 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.39s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 1 test
+test execute_does_not_redeclare_the_size_readback_table ... FAILED
+
+failures:
+
+---- execute_does_not_redeclare_the_size_readback_table stdout ----
+
+thread 'execute_does_not_redeclare_the_size_readback_table' (35890) panicked at tests/capability_single_source.rs:89:5:
+尺寸回读事实出现第二份表示：
+verify.rs:33 按族名选尺寸探针；回读方式必须来自 catalog::Profile：FsKind::Ext => {
+verify.rs:37 按族名选尺寸探针；回读方式必须来自 catalog::Profile：FsKind::Ntfs => {
+verify.rs:45 按族名选尺寸探针；回读方式必须来自 catalog::Profile：FsKind::Btrfs => {
+verify.rs:58 按族名选尺寸探针；回读方式必须来自 catalog::Profile：FsKind::Xfs => {
+verify.rs:62 按族名选尺寸探针；回读方式必须来自 catalog::Profile：FsKind::Squashfs
+verify.rs:63 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Erofs
+verify.rs:64 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::F2fs
+verify.rs:65 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Exfat
+verify.rs:66 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Vfat
+verify.rs:67 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::HfsPlus
+verify.rs:68 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Apfs
+verify.rs:69 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Bcachefs
+verify.rs:70 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Jfs
+verify.rs:71 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Reiserfs
+verify.rs:72 按族名选尺寸探针；回读方式必须来自 catalog::Profile：| FsKind::Udf => Err(ExecError::Unsupported(format!(
+resize.rs 仍以白名单决定是否回读：`FsKind::Ext | FsKind::Ntfs`
+resize.rs 仍以族名决定探针读挂载点：`kind == FsKind::Xfs`
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    execute_does_not_redeclare_the_size_readback_table
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`

@@ -1,0 +1,6 @@
+# 文件glob	正则	最少命中	最多命中	说明
+src/app/decide/mod.rs	admit_whole_occupancy_for	2	4	占用三态的唯一判据；默认入口与恢复入口都调到它
+src/app/decide/admission/undo.rs	match &snapshot\.occupancy	0	0	恢复路径不得再写一份占用匹配
+crates/core/src/table/gpt/parse.rs	PRIMARY_ARRAY_LBA	3	8	主数组位置只在规范常量上判定
+src/**/*.rs	原实现|改为|修订|上一版	0	0	代码与注释不写历史叙事
+crates/core/src/**/*.rs	原实现|改为|修订|上一版	0	0	代码与注释不写历史叙事

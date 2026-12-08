@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.84s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/deps/diskedit-63c41291487d39ef)
+
+running 1 test
+test app::execute::undo::tests::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release ... FAILED
+
+failures:
+
+---- app::execute::undo::tests::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release stdout ----
+
+thread 'app::execute::undo::tests::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release' (26388) panicked at src/app/execute/undo/tests.rs:283:5:
+应保留数据搬移的专属提示：Some("the record holds no restorable preimage; keep it for inspection and use `release` only after confirming the target's state")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    app::execute::undo::tests::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 269 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`

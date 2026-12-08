@@ -1,0 +1,7 @@
+.github/workflows/tests.yml
+.plan/project-gates.tsv
+.plan/expect.tsv
+tests/plan_contract.rs
+tests/refusal_surface.rs
+tests/contract.rs
+tests/invariants.rs

@@ -1,0 +1,21 @@
+# R6 本地真机能力探针（三轮一致结论）
+executor: /workspace sandbox, uid 0, non-interactive
+anchors: HEAD 0261396（受跟踪树与证据一致）
+
+## 1) loop 设备
+- `modprobe loop`：命令不存在。
+- `/dev/loop-control`：不存在。
+- `mknod /dev/loop0 b 7 0` + `losetup /dev/loop0 /tmp/lp.img`：成功。
+- 宿主 `mount /dev/loop0 /tmp/mp`：`permission denied`（exit 32），无 CAP_SYS_ADMIN。
+
+## 2) 用户命名空间
+- `unshare -Ur -m` 内 `mount -t tmpfs`：成功（tmpfs 可用）。
+- 同一命名空间内 `mkfs.ext4 -F /dev/loop0` 后 `mount /dev/loop0`：`permission denied`（exit 32）。
+- `/proc/filesystems` 仅见 ext4/xfs；无 vfat/btrfs/f2fs/ntfs。
+- 工具缺失：mkfs.vfat、mkfs.btrfs、mkfs.xfs、mkfs.f2fs、ntfs-3g、lvm2、dmsetup、cryptsetup、qemu。
+
+## 3) CI 对端
+- `.github/workflows/tests.yml` 存在 `root` job：`DISKEDIT_ROOT=1 DISKEDIT_REQUIRE_ROOT=1`
+  运行 `tests/real_kernel.rs::real_kernel_behaviour_suite` 等 target（第 75–105 行）。
+
+结论：本地无法执行块设备文件系统套件；R6 的 root executor 证据只能由该 CI job 产出。

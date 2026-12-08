@@ -1,0 +1,28 @@
+{
+ "name": "G6",
+ "kind": "test",
+ "command": "cargo test --test plan_contract",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:42.880352+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "1c5cfad4fa358a1bfb09a99056a138ae539a2f7ae53884bbb3addd26aa6662cc",
+ "output_bytes": 656,
+ "failed_names": [],
+ "output_tail": "\nrunning 7 tests\ntest the_carrier_has_its_own_gated_job ... ok\ntest the_ci_jobs_are_the_expected_set ... ok\ntest the_release_does_not_run_or_wait_for_tests ... ok\ntest the_root_job_keeps_scenario_output ... ok\ntest the_remediation_plan_is_present ... ok\ntest the_runtime_reinstall_entry_is_gone ... ok\ntest the_toolchain_is_not_pinned ... ok\n\ntest result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\n\u001b[1m\u001b[92m    Finished\u001b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s\n\u001b[1m\u001b[92m     Running\u001b[0m tests/plan_contract.rs (target/debug/build/DiskEdit/0516c64404142ef9/out/plan_contract-0516c64404142ef9)\n",
+ "passed": 7,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "c16bef858f00ab27",
+ "attempt": 2,
+ "first_ok": true,
+ "ok": true,
+ "reasons": []
+}

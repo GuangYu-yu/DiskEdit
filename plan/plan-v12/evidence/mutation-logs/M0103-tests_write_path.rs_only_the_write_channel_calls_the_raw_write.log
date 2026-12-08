@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.16s
+[1m[92m     Running[0m tests/write_path.rs (target/debug/deps/write_path-1ee9b0da2f205b54)
+
+running 1 test
+test only_the_write_channel_calls_the_raw_write ... FAILED
+
+failures:
+
+---- only_the_write_channel_calls_the_raw_write stdout ----
+
+thread 'only_the_write_channel_calls_the_raw_write' (58563) panicked at tests/write_path.rs:60:5:
+这些源码绕过写通道直接写目标：["src/app/decide/mod.rs"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    only_the_write_channel_calls_the_raw_write
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.05s
+
+[1m[91merror[0m: test failed, to rerun pass `--test write_path`

@@ -1,0 +1,30 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[33mwarning[0m[1m: unused import: `ShrinkPrecondition`[0m
+  [1m[94m--> [0msrc/app/execute/filesystem/resize.rs:11:49
+   [1m[94m|[0m
+[1m[94m11[0m [1m[94m|[0m     Arg, ArgSpec, ContentKind, FsKind, Program, ShrinkPrecondition, Step, Verb, catalog,
+   [1m[94m|[0m                                                 [1m[33m^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib) generated 1 warning (run `cargo fix --lib -p DiskEdit` to apply 1 suggestion)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.84s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 1 test
+
+thread 'app_does_not_hardcode_family_capability' (36718) panicked at tests/capability_single_source.rs:92:5:
+能力单点闸发现回潮：[
+    "src/app/execute/filesystem/resize.rs:122 按族名 `Btrfs` 做能力判断：if matches!(kind, FsKind::Btrfs) {",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test app_does_not_hardcode_family_capability ... FAILED
+
+failures:
+
+failures:
+    app_does_not_hardcode_family_capability
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.06s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`

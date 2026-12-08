@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.42s
+[1m[92m     Running[0m tests/contract.rs (target/debug/deps/contract-38f3178783a8a64e)
+
+running 1 test
+test outcomes_and_refusals_map_to_the_seven_codes ... FAILED
+
+failures:
+
+---- outcomes_and_refusals_map_to_the_seven_codes stdout ----
+
+thread 'outcomes_and_refusals_map_to_the_seven_codes' (41019) panicked at tests/contract.rs:231:5:
+assertion `left == right` failed
+  left: 0
+ right: 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    outcomes_and_refusals_map_to_the_seven_codes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test contract`

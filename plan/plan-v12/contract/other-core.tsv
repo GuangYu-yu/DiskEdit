@@ -1,0 +1,104 @@
+id	verdict	oracle	notes
+T0239	gap	-	旧断言：new 后外部覆写前 1MiB，info 报 damaged=true 且 partitions 为空。当前 layout 有 damaged 字段（src/app/report/json.rs）但无"外部改写后下一次读"的测试；最小补测：镜像 new 后子进程覆写 LBA0..2048，layout --json 断言 damaged=true、partitions=[]。
+T0240	gap	-	旧断言：外部 set_len 截断后 info 退 3 且 stderr 含 "truncated image"。当前 src 无该拒绝文案/分支测试；最小补测：new 后把镜像截短到 1/4，layout 必须退 3 并指出截断。
+T0241	gap	-	旧断言：外部持有目标 flock 时写命令退 4 "another diskedit is working on this target"，读命令不受影响。当前互斥点已从目标文件移到 <state>/images/<key>/record.lock（src/app/execute/transaction.rs::RecordSession::prepare，flock LOCK_EX 阻塞式），既无该文案也无并发争用测试；最小补测：子进程 hold record.lock，第二写者阻塞/超时，layout 仍成功。
+T0242	gap	-	旧断言：表区外 2MiB 处 marker 在 add 后仍存在。当前 case_runner 的 marker 断言只覆盖 move/copy 数据搬移与拒绝路径整镜像不变；无"纯表编辑不动表外字节"用例；最小补测：2MiB 写 marker，add 1M 后回读 marker。
+T0243	mapped	tests/record_site.rs::a_symbolic_link_at_the_last_component_is_not_a_record	断言末级符号链接 read_record 返回 NotARecoveryFile（不跟随）。CLI 侧另由 tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record 覆盖非普通记录条目退 3；旧 inspect 命令已删除。
+T0244	gap	-	旧断言：hard link 与 record 共享 inode，按同一份记录认领（inspect 退 0 recognized）。当前 read_record 把普通文件读为 Contents，硬链接天然成立，但无 oracle；最小补测：read_record(record) 与 read_record(hardlink) 均返回同一 Contents。
+T0245	mapped	tests/record_site.rs::a_directory_at_the_record_path_is_not_a_record	断言 record 路径是目录时返回 NotARecoveryFile；case_runner::records_show_refuses_a_damaged_or_foreign_record 断言 CLI 退 3 "cannot be decoded"。
+T0246	mapped	tests/record_site.rs::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block	断言 mkfifo 的 record 打开不阻塞且返回 NotARecoveryFile（O_NONBLOCK + fstat 类型判定）。
+T0247	gap	-	旧断言：Unix socket 记录被拒、不可读。当前 src/platform/linux/record.rs::classify 把末级 ENXIO 归为 NotARecoveryFile，但无 socket 测试；最小补测：UnixListener::bind 到 record 路径，read_record 返回 NotARecoveryFile 且不挂起。
+T0248	mapped	tests/record_site.rs::a_symbolic_link_in_the_parent_chain_is_not_a_record	断言父目录是符号链接时整条路径不算记录（open_directory 逐级 O_NOFOLLOW）；另有 a_parent_swapped_for_a_link_is_refused_by_every_operation 覆盖检查后被换链接的写/删/改名。
+T0249	obsolete	-	旧 inspect 的"只有记录目录直接子项才算证据"结构已删（inspect 命令不存在）。当前 records list --root 的 walk（src/platform/linux/record.rs::walk）递归进入子目录找 record，与旧规则相反，且无 nested 路径测试。
+T0250	obsolete	-	旧 inspect 把 record.lock 当被探测目标；inspect 命令已删。当前 record.lock 只是记录目录内的 flock 锁文件（transaction.rs::LOCK_FILE），不再进入证据面。
+T0251	obsolete	tests/layer_direction.rs::execute_does_not_call_decide_functions	旧结构是 exec/mod.rs::run_plan(&ConfirmedPlan) 唯一入口；exec 模块已重写为 app/execute 多个 run(platform,target,&ConfirmedPlan)。当前等价闸：single_construction.rs::each_name_is_registered_at_its_own_owning_file 登记 ConfirmedPlan 为唯一铸造类型，execute 各入口的类型签名由编译器强制。
+T0252	mapped	tests/fault_injection.rs::the_table_preimage_is_recorded_before_the_table_write	关键断言：表步写前先落 preimage；同文件 a_table_that_changes_after_the_write_reports_partial 断言写后回读不符落 partial，a_clean_run_commits_and_cleans_the_record 断言提交后清记录。
+T0253	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	断言截断（shorter than its declared length）、CRC 不符、外来格式、目录占位四种记录都被拒；解码顺序（magic→头 CRC→长度→载荷 CRC）由 crates/core/src/record/header.rs 与 codec.rs 单测逐项守住。
+T0269	mapped	tests/case_runner.rs::add_delete_and_set_rewrite_both_copies	镜像 new/add/delete 全链成功且布局回读正确，等价"镜像身份允许写路径"。
+T0270	residual	-	需 root + losetup 真实 loop 设备，并读回后备文件 EFI PART；无 root 无法判定。
+T0271	residual	-	需 root + losetup -P 生成 <dev>p1 分区节点并按载体身份读 size_bytes。
+T0272	residual	-	需 root + /dev/mapper/control + dmsetup 建 dm 设备，断言写退 6 "stable identity"。
+T0273	residual	-	需真实盘（/sys/block 有 device/wwid 或 serial）且可读权限，只读 info 成功。
+T0274	gap	-	旧断言：info 不创建 <state>/images/<key>，且目标目录递归快照前后一致。当前 layout 为只读命令但无"不建记录目录"的黑盒快照测试；最小补测：先快照 state 根与目标目录，layout 后逐项相同且 images/<key> 不存在。
+T0275	gap	-	旧断言：layout/inspect/records list/scan 五个只读命令前后，目标目录与记录目录快照一致。当前 case_runner 只断言 layout 不改目标字节，未断言记录目录不变；最小补测：new+add 后对记录目录做 recursive snapshot，跑 layout/records show/records list --root 后逐项比对。
+T0282	mapped	tests/case_runner.rs::new_writes_a_readable_table_and_refuses_to_clobber	断言 new --table mbr 在镜像上成功（纯表步骤恒 Native），不因无载体被拒；同文件 add/delete 用例继续覆盖表写。
+T0283	gap	-	旧 matrix 断言：非 root 且无载体时 mkfs 退 6，stderr 同时含 DISKEDIT_VM_BUNDLE 与 "install the missing tools"，目标字节不变；配了 bundle 目录则改报 "cannot read manifest.json" 且不再说 install。当前 capability_refusal 只对 BlockDevice 缺 CAP_SYS_ADMIN 退 6（文案 "make DISKEDIT_VM_BUNDLE available"），manifest 解析有 src 单测，但无 CLI 级成对断言；最小补测：镜像分区 mkfs 在无工具环境下退 6 且目标不变，配空 bundle 目录时改报 manifest 错误。
+T0284	obsolete	tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner	旧 planner/ 模块树已不存在。当前等价闸：layer_direction.rs::app_layer_edges_match_the_declared_dag（decide 只可依赖 observe/lvm/recovery）与 platform_assumptions_stay_within_their_registered_owner（宿主假设只许在 platform/）。
+T0285	obsolete	tests/layer_direction.rs::execute_does_not_call_decide_functions	旧断言钉 needs_for(&[Capability])、ConfirmedPlan、planner/chunk.rs 纯函数签名；needs_for/Capability/WriteSource 均已删除。当前等价闸：execute 不得调用 decide 函数、ConfirmedPlan 登记为唯一铸造类型。
+T0286	gap	tests/case_runner.rs::read_only_layout_emits_one_structured_json_document	近似 oracle 断言 label=gpt、disk_guid、partitions 数组（case_runner:805-818）；size_bytes 值另由 case_runner::superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests 断言。但旧用例的 sector_size=512 数值当前无断言，故判 gap；最小补测：gpt 镜像 layout --json 断言 sector_size=512 且 size_bytes=8MiB。
+T0287	gap	-	旧断言：new --sector-size 4096 后 info --sector-size 4096 报 sector_size=4096。当前只有 equivalence.rs 的 "layout with a 4096 sector size" 与 legacy 二进制对比（baseline 缺失时跳过），无独立断言；最小补测：new --sector-size 4096 后 layout --json 断言 sector_size=4096。
+T0288	mapped	tests/case_runner.rs::add_delete_and_set_rewrite_both_copies	断言 new/add/delete/set 在 Linux 镜像上均成功，并回读分区表与备份 GPT 头，等价旧"Linux 端口跑通表写命令"。
+T0289	mapped	tests/online.rs::a_sector_size_on_a_block_device_is_refused_before_it_is_opened	断言 BlockDevice 目标上传 --sector-size 在打开前就退 REFUSED（3），且不调用任何工具。
+T0290	mapped	src/platform/linux/carrier/mod.rs::state_files_are_private_and_written_atomically	该 in-crate 单测逐级断言 <state>/images/<key> 均 0700、record 文件 0600（src 内测试，非 tests/）；未断言目录 uid/gid 与镜像属主一致，属残余小缺口。
+T0291	gap	-	旧断言：已存在 group/other 可读的记录目录必须整体拒绝（退 3，提示 chmod 700，且不改用户目录权限）。当前 create_directory_all 直接 set_permissions(0700) 静默修复（src/platform/linux/carrier/mod.rs:62-86），没有拒绝分支，也无测试；最小补测：预建 0755 记录目录，new 后断言权限被改为 0700 且目标未写（或恢复"拒绝"契约）。
+T0292	gap	-	旧断言：new 后记录目录 = <state>/images/<键>，目录 0700、record.lock 0600、提交后无 record、无 <img>.diskedit sidecar，records list 为空。当前 case_runner::record_state_dir 只证明落点公式，fault_injection::a_clean_run_commits_and_cleans_the_record 证明提交后清记录；权限/sidecar/空列表无测试。
+T0293	gap	-	旧断言：记录条目 >64MiB 时 records scan 退 3，complete=false、reason 含 "larger than 64 MiB"，不输出部分结果。当前 plan/records.rs::scan_with 恒 complete=true，无任何尺寸上限；最小补测（或确认该上限已废）。
+T0294	obsolete	tests/contract.rs::a_missing_root_is_refused_everywhere	旧"宿主仓库根 vs 记录目录"判别随 records scan 删除；当前只有 records list --root 校验根存在且为目录（缺根/被文件占住均退 3），不再有"is a record directory"的拒绝。
+T0295	obsolete	-	旧 block-device 的 <state>/recovery/<32hex> 宿主仓库、backend=host-recovery-repository、backend_mismatch 均不存在；当前所有记录统一落 <state>/images/<指纹>。
+T0296	gap	-	旧断言：重复 add 同一槽位退 3 "already in use"，镜像字节与记录目录条目都不变。当前案例覆盖的拒绝只断言目标字节（case_runner），无记录目录条目前后比对；最小补测：add 后快照记录目录，重复 add 被拒后再比对。
+T0297	gap	-	旧断言：DISKEDIT_FAULT=record-persisted 停在落盘后，record 0600、目录 0700，records list 报 state=unfinished。当前 DISKEDIT_FAULT 已删除；src 单测只覆盖 0600，无 unfinished 列表断言；最小补测：内存宿主停在记录落盘后，断言权限与 records list 的 unfinished。
+T0332	gap	-	旧门禁：file_type() 缺失不得折成 unwrap_or(false)。当前无对应形态扫描（tests/arithmetic.rs 只扫 saturating/unwrap_or_default）；最小补测：扫描 src 中 file_type 附近 2 行内出现 unwrap_or(false) 即红。
+T0333	mapped	tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic	断言 src/app/decide 与 app/lvm 不得出现 saturating_sub( 等静默截断（比旧按文件基线更严）；the_guard_flags_a_synthetic_saturating_expression 用夹具证明门禁会报红。
+T0334	gap	-	旧门禁：sysfs "partition" 属性只许 dev/target.rs::sysfs_partition_no 一处无损失解析，禁止 as u32 截断。当前无该扫描/唯一入口测试；最小补测：全树扫 join("partition") 后 5 行内的 as u32。
+T0335	mapped	tests/facts.rs::exit_codes_are_declared_only_in_exit_rs	断言全 src 只有 src/app/report/exit.rs 声明退出码常量（共 7 个），覆盖旧"命令层不得直接给 3/4，成因→码只在 outcome"。
+T0336	gap	-	旧门禁按文件计数 ensure_idle_before_write 调用点。该函数已不存在；当前占用准入集中在 src/app/decide/admission/usage.rs，由 tests/invariants.rs::occupancy_admission_is_decided_in_one_place 守"判据唯一"，但没有"每条写路径首写前都过闸"的调用点计数门；最小补测：登记并计数 usage 准入在写路径的调用点。
+T0337	obsolete	tests/residue.rs::cli_sources_have_no_retired_face_tokens	旧退役名集合 plan/undo/abandon/resize-part 已变（undo 现为现行命令），旧断言不成立。当前等价闸：residue.rs::cli_sources_have_no_retired_face_tokens 禁 "diskedit info"/"diskedit inspect"/resizefs/"records scan"/--identity 等面词，contract.rs::command_surface_has_sixteen_named_entries 固定现行命令表。
+T0338	mapped	tests/residue.rs::cli_sources_have_no_retired_face_tokens	断言 src 全树不含旧用法面 token；docs 侧由 tests/generated_docs.rs::generated_docs_match_their_sources 保证文档与生成器一致（退役名不会从生成器漏出）。
+T0340	obsolete	tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes	旧断言钉《记录里 entries: Vec<RelocEntry>、entry_index、chunks_in_entry、transfer_cursor 全局推进》结构，该结构已删除；当前记录为帧序列（app/execute/transaction），续跑由上述用例在内存宿主上验证。
+T0341	mapped	tests/properties.rs::relocation_spans_cover_the_source_exactly_once	关键断言：shift≠0 且 |shift|<copy 时单块 chunk_lba<=|shift|（自重叠由位移+长度判定）；tests/record_recovery.rs::a_self_overlapping_move_keeps_order_and_content_for_both_signs 再断言正负位移的块顺序与内容。
+T0342	obsolete	tests/fault_injection.rs::a_write_failure_after_the_first_block_reports_partial	旧断言 movepart/faults.rs 七个标签字符串存在；该文件已删除。当前故障注入改为 tests/fault_injection.rs 的 Faults 结构，覆盖写前/写后/刷新/回读/表写等边界（同文件另有 a_failed_source_read_changes_nothing... 等）。
+T0352	obsolete	-	旧 ack/checkpoint 协议（checkpoint 必须等 host ack 才推进）已删除。当前协议只有 hello/ready/online_grow|write_disk/result/shutdown/bye（src/platform/linux/carrier/protocol.rs），无 checkpoint/ack 帧。
+T0353	obsolete	tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes	旧"杀掉 worker 后按已 ack 游标续跑"的 worker 协议不存在；当前续跑由宿主侧记录帧完成，由该用例验证中断后重跑收敛到未中断字节。
+T0354	obsolete	src/platform/linux/carrier/protocol.rs::an_applied_result_without_a_geometry_field_is_a_protocol_error	旧 worker 的 applied/probe 帧与"applied 非提交"语义已删除；当前 result 的 applied 只携带几何，缺字段即协议错误（in-crate 单测）。
+T0355	obsolete	-	旧断言：worker 收到协议外 commit 帧即退 5，且不写记录目录。当前帧集无 commit；worker 对未知 type 报协议错误（src/platform/linux/carrier/worker.rs 的 decode 分支），但无"不建记录目录"的 CLI 测试。
+T0356	obsolete	src/platform/linux/carrier/protocol.rs::a_frame_without_a_newline_is_read_up_to_the_limit_only	旧语义"噪声行转 stderr 继续会话、坏帧结束会话"已不存在；当前 read_frame 对非 JSON/非帧行直接按协议错误返回，超限帧在 MAX_FRAME+1 处截断（in-crate 单测）。
+T0357	mapped	src/platform/linux/carrier/protocol.rs::write_disk_rejects_a_foreign_session_or_bad_hex	断言 sid 不符的帧被拒；worker.rs 在握手后逐帧核对 sid，不符即 eprintln 并退出。旧"会话号只经 stdout 交付宿主"的边界仍成立。
+T0358	gap	tests/case_runner.rs::every_case_matches_its_observable_result	脚本为纯参数守卫（不需挂载）。当前 cases 已覆盖 --align banana→2、add --start align→3、resize 的 MBR --chunk→3、move --chunk 越界→2；但缺 --chunk-size 未登记→2、--chunk 1/64 边界被接受→0、resize --size 非本命令选项→2、resize --end 当前末端 no-op→0，故判 gap。
+T0359	residual	-	4Kn（4096 逻辑扇区）块设备路径，需 root + losetup -b 4096 与真实内核；镜像路径无法判定。
+T0360	residual	-	需 root + losetup 真实块设备，断言 info 的扇区/容量等于内核读数、块设备拒 --sector-size；镜像侧对应断言见 online.rs::a_sector_size_on_a_block_device_is_refused_before_it_is_opened，但本脚本主体仍需真实设备。
+T0361	residual	-	需 test-faults 二进制 + 真实块设备上的记录损坏/chunk 变更/大 chunk/边界续跑。
+T0362	residual	tests/case_runner.rs::resize_refuses_grow_without_room_and_sizes_past_the_usable_range	脚本前半（1GiB 镜像的 last_usable=2097118、越界 resize/add 退 3、拒绝不改表）已有镜像级 oracle；后半在线 grow/绝对尺寸需 mount 与 loop，故整体判 residual。
+T0363	residual	-	3TiB 稀疏镜像部分可本地跑，但只读 loop、同镜像并发、test-faults 均需 root/loop；无法整体本地判定。
+T0364	residual	-	载体整盘守卫与镜像占用闸依赖真实 loop/sysfs；A 段分区节点需 losetup -P。
+T0365	obsolete	tests/contract.rs::command_surface_has_sixteen_named_entries	脚本读 src/cli.rs 并以二进制 help 校验全部 shell/rust 调用的旗标；src/cli.rs 已改名/重构为 app/cli/declare.rs，旧静态校验不可运行。当前等价闸：contract.rs 固定 16 个命令名、ascii_output::every_command_help_is_ascii_only 校验每条 help、equivalence::legacy_adapter_maps_the_renamed_surface 守住改名映射。
+T0366	residual	-	check 的五种退出码需要真实 e2fsck/losetup/root，以及两个替换了编译期 TOOL_PATH 的 test-faults 变体二进制；本地无等价 oracle（online.rs 的 tool outcome 单测只到判定层）。
+T0367	obsolete	tests/fault_injection.rs::a_failed_source_read_changes_nothing_and_reports_no_mutation	脚本靠 DISKEDIT_FAULT=before-any-write/chunk:N/online-before-write 等环境注入断言写前 abort 与未运行不可区分、写后 abort 留可续记录；当前 DISKEDIT_FAULT 已删除，注入改为 tests/fault_injection.rs 的 Faults 结构，并由同文件 a_write_failure_after_the_first_block_reports_partial 等覆盖。
+T0368	residual	-	f2fs/vfat/exfat 扩缩依赖真实 mkfs/fatresize/exfatlabel 与 loop/mount；镜像侧只有判定层测试。
+T0369	residual	-	离线 FS 扩容需真实 e2fsck/resize2fs 与 loop 分区句柄；判定层失败分类由 online.rs 覆盖，但脚本的真实工具路径不可本地复现。
+T0370	residual	-	xfs/btrfs 扩容与 ntfs 搬移需要 xfs_growfs/mkfs.btrfs/ntfs-3g 等真实工具与 loop。
+T0371	residual	-	依赖 LOOP_GET_STATUS64 ioctl 的 (lo_device,lo_inode) 与 fstat 比对，需 root 与真实 loop/硬链接场景。
+T0372	obsolete	tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes	脚本依赖 test-faults 的 DISKEDIT_FAULT 确定性断点；该注入面已删除。当前中断续跑由 fault_injection.rs 在内存宿主上覆盖。
+T0373	obsolete	-	lib.sh 是旧 WSL bash 测试框架的共享支撑（二进制定位、loop/挂载登记、断言函数），本身不含产品断言；当前框架为 cargo test + tests/support。无行为可对账。
+T0374	residual	-	全链 LVM 需要 root + lvm2（pvcreate/vgcreate/lvcreate）+ 真实 loop/dm；WSL 未装 lvm2 时脚本自行 SKIP。
+T0375	residual	-	PV 在线扩容需 device-mapper 持有分区、sfdisk/partx，root 与 lvm2。
+T0376	residual	-	LVM 收尾续跑需真实 dm 映射与 lvm2，root。
+T0377	residual	tests/refusal_claims.rs::mbr_delete_rejects_empty_structural_and_out_of_range_slots	MBR 建表/add/flag/delete 的命令面与拒绝已由 case_runner（add_delete_and_set_rewrite_both_copies）与 refusal_claims（mbr_*）覆盖；但"删除后数据区未擦除"和 GPT 侧校验需要 loop/真实设备读回，故整体 residual。
+T0378	residual	-	中间分区扩容/收缩/搬移后的 e2fsck 与挂载内容校验需 loop/mount/e2fsprogs。
+T0379	residual	-	mkfs --label 逐类型写入并用官方工具回读，需各文件系统 mkfs 工具与 loop。
+T0380	residual	-	卸载清理待办的运行时验证需要失败/缺失的 umount 与真实挂载点。
+T0381	gap	-	move --start align 的语义（未对齐起点取整到 1MiB、已对齐 no-op、与 --align 互斥、add/copy 无起点、撞邻居拒绝）当前实现存在于 src/app/decide/command/edit.rs::place，但 tests/cases 只有 "add refuses --start align"，无 move align 用例；最小补测：move :1 --start align 后 first_lba=2048，再跑一次 no-op 退 0，--align mib 同时给退 3。
+T0382	residual	-	搬移的 dm 占用闸需 dmsetup 压栈 + 真实 dm 设备。
+T0383	residual	-	在线 btrfs 的 FSID→/sys/fs/btrfs/<fsid>/devices 身份判定需真实 btrfs 挂载。
+T0384	residual	-	在线路径拒绝分支需要挂载中的分区与 loop；resizefs 命令名已改名 resize --fs-only，脚本本身不可直接重跑。
+T0385	residual	-	后置条件契约（--no-fs/全满足/缩容拒绝）依赖真实 FS 工具与 loop。
+T0386	residual	-	LVM PV 缩容需 pvresize + lvm2 + 真实镜像 offset 映射。
+T0387	residual	-	PV 缩容拒绝面同样需 lvm2 与真实 PV 元数据。
+T0388	residual	-	需要 QEMU + GRUB + 内核镜像做真实引导，只有 WSL/QEMU 环境可判。
+T0389	obsolete	tests/fault_injection.rs::a_relocation_interruption_leaves_only_table_preimages_and_keeps_old_source	脚本基于 test-faults 的 DISKEDIT_FAULT 做单文件记录流式/partial write 模拟；注入面已删除。当前记录流式与 partial 由 fault_injection.rs 与 record_recovery.rs::a_relocation_appends_progress_frames_to_its_record 覆盖。
+T0390	residual	-	resize --end 后挂载态 resizefs 填满，需 loop/mount/e2fsprogs。
+T0391	obsolete	tests/fault_injection.rs::a_failed_data_flush_reports_partial	靠 DISKEDIT_FAULT 注入 resize --end/copy 中断；环境注入面已删除，当前由 fault_injection.rs 的 fail_write/fail_barrier/corrupt_write 等覆盖。
+T0392	residual	-	扩容/搬移/resizefs 链路需真实 mkfs/mount/e2fsck/sgdisk。
+T0393	obsolete	tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record	脚本验证"恢复只认已持久化记录进度"，依赖 DISKEDIT_FAULT；当前由 fault_injection.rs 的 Faults 与 record_recovery.rs 的帧/记录测试覆盖。
+T0394	obsolete	tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes	跨条目间隙/连续中断/swap/自重叠的注入用例都基于已删除的 DISKEDIT_FAULT；当前等价为内存故障注入 + record_recovery 自重叠用例。
+T0395	obsolete	tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record	after-repair/after-swap-commit 注入窗口与"记录不可读硬拒"依赖 DISKEDIT_FAULT；当前记录不可读的拒绝由 case_runner::a_write_refuses_when_the_record_cannot_be_decoded 覆盖。
+T0396	gap	-	E1"GPT 表项重叠时 FS 写命令拒绝且镜像不变"当前无 oracle（refusal_claims 只测 add 时的重叠拒绝，不测已有重叠表上的 mkfs）；E2 分区节点守卫需 loop；E5/E4 依赖已删除的故障注入。最小补测：构造 CRC 自洽的重叠 GPT，mkfs 退 3 且镜像字节不变。
+T0397	obsolete	-	run_all.sh 是旧 shell 回归的运行器（root 必需、DISKEDIT_STRICT 语义）；当前回归由 cargo test 与 tests/plan_contract.rs 校验的 CI 作业承担。无产品行为断言。
+T0398	obsolete	-	selftest.sh 只自测旧 lib.sh 的 exp/assert_eq 与资源登记；旧 shell 断言框架已被 tests/support 取代，无产品行为。
+T0399	residual	-	不中断的最小位移搬移数据完整性需 loop + mount + e2fsck；内存侧等价由 fault_injection/record_recovery 覆盖。
+T0400	mapped	tests/online.rs::an_offline_ext_shrink_is_verified_against_the_landing	四条落点回读分支分别由 online.rs::an_offline_ext_shrink_is_verified_against_the_landing（正常）、an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table（工具未达请求）、an_unreadable_offline_ext_shrink_landing_is_partial（回读不可得落待办）覆盖。
+T0401	mapped	tests/fault_injection.rs::a_target_that_changed_since_the_plan_is_not_written	旧"fs_min_bytes 探测窗口内表被改，必须在首写前拒绝"对应当前计划后目标变更的写前重校验（同文件 an_identity_that_changed... / usage_that_changed... 同族）；当前模型不分 GPT/MBR，故两行共用该 oracle。
+T0402	mapped	tests/fault_injection.rs::a_target_that_changed_since_the_plan_is_not_written	同 T0401：MBR/GPT 的"首写前复核"契约由计划后目标变更的写前拒绝统一覆盖。
+T0403	residual	-	尺寸单位拒绝与 resizefs 挂载点形态需 loop/mount/e2fsprogs；add/mkfs 的单位与拒绝部分已由 cases/case_runner 覆盖，但脚本主体需环境。
+T0404	obsolete	tests/case_runner.rs::every_case_matches_its_observable_result	脚本按旧命令名 info/recover 串起全命令冒烟；info→layout、recover→undo/replay 已改名，脚本不可直接重跑。当前全命令流程由 case_runner 的 CASES 表逐条断言退出码与输出。
+T0405	residual	tests/case_runner.rs::superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests	脚本 A/B/C/D/G 的镜像级分支（check 干净/损坏、superfloppy 扩容与未知拒绝、resize --start 用法错误、--sector-size 4096 建表）部分已由 case_runner 与 cases 覆盖；但 E（128 分区边界）与多处 mount/loop 段需真实环境，整体判 residual。
+T0406	residual	-	--grow-to-end/copy --start end/百分比/set 组合需要 mkfs/mount/loop 做内容哈希与 fsck，镜像侧只有零散命令面覆盖。

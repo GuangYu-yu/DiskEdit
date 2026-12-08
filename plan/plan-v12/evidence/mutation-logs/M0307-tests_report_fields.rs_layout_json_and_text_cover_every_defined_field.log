@@ -1,0 +1,28 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.17s
+[1m[92m     Running[0m tests/report_fields.rs (target/debug/deps/report_fields-0530962bbdeac09d)
+
+running 1 test
+test layout_json_and_text_cover_every_defined_field ... FAILED
+
+failures:
+
+---- layout_json_and_text_cover_every_defined_field stdout ----
+
+thread 'layout_json_and_text_cover_every_defined_field' (18975) panicked at tests/report_fields.rs:46:9:
+TEXT 缺少字段 sector_size: label: gpt
+damaged: false
+size_bytes: 512
+size_bytes: 1048576
+disk_guid: 01234567-89ab-cdef-0123-456789abcdef
+last_part: 1
+partition 1: LBA 2048..4095 (1048576 bytes) type linux name root fs unknown
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    layout_json_and_text_cover_every_defined_field
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test report_fields`

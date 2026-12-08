@@ -1,0 +1,28 @@
+{
+ "name": "G1",
+ "kind": "test",
+ "command": "cargo test -p DiskEdit --lib",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:34.224903+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "2ae09a366c73dc3e43e38aed0460ce236e1179d0014b591c4ff21baa1c816f45",
+ "output_bytes": 23529,
+ "failed_names": [],
+ "output_tail": "mber_is_occupied ... ok\ntest platform::linux::occupancy::tests::a_single_device_btrfs_superblock_reports_a_shrink_floor ... ok\ntest platform::linux::occupancy::tests::an_incomplete_btrfs_superblock_is_unknown_not_single ... ok\ntest platform::linux::occupancy::tests::an_unreadable_occupancy_source_is_unknown_not_idle ... ok\ntest platform::linux::target::tests::a_block_device_write_past_the_open_length_is_refused ... ok\ntest platform::linux::procfs::tests::mount_source_eq_decodes_escape_slash_and_canonicalizes_both_sides ... ok\ntest platform::linux::target::tests::a_block_read_range_overflow_is_refused ... ok\ntest platform::linux::target::tests::a_block_read_is_discarded_by_whole_pages ... ok\ntest platform::linux::tools::tests::a_child_that_finishes_in_time_reports_its_status ... ok\ntest platform::linux::tools::tests::symlinks_resolve_to_their_trusted_target ... ok\ntest platform::probe::tests::a_zero_byte_read_is_an_io_error_not_an_unknown_content ... ok\ntest platform::tests::a_block_device_without_a_reported_sector_has_no_trusted_value ... ok\ntest platform::tests::a_reported_sector_size_wins_over_the_image_default ... ok\ntest platform::tests::an_image_without_a_kernel_sector_fact_uses_the_image_default ... ok\ntest platform::unix::process::tests::a_non_loop_path_is_rejected_as_device ... ok\ntest platform::unix::process::tests::locate_failure_message_lists_the_trusted_dirs ... ok\ntest platform::unix::process::tests::only_absolute_trusted_prefix_dirs_are_accepted ... ok\ntest platform::unix::process::tests::the_whitelist_excludes_environment_injection_surface ... ok\ntest platform::linux::tools::tests::a_child_that_outlives_its_deadline_is_reported_as_timed_out ... ok\n\ntest result: ok. 251 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s\n\n\n\u001b[1m\u001b[92m    Finished\u001b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s\n\u001b[1m\u001b[92m     Running\u001b[0m unittests src/lib.rs (target/debug/build/DiskEdit/1af74060516da20f/out/diskedit-1af74060516da20f)\n",
+ "passed": 251,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "cd486d93de4e7d8c",
+ "attempt": 2,
+ "first_ok": true,
+ "ok": true,
+ "reasons": []
+}

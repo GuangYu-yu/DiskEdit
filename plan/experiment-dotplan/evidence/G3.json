@@ -1,0 +1,28 @@
+{
+ "name": "G3",
+ "kind": "lint",
+ "command": "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:40.959934+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "0315d6d3ac45a4b5219937511c69199a6c18a16010771158260a6806cdd9cb8c",
+ "output_bytes": 141,
+ "failed_names": [],
+ "output_tail": "\n\u001b[1m\u001b[92m    Checking\u001b[0m DiskEdit v0.0.0 (/workspace)\n\u001b[1m\u001b[92m    Finished\u001b[0m `dev` profile [unoptimized + debuginfo] target(s) in 5.90s\n",
+ "passed": 0,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "cf6c93acbdcb1e7f",
+ "attempt": 2,
+ "first_ok": false,
+ "ok": true,
+ "reasons": []
+}

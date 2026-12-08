@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.20s
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/deps/fault_injection-601fdd6c2c04fe03)
+
+running 1 test
+test the_table_preimage_is_recorded_before_the_table_write ... FAILED
+
+failures:
+
+---- the_table_preimage_is_recorded_before_the_table_write stdout ----
+
+thread 'the_table_preimage_is_recorded_before_the_table_write' (35984) panicked at tests/fault_injection.rs:670:10:
+失败后记录必须保留
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    the_table_preimage_is_recorded_before_the_table_write
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test fault_injection`

@@ -1,0 +1,25 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.50s
+[1m[92m     Running[0m tests/cli_guards.rs (target/debug/deps/cli_guards-b23ea26d0e39c5c8)
+
+running 1 test
+test the_hidden_worker_requires_a_token_and_is_not_in_help ... FAILED
+
+failures:
+
+---- the_hidden_worker_requires_a_token_and_is_not_in_help stdout ----
+
+thread 'the_hidden_worker_requires_a_token_and_is_not_in_help' (35109) panicked at tests/cli_guards.rs:182:5:
+assertion `left == right` failed: 隐藏 worker 缺 token 应拒绝：missing environment variable DISKEDIT_WORKER_TOKEN
+
+  left: 0
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    the_hidden_worker_requires_a_token_and_is_not_in_help
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.03s
+
+[1m[91merror[0m: test failed, to rerun pass `--test cli_guards`

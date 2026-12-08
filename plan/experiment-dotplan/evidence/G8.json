@@ -1,0 +1,28 @@
+{
+ "name": "G8",
+ "kind": "test",
+ "command": "cargo test --test invariants",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:43.584344+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "a0a7d35aae38fc609bc4ea19d17aec799860e037e3b8425f9c54bdec7bdec4af",
+ "output_bytes": 506,
+ "failed_names": [],
+ "output_tail": "\nrunning 3 tests\ntest every_content_kind_has_exactly_one_catalog_row ... ok\ntest unknown_format_is_not_the_same_as_absence ... ok\ntest every_record_prefix_has_one_deterministic_recovery_plan ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\n\u001b[1m\u001b[92m    Finished\u001b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s\n\u001b[1m\u001b[92m     Running\u001b[0m tests/invariants.rs (target/debug/build/DiskEdit/64a79f21e17bbee4/out/invariants-64a79f21e17bbee4)\n",
+ "passed": 3,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "44ca5e041aed3ebc",
+ "attempt": 2,
+ "first_ok": false,
+ "ok": true,
+ "reasons": []
+}

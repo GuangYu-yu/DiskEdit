@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.59s
+[1m[92m     Running[0m tests/online.rs (target/debug/deps/online-b193fa66763ff281)
+
+running 1 test
+test an_offline_ext_shrink_is_verified_against_the_landing ... FAILED
+
+failures:
+
+---- an_offline_ext_shrink_is_verified_against_the_landing stdout ----
+
+thread 'an_offline_ext_shrink_is_verified_against_the_landing' (41562) panicked at tests/online.rs:1856:5:
+assertion `left == right` failed
+  left: NeedsRecovery
+ right: Committed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    an_offline_ext_shrink_is_verified_against_the_landing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 51 filtered out; finished in 0.22s
+
+[1m[91merror[0m: test failed, to rerun pass `--test online`

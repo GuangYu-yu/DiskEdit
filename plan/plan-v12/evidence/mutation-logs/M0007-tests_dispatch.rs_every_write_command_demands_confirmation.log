@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.96s
+[1m[92m     Running[0m tests/dispatch.rs (target/debug/deps/dispatch-2eef6abe4c46259b)
+
+running 1 test
+test every_write_command_demands_confirmation ... FAILED
+
+failures:
+
+---- every_write_command_demands_confirmation stdout ----
+
+thread 'every_write_command_demands_confirmation' (54734) panicked at tests/dispatch.rs:348:9:
+assertion `left == right` failed: `set disk.img:1 name data` 缺 --yes 应是用法错误
+  left: Some(3)
+ right: Some(2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    every_write_command_demands_confirmation
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.05s
+
+[1m[91merror[0m: test failed, to rerun pass `--test dispatch`

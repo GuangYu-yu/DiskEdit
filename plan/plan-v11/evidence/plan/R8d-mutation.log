@@ -1,0 +1,21 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.78s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 1 test
+
+thread 'app_does_not_hardcode_family_capability' (37032) panicked at tests/capability_single_source.rs:92:5:
+能力单点闸发现回潮：[
+    "src/app/observe/resize.rs:429 在应用层重声明程序序列：[\"Pvs\", \"Pvresize\"]",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test app_does_not_hardcode_family_capability ... FAILED
+
+failures:
+
+failures:
+    app_does_not_hardcode_family_capability
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.05s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`

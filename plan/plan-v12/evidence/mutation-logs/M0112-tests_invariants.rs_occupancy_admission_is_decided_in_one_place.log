@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.90s
+[1m[92m     Running[0m tests/invariants.rs (target/debug/deps/invariants-43f1823cbc9af5f5)
+
+running 1 test
+test occupancy_admission_is_decided_in_one_place ... FAILED
+
+failures:
+
+---- occupancy_admission_is_decided_in_one_place stdout ----
+
+thread 'occupancy_admission_is_decided_in_one_place' (3264) panicked at tests/invariants.rs:124:5:
+占用准入必须只由 src/app/decide/admission/usage.rs 判定：[
+    "src/app/mod.rs 又展开了一份额外三态匹配",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    occupancy_admission_is_decided_in_one_place
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.10s
+
+[1m[91merror[0m: test failed, to rerun pass `--test invariants`

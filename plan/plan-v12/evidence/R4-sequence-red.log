@@ -1,0 +1,42 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.32s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 1 test
+test every_write_sequence_comes_from_the_catalog ... FAILED
+
+failures:
+
+---- every_write_sequence_comes_from_the_catalog stdout ----
+
+thread 'every_write_sequence_comes_from_the_catalog' (34394) panicked at tests/capability_single_source.rs:149:5:
+写类程序序列出现第二份表示：
+resize.rs:20 仍保留 resize 计划副本 `GrowPlan`：pub(super) enum GrowPlan {
+resize.rs:25 仍保留 resize 计划副本 `grow_plan`：pub(super) fn grow_plan(kind: FsKind) -> Option<GrowPlan> {
+resize.rs:25 仍保留 resize 计划副本 `GrowPlan`：pub(super) fn grow_plan(kind: FsKind) -> Option<GrowPlan> {
+resize.rs:28 硬编码外部程序 `E2fsck`；程序序列必须来自 catalog::Profile 的步骤模板：(Program::E2fsck, vec![     .to_owned()]),
+resize.rs:29 硬编码外部程序 `Resize2fs`；程序序列必须来自 catalog::Profile 的步骤模板：(Program::Resize2fs, Vec::new()),
+resize.rs:31 硬编码外部程序 `Ntfsresize`；程序序列必须来自 catalog::Profile 的步骤模板：FsKind::Ntfs => vec![(Program::Ntfsresize, vec![    .to_owned(),     .to_owned()])],
+resize.rs:33 硬编码外部程序 `FsckF2fs`；程序序列必须来自 catalog::Profile 的步骤模板：(Program::FsckF2fs, Vec::new()),
+resize.rs:34 硬编码外部程序 `ResizeF2fs`；程序序列必须来自 catalog::Profile 的步骤模板：(Program::ResizeF2fs, Vec::new()),
+resize.rs:37 仍保留 resize 计划副本 `GrowPlan`：FsKind::Xfs => return Some(GrowPlan::Mounted(vec![(Program::XfsGrowfs, Vec::new())])),
+resize.rs:37 硬编码外部程序 `XfsGrowfs`；程序序列必须来自 catalog::Profile 的步骤模板：FsKind::Xfs => return Some(GrowPlan::Mounted(vec![(Program::XfsGrowfs, Vec::new())])),
+resize.rs:39 仍保留 resize 计划副本 `GrowPlan`：return Some(GrowPlan::Mounted(vec![(
+resize.rs:40 硬编码外部程序 `Btrfs`；程序序列必须来自 catalog::Profile 的步骤模板：Program::Btrfs,
+resize.rs:59 仍保留 resize 计划副本 `GrowPlan`：Some(GrowPlan::InPlace(ops))
+resize.rs:68 仍保留 resize 计划副本 `grow_plan`：let plan = grow_plan(kind).ok_or_else(|| {
+resize.rs:75 仍保留 resize 计划副本 `GrowPlan`：GrowPlan::InPlace(ops) => {
+resize.rs:97 仍保留 resize 计划副本 `GrowPlan`：GrowPlan::Mounted(ops) => run_while_mounted(
+resize.rs:121 硬编码外部程序 `E2fsck`；程序序列必须来自 catalog::Profile 的步骤模板：(Program::E2fsck, vec![     .to_owned(), dev.clone()]),
+resize.rs:122 硬编码外部程序 `Resize2fs`；程序序列必须来自 catalog::Profile 的步骤模板：(Program::Resize2fs, vec![dev.clone(), format!(            )]),
+resize.rs:132 硬编码外部程序 `Ntfsresize`；程序序列必须来自 catalog::Profile 的步骤模板：Program::Ntfsresize,
+resize.rs:178 硬编码外部程序 `Btrfs`；程序序列必须来自 catalog::Profile 的步骤模板：Program::Btrfs,
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    every_write_sequence_comes_from_the_catalog
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`

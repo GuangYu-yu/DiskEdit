@@ -1,0 +1,23 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m   Compiling[0m diskedit-core v0.0.0 (/tmp/mutant-tree/crates/core)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 6.95s
+[1m[92m     Running[0m tests/inventory.rs (target/debug/deps/inventory-104ba0010e04d07f)
+
+running 1 test
+test declared_lints_are_enabled ... FAILED
+
+failures:
+
+---- declared_lints_are_enabled stdout ----
+
+thread 'declared_lints_are_enabled' (46402) panicked at tests/inventory.rs:121:9:
+Cargo.toml 未启用 let_underscore_must_use
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    declared_lints_are_enabled
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test inventory`

@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.68s
+[1m[92m     Running[0m tests/modern_gates.rs (target/debug/deps/modern_gates-2ab838270ec01a7c)
+
+running 1 test
+test every_allow_is_registered_with_a_reason ... FAILED
+
+failures:
+
+---- every_allow_is_registered_with_a_reason stdout ----
+
+thread 'every_allow_is_registered_with_a_reason' (61894) panicked at tests/modern_gates.rs:74:9:
+src/app/mod.rs 的 #[allow(dead_code)] 没有登记理由；新增例外必须同时写明为什么
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    every_allow_is_registered_with_a_reason
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.03s
+
+[1m[91merror[0m: test failed, to rerun pass `--test modern_gates`

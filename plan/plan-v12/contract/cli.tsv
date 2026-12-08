@@ -1,0 +1,89 @@
+id	verdict	oracle	notes
+T0109	gap		add/move/set/delete/resize 各有独立用例（add_delete_and_set…、move_and_copy…、resize_allow_move…），但没有任何用例断言本测试的组合后效：move 后源区头部 2048..4095 保留原字节、扩容新增区保持零、#2 搬到 28639..32734、#1 终点 28638 的精确几何，以及 8 步端到端闭环；未知 FS 缩容当前由 resize_rewrites_the_table_and_refuses_unsafe_shrinks 断言为 3（旧为 6）。最小补测：同一夹具复刻 8 条命令并逐块比指纹。
+T0110	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	dispatch 对 move 去掉 --yes 的 argv 断言 `assert_eq!(output.status.code(), Some(2), "缺 --yes 应是用法错误")` 且 `stderr.contains("needs --yes")`（tests/dispatch.rs:354-361）；可观测点=解析期拒绝。成功搬移另见 move_and_copy_relocate_data_and_keep_type_guids。
+T0111	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	copy 与 move 同一循环：缺 --yes 时 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:354-361）；成功执行/字节搬移见 move_and_copy_relocate_data_and_keep_type_guids。
+T0112	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	WRITE_COMMANDS 的 resize 行正是 `resize disk.img:1 --end 4096 --yes`，去掉 --yes 后断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:22、354-361）；覆盖 --end 形态的确认门。
+T0113	mapped	tests/case_runner.rs::resize_rewrites_the_table_and_refuses_unsafe_shrinks	对位置式 SIZE（resize <img>:2 grow）无 --yes 断言 `assert_eq!(code, 2, "缺 --yes 应是用法错误")` 且 `std::fs::read(&image)==original`（tests/case_runner.rs:406-412）；与旧 +1M 同属 SIZE 形态，覆盖缺确认与不改字节。
+T0114	mapped	tests/case_runner.rs::new_writes_a_readable_table_and_refuses_to_clobber	断言 `assert_eq!(code, 2, "缺 --yes 应是用法错误")` 且读回字节仍等于空白夹具（tests/case_runner.rs:92-99）；覆盖 new 的缺 --yes 与不写盘。
+T0115	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	add 去掉 --yes 后断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:29、354-361）。
+T0116	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	delete 去掉 --yes 后断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:25、354-361）。
+T0117	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	set 去掉 --yes 后断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:26、354-361）。
+T0118	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	mkfs 去掉 --yes 后断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:27、354-361）。
+T0119	gap		`resize --fs-only`（离线、等价旧 resizefs）没有缺 --yes 的用例：cases 只有 `resize --fs-only` 带 SIZE 或 mountpoint 组合的用法错（exit 2），dispatch 的 resize 行用 `--end 4096`。最小补测：`resize disk.img:1 --fs-only`（无 --yes）断言 2 且字节不变。
+T0120	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	命令面 recover 已更名 undo；WRITE_COMMANDS 含 `undo disk.img --yes`，去掉 --yes 后断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:19、354-361）。
+T0121	mapped	tests/dispatch.rs::every_write_command_demands_confirmation	recover --release 已更名 release；WRITE_COMMANDS 含 `release disk.img --yes`，缺 --yes 时断言 exit 2 且 stderr 含 "needs --yes"（tests/dispatch.rs:21、354-361）。
+T0122	gap		产品已无 DISKEDIT_FAULT/inspect，无法复刻崩溃窗口；fault_injection::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes 只断言执行器层续跑字节一致，不断言 CLI 在待续跑记录存在时把另一写入以 5 拒绝，也不断言 "owns this target"。最小补测：手写一条 pending 记录后跑 add，断言 5 且目标字节不变。
+T0123	gap		record_recovery::an_ntfs_move_rewrites_hidden_sectors_in_both_boot_sectors 断言正常（未崩溃）move 后两处 NTFS HiddenSectors 都改成新起点；但没有断言"提交后崩溃再续跑"这条路径上旧 HiddenSectors 被修正。产品无故障注入，无法复刻。
+T0124	gap		无故障注入无法构造"某语义的待续跑记录"；产品有 RecordConflict 分支（decide/plan/refusal.rs）但没有测试断言 CLI 对它有 5 或 3 的出口。最小补测：按记录格式写一条 resize 语义 pending 记录，跑 copy，断言拒绝且不写。
+T0125	gap		旧测断言 copy 中途崩溃后 recover 拒绝续跑（No resume path），需故障注入与 inspect；当前 copy 的恢复语义无 CLI 级测试（dispatch 只测缺 --yes/能力门，case_runner 只测成功搬移）。
+T0126	gap		旧测断言 MBR grow 崩溃后重跑同一 resize 能续跑；当前无故障注入，fault_injection 的续跑用例全是 GPT move/plan，没有 MBR grow 的执行器续跑用例。
+T0127	mapped	tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes	断言记录含 `FrameKind::Progress`、续跑成功后记录被清，且 `assert_eq!(*resumed.target.lock().unwrap(), *clean_memory.target.lock().unwrap(), "续跑结果必须与未中断运行逐字节相同")`（tests/fault_injection.rs:775-810）；旧测的自重叠中断→逐字节一致由它在执行器层覆盖（非 CLI 子进程，但同一 relocate 路径）。
+T0128	gap		fault_injection 的续跑用例固定 chunk=2 扇区、位移 2 扇区（delta 不大于 chunk）；没有 delta>chunk 的中断续跑用例。record_recovery::a_self_overlapping_move_keeps_order_and_content_for_both_signs 只测不中断的正负位移。最小补测：参数化 chunk=2、位移 3 扇区，注入表写失败后续跑比字节。
+T0129	gap		没有"plan 路径（数据步+表步）自重叠时禁用批量提交并被中断后续跑"的测试；fault_injection 的 resume_plan 只含单分区 move，不含 blocker 搬移或多步表写。
+T0130	gap		没有多分区尾部打包 + 从 durable 游标（entry 1）续跑的用例；现有 resume 用例是单分区。最小补测：三分区同一 plan 在 entry1 中途中断，断言记录 cursor 从 entry1 继续且终态与未中断一致。
+T0131	gap		旧测是 root+loop+故障注入的 grow 中断收敛；当前产品无故障注入，real_kernel 只测正常 grow-to-end（需 DISKEDIT_ROOT），无法复刻崩溃窗口。
+T0132	gap		产品有记录语义冲突分支（RecordConflict），但没有测试构造"另一 resize 语义的 pending 记录"并断言 CLI 拒绝。
+T0133	gap		gpt_repair 断言普通表写入修复容器（备份头/PMBR），但没有"续跑时先按记录绑定重放修复"的用例；无故障注入无法构造。
+T0134	gap		fault_injection::the_table_preimage_is_recorded_before_the_table_write 只断言 move/表步的原像帧先于表写，未覆盖 delete 的 repair-only 记录"完整落盘且可被 recover 结算"。
+T0135	gap		同 T0134：copy 的 repair-only 记录落盘与结算无测试。
+T0136	obsolete		旧测读 inspect 的 table fence in flight / stage Undecidable 内部状态，该报告面（inspect）与阶段概念已不存在。等价不变量仍有闸：tests/fault_injection.rs::the_table_preimage_is_recorded_before_the_table_write（表区原像先落）与 tests/release_gates.rs::release_honours_the_replayable_boundary（可重放区间未确认前拒绝 release）。
+T0137	gap		旧测断言 recover 重放已落地的表步、把表区还原成记录前像；当前没有 undo/replay 成功路径的测试（release_gates 只测拒绝，fault_injection 只测记录先写），没有任何测试断言 undo 实际改回表字节。
+T0138	gap		只有 cases `layout with a repeated value option`（exit 2）与 `layout with a value on a bare flag`（exit 2）；布尔重复幂等（--yes --yes→0）、混合写法 `--start 2048 --start=4096`→2 均无用例。最小补测：在 copy 上跑三种形态。
+T0139	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases 的 `version` 断言 stdout 含 diskedit、`version refuses an extra option` 与 `version refuses an extra argument` 断言 exit 2，由 case_runner 统一执行（tests/case_runner.rs:706）；未断言旧测的完整版本串（CARGO_PKG_VERSION 格式）。
+T0140	gap		只有 cases `help for one command`（stdout 含 "diskedit layout"）与 `help for a two-word command`（"diskedit records list"）；没有对 resize/move/copy 逐个断言首行名为自身，且 info/recover 已更名。最小补测：遍历 declared_entries，跑 `<cmd> --help` 断言首行含 "diskedit <cmd>"。
+T0141	gap		旧测混 12 条负路径，当前只覆盖 layout 缺目标(3)、空表 label none、layout 多余位置参数(2)、--sector-size 非 2 的幂(2)。未覆盖：无 PMBR 的 GPT 判 damaged、主头 CRC 坏→备份回退并提示、双副本坏→3 且无 JSON、空白 move 的 3、bad SIZE、超出容量的 3、--size 未知旗标、65536 被接受、VHD 提示。最小补测：逐条落 cases。
+T0142	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases `resize --fs-only size only applies to the mountpoint form`、`resize --fs-only on a mountpoint rejects --sector-size`、`set --random applies only to uuid` 均断言 exit 2，由 case_runner 统一执行；覆盖旧测三条分支守卫（文案只断言 "fs-only"/"uuid" 等片段）。
+T0143	gap		没有用例断言 `layout <img> --yes` 被以 2 拒绝并提示 "--yes is not valid for …"；cases 只测未知/重复/裸旗标带值。最小补测：`layout disk.img --yes` 断言 2 且不含目标打开副作用。
+T0144	gap		没有用例断言值槽里的旗标打字错误（set name --bogs、copy --name --align=none）被以 2 拒绝且目标未打开；cases 的 `add refuses a relative size` 只覆盖 +1M 不是旗标。
+T0145	gap		只覆盖 `--json=1`（裸旗标带值→2）；`--flag value` 与 `--flag=value` 等价、`--` 终止符让 -1M 变位置参数、version 完整串均无用例。
+T0146	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases `resize of an MBR partition refuses --allow-move`(3)、`resize --fs-only size only applies…`(2)，加 case_runner superfloppy 用例 `resize … grow --no-fs --yes`(3) 覆盖前三条；第 4 条 `set type 0X83` 的大写前缀接受无用例。
+T0147	gap		当前只覆盖 help 的 `--help layout`/`help layout`/未知话题(2)；未覆盖 `resize <img>:1 --help` 忽略位置、`--help layout --yes`→2、copy help 含 "No resume"、`:0`→2 的 1-based 文案、MBR 表项越界时 info 报 damaged 且 last_lba 不回绕。
+T0148	gap		mkfs 未知 FS 现被 cases `mkfs with an unknown filesystem is a usage error` 断言为 2（旧为 6 且提示 supported 列表），产品口径已变；`resize --start …` 未登记的 2 仍无任何用例。
+T0149	gap		当前 src/app/cli/parse.rs 的 Tokens::scan 在值旗标缺内联值时无条件取下一个 argv（即使以 -- 开头），旧测要求的"不吞下一个选项、报 S needs a value"既未实现也无测试。最小补测：`copy img:1 --start 4096 --name --align=none` 断言 2 且 "needs a value"；这是 fail-closed 回归点。
+T0150	gap		没有逐旗标探针（两种写法都解析、重复→2、缺值→2、裸旗标带值→2、构建值后字段生效）；contract.rs 只断言 16 个入口与若干 process code。
+T0151	gap		cases 覆盖部分缺参（`mkfs` 缺 FS 名断言 "mkfs needs"、move 缺 --start 断言 "needs --start"、delete 缺分区号），但没有逐条断言 delete 缺目标、new 缺目标、add 缺 SIZE、move 缺目标、--sector-size 缺值被点名，也没断言不出现 "usage:"。
+T0152	gap		当前 Tokens::scan 只把 `--` 前缀当旗标，单独的 `-10` 会进位置参数（`layout -10` 会走打开失败 3）；旧测要求 SIZE 槽外 `-10` 落 2 "unknown flag"。无用例覆盖此形状。
+T0153	gap		label/name/type GUID 有覆盖（cases `layout on a GPT image`、add_delete_and_set 断言 "name":"rootfs" 与类型 GUID），但没有任何用例断言 layout 报告里 `sector_size:512`，也没有 info --grow 预览（该选项已移除）。最小补测：gpt.img 上 layout --json 断言 sector_size/name/type 三值。
+T0154	gap		产品已改为走扩展分区链枚举逻辑分区（src/app/observe/table.rs 的 walk_extended），不再把 0x05 容器报告为 unenumerated；旧行为已不存在，而"容器/逻辑分区不被静默丢弃"也没有任何测试。最小补测：造 0x05+逻辑分区，断言 layout 的 MBR 分支与边界。
+T0155	gap		report_fields 只断言 LayoutField 全集存在；没有跨 label 分支断言键集合/条件键：MBR 的 disk_guid=null、无表/空表省略 last_part、damaged 时省略 partitions。旧测正是按分支比对键集合。
+T0156	gap		parse 支持 `:last` 选择器，但 tests 里没有任何 `:last` 用例；旧测的"last 与显式号在 resolve/copy/delete 上等价"未被断言。
+T0157	mapped	tests/gpt_repair.rs::a_grown_container_is_repaired_in_the_same_table_write	delete 在扩容后的容器上断言 primary/backup 的 backup_lba、last_usable_lba、partition_entry_lba 与 PMBR `SizeInLBA` 都改到新容器（"保护 MBR 的 SizeInLBA 应改成本容器口径"）；旧测的 info 警告与 --grow 预览已随命令面消失，未断言。
+T0158	gap		没有任何用例断言重叠 GPT 被报 `"damaged":true` 且条目仍可见；产品 damaged 只来自保留字节非零（LayoutView::Damaged），重叠已在编辑层处理，旧语义不存，但"重叠要被显式报告"无 oracle。
+T0159	gap		没有 CLI 级写锁用例：dispatch 的假宿主 lock 返回 noop，从未构造两个并发写或陈旧锁文件；产品确有 record.lock（execute/transaction.rs）但"串行化 + 陈旧锁无害"完全无测试。最小补测：两进程同时 hold 同一目标，断言后者拒绝且字节不变。
+T0160	mapped	tests/dispatch.rs::a_write_is_refused_before_the_target_is_opened	对 new/add/delete/set/resize/move/copy/mkfs 在只读宿主上断言 `assert_eq!(code, exit::UNSUPPORTED)` 且 `assert_eq!(calls, 0, "…必须在打开目标之前被拒绝")`（tests/dispatch.rs:295-307）；覆盖旧测的"能力门先于打开目标、不产生 sidecar"（旧文案 needs the 已改为 needs a）。
+T0161	mapped	tests/dispatch.rs::a_write_is_refused_before_the_target_is_opened	mkfs/resize（外部工具与恢复写）同样在 WRITE_COMMANDS 循环里断言 exit 6 且 calls==0（tests/dispatch.rs:295-307）；覆盖"能力门未过不碰目标、不建记录/锁"。
+T0162	mapped	tests/dispatch.rs::a_write_is_refused_before_the_target_is_opened	release 在循环中同样断言 `code == exit::UNSUPPORTED` 且 `calls == 0`（tests/dispatch.rs:295-307）；不进入端口意味着旧记录字节不会被改，覆盖旧测的"record 原字节保留"。
+T0163	mapped	tests/case_runner.rs::read_only_commands_leave_the_target_bytes_unchanged	layout 成功(0)后断言 `assert_eq!(std::fs::read(path), before, "只读命令改动了目标字节")`（tests/case_runner.rs:822-834）；未断言不建锁/记录文件（layout 无写路径），且该用例只在 Linux 跑。
+T0164	mapped	tests/contract.rs::help_and_usage_choose_the_documented_process_codes	`run(&["--help"])`、`["-h"]`、`["help"]`、`["help","layout"]`、`["layout","--help"]`、`["--help","layout"]` 均断言 `exit::SUCCESS`，与平台无关；覆盖旧测的 help 不受平台门约束。
+T0165	gap		产品对任何 Present 记录一律 RecordConflict（decide/command/edit.rs），没有"槽位记录了另一身份"的针对性 CLI 用例；records_show 的 foreign 测试是只读展示，不是写前拒绝，也不断言未取锁。
+T0166	gap		没有"记录已落、目标未写"之后 undo 回滚并释放记录的用例；release_gates 只测拒绝路径，fault_injection 不覆盖零写入记录。
+T0167	gap		没有任何测试断言 undo 把已写数据回滚成记录前像（release_gates 全为拒绝，fault_injection 只测记录先写）。
+T0168	gap		没有 undo/recover 对已提交记录的结算用例（返回 5、不回滚、删记录）；fault_injection::a_clean_run_commits_and_cleans_the_record 只测提交后清记录。
+T0169	gap		没有"恢复目标区间与旧区间重叠时拒绝"的用例；undo/replay 的 Decide 有该校验但无测试。最小补测：构造目标与记录旧区间相交的记录，断言拒绝且字节不变。
+T0170	gap		没有 replay/undo 成功重放 move 记录并释放记录的用例（commit/replay 成功路径无行为测试）。
+T0171	gap		产品已无 `--replay-table-only` 开关；`replay` 命令只重放表区间，但该命令的成功/拒绝语义无任何行为测试。
+T0172	gap		没有"记录无表快照时 replay 拒绝"的用例。
+T0173	gap		fault_injection::a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing 断言的是计划与记录前缀不符，不是"崩溃后目标被外部改写、记录里 after 字节不再匹配时 recover 拒绝"；后者无测试。
+T0174	mapped	tests/record_recovery.rs::a_record_whose_target_length_changed_is_refused	长度代次不符时断言 `assert_eq!(why, ManualReason::GenerationMismatch)`（tests/record_recovery.rs:606-623）；覆盖"目标长度变了必须拒绝"。未断言 CLI exit 3 与记录保留。
+T0175	gap		没有任何 recovery 用例断言截断记录被拒且不写任何区间；case_runner `records show refuses a damaged or foreign record` 只测只读展示，release_gates 只测 release 拒绝。
+T0176	mapped	tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record	断言 `outcome.state()==Committed` 且 `memory.files…is_empty()`（提交后不留记录，tests/fault_injection.rs:831-845）；旧测"add/delete 成功命令后无记录"由同一成功即清记录不变量覆盖，未逐命令 CLI 断言。
+T0177	gap		move/copy 的字节与类型 GUID 由 move_and_copy… 覆盖，set name/flag、invalid chunk（仅 move）部分覆盖；但 `--keep-partuuid` 端到端（clone 保留源 PARTUUID）无任何用例，copy 的 chunk<1 拒绝、未知 FS 缩容码（旧 6/现 3）、move 重叠拒绝也未覆盖。
+T0178	gap		cases 无 `--end` 与 `--grow-to-end` 互斥(2)、grow-to-end 未加 --no-fs 的 6 提示、`--align mib` 终点 14335 的算术；real_kernel 的 grow-to-end 只覆盖真实设备且需 DISKEDIT_ROOT。
+T0179	mapped	tests/online.rs::a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device	断言 mkswap argv 精确为 `["-U","11111111-1111-1111-1111-111111111111","-L","SWAP","/dev/sda"]`（tests/online.rs:2002-2026）；覆盖"swap 重建保留旧 UUID/卷标"。旧测的 CLI 段与落盘字节断言未逐条对应。
+T0180	residual		结果取决于是否 root 与外部工具/载体（旧测三分支：非 Linux→6、root→0、非 root→6 且提示 cannot run the filesystem steps）；当前环境为 Linux，无法稳定切换 root/非 root 与真实载体，tests 只有假宿主计划用例。
+T0181	gap		resize_allow_move_relocates_the_blocking_partition 断言单 blocker 被搬且 #1 终点=blocker 起点-1；没有旧测的多 blocker / 远端 blocker 不动 / 指纹不变，也没有 SIZE 形态（+3M）精确终点 10239 的断言。
+T0182	obsolete		产品已不再输出 "note: size … is not a multiple of …"/"resizing to …" 诊断（resize/table.rs 直接 sectors_floor，无 note 分支）。等价不变量由 tests/properties.rs::sector_rounding_brackets_the_input（floor 合法）与 resize 的 sectors_floor 调用保护；无 CLI 级"非对齐请求成功"断言。
+T0183	mapped	tests/case_runner.rs::add_delete_and_set_rewrite_both_copies	add 后断言 `"first_lba":4096`、`"num":3` 且备份头同步重写，delete 后 layout 不再有该槽（tests/case_runner.rs:160-260）；旧测的 2×1MiB 连续容量与 6M 超限文案未覆盖（超限由 cases `add refuses a target with no room` 断言 3）。
+T0184	mapped	tests/refusal_claims.rs::gpt_placement_rejects_address_space_overflow	对 u64::MAX 长度断言 `Err(EditError::PastAddressSpace { .. })` 与 `NoGapFits`（tests/refusal_claims.rs:387-404），覆盖"长度不参与回绕"；旧测的 CLI exit 3 与 "no aligned free gap fits" 文案未逐字断言。
+T0185	gap		没有用例破坏主 GPT 头 CRC 后断言 info 回退到备份、提示 recovered、layout 仍可读；cases 的 damaged 只测表视图 Damaged，gpt_repair 只测备份陈旧修复。
+T0186	mapped	tests/case_runner.rs::new_writes_a_readable_table_and_refuses_to_clobber	未给 --overwrite-data 时断言 `assert_eq!(code, 3, "未给 --overwrite-data 应拒绝")` 且字节不变，给了则成功（tests/case_runner.rs:80-89，夹具为 data.img），覆盖"占用字节的覆盖门"；但旧测的关键场景（MBR 分区铺到盘尾、覆盖 GPT 备份区）与"已有 GPT 止于 last_usable 不落备份区"、脏首扇区 probe 文案均未断言。
+T0187	gap		没有用例断言 new 的占用探针只看实际会写的扇区（LBA2 有 superblock 但表扇区干净时应放行）；现有 new 用例只覆盖 data.img 的占用拒绝。
+T0188	gap		MBR 的 new/add/boot/delete 由 new_writes… 与 add_delete_and_set 覆盖，但 set type 0x0C、0x0C↔0x1C 隐藏交换、0x83 拒绝隐藏、14M 无对齐空档文案均无用例。
+T0189	gap		结构类型 0x00/0xEE/0x05/0x85 的拒绝由 refusal_claims::mbr_type_and_hidden_reject_structural_types 覆盖，GPT GUID 正例由 add_delete_and_set 覆盖；但 CLI 上 MBR 正例（0X07、大写前缀）与"不带连字符 GUID 读回"无用例。
+T0190	gap		没有 MBR 专属 grow/shrink 用例：+1M 无冲突增长、grow 无空档、无标识内容 shrink 的 6（现为 3）、--no-fs 不能收缩、槽 9 的 "MBR covers primary slots" 均未断言；case_runner 的 resize 用例是 GPT。
+T0191	gap		没有"在既有 GPT 上 new --table mbr（需 --overwrite-data、清 GPT 签名、随后 add、layout 报 mbr）"的用例。
+T0192	gap		只有 cases `add refuses an unknown alignment` 与 set flag 未知值拒绝；required/legacy 属性置位与清除、按对齐算出的原始 LBA、扩展容器上 add 的对齐均未断言。
+T0193	gap		没有 4Kn 表 + 512 容器混用的报告用例；lifecycle::a_failed_gpt_candidate_falls_through_to_the_next_sector_size 只测表视图按 512→4096 试探，不断言 layout 用表扇区而非容器扇区。
+T0194	mapped	tests/case_runner.rs::every_case_matches_its_observable_result	cases `set name refuses a value longer than 36 UTF-16 units` 断言 exit 3；覆盖"超长拒绝而非截断"，但恰好 36 单元被接受并原样读回无用例。
+T0195	gap		任何地方都没有 worker 用例：dispatch/cases 不调用 `__worker`，也没有断言缺 token/错 token/换行注入被 2 拒绝且不写。
+T0196	gap		没有用例断言 help/--help/usage 文本不出现 `__worker`；contract::command_surface_has_sixteen_named_entries 只约束 declare 的 16 个公开入口，若 hidden worker 被写进 help 不会被发现。

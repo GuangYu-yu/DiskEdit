@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.05s
+[1m[92m     Running[0m tests/record_platform.rs (target/debug/deps/record_platform-207d0f6696625d5e)
+
+running 1 test
+test a_hard_link_is_read_as_the_same_record ... FAILED
+
+failures:
+
+---- a_hard_link_is_read_as_the_same_record stdout ----
+
+thread 'a_hard_link_is_read_as_the_same_record' (21586) panicked at tests/record_platform.rs:24:5:
+assertion `left == right` failed
+  left: NotARecoveryFile
+ right: Contents([114, 101, 99, 111, 114, 100, 45, 98, 121, 116, 101, 115])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_hard_link_is_read_as_the_same_record
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test record_platform`

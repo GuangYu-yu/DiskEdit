@@ -1,0 +1,29 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/deps/capability_single_source-880cb15acc9bb388)
+
+running 6 tests
+test capability_execution_files_do_not_name_programs ... ok
+test catalog_rows_are_internally_consistent ... ok
+test every_write_sequence_comes_from_the_catalog ... ok
+test execute_does_not_redeclare_the_size_readback_table ... ok
+test platform_does_not_remap_content_kinds_to_programs ... ok
+test app_does_not_hardcode_family_capability ... FAILED
+
+failures:
+
+---- app_does_not_hardcode_family_capability stdout ----
+
+thread 'app_does_not_hardcode_family_capability' (49224) panicked at tests/capability_single_source.rs:113:5:
+能力单点闸发现回潮：[
+    "src/app/execute/filesystem/_probe_swap.rs:5 应用层写出程序身份 `Program::from_kind`；程序只能来自 core 的步骤：const PROBE: Program = Program::from_kind(ProgramKind::Mkswap);",
+    "src/app/execute/filesystem/_probe_swap.rs:5 应用层写出程序身份种类或通配导入；身份只能来自 core 的步骤：const PROBE: Program = Program::from_kind(ProgramKind::Mkswap);",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    app_does_not_hardcode_family_capability
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`

@@ -1,0 +1,16 @@
+变异验证（每次改坏一处后跑对应门禁，随后恢复工作树）
+
+1) src/app/decide/command/resize/table.rs：把 grow_requested 守卫改成恒假
+   命令：cargo test -p DiskEdit --lib an_aligned_grow_that_would_shrink_is_refused
+   结果：FAILED. 0 passed; 1 failed
+   结论：C4 的用例能抓住“对齐把扩变成缩”。
+
+2) src/app/execute/transaction.rs：删掉 irreversible_completed 的二次完成拒绝
+   命令：cargo test -p DiskEdit --lib an_irreversible_completion_cannot_be_appended_twice
+   结果：FAILED. 0 passed; 1 failed
+   结论：C9 的用例能抓住重复追加完成帧。
+
+3) src/app/execute/filesystem/property.rs：把“写入前拒绝”的 touched 标志改成 true
+   命令：cargo test -p DiskEdit --lib an_attribute_without_readback_is_refused_before_writing
+   结果：FAILED. 0 passed; 1 failed
+   结论：C8 的用例能区分“写前拒绝”与“写后失败”。

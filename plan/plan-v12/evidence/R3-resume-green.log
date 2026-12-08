@@ -1,0 +1,38 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.43s
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/build/DiskEdit/13685764feb16958/out/fault_injection-13685764feb16958)
+
+running 30 tests
+test a_clean_run_commits_and_cleans_the_record ... ok
+test a_block_device_without_a_reported_sector_size_is_refused ... ok
+test a_commit_that_cannot_clear_its_record_leaves_a_terminal_record ... ok
+test a_failed_progress_checkpoint_reports_partial ... ok
+test a_failed_source_read_changes_nothing_and_reports_no_mutation ... ok
+test a_failed_data_flush_reports_partial ... ok
+test a_failed_table_write_after_the_move_reports_partial ... ok
+test a_failed_table_flush_reports_partial ... ok
+test a_host_without_a_backend_refuses_with_the_unsupported_code ... ok
+test a_pending_record_for_another_target_is_not_adopted ... ok
+test a_plan_without_a_table_write_step_never_touches_the_target ... ok
+test a_record_that_cannot_be_read_is_an_environment_failure ... ok
+test a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid ... ok
+test a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing ... ok
+test a_relocation_interruption_leaves_only_table_preimages_and_keeps_old_source ... ok
+test a_step_cannot_mint_a_second_write_token ... ok
+test a_table_that_changes_after_the_write_reports_partial ... ok
+test a_target_smaller_than_one_sector_is_refused_before_writing ... ok
+test a_target_that_changed_since_the_plan_is_not_written ... ok
+test a_target_with_an_unsupported_sector_size_is_refused_as_unsupported ... ok
+test a_write_failure_after_the_first_block_reports_partial ... ok
+test an_identity_that_cannot_be_read_is_not_reported_as_no_identity ... ok
+test an_identity_that_changed_since_planning_is_refused_before_writing ... ok
+test a_write_naming_its_own_identity_on_an_unidentified_block_device_is_confirmed ... ok
+test data_that_does_not_read_back_reports_partial ... ok
+test geometry_that_changed_since_planning_is_refused_before_writing ... ok
+test the_table_preimage_is_recorded_before_the_table_write ... ok
+test unchanged_evidence_lets_the_table_write_commit ... ok
+test usage_that_changed_since_planning_is_refused_before_writing ... ok
+test an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+

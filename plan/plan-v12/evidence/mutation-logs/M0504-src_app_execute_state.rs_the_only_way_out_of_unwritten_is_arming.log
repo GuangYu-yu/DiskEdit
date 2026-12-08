@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.10s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/deps/diskedit-63c41291487d39ef)
+
+running 1 test
+test app::execute::state::tests::the_only_way_out_of_unwritten_is_arming ... FAILED
+
+failures:
+
+---- app::execute::state::tests::the_only_way_out_of_unwritten_is_arming stdout ----
+
+thread 'app::execute::state::tests::the_only_way_out_of_unwritten_is_arming' (27027) panicked at src/app/execute/state.rs:211:13:
+未登记原像前不得离开未写态
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    app::execute::state::tests::the_only_way_out_of_unwritten_is_arming
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 269 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`

@@ -1,0 +1,1149 @@
+{
+  "base_commit": "701b84e1862a19bf23e51a730668ce2b34cbb65b",
+  "candidate_digest": "c117a3c1a799dcd886434aab881a56fa3a30c7f8c9025e581a36346de367b65a",
+  "oracles": {
+    "tests/dispatch.rs::every_write_command_demands_confirmation": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 73.374,
+      "exact_name": "every_write_command_demands_confirmation",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:19.054163+00:00"
+    },
+    "tests/case_runner.rs::resize_rewrites_the_table_and_refuses_unsafe_shrinks": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 399.892,
+      "exact_name": "resize_rewrites_the_table_and_refuses_unsafe_shrinks",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:23.064202+00:00"
+    },
+    "tests/cli_guards.rs::resize_guards_are_named_and_do_not_write": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 61.212,
+      "exact_name": "resize_guards_are_named_and_do_not_write",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:23.294291+00:00"
+    },
+    "tests/case_runner.rs::new_writes_a_readable_table_and_refuses_to_clobber": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1621.015,
+      "exact_name": "new_writes_a_readable_table_and_refuses_to_clobber",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:26.684006+00:00"
+    },
+    "tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 133.504,
+      "exact_name": "platform_assumptions_stay_within_their_registered_owner",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:36.843127+00:00"
+    },
+    "tests/write_path.rs::only_the_write_channel_calls_the_raw_write": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 79.53,
+      "exact_name": "only_the_write_channel_calls_the_raw_write",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:39.339758+00:00"
+    },
+    "tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 90.851,
+      "exact_name": "the_decision_layer_uses_explicit_checked_arithmetic",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:41.724967+00:00"
+    },
+    "tests/modern_gates.rs::a_module_level_allow_stays_inside_the_platform_boundary": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 94.808,
+      "exact_name": "a_module_level_allow_stays_inside_the_platform_boundary",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:44.200130+00:00"
+    },
+    "tests/modern_gates.rs::every_allow_is_registered_with_a_reason": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1395.792,
+      "exact_name": "every_allow_is_registered_with_a_reason",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:46.625814+00:00"
+    },
+    "tests/modern_gates.rs::production_code_does_not_transmute": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 939.085,
+      "exact_name": "production_code_does_not_transmute",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:49.328513+00:00"
+    },
+    "tests/modern_gates.rs::persistent_write_primitives_stay_in_the_platform": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 983.188,
+      "exact_name": "persistent_write_primitives_stay_in_the_platform",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:51.574149+00:00"
+    },
+    "tests/modern_gates.rs::conservative_true_defaults_are_registered": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 992.047,
+      "exact_name": "conservative_true_defaults_are_registered",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:53.775649+00:00"
+    },
+    "tests/modern_gates.rs::a_missing_file_type_is_never_flattened_to_false": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1087.875,
+      "exact_name": "a_missing_file_type_is_never_flattened_to_false",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:55.981713+00:00"
+    },
+    "tests/facts.rs::exit_codes_are_declared_only_in_exit_rs": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 50.427,
+      "exact_name": "exit_codes_are_declared_only_in_exit_rs",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:05:58.452764+00:00"
+    },
+    "tests/invariants.rs::occupancy_admission_is_decided_in_one_place": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 95.109,
+      "exact_name": "occupancy_admission_is_decided_in_one_place",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:00.766981+00:00"
+    },
+    "src/app/execute/state.rs::the_only_way_out_of_unwritten_is_arming": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.011,
+      "exact_name": "app::execute::state::tests::the_only_way_out_of_unwritten_is_arming",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:02.913129+00:00"
+    },
+    "src/app/execute/undo/tests.rs::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 30.558,
+      "exact_name": "app::execute::undo::tests::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:02.974547+00:00"
+    },
+    "src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 30.347,
+      "exact_name": "app::execute::undo::tests::a_partial_move_without_a_table_write_is_refused_by_replay",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:03.005309+00:00"
+    },
+    "src/app/execute/undo/tests.rs::a_recorded_table_write_is_completed_to_the_postimage": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 29.325,
+      "exact_name": "app::execute::undo::tests::a_recorded_table_write_is_completed_to_the_postimage",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:03.035028+00:00"
+    },
+    "src/platform/linux/carrier/mod.rs::state_files_are_private_and_written_atomically": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 31.963,
+      "exact_name": "platform::linux::carrier::tests::state_files_are_private_and_written_atomically",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:03.096915+00:00"
+    },
+    "src/platform/linux/carrier/protocol.rs::write_disk_rejects_a_foreign_session_or_bad_hex": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 28.963,
+      "exact_name": "platform::linux::carrier::protocol::tests::write_disk_rejects_a_foreign_session_or_bad_hex",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:03.155309+00:00"
+    },
+    "tests/arithmetic.rs::the_guard_flags_a_synthetic_saturating_expression": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1201.73,
+      "exact_name": "the_guard_flags_a_synthetic_saturating_expression",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:04.357430+00:00"
+    },
+    "tests/case_runner.rs::a_write_refuses_when_the_record_cannot_be_decoded": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 344.42,
+      "exact_name": "a_write_refuses_when_the_record_cannot_be_decoded",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:04.702217+00:00"
+    },
+    "tests/case_runner.rs::add_delete_and_set_rewrite_both_copies": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1022.263,
+      "exact_name": "add_delete_and_set_rewrite_both_copies",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:05.724942+00:00"
+    },
+    "tests/case_runner.rs::every_case_matches_its_observable_result": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 2100.922,
+      "exact_name": "every_case_matches_its_observable_result",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:07.826395+00:00"
+    },
+    "tests/case_runner.rs::layout_reports_an_empty_table_without_crashing": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 75.244,
+      "exact_name": "layout_reports_an_empty_table_without_crashing",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:07.902131+00:00"
+    },
+    "tests/case_runner.rs::read_only_commands_leave_the_target_bytes_unchanged": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 79.687,
+      "exact_name": "read_only_commands_leave_the_target_bytes_unchanged",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:07.982271+00:00"
+    },
+    "tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 83.746,
+      "exact_name": "records_show_refuses_a_damaged_or_foreign_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:08.066482+00:00"
+    },
+    "tests/cli_guards.rs::check_refusals_name_the_partition_and_write_nothing": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 382.245,
+      "exact_name": "check_refusals_name_the_partition_and_write_nothing",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:08.449185+00:00"
+    },
+    "tests/cli_guards.rs::move_chunk_bounds_and_exact_start_are_honoured": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 441.377,
+      "exact_name": "move_chunk_bounds_and_exact_start_are_honoured",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:08.890976+00:00"
+    },
+    "tests/cli_guards.rs::negative_paths_keep_their_distinct_codes_and_never_write": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 278.626,
+      "exact_name": "negative_paths_keep_their_distinct_codes_and_never_write",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:09.169935+00:00"
+    },
+    "tests/cli_guards.rs::the_hidden_worker_requires_a_token_and_is_not_in_help": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 35.182,
+      "exact_name": "the_hidden_worker_requires_a_token_and_is_not_in_help",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:09.205472+00:00"
+    },
+    "tests/cli_surface.rs::a_declared_sector_size_is_reported_back": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 164.046,
+      "exact_name": "a_declared_sector_size_is_reported_back",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:09.603876+00:00"
+    },
+    "tests/cli_surface.rs::a_flag_the_command_does_not_consume_is_rejected": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 92.775,
+      "exact_name": "a_flag_the_command_does_not_consume_is_rejected",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:09.697113+00:00"
+    },
+    "tests/cli_surface.rs::add_align_none_places_at_the_first_usable_lba": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 326.904,
+      "exact_name": "add_align_none_places_at_the_first_usable_lba",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.024572+00:00"
+    },
+    "tests/cli_surface.rs::add_alignment_defaults_to_the_first_mib_boundary": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 262.672,
+      "exact_name": "add_alignment_defaults_to_the_first_mib_boundary",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.287706+00:00"
+    },
+    "tests/cli_surface.rs::duplicate_flags_are_rejected_without_touching_the_target": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 62.817,
+      "exact_name": "duplicate_flags_are_rejected_without_touching_the_target",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.350897+00:00"
+    },
+    "tests/cli_surface.rs::every_help_entry_point_renders_the_same_text": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 69.469,
+      "exact_name": "every_help_entry_point_renders_the_same_text",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.420746+00:00"
+    },
+    "tests/cli_surface.rs::help_documents_every_declared_option": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 48.335,
+      "exact_name": "help_documents_every_declared_option",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.469486+00:00"
+    },
+    "tests/cli_surface.rs::help_never_mentions_cylinder_geometry": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 51.131,
+      "exact_name": "help_never_mentions_cylinder_geometry",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.521010+00:00"
+    },
+    "tests/cli_surface.rs::help_topic_accepts_exactly_a_declared_name": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 35.142,
+      "exact_name": "help_topic_accepts_exactly_a_declared_name",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.556670+00:00"
+    },
+    "tests/cli_surface.rs::layout_reports_the_declared_sector_size_and_total_size": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 148.49,
+      "exact_name": "layout_reports_the_declared_sector_size_and_total_size",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.705512+00:00"
+    },
+    "tests/cli_surface.rs::missing_option_values_are_named": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 61.54,
+      "exact_name": "missing_option_values_are_named",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.767445+00:00"
+    },
+    "tests/cli_surface.rs::missing_required_arguments_are_named": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 38.246,
+      "exact_name": "missing_required_arguments_are_named",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.806047+00:00"
+    },
+    "tests/cli_surface.rs::new_does_not_accept_align": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 59.321,
+      "exact_name": "new_does_not_accept_align",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:10.865701+00:00"
+    },
+    "tests/cli_surface.rs::option_syntax_equals_and_terminator": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 241.164,
+      "exact_name": "option_syntax_equals_and_terminator",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:11.107224+00:00"
+    },
+    "tests/cli_surface.rs::top_level_help_lists_every_declared_entry": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.747,
+      "exact_name": "top_level_help_lists_every_declared_entry",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:11.140407+00:00"
+    },
+    "tests/contract.rs::help_and_usage_choose_the_documented_process_codes": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.874,
+      "exact_name": "help_and_usage_choose_the_documented_process_codes",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:11.553773+00:00"
+    },
+    "tests/contract.rs::outcomes_and_refusals_map_to_the_seven_codes": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.007,
+      "exact_name": "outcomes_and_refusals_map_to_the_seven_codes",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:11.587206+00:00"
+    },
+    "tests/dispatch.rs::a_write_is_refused_before_the_target_is_opened": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 327.919,
+      "exact_name": "a_write_is_refused_before_the_target_is_opened",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:11.957673+00:00"
+    },
+    "tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 35.535,
+      "exact_name": "a_clean_run_commits_and_cleans_the_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:12.358467+00:00"
+    },
+    "tests/fault_injection.rs::a_failed_source_read_changes_nothing_and_reports_no_mutation": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.471,
+      "exact_name": "a_failed_source_read_changes_nothing_and_reports_no_mutation",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:12.391398+00:00"
+    },
+    "tests/fault_injection.rs::a_self_overlap_larger_than_the_chunk_resumes_byte_exact": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 325.436,
+      "exact_name": "a_self_overlap_larger_than_the_chunk_resumes_byte_exact",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:13.422137+00:00"
+    },
+    "tests/fault_injection.rs::a_step_cannot_mint_a_second_write_token": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 64.044,
+      "exact_name": "a_step_cannot_mint_a_second_write_token",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:13.934715+00:00"
+    },
+    "tests/fault_injection.rs::a_target_that_changed_since_the_plan_is_not_written": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 45.201,
+      "exact_name": "a_target_that_changed_since_the_plan_is_not_written",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:13.980561+00:00"
+    },
+    "tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 426.983,
+      "exact_name": "an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:14.408089+00:00"
+    },
+    "tests/fault_injection.rs::the_table_preimage_is_recorded_before_the_table_write": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 38.032,
+      "exact_name": "the_table_preimage_is_recorded_before_the_table_write",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:14.446571+00:00"
+    },
+    "tests/generated_docs.rs::root_docs_belong_to_a_registered_class": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 63.082,
+      "exact_name": "root_docs_belong_to_a_registered_class",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:14.691824+00:00"
+    },
+    "tests/gpt_repair.rs::a_grown_container_is_repaired_in_the_same_table_write": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 148.711,
+      "exact_name": "a_grown_container_is_repaired_in_the_same_table_write",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:14.994834+00:00"
+    },
+    "tests/invariants.rs::every_record_prefix_has_one_deterministic_recovery_plan": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 165.691,
+      "exact_name": "every_record_prefix_has_one_deterministic_recovery_plan",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:15.160977+00:00"
+    },
+    "tests/inventory.rs::declared_lints_are_enabled": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.92,
+      "exact_name": "declared_lints_are_enabled",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:15.555240+00:00"
+    },
+    "tests/layout_branches.rs::an_extended_container_is_enumerated_into_logical_partitions": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 83.498,
+      "exact_name": "an_extended_container_is_enumerated_into_logical_partitions",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:15.852148+00:00"
+    },
+    "tests/layout_branches.rs::an_mbr_partition_grows_in_place_and_refuses_to_shrink_without_the_filesystem": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 297.635,
+      "exact_name": "an_mbr_partition_grows_in_place_and_refuses_to_shrink_without_the_filesystem",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:16.150395+00:00"
+    },
+    "tests/layout_branches.rs::json_keys_follow_the_label_branch": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 433.843,
+      "exact_name": "json_keys_follow_the_label_branch",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:16.584851+00:00"
+    },
+    "tests/layout_branches.rs::layout_uses_the_table_sector_size_not_the_container": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 149.304,
+      "exact_name": "layout_uses_the_table_sector_size_not_the_container",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:16.734721+00:00"
+    },
+    "tests/layout_branches.rs::mbr_type_and_flag_round_trip_through_the_cli": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 493.673,
+      "exact_name": "mbr_type_and_flag_round_trip_through_the_cli",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:17.228856+00:00"
+    },
+    "tests/layout_branches.rs::new_msdos_over_gpt_is_recognized_as_msdos": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 230.996,
+      "exact_name": "new_msdos_over_gpt_is_recognized_as_msdos",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:17.460323+00:00"
+    },
+    "tests/layout_branches.rs::new_probes_only_the_sectors_it_will_stamp": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 200.313,
+      "exact_name": "new_probes_only_the_sectors_it_will_stamp",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:17.661126+00:00"
+    },
+    "tests/modern_gates.rs::code_only_blanks_raw_and_prefixed_literals": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 242.608,
+      "exact_name": "code_only_blanks_raw_and_prefixed_literals",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:17.904423+00:00"
+    },
+    "tests/modern_gates.rs::scanner_primitives_are_not_redeclared_in_test_targets": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 73.294,
+      "exact_name": "scanner_primitives_are_not_redeclared_in_test_targets",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:17.978260+00:00"
+    },
+    "tests/modern_gates.rs::the_sysfs_partition_attribute_is_parsed_losslessly": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 145.72,
+      "exact_name": "the_sysfs_partition_attribute_is_parsed_losslessly",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:18.124776+00:00"
+    },
+    "tests/new_decide.rs::a_different_request_does_not_continue_the_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.629,
+      "exact_name": "a_different_request_does_not_continue_the_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:18.375654+00:00"
+    },
+    "tests/new_decide.rs::the_same_request_continues_a_provisional_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.51,
+      "exact_name": "the_same_request_continues_a_provisional_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:18.408654+00:00"
+    },
+    "tests/online.rs::a_sector_size_on_a_block_device_is_refused_before_it_is_opened": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.456,
+      "exact_name": "a_sector_size_on_a_block_device_is_refused_before_it_is_opened",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:18.758774+00:00"
+    },
+    "tests/online.rs::a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 112.903,
+      "exact_name": "a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:18.872154+00:00"
+    },
+    "tests/online.rs::a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 31.633,
+      "exact_name": "a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:18.904264+00:00"
+    },
+    "tests/online.rs::an_offline_ext_shrink_is_verified_against_the_landing": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 236.64,
+      "exact_name": "an_offline_ext_shrink_is_verified_against_the_landing",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:19.141415+00:00"
+    },
+    "tests/probe_census.rs::every_probe_consumer_is_registered_in_a_refusal_direction": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 84.784,
+      "exact_name": "every_probe_consumer_is_registered_in_a_refusal_direction",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:19.397514+00:00"
+    },
+    "tests/properties.rs::relocation_spans_cover_the_source_exactly_once": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 48.694,
+      "exact_name": "relocation_spans_cover_the_source_exactly_once",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:19.612582+00:00"
+    },
+    "tests/record_platform.rs::a_hard_link_is_read_as_the_same_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 49.241,
+      "exact_name": "a_hard_link_is_read_as_the_same_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:19.939372+00:00"
+    },
+    "tests/record_platform.rs::a_socket_is_not_a_recovery_file": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 49.095,
+      "exact_name": "a_socket_is_not_a_recovery_file",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:19.990071+00:00"
+    },
+    "tests/record_recovery.rs::a_record_whose_target_length_changed_is_refused": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 36.982,
+      "exact_name": "a_record_whose_target_length_changed_is_refused",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.322535+00:00"
+    },
+    "tests/record_site.rs::a_directory_at_the_record_path_is_not_a_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.99,
+      "exact_name": "linux::a_directory_at_the_record_path_is_not_a_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.623364+00:00"
+    },
+    "tests/record_site.rs::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.396,
+      "exact_name": "linux::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.657238+00:00"
+    },
+    "tests/record_site.rs::a_symbolic_link_at_the_last_component_is_not_a_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 29.933,
+      "exact_name": "linux::a_symbolic_link_at_the_last_component_is_not_a_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.687634+00:00"
+    },
+    "tests/record_site.rs::a_symbolic_link_in_the_parent_chain_is_not_a_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 30.785,
+      "exact_name": "linux::a_symbolic_link_in_the_parent_chain_is_not_a_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.718857+00:00"
+    },
+    "tests/record_site.rs::scanning_reports_a_regular_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 31.905,
+      "exact_name": "linux::scanning_reports_a_regular_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.751166+00:00"
+    },
+    "tests/records_four_states.rs::list_reports_an_absent_record_as_empty": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 31.923,
+      "exact_name": "list_reports_an_absent_record_as_empty",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:20.982487+00:00"
+    },
+    "tests/recovery_cli.rs::a_corrupt_record_is_refused_without_writing": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 60.66,
+      "exact_name": "a_corrupt_record_is_refused_without_writing",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:21.214906+00:00"
+    },
+    "tests/recovery_cli.rs::a_foreign_record_in_the_slot_refuses_writes": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 104.554,
+      "exact_name": "a_foreign_record_in_the_slot_refuses_writes",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:21.319976+00:00"
+    },
+    "tests/recovery_cli.rs::a_pending_record_refuses_a_different_request": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 98.235,
+      "exact_name": "a_pending_record_refuses_a_different_request",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:21.418776+00:00"
+    },
+    "tests/recovery_cli.rs::a_renamed_image_still_lists_and_releases_its_scene": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 63.854,
+      "exact_name": "a_renamed_image_still_lists_and_releases_its_scene",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:21.483156+00:00"
+    },
+    "tests/recovery_cli.rs::a_second_release_is_idempotent": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1045.443,
+      "exact_name": "a_second_release_is_idempotent",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:22.529143+00:00"
+    },
+    "tests/recovery_cli.rs::a_sibling_images_record_is_not_touched": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 250.687,
+      "exact_name": "a_sibling_images_record_is_not_touched",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:22.780582+00:00"
+    },
+    "tests/recovery_cli.rs::quarantine_never_overwrites_an_existing_entry": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 254.908,
+      "exact_name": "quarantine_never_overwrites_an_existing_entry",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:23.036131+00:00"
+    },
+    "tests/recovery_cli.rs::records_list_keeps_a_damaged_record_visible": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 153.238,
+      "exact_name": "records_list_keeps_a_damaged_record_visible",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:23.189893+00:00"
+    },
+    "tests/recovery_cli.rs::records_show_reports_a_present_record": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 250.74,
+      "exact_name": "records_show_reports_a_present_record",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:23.441144+00:00"
+    },
+    "tests/recovery_cli.rs::records_show_reports_absent_when_the_anchor_exists": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 254.606,
+      "exact_name": "records_show_reports_absent_when_the_anchor_exists",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:23.696359+00:00"
+    },
+    "tests/recovery_cli.rs::records_verify_finds_the_record_it_names": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 256.969,
+      "exact_name": "records_verify_finds_the_record_it_names",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:23.953879+00:00"
+    },
+    "tests/recovery_cli.rs::release_without_a_record_is_a_successful_no_op": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 249.132,
+      "exact_name": "release_without_a_record_is_a_successful_no_op",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:24.203766+00:00"
+    },
+    "tests/recovery_cli.rs::replay_refuses_a_record_without_a_table_snapshot": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 251.442,
+      "exact_name": "replay_refuses_a_record_without_a_table_snapshot",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:24.455907+00:00"
+    },
+    "tests/recovery_cli.rs::replay_writes_the_recorded_table_postimage": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 384.815,
+      "exact_name": "replay_writes_the_recorded_table_postimage",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:24.841287+00:00"
+    },
+    "tests/recovery_cli.rs::undo_points_an_irreversible_record_at_release": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 254.58,
+      "exact_name": "undo_points_an_irreversible_record_at_release",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:25.096476+00:00"
+    },
+    "tests/recovery_cli.rs::undo_refuses_after_an_external_edit": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 160.022,
+      "exact_name": "undo_refuses_after_an_external_edit",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:25.257034+00:00"
+    },
+    "tests/recovery_cli.rs::undo_restores_the_recorded_preimage": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 381.751,
+      "exact_name": "undo_restores_the_recorded_preimage",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:25.639367+00:00"
+    },
+    "tests/recovery_cli.rs::undo_settles_a_committed_record_without_touching_the_target": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 255.995,
+      "exact_name": "undo_settles_a_committed_record_without_touching_the_target",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:25.896082+00:00"
+    },
+    "tests/refusal_claims.rs::gpt_placement_rejects_address_space_overflow": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 32.555,
+      "exact_name": "gpt_placement_rejects_address_space_overflow",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:26.209366+00:00"
+    },
+    "tests/release_gates.rs::cli::release_honours_the_replayable_boundary": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 46.145,
+      "exact_name": "cli::release_honours_the_replayable_boundary",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:26.524281+00:00"
+    },
+    "tests/release_gates.rs::cli::undo_and_release_refuse_an_unreadable_record_location": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 35.074,
+      "exact_name": "cli::undo_and_release_refuse_an_unreadable_record_location",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:26.559918+00:00"
+    },
+    "tests/release_gates.rs::release_refuses_a_record_that_belongs_to_another_target": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 30.65,
+      "exact_name": "release_refuses_a_record_that_belongs_to_another_target",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:26.591102+00:00"
+    },
+    "tests/release_gates.rs::release_requires_discard_when_the_ranges_cannot_be_enumerated": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 30.445,
+      "exact_name": "release_requires_discard_when_the_ranges_cannot_be_enumerated",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:26.622102+00:00"
+    },
+    "tests/report_fields.rs::layout_json_and_text_cover_every_defined_field": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 31.862,
+      "exact_name": "layout_json_and_text_cover_every_defined_field",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:26.854514+00:00"
+    },
+    "tests/residue.rs::cli_sources_have_no_retired_face_tokens": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 108.017,
+      "exact_name": "cli_sources_have_no_retired_face_tokens",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:27.129289+00:00"
+    },
+    "tests/single_construction.rs::each_name_is_registered_at_its_owning_file": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 1163.083,
+      "exact_name": "each_name_is_registered_at_its_owning_file",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:28.878144+00:00"
+    },
+    "tests/structure_boundaries.rs::every_linux_role_lives_in_exactly_one_named_file": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.779,
+      "exact_name": "every_linux_role_lives_in_exactly_one_named_file",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:29.117481+00:00"
+    },
+    "tests/table_cli.rs::a_committed_run_keeps_one_private_record_directory_and_no_sidecar": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 145.98,
+      "exact_name": "a_committed_run_keeps_one_private_record_directory_and_no_sidecar",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:29.433967+00:00"
+    },
+    "tests/table_cli.rs::a_record_directory_is_tightened_to_owner_only": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 152.157,
+      "exact_name": "a_record_directory_is_tightened_to_owner_only",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:29.586800+00:00"
+    },
+    "tests/table_cli.rs::a_refused_repeat_leaves_the_image_and_the_record_area_untouched": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 374.889,
+      "exact_name": "a_refused_repeat_leaves_the_image_and_the_record_area_untouched",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:29.962597+00:00"
+    },
+    "tests/table_cli.rs::an_external_lock_serializes_writers_but_not_readers": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 2348.605,
+      "exact_name": "an_external_lock_serializes_writers_but_not_readers",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:32.311977+00:00"
+    },
+    "tests/table_cli.rs::an_external_rewrite_is_visible_to_the_next_read": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 232.728,
+      "exact_name": "an_external_rewrite_is_visible_to_the_next_read",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:32.545293+00:00"
+    },
+    "tests/table_cli.rs::an_external_truncation_is_visible_to_the_next_read": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 237.005,
+      "exact_name": "an_external_truncation_is_visible_to_the_next_read",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:32.782944+00:00"
+    },
+    "tests/table_cli.rs::bytes_outside_the_table_survive_a_table_change": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 234.845,
+      "exact_name": "bytes_outside_the_table_survive_a_table_change",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:33.018384+00:00"
+    },
+    "tests/table_cli.rs::keep_partuuid_copies_the_source_identifier": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 177.702,
+      "exact_name": "keep_partuuid_copies_the_source_identifier",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:33.196666+00:00"
+    },
+    "tests/table_cli.rs::last_and_explicit_number_address_the_same_partition": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 239.804,
+      "exact_name": "last_and_explicit_number_address_the_same_partition",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:33.437085+00:00"
+    },
+    "tests/table_cli.rs::read_only_commands_do_not_create_or_change_the_record_area": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 165.101,
+      "exact_name": "read_only_commands_do_not_create_or_change_the_record_area",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:33.602815+00:00"
+    },
+    "tests/ui.rs::compile_failures": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 2162.646,
+      "exact_name": "compile_failures",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:06:36.043590+00:00"
+    },
+    "src/platform/linux/procfs.rs::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped": {
+      "status": "green",
+      "exit": 0,
+      "timed_out": false,
+      "duration_ms": 33.833,
+      "exact_name": "platform::linux::procfs::tests::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped",
+      "failed_tests": [],
+      "recorded_at": "2026-12-08T05:08:46.883030+00:00"
+    }
+  }
+}

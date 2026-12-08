@@ -1,0 +1,8 @@
+# anchor	红用例	变异	闸	证据	状态
+src/platform/linux/occupancy.rs:197	src/platform/linux/occupancy.rs	把 Unknown 改回 Idle	G1	.plan/evidence/mutations.txt	closed
+crates/core/src/table/gpt/parse.rs:268	crates/core/src/table/gpt/parse.rs	去掉主数组位置校验	G2	.plan/evidence/mutations.txt	closed
+src/app/execute/filesystem/online.rs:82	src/app/execute/transaction.rs	把 begin_irreversible 移到工具启动之后	G1	.plan/evidence/mutations.txt	closed
+src/app/execute/undo.rs:283	src/app/execute/undo.rs	让 replay 接受不可逆帧	G1	.plan/evidence/mutations.txt	closed
+src/app/decide/command/resize/table.rs:521	src/app/decide/command/resize/table.rs	删掉 grow_requested 守卫	G1	.plan/evidence/mutations.txt	closed
+src/app/execute/filesystem/property.rs:43	src/app/execute/filesystem/property.rs	把回读检查移回写入之后	G1	.plan/evidence/mutations.txt	closed
+src/app/execute/transaction.rs:294	src/app/execute/transaction.rs	删掉 irreversible_completed 检查	G1	.plan/evidence/mutations.txt	closed

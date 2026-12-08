@@ -1,0 +1,3 @@
+ledger 校验失败：
+  - R8e：证据文件未被 git 跟踪：tmp/evidence/plan/R8e-mutation.log
+EXIT=1

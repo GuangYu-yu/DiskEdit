@@ -1,0 +1,31 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[33mwarning[0m[1m: function `mutant_missing_file_type` is never used[0m
+  [1m[94m--> [0msrc/app/observe/new.rs:69:4
+   [1m[94m|[0m
+[1m[94m69[0m [1m[94m|[0m fn mutant_missing_file_type(metadata: std::io::Result<std::fs::Metadata>) -> bool { metadata.map(|m| m.is_file()).unwrap_or(false) }
+   [1m[94m|[0m    [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib) generated 1 warning
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.02s
+[1m[92m     Running[0m tests/modern_gates.rs (target/debug/deps/modern_gates-2ab838270ec01a7c)
+
+running 1 test
+test a_missing_file_type_is_never_flattened_to_false ... FAILED
+
+failures:
+
+---- a_missing_file_type_is_never_flattened_to_false stdout ----
+
+thread 'a_missing_file_type_is_never_flattened_to_false' (1045) panicked at tests/modern_gates.rs:322:5:
+缺证据不得折成“不是”：["src/app/observe/new.rs"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_missing_file_type_is_never_flattened_to_false
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.06s
+
+[1m[91merror[0m: test failed, to rerun pass `--test modern_gates`

@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.34s
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/deps/fault_injection-601fdd6c2c04fe03)
+
+running 1 test
+test a_step_cannot_mint_a_second_write_token ... FAILED
+
+failures:
+
+---- a_step_cannot_mint_a_second_write_token stdout ----
+
+thread 'a_step_cannot_mint_a_second_write_token' (27618) panicked at tests/fault_injection.rs:561:10:
+同一步骤不能铸第二枚令牌，重放没有令牌可用: Recorded { session: SessionId(1), step: 7, region_digest: [252, 135, 217, 154, 192, 199, 146, 179, 129, 23, 254, 167, 232, 87, 91, 89, 195, 21, 190, 235, 39, 245, 236, 167, 64, 5, 99, 112, 49, 184, 140, 109], authority: PhantomData<diskedit::app::execute::transaction::Mint> }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_step_cannot_mint_a_second_write_token
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test fault_injection`

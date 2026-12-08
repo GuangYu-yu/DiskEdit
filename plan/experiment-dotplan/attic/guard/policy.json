@@ -1,0 +1,85 @@
+{
+ "schema": "gate/guard-policy@1",
+ "rules": {
+  "H001": {
+   "action": "block",
+   "layer": "independence"
+  },
+  "T001": {
+   "action": "block",
+   "layer": "content"
+  },
+  "T002": {
+   "action": "block",
+   "layer": "existence"
+  },
+  "T003": {
+   "action": "block",
+   "layer": "existence"
+  },
+  "T004": {
+   "action": "block",
+   "layer": "content"
+  },
+  "T005": {
+   "action": "block",
+   "layer": "content"
+  },
+  "C001": {
+   "action": "block",
+   "layer": "independence"
+  },
+  "C002": {
+   "action": "warn",
+   "layer": "content"
+  },
+  "S002": {
+   "action": "block",
+   "layer": "independence"
+  },
+  "S003": {
+   "action": "block",
+   "layer": "independence"
+  },
+  "R002": {
+   "action": "block",
+   "layer": "existence"
+  },
+  "B001": {
+   "action": "block",
+   "layer": "content"
+  },
+  "R001": {
+   "action": "block",
+   "layer": "independence"
+  },
+  "R003": {
+   "action": "block",
+   "layer": "content"
+  },
+  "R004": {
+   "action": "warn",
+   "layer": "content"
+  },
+  "S001": {
+   "action": "warn",
+   "layer": "content"
+  },
+  "S004": {
+   "action": "warn",
+   "layer": "content"
+  }
+ },
+ "notes": "block 让 verdict=FAIL；warn 只记在 checks 里。layer 取 existence|content|independence，改本文件会触发 H001。mutation 是改动行变异的阈值：survived==0 pass、1–2 warn、≥3 fail；单次超时 timeout_s 记 skip，skip 不算 pass。",
+ "mutation": {
+  "classes": [
+   "condition",
+   "boundary",
+   "constant"
+  ],
+  "survived_pass": 0,
+  "survived_warn_max": 2,
+  "timeout_s": 60,
+  "limit": 24
+ }
+}

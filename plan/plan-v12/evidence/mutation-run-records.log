@@ -1,0 +1,6 @@
+KILLED M0401 tests/record_site.rs::a_symbolic_link_at_the_last_component_is_not_a_record exit=101 1139 ms contracts=1
+KILLED M0402 tests/record_site.rs::a_directory_at_the_record_path_is_not_a_record exit=101 1175 ms contracts=1
+KILLED M0403 tests/record_platform.rs::a_socket_is_not_a_recovery_file exit=101 1036 ms contracts=1
+KILLED M0404 tests/record_site.rs::a_symbolic_link_in_the_parent_chain_is_not_a_record exit=101 1092 ms contracts=1
+SURVIVED M0405 tests/record_platform.rs::a_hard_link_is_read_as_the_same_record exit=0 1083 ms contracts=0
+M0406: old 片段命中 0 次，要求恰好 1 次：src/app/decide/command/new.rs

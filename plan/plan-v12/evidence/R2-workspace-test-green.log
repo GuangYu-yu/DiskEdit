@@ -1,0 +1,1107 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/DiskEdit/f0af15df4befc330/out/diskedit-f0af15df4befc330)
+
+running 269 tests
+test app::cli::declare::tests::every_command_declares_a_default_variant_at_most_once ... ok
+test app::cli::declare::tests::each_top_level_name_resolves_to_one_parser ... ok
+test app::cli::declare::tests::every_declared_option_has_a_shape_and_is_used ... ok
+test app::cli::declare::tests::option_whitelists_are_unique_within_one_list ... ok
+test app::cli::declare::tests::syntax_scan_ignores_yes_and_keeps_other_flags ... ok
+test app::cli::declare::tests::the_option_shapes_are_unique ... ok
+test app::cli::parse::tests::check_needs_a_partition ... ok
+test app::cli::parse::tests::chunk_is_mebibytes_in_range ... ok
+test app::cli::parse::tests::copy_parses_name_and_keep_partuuid ... ok
+test app::cli::parse::tests::every_declared_entry_routes_to_its_own_parser ... ok
+test app::cli::parse::tests::fractional_sizes_convert_to_exact_bytes_without_truncating ... ok
+test app::cli::parse::tests::fs_only_and_no_fs_are_mutually_exclusive ... ok
+test app::cli::parse::tests::fs_only_rejects_every_geometry_flag ... ok
+test app::cli::parse::tests::layout_accepts_whole_target_and_sector_size ... ok
+test app::cli::parse::tests::layout_json_selects_the_structured_detail ... ok
+test app::cli::parse::tests::layout_rejects_a_selector ... ok
+test app::cli::parse::tests::move_needs_a_partition_a_start_and_yes ... ok
+test app::cli::parse::tests::records_verify_requires_a_hex_id ... ok
+test app::cli::parse::tests::resize_forms_without_their_required_argument_are_usage_errors ... ok
+test app::cli::parse::tests::sector_size_accepts_exactly_the_geometry_set ... ok
+test app::cli::parse::tests::sector_size_must_be_a_large_power_of_two ... ok
+test app::cli::parse::tests::target_suffix_keeps_unparseable_colons_in_the_path ... ok
+test app::cli::parse::tests::the_option_whitelist_comes_from_the_declared_surface ... ok
+test app::cli::parse::tests::unknown_options_and_duplicates_are_usage_errors ... ok
+test app::decide::admission::release::tests::releasing_a_record_for_another_target_is_refused ... ok
+test app::decide::admission::release::tests::releasing_a_replayable_record_needs_discard ... ok
+test app::decide::admission::undo::tests::a_foreign_record_is_refused_and_never_rolled_back ... ok
+test app::decide::admission::undo::tests::a_lone_complete_intent_is_refused_instead_of_cleaned_up ... ok
+test app::decide::admission::undo::tests::a_preimage_whose_digest_disagrees_with_its_bytes_is_refused ... ok
+test app::decide::admission::undo::tests::a_recorded_range_past_the_target_is_refused ... ok
+test app::decide::admission::undo::tests::a_used_target_is_refused_before_any_recovery ... ok
+test app::decide::admission::undo::tests::an_initial_registration_cut_before_its_preimage_can_be_cleaned ... ok
+test app::decide::admission::undo::tests::an_undecidable_occupancy_is_not_treated_as_idle ... ok
+test app::decide::admission::undo::tests::data_region_steps_block_the_default_and_allow_table_only ... ok
+test app::decide::admission::undo::tests::undo_refuses_an_irreversible_step_that_did_not_complete ... ok
+test app::decide::admission::usage::tests::a_partition_reading_is_judged_by_the_same_criterion ... ok
+test app::decide::admission::usage::tests::only_an_explicit_idle_reading_is_admitted ... ok
+test app::decide::command::edit::tests::a_placement_is_capped_by_the_target_capacity ... ok
+test app::decide::command::edit::tests::label_write_families_publish_a_verified_readback ... ok
+test app::decide::command::edit::tests::non_multiple_sizes_round_up_to_whole_sectors ... ok
+test app::decide::command::edit::tests::uuid_text_accepts_both_canonical_forms ... ok
+test app::decide::command::filesystem::tests::a_selected_partition_shorter_than_a_sector_refuses ... ok
+test app::decide::command::filesystem::tests::a_selected_partition_without_a_sector_size_refuses ... ok
+test app::decide::command::filesystem::tests::a_selected_partition_yields_its_geometry ... ok
+test app::decide::command::filesystem::tests::a_target_without_a_selected_partition_has_nothing_to_verify ... ok
+test app::decide::command::resize::filesystem::tests::a_missing_grow_tool_is_refused_before_any_region_work ... ok
+test app::decide::command::resize::filesystem::tests::a_supported_filesystem_with_its_tool_plans_a_grow ... ok
+test app::decide::command::resize::filesystem::tests::a_swap_area_has_no_in_place_resize ... ok
+test app::decide::command::resize::filesystem::tests::an_unknown_content_is_refused_before_planning ... ok
+test app::decide::command::resize::filesystem::tests::fs_only_with_no_fs_is_refused_as_mutually_exclusive ... ok
+test app::decide::command::resize::pv::tests::shrinking_a_pv_requires_a_proven_extent_end ... ok
+test app::decide::command::resize::relocation::tests::a_relocation_carries_its_signed_displacement ... ok
+test app::decide::command::resize::relocation::tests::relocation_tail_covers_tail_gap_and_empty_right ... ok
+test app::decide::command::resize::table::tests::a_grow_aligned_back_onto_the_old_end_is_refused_instead_of_shrinking ... ok
+test app::decide::command::resize::table::tests::a_grow_aligned_onto_the_old_end_is_refused_as_a_no_op_not_a_shrink ... ok
+test app::decide::command::resize::table::tests::a_grow_that_stays_above_the_old_end_after_alignment_is_accepted ... ok
+test app::decide::command::resize::table::tests::an_alignment_unit_that_is_not_a_whole_sector_is_refused ... ok
+test app::decide::command::resize::table::tests::an_mbr_table_too_short_for_entries_is_not_an_empty_table ... ok
+test app::decide::command::resize::table::tests::an_unchanged_end_moved_by_alignment_is_refused ... ok
+test app::decide::command::resize::table::tests::free_right_gap_covers_adjacent_boundary_empty_table_and_reversed_end ... ok
+test app::decide::command::resize::table::tests::gpt_entry_past_last_usable_is_table_damaged ... ok
+test app::decide::command::resize::table::tests::mbr_used_range_past_last_usable_is_table_damaged ... ok
+test app::decide::plan::digest::tests::every_step_kind_has_its_own_tag ... ok
+test app::decide::plan::digest::tests::the_plan_digest_binds_the_identity_source ... ok
+test app::decide::plan::digest::tests::the_request_digest_binds_the_target_capacity_and_identity_source ... ok
+test app::decide::plan::model::tests::a_distinct_step_set_is_accepted ... ok
+test app::decide::plan::model::tests::a_plan_carries_at_most_one_lvm_step ... ok
+test app::decide::plan::model::tests::a_repeated_step_is_refused ... ok
+test app::decide::plan::model::tests::a_write_step_without_a_region_is_refused_with_its_own_cause ... ok
+test app::decide::plan::model::tests::an_empty_plan_is_refused_before_it_can_be_confirmed ... ok
+test app::decide::plan::model::tests::only_the_record_chain_constructor_omits_the_table_stamp ... ok
+test app::decide::plan::model::tests::unusable_fingerprint_cannot_narrow_to_a_write_identity ... ok
+test app::decide::plan::records::tests::record_id_is_the_sha256_prefix_of_the_record_bytes ... ok
+test app::decide::plan::step::tests::a_backward_displacement_is_negative_and_overlapping ... ok
+test app::decide::plan::step::tests::a_forward_displacement_is_positive_and_overlapping ... ok
+test app::decide::plan::step::tests::an_unrepresentable_or_zero_displacement_is_refused ... ok
+test app::decide::plan::step::tests::byte_and_sector_conversions_are_one_explicit_point ... ok
+test app::execute::diagnose::tests::benign_words_in_a_clean_report_do_not_become_problems ... ok
+test app::execute::diagnose::tests::clean_zero_exit_output_is_clean ... ok
+test app::execute::diagnose::tests::refusal_markers_split_from_reported_problems ... ok
+test app::execute::diagnose::tests::zero_exit_with_a_problem_marker_is_still_problems ... ok
+test app::execute::digest::tests::a_short_read_of_a_region_is_not_hashed_as_the_region ... ok
+test app::execute::digest::tests::incremental_matches_one_shot ... ok
+test app::execute::digest::tests::same_bytes_same_digest_different_bytes_different_digest ... ok
+test app::execute::digest::tests::the_region_digest_binds_the_start_and_length ... ok
+test app::execute::filesystem::mkfs::tests::lvm_mkfs_has_no_tool ... ok
+test app::execute::filesystem::mkfs::tests::mkfs_arguments_follow_the_family ... ok
+test app::execute::filesystem::online::tests::online_capabilities_come_from_the_matrix_not_a_second_table ... ok
+test app::execute::filesystem::online::tests::online_grow_hands_the_tool_the_device_or_the_mount_point_it_asks_for ... ok
+test app::execute::filesystem::property::tests::a_label_write_whose_read_back_disagrees_is_refused ... ok
+test app::execute::filesystem::property::tests::an_attribute_without_a_read_back_is_refused_before_any_write ... ok
+test app::execute::filesystem::property::tests::an_unparseable_label_read_back_is_not_a_success ... ok
+test app::execute::filesystem::property::tests::every_writable_uuid_has_a_read_back ... ok
+test app::execute::filesystem::property::tests::label_commands_follow_each_family ... ok
+test app::execute::filesystem::property::tests::label_output_is_parsed_per_the_registered_strategy ... ok
+test app::execute::filesystem::property::tests::label_readback_invocation_follows_the_archive ... ok
+test app::execute::filesystem::property::tests::ntfs_serial_has_both_a_write_and_a_read_back ... ok
+test app::execute::filesystem::property::tests::set_label_is_confirmed_by_a_read_back_matching_value ... ok
+test app::execute::filesystem::property::tests::the_decide_layer_uuid_declaration_matches_the_execute_layer_tools ... ok
+test app::execute::filesystem::property::tests::uuid_commands_follow_each_request_form ... ok
+test app::execute::filesystem::property::tests::uuid_verdict_separates_explicit_from_generated ... ok
+test app::execute::filesystem::property::tests::uuids_are_read_back_from_each_tool_output ... ok
+test app::execute::filesystem::property::tests::a_label_read_back_with_a_failed_exit_is_refused ... ok
+test app::execute::filesystem::resize::tests::a_used_btrfs_shrink_is_refused_as_occupied ... ok
+test app::execute::filesystem::resize::tests::an_unknown_btrfs_usage_is_refused_as_occupancy_unknown ... ok
+test app::execute::filesystem::resize::tests::grow_programs_are_fixed_per_family ... ok
+test app::execute::filesystem::resize::tests::unmount_failure_leaves_the_mount_temp_dir_in_place ... ok
+test app::execute::filesystem::resize::tests::unmount_success_removes_the_mount_temp_dir ... ok
+test app::execute::filesystem::swap::tests::a_non_utf8_swap_label_is_refused_instead_of_being_rewritten ... ok
+test app::execute::filesystem::swap::tests::swap_rebuild_keeps_the_old_uuid_and_label ... ok
+test app::execute::filesystem::tests::a_block_device_without_the_capability_is_refused_as_unsupported ... ok
+test app::execute::filesystem::verify::tests::a_btrfs_shrink_only_requires_the_filesystem_to_fit ... ok
+test app::execute::filesystem::verify::tests::a_family_without_a_probe_is_unsupported_not_success ... ok
+test app::execute::filesystem::verify::tests::a_repaired_filesystem_is_a_success_and_a_later_failure_is_partial ... ok
+test app::execute::filesystem::verify::tests::a_tool_without_an_exit_status_is_indeterminate ... ok
+test app::execute::filesystem::verify::tests::an_xfs_grow_is_verified_by_the_data_geometry ... ok
+test app::execute::filesystem::verify::tests::ntfs_grow_readback_requires_the_volume_to_reach_the_partition ... ok
+test app::execute::filesystem::verify::tests::ntfs_shrink_readback_requires_current_volume_size ... ok
+test app::execute::filesystem::verify::tests::size_checks_run_the_family_probe_and_enforce_the_direction ... ok
+test app::execute::filesystem::verify::tests::the_size_readback_accepts_only_a_filled_filesystem ... ok
+test app::execute::filesystem::verify::tests::write_class_programs_are_named_and_bounded_by_the_token ... ok
+test app::execute::filesystem::wipe::tests::erase_ranges_protect_both_ends ... ok
+test app::execute::filesystem::wipe::tests::erase_window_never_exceeds_the_partition ... ok
+test app::execute::filesystem::wipe::tests::units_round_as_expected ... ok
+test app::execute::lvm::tests::a_grow_chain_judges_the_pv_size_not_the_device_size ... ok
+test app::execute::lvm::tests::a_grow_chain_succeeds_only_when_the_pv_absorbed_the_resize ... ok
+test app::execute::lvm::tests::a_plan_with_two_lvm_steps_is_rejected_at_execution ... ok
+test app::execute::lvm::tests::a_read_back_below_the_recorded_target_is_not_success ... ok
+test app::execute::lvm::tests::a_shrink_covering_the_allocated_end_is_accepted ... ok
+test app::execute::lvm::tests::a_shrink_past_the_allocated_end_is_rejected ... ok
+test app::execute::lvm::tests::a_tail_metadata_area_is_not_counted_as_an_unabsorbed_extent ... ok
+test app::execute::lvm::tests::growth_extent_plan_separates_the_guards_from_the_messages ... ok
+test app::execute::state::tests::arm_is_required_before_any_later_state ... ok
+test app::execute::lvm::tests::a_shrink_reads_the_pv_size_back_before_reporting_success ... ok
+test app::execute::state::tests::commit_and_unsynced_are_terminal ... ok
+test app::execute::state::tests::arming_is_idempotent_within_one_execution ... ok
+test app::execute::state::tests::the_only_way_out_of_unwritten_is_arming ... ok
+test app::execute::state::tests::every_state_derives_its_recovery_answer_from_one_table ... ok
+test app::execute::tests::completed_is_the_only_success ... ok
+test app::execute::tests::recovery_outcomes_are_not_success ... ok
+test app::execute::tests::unwritten_outcomes_carry_their_failure ... ok
+test app::execute::token::tests::the_region_digest_is_order_insensitive_and_binds_geometry ... ok
+test app::execute::transaction::relocate_session::tests::compaction_keeps_the_intent_the_latest_preimage_and_the_latest_progress ... ok
+test app::execute::transaction::tests::a_checkpointed_cursor_survives_a_new_session ... ok
+test app::execute::transaction::tests::a_commit_that_cannot_clear_the_record_is_record_left ... ok
+test app::execute::transaction::tests::a_commit_that_clears_the_record_is_clean ... ok
+test app::execute::transaction::tests::a_commit_whose_terminal_frame_is_lost_is_unfinished_not_clean ... ok
+test app::execute::transaction::tests::a_pending_record_from_another_length_carrier_is_refused ... ok
+test app::execute::transaction::tests::a_record_session_commit_reports_record_left_when_cleanup_fails ... ok
+test app::execute::transaction::tests::a_record_session_commit_that_clears_the_record_is_clean ... ok
+test app::execute::transaction::tests::a_record_session_commit_without_a_terminal_frame_is_unfinished ... ok
+test app::execute::transaction::tests::a_registration_for_another_plan_is_refused ... ok
+test app::execute::transaction::tests::a_relocate_record_from_another_length_carrier_is_refused ... ok
+test app::execute::transaction::tests::a_resumed_intent_is_left_for_recovery_not_withdrawn ... ok
+test app::execute::transaction::tests::a_second_registration_keeps_the_earlier_preimage ... ok
+test app::execute::transaction::tests::an_irreversible_step_is_marked_before_it_runs_and_resumes_by_the_marker ... ok
+test app::execute::transaction::tests::an_unstarted_intent_from_this_session_is_withdrawn ... ok
+test app::execute::transaction::tests::checkpoints_append_frames_instead_of_rewriting_the_record ... ok
+test app::execute::transaction::tests::completing_an_irreversible_step_twice_records_exactly_one_frame ... ok
+test app::execute::transaction::tests::mint_grants_recorded_tokens ... ok
+test app::execute::transaction::tests::preimage_digest_covers_the_bytes ... ok
+test app::execute::transaction::tests::resuming_after_a_completion_does_not_append_a_second_one ... ok
+test app::execute::undo::tests::a_compacted_record_still_replays_to_the_postimage ... ok
+test app::execute::undo::tests::a_completed_irreversible_step_is_not_undone ... ok
+test app::execute::undo::tests::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release ... ok
+test app::execute::undo::tests::a_failed_rollback_write_keeps_the_rest_of_the_record_and_reports_partial ... ok
+test app::execute::undo::tests::a_mismatched_region_is_refused_and_kept ... ok
+test app::execute::undo::tests::a_partial_move_without_a_table_write_is_refused_by_replay ... ok
+test app::execute::undo::tests::a_record_with_non_monotonic_frames_is_refused_before_writing ... ok
+test app::execute::undo::tests::a_recorded_table_write_is_completed_to_the_postimage ... ok
+test app::execute::undo::tests::a_second_release_does_not_overwrite_the_first_archive ... ok
+test app::execute::undo::tests::a_target_that_no_longer_proves_its_identity_is_not_rolled_back ... ok
+test app::execute::undo::tests::a_torn_record_prefix_is_decided_without_consulting_the_target ... ok
+test app::execute::undo::tests::a_torn_table_write_is_completed_to_the_postimage ... ok
+test app::execute::undo::tests::an_unfinished_irreversible_record_is_not_reported_as_rollback ... ok
+test app::execute::undo::tests::bytes_that_match_neither_side_are_refused_before_any_write ... ok
+test app::execute::undo::tests::cleanup_refuses_when_the_record_changed_under_the_lock ... ok
+test app::execute::undo::tests::only_the_directory_derived_from_the_identity_is_consulted ... ok
+test app::execute::undo::tests::recorded_write_classifies_after_torn_and_original ... ok
+test app::execute::undo::tests::release_archives_instead_of_touching_the_target ... ok
+test app::execute::undo::tests::replay_never_writes_a_data_area_postimage ... ok
+test app::execute::undo::tests::replay_writes_the_postimage_when_the_table_is_still_the_preimage ... ok
+test app::execute::undo::tests::rollback_verifies_the_preimage_and_cleans_the_record ... ok
+test app::execute::undo::tests::the_second_tear_point_is_a_conflict ... ok
+test app::execute::undo::tests::two_writes_to_one_region_roll_back_to_the_first_preimage ... ok
+test app::execute::write::tests::a_declared_in_bounds_write_reads_back_identically ... ok
+test app::execute::write::tests::a_pass_for_a_different_identity_is_rejected ... ok
+test app::execute::write::tests::a_read_back_past_the_current_length_ends_early ... ok
+test app::execute::write::tests::a_read_back_that_differs_from_the_written_bytes_is_reported ... ok
+test app::execute::write::tests::a_token_for_another_region_set_is_rejected ... ok
+test app::execute::write::tests::a_token_for_another_step_is_rejected ... ok
+test app::execute::write::tests::a_token_from_another_session_is_rejected ... ok
+test app::execute::write::tests::a_write_outside_the_declared_regions_is_rejected ... ok
+test app::execute::write::tests::a_write_past_the_target_length_is_rejected ... ok
+test app::execute::write::tests::a_write_that_makes_no_progress_is_rejected_without_looping ... ok
+test app::execute::write::tests::the_channel_checks_the_target_length_at_write_time ... ok
+test app::lvm::tests::a_malformed_report_is_an_error_not_an_empty_list ... ok
+test app::lvm::tests::allocated_segments_reject_unexpected_shape ... ok
+test app::lvm::tests::allocated_segments_skip_free_rows ... ok
+test app::lvm::tests::attr_activation_is_the_fifth_character ... ok
+test app::lvm::tests::duplicate_report_rows_collapse ... ok
+test app::lvm::tests::extent_size_strips_decimal ... ok
+test app::lvm::tests::lvs_match_prefix_not_substring ... ok
+test app::lvm::tests::multi_report_rows_are_merged ... ok
+test app::lvm::tests::pe_offset_is_stripped_from_report_entries ... ok
+test app::lvm::tests::pv_size_row_is_parsed_strictly ... ok
+test app::lvm::tests::pv_size_rows_that_cannot_be_verified_are_refused ... ok
+test app::lvm::tests::pv_vg_matches_exact_device ... ok
+test app::lvm::tests::unknown_device_identity_is_refused ... ok
+test app::observe::edit::tests::capture_reads_both_arrays_through_the_header_positions ... ok
+test app::observe::new::tests::a_record_that_cannot_be_read_is_not_reported_absent ... ok
+test app::observe::new::tests::a_target_with_no_record_file_is_absent ... ok
+test app::observe::records::tests::the_record_layout_is_one_definition ... ok
+test app::observe::snapshot::tests::a_probe_failure_with_an_alias_is_not_turned_into_an_identity ... ok
+test app::observe::table::tests::candidate_order_is_preferred_then_kernel_then_defaults ... ok
+test app::observe::table::tests::guid_renders_the_canonical_mixed_endian_form ... ok
+test app::observe::table::tests::reserved_gpt_header_damage_is_detected ... ok
+test app::observe::table::tests::sector_offsets_reject_multiplication_overflow ... ok
+test app::report::exit::tests::an_armed_state_is_partial_not_success ... ok
+test app::report::exit::tests::every_unwritten_failure_has_one_code ... ok
+test app::report::exit::tests::refusal_codes_follow_the_baseline_classes ... ok
+test app::report::exit::tests::success_and_partial_states_are_fixed ... ok
+test app::report::text::tests::recovery_text_keeps_the_three_elements_and_adds_the_cause ... ok
+test platform::execution::tests::mount_point_is_removed_only_after_a_successful_umount ... ok
+test platform::execution::tests::write_range_end_accepts_an_in_range_write ... ok
+test platform::execution::tests::write_range_end_rejects_a_past_end_or_overflow ... ok
+test platform::linux::blkdev::tests::a_loop_identity_without_its_mapping_facts_is_not_guessed ... ok
+test platform::linux::blkdev::tests::holders_are_followed_through_every_layer ... ok
+test platform::linux::carrier::manifest::tests::a_digest_mismatch_is_refused_before_boot ... ok
+test platform::linux::carrier::manifest::tests::a_matching_bundle_is_accepted ... ok
+test platform::linux::carrier::manifest::tests::a_malformed_worker_digest_or_a_different_version_is_refused ... ok
+test platform::linux::carrier::manifest::tests::a_path_leaving_the_bundle_is_refused ... ok
+test platform::linux::carrier::protocol::tests::a_frame_without_a_newline_is_read_up_to_the_limit_only ... ok
+test platform::linux::carrier::protocol::tests::an_applied_result_without_a_geometry_field_is_a_protocol_error ... ok
+test platform::linux::carrier::protocol::tests::an_over_long_frame_that_ends_with_a_newline_is_still_refused ... ok
+test platform::linux::carrier::protocol::tests::write_disk_rejects_a_foreign_session_or_bad_hex ... ok
+test platform::linux::carrier::protocol::tests::write_disk_rejects_a_segment_past_the_declared_disk ... ok
+test platform::linux::carrier::protocol::tests::write_disk_round_trips_absolute_segments ... ok
+test platform::linux::carrier::qemu::tests::an_unknown_architecture_has_no_emulator ... ok
+test platform::linux::carrier::qemu::tests::an_unsupported_sector_size_is_refused_before_launch ... ok
+test platform::linux::carrier::qemu::tests::direct_cache_declaration_matches_fd_open_flags ... ok
+test platform::linux::carrier::qemu::tests::the_kernel_console_and_the_protocol_use_separate_serials ... ok
+test platform::linux::carrier::qemu::tests::the_target_is_attached_as_virtio_blk_with_the_declared_sector ... ok
+test platform::linux::carrier::session::tests::an_einval_open_is_reported_as_unsupported ... ok
+test platform::linux::carrier::session::tests::other_open_failures_keep_the_path_and_the_os_error ... ok
+test platform::linux::carrier::tests::restricted_directory_is_owner_only ... ok
+test platform::linux::carrier::worker::tests::a_write_segment_past_the_guest_target_is_refused ... ok
+test platform::linux::carrier::tests::state_files_are_private_and_written_atomically ... ok
+test platform::linux::occupancy::tests::a_btrfs_member_inside_an_image_partition_is_classified_at_its_offset ... ok
+test platform::linux::occupancy::tests::a_multi_device_btrfs_member_is_occupied ... ok
+test platform::linux::occupancy::tests::an_incomplete_btrfs_superblock_is_unknown_not_single ... ok
+test platform::linux::occupancy::tests::a_single_device_btrfs_superblock_reports_a_shrink_floor ... ok
+test platform::linux::occupancy::tests::an_unreadable_proc_occupancy_source_is_unknown_not_idle ... ok
+test platform::linux::occupancy::tests::an_unreadable_occupancy_source_is_unknown_not_idle ... ok
+test platform::linux::target::tests::a_block_device_write_past_the_open_length_is_refused ... ok
+test platform::linux::target::tests::a_block_read_is_discarded_by_whole_pages ... ok
+test platform::linux::target::tests::a_block_read_range_overflow_is_refused ... ok
+test platform::linux::procfs::tests::mount_source_eq_decodes_escape_slash_and_canonicalizes_both_sides ... ok
+test platform::linux::tools::tests::a_child_that_finishes_in_time_reports_its_status ... ok
+test platform::linux::tools::tests::symlinks_resolve_to_their_trusted_target ... ok
+test platform::probe::tests::a_zero_byte_read_is_an_io_error_not_an_unknown_content ... ok
+test platform::tests::a_block_device_without_a_reported_sector_has_no_trusted_value ... ok
+test platform::tests::a_reported_sector_size_wins_over_the_image_default ... ok
+test platform::tests::an_image_without_a_kernel_sector_fact_uses_the_image_default ... ok
+test platform::unix::process::tests::a_non_loop_path_is_rejected_as_device ... ok
+test platform::unix::process::tests::locate_failure_message_lists_the_trusted_dirs ... ok
+test platform::unix::process::tests::only_absolute_trusted_prefix_dirs_are_accepted ... ok
+test platform::unix::process::tests::the_whitelist_excludes_environment_injection_surface ... ok
+test platform::linux::tools::tests::a_child_that_outlives_its_deadline_is_reported_as_timed_out ... ok
+
+test result: ok. 269 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+[1m[92m     Running[0m unittests src/main.rs (target/debug/build/DiskEdit/387b93e57e4b1870/out/DiskEdit-387b93e57e4b1870)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m unittests src/bin/docsgen.rs (target/debug/build/DiskEdit/6ac6b47243fd04f7/out/docsgen-6ac6b47243fd04f7)
+
+running 2 tests
+test tests::the_documented_record_layout_matches_the_code ... ok
+test tests::reference_mentions_every_declared_syntax ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/arithmetic.rs (target/debug/build/DiskEdit/f25f3615f16bc894/out/arithmetic-f25f3615f16bc894)
+
+running 5 tests
+test plan_region_requirement_follows_access_writes_target_bytes ... ok
+test app_sector_helpers_delegate_to_the_core_implementation ... ok
+test sector_rounding_brackets_every_boundary ... ok
+test the_guard_flags_a_synthetic_saturating_expression ... ok
+test the_decision_layer_uses_explicit_checked_arithmetic ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+[1m[92m     Running[0m tests/ascii_output.rs (target/debug/build/DiskEdit/b111a9baa42171d2/out/ascii_output-b111a9baa42171d2)
+
+running 3 tests
+test help_version_and_usage_are_ascii_only ... ok
+test every_command_help_is_ascii_only ... ok
+test layout_json_is_ascii_only ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 3 tests
+test every_tool_sequence_comes_from_the_catalog ... ok
+test execute_does_not_redeclare_the_size_readback_table ... ok
+test decide_does_not_hardcode_family_capability ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/carrier.rs (target/debug/build/DiskEdit/1c925975fcbb9a30/out/carrier-1c925975fcbb9a30)
+
+running 9 tests
+test bounded::a_delivered_frame_is_still_read_within_the_deadline ... ok
+test a_target_either_opens_with_direct_io_or_reports_the_gap ... ok
+test bounded::a_half_written_frame_still_times_out ... ok
+test bounded::a_silent_peer_times_out_and_releases_the_channel ... ok
+test bounded::a_peer_that_never_reads_limits_writes_to_the_deadline ... ok
+test the_argv_observation_reads_acceleration_and_network_isolation ... ok
+test the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path ... ok
+test the_carrier_grows_a_mounted_filesystem_without_the_host_capability ... ok
+test the_carrier_writes_whole_disk_segments_without_the_host_capability ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+[1m[92m     Running[0m tests/case_runner.rs (target/debug/build/DiskEdit/6b983a38aac56495/out/case_runner-6b983a38aac56495)
+
+running 26 tests
+test a_gpt_boot_flag_becomes_the_esp_type_and_leaves_the_protective_mbr_alone ... ok
+test a_copied_partition_gets_its_own_deterministic_partuuid ... ok
+test a_write_refuses_when_the_record_cannot_be_decoded ... ok
+test a_hybrid_mbr_is_read_as_is_and_normalized_only_on_a_table_write ... ok
+test check_reports_the_reason_it_cannot_act ... ok
+test duplicate_partuuids_are_read_and_preserved_not_rewritten ... ok
+test add_delete_and_set_rewrite_both_copies ... ok
+test filesystem_commands_refuse_without_touching_the_target ... ok
+test layout_reports_an_empty_table_without_crashing ... ok
+test move_and_copy_relocate_data_and_keep_type_guids ... ok
+test new_refuses_a_target_below_the_gpt_minimum ... ok
+test new_refuses_an_inconsistent_protective_mbr_and_keeps_a_canonical_one ... ok
+test new_writes_a_readable_table_and_refuses_to_clobber ... ok
+test read_only_commands_leave_the_target_bytes_unchanged ... ok
+test read_only_layout_emits_one_structured_json_document ... ok
+test records_show_refuses_a_damaged_or_foreign_record ... ok
+test resize_allow_move_relocates_the_blocking_partition ... ok
+test resize_refuses_a_target_without_a_table_or_a_missing_partition ... ok
+test resize_refuses_grow_without_room_and_sizes_past_the_usable_range ... ok
+test resize_refuses_mbr_relocation_flags_and_no_table_targets ... ok
+test every_case_matches_its_observable_result ... ok
+test resize_rewrites_the_table_and_refuses_unsafe_shrinks ... ok
+test resize_refuses_sizes_that_overflow_or_fall_below_a_sector ... ok
+test undo_refuses_a_partition_selector ... ok
+test undo_refuses_a_target_without_a_record ... ok
+test superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.40s
+
+[1m[92m     Running[0m tests/census.rs (target/debug/build/DiskEdit/a71870e9ab57e715/out/census-a71870e9ab57e715)
+
+running 7 tests
+test identity_acceptance_lives_in_one_predicate ... ok
+test external_tool_outcomes_are_three_state_and_deadline_bound ... ok
+test occupied_end_past_usable_is_checked_only_in_last_usable ... ok
+test recorded_preimage_integrity_lives_in_one_core_predicate ... ok
+test verification_paths_never_default_to_passing ... ok
+test write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption ... ok
+test identity_types_do_not_derive_equality_and_are_not_compared_by_operator ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+[1m[92m     Running[0m tests/contract.rs (target/debug/build/DiskEdit/04d9a21beb549bdc/out/contract-04d9a21beb549bdc)
+
+running 6 tests
+test a_missing_root_is_refused_everywhere ... ok
+test a_missing_target_is_not_an_empty_list ... ok
+test command_surface_has_sixteen_named_entries ... ok
+test help_and_usage_choose_the_documented_process_codes ... ok
+test outcomes_and_refusals_map_to_the_seven_codes ... ok
+test exported_surface_has_the_documented_shape ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests/declarations.rs (target/debug/build/DiskEdit/b38f188b549f2d4a/out/declarations-b38f188b549f2d4a)
+
+running 2 tests
+test reporting_contracts_are_declared_on_all_three_sides ... ok
+test code_markers_match_the_residual_declarations ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/dispatch.rs (target/debug/build/DiskEdit/ac1ed322ba7b0d6f/out/dispatch-ac1ed322ba7b0d6f)
+
+running 5 tests
+test a_read_only_command_reaches_the_port ... ok
+test a_dry_run_is_not_a_write ... ok
+test a_write_is_refused_before_the_target_is_opened ... ok
+test the_write_command_list_matches_the_declared_surface ... ok
+test every_write_command_demands_confirmation ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests/equivalence.rs (target/debug/build/DiskEdit/befb5e2aa2414516/out/equivalence-befb5e2aa2414516)
+
+running 6 tests
+test both_binaries_agree_on_layout_json_fields ... ok
+test both_binaries_agree_on_table_edits ... ok
+test both_binaries_agree_on_write_scenarios ... ok
+test legacy_adapter_maps_the_renamed_surface ... ok
+test both_binaries_agree_on_every_scenario ... ok
+test registered_drifts_are_real_and_asymmetric ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/evidence_gate.rs (target/debug/build/DiskEdit/9ccd0421c329be52/out/evidence_gate-9ccd0421c329be52)
+
+running 1 test
+test the_expected_evidence_is_valid ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/facts.rs (target/debug/build/DiskEdit/6b7ea55a1512478f/out/facts-6b7ea55a1512478f)
+
+running 4 tests
+test enumerated_names_are_unique ... ok
+test every_face_covers_its_enumerated_set ... ok
+test positive_controls_reject_each_defect ... ok
+test exit_codes_are_declared_only_in_exit_rs ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/build/DiskEdit/13685764feb16958/out/fault_injection-13685764feb16958)
+
+running 29 tests
+test a_block_device_without_a_reported_sector_size_is_refused ... ok
+test a_clean_run_commits_and_cleans_the_record ... ok
+test a_failed_data_flush_reports_partial ... ok
+test a_commit_that_cannot_clear_its_record_leaves_a_terminal_record ... ok
+test a_failed_progress_checkpoint_reports_partial ... ok
+test a_failed_source_read_changes_nothing_and_reports_no_mutation ... ok
+test a_failed_table_flush_reports_partial ... ok
+test a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid ... ok
+test a_host_without_a_backend_refuses_with_the_unsupported_code ... ok
+test a_failed_table_write_after_the_move_reports_partial ... ok
+test a_plan_without_a_table_write_step_never_touches_the_target ... ok
+test a_record_that_cannot_be_read_is_an_environment_failure ... ok
+test a_pending_record_for_another_target_is_not_adopted ... ok
+test a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing ... ok
+test a_step_cannot_mint_a_second_write_token ... ok
+test a_relocation_interruption_leaves_only_table_preimages_and_keeps_old_source ... ok
+test a_table_that_changes_after_the_write_reports_partial ... ok
+test a_target_smaller_than_one_sector_is_refused_before_writing ... ok
+test a_target_with_an_unsupported_sector_size_is_refused_as_unsupported ... ok
+test a_target_that_changed_since_the_plan_is_not_written ... ok
+test a_write_failure_after_the_first_block_reports_partial ... ok
+test an_identity_that_cannot_be_read_is_not_reported_as_no_identity ... ok
+test an_identity_that_changed_since_planning_is_refused_before_writing ... ok
+test data_that_does_not_read_back_reports_partial ... ok
+test geometry_that_changed_since_planning_is_refused_before_writing ... ok
+test the_table_preimage_is_recorded_before_the_table_write ... ok
+test unchanged_evidence_lets_the_table_write_commit ... ok
+test usage_that_changed_since_planning_is_refused_before_writing ... ok
+test a_write_naming_its_own_identity_on_an_unidentified_block_device_is_confirmed ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+[1m[92m     Running[0m tests/generated_docs.rs (target/debug/build/DiskEdit/48d4a22b8340fd7f/out/generated_docs-48d4a22b8340fd7f)
+
+running 3 tests
+test bilingual_docs_hold_only_markdown ... ok
+test root_docs_belong_to_a_registered_class ... ok
+test generated_docs_match_their_sources ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests/gpt_repair.rs (target/debug/build/DiskEdit/cc2b9f6a74e0bf41/out/gpt_repair-cc2b9f6a74e0bf41)
+
+running 2 tests
+test a_stale_backup_and_protective_mbr_are_reported_before_the_write ... ok
+test a_grown_container_is_repaired_in_the_same_table_write ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+[1m[92m     Running[0m tests/invariants.rs (target/debug/build/DiskEdit/ddfc4a522c49cb29/out/invariants-ddfc4a522c49cb29)
+
+running 4 tests
+test every_content_kind_has_exactly_one_catalog_row ... ok
+test every_record_prefix_has_one_deterministic_recovery_plan ... ok
+test unknown_format_is_not_the_same_as_absence ... ok
+test occupancy_admission_is_decided_in_one_place ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1m[92m     Running[0m tests/inventory.rs (target/debug/build/DiskEdit/dc15097fbde9e88b/out/inventory-dc15097fbde9e88b)
+
+running 3 tests
+test declared_lints_are_enabled ... ok
+test every_entry_has_one_row_and_a_known_category ... ok
+test entry_matrix_matches_the_declared_entries ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/layer_direction.rs (target/debug/build/DiskEdit/83170461022f78ca/out/layer_direction-83170461022f78ca)
+
+running 8 tests
+test core_does_not_depend_on_the_package_root ... ok
+test decide_call_guard_covers_imports_aliases_and_super_paths ... ok
+test execute_does_not_call_decide_functions ... ok
+test guard_detector_matches_identifiers_not_substrings ... ok
+test platform_assumptions_stay_within_their_registered_owner ... ok
+test platform_selection_lives_in_the_platform_module_only ... ok
+test super_paths_are_resolved_from_the_files_module ... ok
+test app_layer_edges_match_the_declared_dag ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+[1m[92m     Running[0m tests/lifecycle.rs (target/debug/build/DiskEdit/f0ebb12f8e3bd4db/out/lifecycle-f0ebb12f8e3bd4db)
+
+running 2 tests
+test a_failed_gpt_candidate_falls_through_to_the_next_sector_size ... ok
+test a_failed_swap_rebuild_is_not_success_and_leaves_no_completed_marker ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+[1m[92m     Running[0m tests/lvm.rs (target/debug/build/DiskEdit/5dee009f06214f6f/out/lvm-5dee009f06214f6f)
+
+running 3 tests
+test no_fs_is_refused_on_a_pv ... ok
+test pv_grow_without_the_lvm_tools_refuses_instead_of_touching_the_fs ... ok
+test grow_lv_on_a_non_pv_is_refused ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+[1m[92m     Running[0m tests/occupancy.rs (target/debug/build/DiskEdit/1ebd7217ae55eab9/out/occupancy-1ebd7217ae55eab9)
+
+running 7 tests
+test a_partition_content_that_changes_after_planning_is_refused ... ok
+test a_move_refuses_when_the_target_becomes_busy_after_planning ... ok
+test a_partition_that_becomes_active_swap_after_planning_is_refused ... ok
+test a_target_mounted_after_planning_is_refused_before_the_table_is_written ... ok
+test an_unknown_partition_content_refuses_before_the_table_write ... ok
+test unchanged_partition_content_lets_the_table_write_commit ... ok
+test unchanged_usage_lets_the_table_write_commit ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests/online.rs (target/debug/build/DiskEdit/934b249064ebac9b/out/online-934b249064ebac9b)
+
+running 49 tests
+test a_definitely_held_partition_is_refused ... ok
+test a_definitely_idle_partition_still_resizes ... ok
+test a_btrfs_shrink_that_stopped_short_never_shrinks_the_partition ... ok
+test a_failed_btrfs_shrink_leaves_the_table_and_kernel_view_alone ... ok
+test a_failed_read_back_is_partial_even_when_the_tool_exited_zero ... ok
+test a_host_without_the_tool_hands_the_grow_to_the_carrier ... ok
+test a_missing_shrink_floor_tool_is_refused_as_tool_missing ... ok
+test a_sector_size_on_a_block_device_is_refused_before_it_is_opened ... ok
+test a_short_filesystem_after_the_tool_is_partial ... ok
+test a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device ... ok
+test a_failed_kernel_view_update_after_the_table_write_is_partial ... ok
+test a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery ... ok
+test an_image_partition_that_is_a_multidevice_btrfs_member_is_refused ... ok
+test an_image_partition_with_an_idle_content_probe_is_not_refused ... ok
+test an_image_partition_with_unknown_content_is_refused ... ok
+test an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools ... ok
+test an_online_btrfs_grow_is_verified_from_the_superblock ... ok
+test an_online_btrfs_grow_that_stopped_short_is_partial ... ok
+test an_online_btrfs_shrink_preview_reports_the_shrink_direction ... ok
+test an_online_filesystem_step_without_declared_regions_is_refused ... ok
+test an_online_grow_the_matrix_does_not_offer_is_refused_without_running_a_tool ... ok
+test an_online_tool_starts_only_after_the_irreversible_intent_is_recorded ... ok
+test an_unknown_active_swap_state_is_refused ... ok
+test an_unknown_partition_mount_is_refused ... ok
+test an_unknown_pv_usage_is_refused ... ok
+test an_unreadable_old_swap_header_stops_before_the_table_is_written ... ok
+test offline_btrfs_shrink_plans_the_temporary_mounted_shrink ... ok
+test offline_ext_shrink_above_the_probed_minimum_plans_the_shrink ... ok
+test offline_ext_shrink_below_the_probed_minimum_is_refused_before_any_write ... ok
+test offline_ext_shrink_with_an_unreadable_minimum_is_refused_as_unknown ... ok
+test offline_mbr_entry_past_last_usable_is_refused_as_self_contradictory_table ... ok
+test offline_multidevice_btrfs_member_is_refused_as_unsupported ... ok
+test online_btrfs_shrink_plans_filesystem_then_table_then_kernel_view ... ok
+test a_swap_rebuild_that_fails_keeps_the_identity_it_passed_and_needs_recovery ... ok
+test online_btrfs_shrink_without_the_tool_is_refused_before_any_write ... ok
+test online_grow_succeeds_only_after_the_read_back_reaches_the_partition ... ok
+test online_grow_without_free_space_is_refused ... ok
+test online_resize_plans_table_then_kernel_view_then_filesystem ... ok
+test online_resize_refuses_flags_the_online_path_cannot_honour ... ok
+test online_resize_refuses_shrinking_a_mounted_partition_with_a_non_btrfs_filesystem ... ok
+test online_btrfs_shrink_shrinks_the_filesystem_before_writing_the_table ... ok
+test pv_online_grow_plans_table_then_kernel_view_then_pv_chain ... ok
+test pv_online_refuses_move_chunk_and_no_fs ... ok
+test online_resize_writes_the_table_then_resizes_the_kernel_view_then_the_filesystem ... ok
+test pv_online_shrink_is_refused ... ok
+test pv_online_runs_the_pv_chain_only_after_the_kernel_view ... ok
+test resizing_a_swap_partition_plans_a_mkswap_rebuild_after_the_table ... ok
+test shrinking_a_swap_partition_is_unsupported ... ok
+test pv_online_without_kernel_sync_skips_the_pv_chain ... ok
+
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+[1m[92m     Running[0m tests/plan_contract.rs (target/debug/build/DiskEdit/78a5ca048bb4f1ec/out/plan_contract-78a5ca048bb4f1ec)
+
+running 6 tests
+test the_carrier_has_its_own_gated_job ... ok
+test the_ci_jobs_are_the_expected_set ... ok
+test the_release_does_not_run_or_wait_for_tests ... ok
+test the_runtime_reinstall_entry_is_gone ... ok
+test the_root_job_keeps_scenario_output ... ok
+test the_toolchain_is_not_pinned ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/platform_consumers.rs (target/debug/build/DiskEdit/27cd3e9b2e74e0ac/out/platform_consumers-27cd3e9b2e74e0ac)
+
+running 2 tests
+test the_detector_separates_narrow_use_from_orchestration ... ok
+test functions_taking_the_composite_port_use_more_than_one_role ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+[1m[92m     Running[0m tests/platform_defaults.rs (target/debug/build/DiskEdit/856ede57419ad450/out/platform_defaults-856ede57419ad450)
+
+running 2 tests
+test residual_ids_have_one_canonical_spelling ... ok
+test every_port_default_body_is_a_registered_convenience ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests/probe_census.rs (target/debug/build/DiskEdit/522fe962f3a76050/out/probe_census-522fe962f3a76050)
+
+running 1 test
+test every_probe_consumer_is_registered_in_a_refusal_direction ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1m[92m     Running[0m tests/process_surface.rs (target/debug/build/DiskEdit/1b79a7d6f206d81b/out/process_surface-1b79a7d6f206d81b)
+
+running 3 tests
+test guest_is_reaped_on_drop_and_bound_to_parent_death ... ok
+test platform_commands_never_go_through_a_shell ... ok
+test the_carrier_never_attaches_a_network_device ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/profile_consumption.rs (target/debug/build/DiskEdit/9bc4ca05288505df/out/profile_consumption-9bc4ca05288505df)
+
+running 3 tests
+test support_reaches_every_verb_column_for_every_family ... ok
+test verb_columns_match_the_verb_enum ... ok
+test every_audited_non_verb_column_type_is_named_in_src ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+[1m[92m     Running[0m tests/properties.rs (target/debug/build/DiskEdit/1ce885b3d4b431b0/out/properties-1ce885b3d4b431b0)
+
+running 6 tests
+test region_intersection_is_symmetric_and_bounded ... ok
+test alignment_never_moves_a_value_out_of_one_step ... ok
+test relocation_spans_cover_the_source_exactly_once ... ok
+test sector_offsets_are_inverse_where_defined ... ok
+test sector_rounding_brackets_the_input ... ok
+test region_set_maintains_its_invariants_under_union ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/real_kernel.rs (target/debug/build/DiskEdit/1fe0270cb40b5a2e/out/real_kernel-1fe0270cb40b5a2e)
+
+running 2 tests
+test the_readiness_predicate_parses_partition_geometry ... ok
+test real_kernel_behaviour_suite ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/record_recovery.rs (target/debug/build/DiskEdit/9e3b378151bbc1c1/out/record_recovery-9e3b378151bbc1c1)
+
+running 8 tests
+test a_record_whose_target_length_changed_is_refused ... ok
+test a_record_for_another_target_with_the_same_geometry_is_refused_by_identity ... ok
+test a_record_without_a_length_generation_is_not_replayed ... ok
+test a_relocation_appends_progress_frames_to_its_record ... ok
+test a_written_record_carries_the_length_generation_of_the_target ... ok
+test a_self_overlapping_move_keeps_order_and_content_for_both_signs ... ok
+test an_ntfs_move_rewrites_hidden_sectors_in_both_boot_sectors ... ok
+test an_ntfs_move_without_ntfs_boot_sectors_writes_nothing ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/record_site.rs (target/debug/build/DiskEdit/2e8052c82047cce9/out/record_site-2e8052c82047cce9)
+
+running 12 tests
+test linux::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block ... ok
+test linux::a_directory_at_the_record_path_is_not_a_record ... ok
+test linux::a_missing_record_is_absent ... ok
+test linux::a_parent_swapped_for_a_link_is_refused_by_every_operation ... ok
+test linux::a_regular_record_file_is_read ... ok
+test linux::a_symbolic_link_in_the_parent_chain_is_not_a_record ... ok
+test linux::a_symbolic_link_at_the_last_component_is_not_a_record ... ok
+test linux::reading_separates_absent_contents_and_non_files ... ok
+test linux::scanning_reports_a_linked_record_as_not_a_recovery_file ... ok
+test linux::write_remove_and_rename_stay_inside_the_record_directory ... ok
+test linux::scanning_reports_a_regular_record ... ok
+test records_never_go_through_generic_state_file_io ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+[1m[92m     Running[0m tests/records_four_states.rs (target/debug/build/DiskEdit/528c8fd43e11a413/out/records_four_states-528c8fd43e11a413)
+
+running 5 tests
+test list_reports_a_present_record ... ok
+test list_does_not_turn_an_unreadable_record_into_an_empty_list ... ok
+test verify_does_not_turn_an_unreadable_record_into_not_found ... ok
+test verify_reports_an_absent_record_as_not_found ... ok
+test list_reports_an_absent_record_as_empty ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/refusal_claims.rs (target/debug/build/DiskEdit/fedac98081b3daf1/out/refusal_claims-fedac98081b3daf1)
+
+running 18 tests
+test alignment_overflow_rejects_the_start ... ok
+test a_record_for_another_target_is_not_resumed ... ok
+test an_unusable_identity_cannot_narrow_to_a_write_identity ... ok
+test gpt_add_slot_rejects_bounds_overlap_slots_and_full_table ... ok
+test gpt_flag_names_reject_unknown_values ... ok
+test gpt_placement_rejects_address_space_overflow ... ok
+test mbr_add_rejects_slot_limits_and_invisible_entries ... ok
+test mbr_add_rejects_types_ranges_and_overlaps ... ok
+test mbr_delete_rejects_empty_structural_and_out_of_range_slots ... ok
+test mbr_parse_rejects_unsigned_and_short_sectors ... ok
+test mbr_resize_rejects_short_empty_invisible_and_overlapping_states ... ok
+test mbr_resize_rejects_structural_and_out_of_bounds_ranges ... ok
+test mbr_type_and_hidden_reject_structural_types ... ok
+test partition_lookup_rejects_empty_and_missing_entries ... ok
+test recovery_text_reports_the_possible_change_and_the_cause ... ok
+test relocation_layout_rejects_zero_geometry_and_unaddressable_shifts ... ok
+test table_capacity_refuses_disks_too_small_for_gpt_or_mbr ... ok
+test an_out_of_range_partition_region_is_refused_instead_of_panicking ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/refusal_exit_codes.rs (target/debug/build/DiskEdit/c4ad2a943eb7343d/out/refusal_exit_codes-c4ad2a943eb7343d)
+
+running 3 tests
+test the_four_plan_shape_refusals_are_distinguishable ... ok
+test every_refusal_variant_is_registered_and_maps_to_a_non_success_code ... ok
+test the_non_success_check_rejects_the_success_code ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/refusal_surface.rs (target/debug/build/DiskEdit/9a3a31a58794ef88/out/refusal_surface-9a3a31a58794ef88)
+
+running 1 test
+test every_refusal_variant_is_constructed_outside_the_declaration ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+[1m[92m     Running[0m tests/release_gates.rs (target/debug/build/DiskEdit/eb28f444bb260901/out/release_gates-eb28f444bb260901)
+
+running 14 tests
+test a_foreign_layout_is_released_only_as_an_explicit_abandon ... ok
+test a_confirmed_absent_record_is_still_nothing_to_release ... ok
+test cli::release_refuses_a_record_that_cannot_be_placed ... ok
+test cli::release_honours_the_replayable_boundary ... ok
+test cli::undo_and_release_refuse_an_unreadable_record_location ... ok
+test cli::undo_refuses_a_record_for_another_target ... ok
+test release_does_not_turn_an_unreadable_record_into_nothing_to_release ... ok
+test release_honours_the_replayable_boundary ... ok
+test release_refuses_a_record_whose_layout_cannot_be_read ... ok
+test release_refuses_an_empty_record_file ... ok
+test release_requires_discard_when_the_ranges_cannot_be_enumerated ... ok
+test undo_does_not_turn_an_unreadable_record_into_no_record ... ok
+test undo_refuses_a_record_that_belongs_to_another_target ... ok
+test release_refuses_a_record_that_belongs_to_another_target ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+[1m[92m     Running[0m tests/report_fields.rs (target/debug/build/DiskEdit/9853819abb3e7185/out/report_fields-9853819abb3e7185)
+
+running 1 test
+test layout_json_and_text_cover_every_defined_field ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/residue.rs (target/debug/build/DiskEdit/d8d380c35698870a/out/residue-d8d380c35698870a)
+
+running 6 tests
+test no_backup_or_patch_files_are_left_behind ... ok
+test cli_sources_have_no_retired_face_tokens ... ok
+test readmes_name_the_binary_the_manifest_builds ... ok
+test production_sources_have_no_temporary_markers ... ok
+test retired_paths_are_absent ... ok
+test retired_identifiers_are_absent ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1m[92m     Running[0m tests/shrink_floor.rs (target/debug/build/DiskEdit/c7a3b619927a3dc4/out/shrink_floor-c7a3b619927a3dc4)
+
+running 1 test
+test every_offline_shrink_family_has_a_probe_or_a_declaration ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1m[92m     Running[0m tests/single_construction.rs (target/debug/build/DiskEdit/dbb347e14b797157/out/single_construction-dbb347e14b797157)
+
+running 5 tests
+test a_commented_or_quoted_definition_is_not_a_second_mint_site ... ok
+test a_second_copy_of_a_predicate_is_reported ... ok
+test a_second_mint_site_is_reported ... ok
+test registered_names_are_unique ... ok
+test each_name_is_registered_at_its_owning_file ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+[1m[92m     Running[0m tests/structure_boundaries.rs (target/debug/build/DiskEdit/b2520765854ed856/out/structure_boundaries-b2520765854ed856)
+
+running 9 tests
+test every_filesystem_declares_a_size_readback ... ok
+test every_filesystem_capability_keeps_its_tests_next_to_it ... ok
+test every_resize_capability_keeps_its_tests_next_to_it ... ok
+test every_linux_role_lives_in_exactly_one_named_file ... ok
+test split_modules_name_their_dependencies_instead_of_importing_globs ... ok
+test the_decide_root_holds_only_the_module_and_report_value ... ok
+test the_filesystem_dispatcher_has_no_capability_literals ... ok
+test the_resize_dispatcher_has_no_filesystem_literals ... ok
+test execute_production_has_no_glob_imports ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+[1m[92m     Running[0m tests/ui.rs (target/debug/build/DiskEdit/1307e79fa0d4e034/out/ui-1307e79fa0d4e034)
+
+running 1 test
+[1m[92m    Checking[0m diskedit-core v0.0.0 (/workspace/crates/core)
+[1m[92m    Checking[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Checking[0m DiskEdit-tests v0.0.0 (/workspace/target/tests/trybuild/DiskEdit)
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 1.63s
+
+
+test tests/ui/confirmed_plan_cannot_be_cloned.rs ... ok
+test tests/ui/confirmed_plan_cannot_be_forged.rs ... ok
+test tests/ui/declared_identity_cannot_be_forged.rs ... ok
+test tests/ui/facts_are_not_option.rs ... ok
+test tests/ui/gate_pass_cannot_be_forged.rs ... ok
+test tests/ui/invalid_sector_size_is_not_constructible.rs ... ok
+test tests/ui/mint_cannot_be_constructed.rs ... ok
+test tests/ui/missing_fact_is_not_defaulted.rs ... ok
+test tests/ui/outcome_cannot_be_forged.rs ... ok
+test tests/ui/recorded_cannot_be_cloned.rs ... ok
+test tests/ui/role_caller_cannot_use_other_roles.rs ... ok
+test tests/ui/write_plan_rejects_unusable_identity.rs ... ok
+
+
+test compile_failures ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.88s
+
+[1m[92m     Running[0m tests/write_path.rs (target/debug/build/DiskEdit/22075432c1d27fdb/out/write_path-22075432c1d27fdb)
+
+running 5 tests
+test the_guard_covers_every_source_tree_not_just_the_executor ... ok
+test only_the_write_channel_calls_the_raw_write ... ok
+test the_guard_flags_a_synthetic_bypass_outside_the_platform ... ok
+test the_platform_refuses_a_write_past_the_target_length ... ok
+test the_platform_reads_the_current_length_before_writing ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/diskedit-core/fc457a700c5db0bb/out/diskedit_core-fc457a700c5db0bb)
+
+running 226 tests
+test evidence::tests::evidence_separates_absence_from_unknown_format ... ok
+test evidence::tests::evidence_map_touches_only_present ... ok
+test evidence::tests::known_carries_value_source_and_generation ... ok
+test evidence::tests::map_touches_only_known_values ... ok
+test evidence::tests::generation_floor_downgrades_only_stale_known_facts ... ok
+test evidence::tests::not_applicable_is_distinct_from_unknown ... ok
+test evidence::tests::unknown_has_no_value_and_keeps_its_reason ... ok
+test fingerprint::tests::attested_accepts_the_same_attested_fact ... ok
+test fingerprint::tests::attested_rejects_a_missing_observation ... ok
+test fingerprint::tests::attested_rejects_an_unusable_observation ... ok
+test fingerprint::tests::attested_rejects_another_attested_fact ... ok
+test fingerprint::tests::bytes_and_strength_are_preserved ... ok
+test fingerprint::tests::declared_accepts_a_missing_observation ... ok
+test fingerprint::tests::declared_accepts_the_same_declared_name ... ok
+test fingerprint::tests::declared_accepts_an_unusable_observation ... ok
+test fingerprint::tests::declared_names_are_stable_and_distinct ... ok
+test fingerprint::tests::declared_rejects_a_different_declared_name ... ok
+test fingerprint::tests::declared_rejects_an_attested_fact ... ok
+test fingerprint::tests::persisted_source_flags_survive_a_round_trip ... ok
+test fingerprint::tests::only_strong_fingerprints_compare ... ok
+test fs::attrs::tests::label_capacities_match_the_on_disk_fields ... ok
+test fingerprint::tests::the_identity_source_is_part_of_the_comparison ... ok
+test fs::attrs::tests::label_programs_come_from_the_attrs_column ... ok
+test fs::attrs::tests::uuid_forms_follow_the_family_matrix ... ok
+test fs::attrs::tests::labels_starting_with_a_dash_are_refused_for_every_writable_family ... ok
+test fs::catalog::tests::btrfs_shrinks_and_mounts_both_ways ... ok
+test fs::catalog::tests::every_label_write_family_has_a_verified_readback ... ok
+test fs::catalog::tests::every_content_kind_has_a_complete_row ... ok
+test fs::catalog::tests::every_resizable_family_registers_a_size_readback ... ok
+test fs::catalog::tests::ext_resize_program_runs_check_resize_then_verify ... ok
+test fs::catalog::tests::label_readback_descriptors_match_the_family_contract ... ok
+test fs::catalog::tests::every_referenced_program_is_registered ... ok
+test fs::catalog::tests::lvm_shrink_proves_extents_before_resizing ... ok
+test fs::catalog::tests::read_only_families_are_rejected_everywhere ... ok
+test fs::catalog::tests::only_the_mountable_families_grow_online ... ok
+test fs::catalog::tests::size_readback_descriptors_match_the_family_contract ... ok
+test fs::catalog::tests::unknown_and_encryption_layers_are_rejected ... ok
+test fs::catalog::tests::xfs_grows_mounted_and_never_shrinks ... ok
+test fs::catalog::tests::swap_is_rebuilt_rather_than_resized_in_place ... ok
+test fs::profile::tests::names_are_unique_and_round_trip ... ok
+test fs::profile::tests::non_filesystem_contents_have_no_family ... ok
+test fs::program::tests::every_program_identity_is_registered ... ok
+test fs::program::tests::every_program_declares_an_access_and_a_determinism ... ok
+test geometry::align::tests::errors_propagate_to_caller ... ok
+test geometry::align::tests::down_rounds_to_multiple ... ok
+test geometry::align::tests::extremes_do_not_wrap ... ok
+test geometry::align::tests::rejects_non_power_of_two ... ok
+test geometry::align::tests::up_rounds_to_multiple ... ok
+test geometry::sector::tests::accepts_only_the_allowed_set ... ok
+test geometry::sector::tests::lba_conversions_round_trip ... ok
+test geometry::sector::tests::largest_sector_has_no_overflow_at_zero ... ok
+test geometry::units::tests::binary_constants_are_consistent ... ok
+test geometry::units::tests::cross_unit_sizes_stay_exact ... ok
+test geometry::units::tests::byte_conversions_cover_extremes ... ok
+test geometry::units::tests::floor_handles_unaligned ... ok
+test geometry::units::tests::sector_counts_round_down ... ok
+test geometry::units::tests::sector_counts_round_up ... ok
+test policy::gpt::tests::a_zero_type_residual_slot_beyond_the_new_usable_bound_is_refused ... ok
+test policy::gpt::tests::backup_side_faults_keep_the_primary_last_usable ... ok
+test policy::gpt::tests::inconsistent_protective_mbr_is_refused_even_with_a_valid_table ... ok
+test policy::gpt::tests::describe_covers_every_action_but_none ... ok
+test policy::gpt::tests::metadata_regions_cover_mbr_headers_and_both_arrays ... ok
+test policy::gpt::tests::metadata_regions_follow_the_header_array_position ... ok
+test policy::gpt::tests::metadata_regions_scale_with_sector_size ... ok
+test policy::gpt::tests::metadata_regions_reject_container_too_small_for_backup_array ... ok
+test policy::gpt::tests::preserved_type_guids_allows_new_and_deleted_partitions ... ok
+test policy::gpt::tests::preserved_type_guids_rejects_a_rewritten_type ... ok
+test policy::gpt::tests::preserved_type_guids_ignores_entries_without_identity ... ok
+test policy::gpt::tests::primary_unreadable_keeps_the_lower_last_usable ... ok
+test policy::gpt::tests::repair_action_refuses_impossible_geometry ... ok
+test policy::gpt::tests::repair_action_decision_matrix ... ok
+test record::codec::tests::a_corrupt_appended_frame_is_rejected ... ok
+test record::codec::tests::a_corrupt_byte_inside_an_appended_frame_is_caught_by_its_own_crc ... ok
+test record::codec::tests::a_partial_appended_frame_stops_at_the_last_complete_one ... ok
+test record::codec::tests::body_crc_is_independent_of_the_whole_payload_crc ... ok
+test record::codec::tests::foreign_format_is_rejected ... ok
+test record::codec::tests::appended_frames_are_read_without_rewriting_the_header ... ok
+test record::codec::tests::frame_sequence_must_be_contiguous ... ok
+test record::codec::tests::payload_crc_detects_payload_change ... ok
+test record::codec::tests::frames_after_a_terminal_frame_are_rejected ... ok
+test record::codec::tests::round_trip_is_exact ... ok
+test record::frame::tests::a_postimage_of_a_different_length_is_rejected ... ok
+test record::codec::tests::the_identity_source_survives_the_record ... ok
+test record::frame::tests::a_region_digest_that_does_not_match_the_preimage_is_rejected ... ok
+test record::frame::tests::a_region_geometry_that_overflows_the_address_space_is_rejected ... ok
+test record::frame::tests::a_region_length_that_disagrees_with_the_preimage_is_rejected ... ok
+test record::frame::tests::crc_detects_any_field_change ... ok
+test record::frame::tests::irreversible_flag_survives_the_round_trip ... ok
+test record::frame::tests::postimage_bytes_survive_the_round_trip ... ok
+test record::frame::tests::preimage_bytes_longer_than_the_region_are_rejected ... ok
+test record::frame::tests::round_trip_preserves_every_field ... ok
+test record::frame::tests::terminal_kinds_are_identified ... ok
+test record::frame::tests::table_preimage_bytes_survive_the_round_trip ... ok
+test record::frame::tests::truncated_prefix_is_incomplete_but_never_misparsed ... ok
+test record::frame::tests::unknown_kind_and_reserved_flags_are_rejected ... ok
+test record::header::tests::a_non_current_magic_is_refused_as_a_foreign_format ... ok
+test record::header::tests::foreign_magic_is_rejected ... ok
+test record::header::tests::header_crc_detects_any_header_change ... ok
+test record::header::tests::short_header_is_rejected ... ok
+test record::header::tests::round_trip_keeps_all_fields ... ok
+test record::header::tests::the_record_magic_is_drec ... ok
+test record::recover::tests::a_corrupt_appended_frame_with_complete_frames_after_it_needs_manual ... ok
+test record::recover::tests::a_corrupt_appended_frame_length_hides_later_frames ... ok
+test record::recover::tests::a_corrupt_tail_frame_is_ignored_like_a_truncated_one ... ok
+test record::recover::tests::a_declared_record_is_accepted_under_the_same_declared_name ... ok
+test record::recover::tests::a_generation_that_is_zero_or_differs_from_the_target_is_not_replayed ... ok
+test record::recover::tests::a_partial_initial_frame_is_discarded_as_unwritten ... ok
+test record::recover::tests::a_partial_appended_frame_marks_a_torn_append ... ok
+test record::recover::tests::a_sequence_gap_is_needs_manual ... ok
+test record::recover::tests::a_torn_appended_frame_stops_at_the_last_complete_frame ... ok
+test record::recover::tests::an_unusable_fingerprint_is_not_a_carrier_match ... ok
+test record::recover::tests::another_target_is_needs_manual ... ok
+test record::recover::tests::appended_frames_after_the_prefix_take_part_in_the_conclusion ... ok
+test record::recover::tests::attested_and_declared_domains_do_not_match ... ok
+test record::recover::tests::committed_record_needs_only_cleanup ... ok
+test record::recover::tests::empty_bytes_is_absent ... ok
+test record::recover::tests::corrupting_the_declared_prefix_fails_the_payload_crc ... ok
+test record::recover::tests::foreign_magic_is_reported_without_reading_frames ... ok
+test record::recover::tests::prefix_ending_in_a_completed_frame_is_replayed ... ok
+test record::recover::tests::frames_after_terminal_are_needs_manual ... ok
+test record::recover::tests::prefix_ending_in_an_incomplete_frame_rolls_back ... ok
+test record::recover::tests::the_target_and_generation_checks_apply_to_every_state ... ok
+test record::tests::length_generation_is_nonzero_stable_and_separates_lengths ... ok
+test region::diff::tests::disjoint_sets_are_fully_added_and_removed ... ok
+test region::diff::tests::equal_sets_have_no_difference ... ok
+test region::diff::tests::reports_both_directions ... ok
+test region::set::tests::contains_and_overlaps_are_half_open ... ok
+test region::set::tests::contains_offset_across_members ... ok
+test region::set::tests::covers_requires_single_member ... ok
+test region::set::tests::empty_region_bounds ... ok
+test region::set::tests::insert_discards_empty ... ok
+test region::set::tests::insert_merges_adjacent_and_overlapping ... ok
+test region::set::tests::intersect_keeps_inner_part ... ok
+test region::set::tests::maximum_bounds_do_not_overflow ... ok
+test region::set::tests::region_rejects_inverted_bounds ... ok
+test region::set::tests::remove_clips_edges ... ok
+test region::set::tests::remove_splits_member ... ok
+test region::set::tests::set_operations_match_ranges ... ok
+test region::set::tests::sized_accepts_zero_length_as_empty ... ok
+test region::set::tests::sized_holds_the_address_space_boundary ... ok
+test region::set::tests::sized_reports_overflow_separately_from_inversion ... ok
+test region::set::tests::total_len_covers_full_universe ... ok
+test table::create::tests::an_inverted_partition_span_is_an_error_not_a_clean_disk ... ok
+test table::create::tests::conflict_reports_the_first_overlap ... ok
+test table::create::tests::gpt_content_writes_both_copies_with_consistent_crc ... ok
+test table::create::tests::gpt_minimum_matches_the_classic_layout ... ok
+test table::create::tests::mbr_creation_preserves_boot_code_and_clears_entries ... ok
+test table::create::tests::pmbr_size_state_distinguishes_stale_compat_and_inconsistent ... ok
+test table::create::tests::pmbr_unreadable_inputs_are_not_folded_to_normal ... ok
+test table::create::tests::probe_prefers_recognition_then_emptiness ... ok
+test table::create::tests::protective_mbr_is_rewritten_only_when_non_canonical ... ok
+test table::create::tests::signature_sites_are_unique_and_include_both_ends ... ok
+test table::edit::tests::add_slot_stays_inside_a_shrunk_container ... ok
+test table::edit::tests::boot_flag_on_an_extended_container_is_refused ... ok
+test table::edit::tests::first_fit_picks_the_first_aligned_gap ... ok
+test table::edit::tests::fixed_start_aligns_and_rejects_overlap ... ok
+test table::edit::tests::hidden_flag_round_trips_and_has_no_counterpart_for_linux ... ok
+test table::edit::tests::mbr_add_uses_the_first_empty_slot_and_rejects_overlap ... ok
+test table::edit::tests::mbr_boot_flag_moves_between_slots ... ok
+test table::edit::tests::mbr_delete_clears_only_the_record ... ok
+test table::edit::tests::resize_mbr_rewrites_start_and_size_in_place ... ok
+test table::gpt::entries::tests::a_residual_range_cannot_hide_an_overlap_or_escape_the_usable_zone ... ok
+test table::gpt::entries::tests::a_wide_entry_size_reads_each_entry_at_its_stride ... ok
+test table::gpt::entries::tests::an_empty_slot_serializes_to_all_zero_bytes ... ok
+test table::gpt::entries::tests::entry_round_trip ... ok
+test table::gpt::entries::tests::name_round_trip_and_truncation ... ok
+test table::gpt::entries::tests::occupies_range_reports_the_range_of_defined_and_residual_entries ... ok
+test table::gpt::entries::tests::rejects_overlapping_entries_including_touching_bounds ... ok
+test table::gpt::entries::tests::rejects_short_entry_size_and_excess_count ... ok
+test table::gpt::entries::tests::validates_used_entries_only ... ok
+test table::gpt::entries::tests::zero_type_guid_marks_unused_even_with_leftover_lba ... ok
+test table::gpt::header::tests::crc_covers_header_size_not_whole_sector ... ok
+test table::gpt::header::tests::detects_crc_damage ... ok
+test table::gpt::header::tests::detects_signature_and_size_damage ... ok
+test table::gpt::header::tests::rejects_truncated_sector ... ok
+test table::gpt::header::tests::round_trip_preserves_fields ... ok
+test table::gpt::header::tests::serialize_recomputes_the_entry_array_crc ... ok
+test table::gpt::header::tests::serialize_rejects_an_entry_array_shorter_than_the_declared_entries ... ok
+test table::gpt::parse::tests::a_backup_copy_describes_the_canonical_primary_array_position ... ok
+test table::gpt::parse::tests::a_backup_entry_array_off_its_canonical_position_is_rejected ... ok
+test table::gpt::parse::tests::a_backup_with_a_contradictory_reverse_pointer_is_damaged_not_absent ... ok
+test record::recover::tests::truncation_at_any_byte_has_a_deterministic_plan ... ok
+test table::gpt::parse::tests::a_contradictory_backup_does_not_fold_to_absent ... ok
+test table::gpt::parse::tests::a_primary_entry_array_off_lba_2_is_rejected ... ok
+test table::gpt::parse::tests::a_revision_above_1_2_is_rejected ... ok
+test table::gpt::parse::tests::an_entry_array_below_16_kib_is_rejected ... ok
+test table::gpt::parse::tests::classify_falls_back_to_backup ... ok
+test table::gpt::parse::tests::classify_reports_absent_when_both_missing ... ok
+test table::gpt::parse::tests::classify_flags_diverging_copies ... ok
+test table::gpt::parse::tests::crc_damaged_array_is_reported ... ok
+test table::gpt::parse::tests::missing_signature_is_absent_not_damaged ... ok
+test table::gpt::parse::tests::primary_round_trip_is_usable ... ok
+test table::gpt::parse::tests::the_array_layout_tracks_the_header_and_the_current_container ... ok
+test table::mbr::extended::tests::a_chain_of_empty_data_slots_is_bounded_by_the_steps_it_takes ... ok
+test table::mbr::extended::tests::a_type_zero_slot_with_a_leftover_size_is_still_empty ... ok
+test table::gpt::parse::tests::stale_backup_lba_needs_repair ... ok
+test table::mbr::extended::tests::detects_loops ... ok
+test table::mbr::extended::tests::rejects_a_link_slot_that_is_not_an_extended_partition ... ok
+test table::mbr::extended::tests::rejects_a_logical_entry_that_declares_no_sectors ... ok
+test table::mbr::extended::tests::rejects_a_logical_partition_that_leaves_the_container ... ok
+test table::mbr::extended::tests::rejects_a_link_that_leaves_the_container ... ok
+test table::mbr::extended::tests::rejects_a_mid_chain_sector_without_the_boot_signature ... ok
+test table::mbr::extended::tests::rejects_an_invalid_boot_indicator ... ok
+test table::mbr::extended::tests::rejects_a_zero_start ... ok
+test table::mbr::extended::tests::rejects_sectors_shorter_than_the_signature ... ok
+test table::mbr::extended::tests::rejects_overlong_chain ... ok
+test table::mbr::extended::tests::stops_when_link_is_absent ... ok
+test table::mbr::primary::tests::detects_extended_entries ... ok
+test table::mbr::extended::tests::walks_a_single_logical_partition ... ok
+test table::mbr::primary::tests::parses_primary_entries ... ok
+test table::mbr::primary::tests::size_saturates_for_large_disks ... ok
+test table::mbr::primary::tests::rejects_missing_signature_and_short_buffer ... ok
+test table::relocate::tests::a_left_shift_orders_chunks_from_the_head ... ok
+test table::relocate::tests::a_forward_move_copies_tail_to_head ... ok
+test table::relocate::tests::a_non_overlapping_move_keeps_the_requested_chunk ... ok
+test table::relocate::tests::a_right_shift_orders_chunks_from_the_tail ... ok
+test table::relocate::tests::resume_checks_the_prefix_digest ... ok
+test table::relocate::tests::self_overlap_clamps_the_chunk_to_the_shift ... ok
+test table::relocate::tests::the_last_span_is_not_padded_past_the_copy_length ... ok
+test table::relocate::tests::zero_geometry_is_rejected ... ok
+test table::stamp::tests::empty_input_is_stable ... ok
+test table::stamp::tests::a_target_shorter_than_two_windows_is_read_once ... ok
+test table::stamp::tests::the_metadata_windows_cover_both_ends_and_the_whole_entry_array ... ok
+test table::stamp::tests::identical_inputs_agree_and_any_change_differs ... ok
+test table::tests::guid_parse_rejects_wrong_shapes ... ok
+test table::tests::guid_text_round_trips_through_the_disk_order ... ok
+
+test result: ok. 226 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

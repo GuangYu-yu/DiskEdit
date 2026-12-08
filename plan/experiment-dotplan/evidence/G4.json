@@ -1,0 +1,28 @@
+{
+ "name": "G4",
+ "kind": "lint",
+ "command": "sh -c 'cargo fmt --all --check && cargo --version'",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:53.848599+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "ddcaef71e52c577a5bae518dda583429afb54d8ca0ddade8e712a82a1d4f2bb5",
+ "output_bytes": 38,
+ "failed_names": [],
+ "output_tail": "cargo 1.100.1 (3acc79c0c 2026-11-05)\n\n",
+ "passed": 0,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "2ee656a02a807bf6",
+ "attempt": 3,
+ "first_ok": false,
+ "ok": true,
+ "reasons": []
+}

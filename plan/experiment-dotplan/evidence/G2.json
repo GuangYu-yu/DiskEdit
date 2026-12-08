@@ -1,0 +1,28 @@
+{
+ "name": "G2",
+ "kind": "test",
+ "command": "cargo test -p diskedit-core --lib",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:34.715186+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "262b3f554ae08cf6dd1b647ebdfcc260946b26bd4cc256486f2714e30b78e07e",
+ "output_bytes": 17001,
+ "failed_names": [],
+ "output_tail": " ok\ntest table::mbr::extended::tests::rejects_a_zero_start ... ok\ntest table::mbr::extended::tests::rejects_sectors_shorter_than_the_signature ... ok\ntest table::mbr::extended::tests::stops_when_link_is_absent ... ok\ntest table::mbr::extended::tests::walks_a_single_logical_partition ... ok\ntest table::mbr::primary::tests::detects_extended_entries ... ok\ntest table::mbr::extended::tests::rejects_overlong_chain ... ok\ntest table::mbr::primary::tests::parses_primary_entries ... ok\ntest table::mbr::primary::tests::rejects_missing_signature_and_short_buffer ... ok\ntest table::mbr::primary::tests::size_saturates_for_large_disks ... ok\ntest table::relocate::tests::a_forward_move_copies_tail_to_head ... ok\ntest table::relocate::tests::a_left_shift_orders_chunks_from_the_head ... ok\ntest table::relocate::tests::a_right_shift_orders_chunks_from_the_tail ... ok\ntest table::relocate::tests::a_non_overlapping_move_keeps_the_requested_chunk ... ok\ntest table::relocate::tests::self_overlap_clamps_the_chunk_to_the_shift ... ok\ntest table::relocate::tests::the_last_span_is_not_padded_past_the_copy_length ... ok\ntest table::relocate::tests::resume_checks_the_prefix_digest ... ok\ntest table::relocate::tests::zero_geometry_is_rejected ... ok\ntest table::stamp::tests::a_target_shorter_than_two_windows_is_read_once ... ok\ntest table::stamp::tests::empty_input_is_stable ... ok\ntest table::stamp::tests::identical_inputs_agree_and_any_change_differs ... ok\ntest table::stamp::tests::the_metadata_windows_cover_both_ends_and_the_whole_entry_array ... ok\ntest table::tests::guid_parse_rejects_wrong_shapes ... ok\ntest table::tests::guid_text_round_trips_through_the_disk_order ... ok\n\ntest result: ok. 221 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n\n\u001b[1m\u001b[92m    Finished\u001b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.01s\n\u001b[1m\u001b[92m     Running\u001b[0m unittests src/lib.rs (target/debug/build/diskedit-core/fc457a700c5db0bb/out/diskedit_core-fc457a700c5db0bb)\n",
+ "passed": 221,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "032c5ee5ac0271e4",
+ "attempt": 2,
+ "first_ok": true,
+ "ok": true,
+ "reasons": []
+}

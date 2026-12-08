@@ -1,0 +1,14 @@
+KILLED M0001 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1355 ms contracts=1
+KILLED M0002 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1170 ms contracts=1
+KILLED M0003 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 972 ms contracts=1
+KILLED M0003 tests/case_runner.rs::resize_rewrites_the_table_and_refuses_unsafe_shrinks exit=101 401 ms contracts=1
+SURVIVED M0003 tests/cli_guards.rs::resize_guards_are_named_and_do_not_write exit=0 235 ms contracts=0
+KILLED M0004 tests/case_runner.rs::new_writes_a_readable_table_and_refuses_to_clobber exit=101 1658 ms contracts=1
+KILLED M0005 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1255 ms contracts=1
+KILLED M0006 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1014 ms contracts=1
+KILLED M0007 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1192 ms contracts=1
+KILLED M0008 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1045 ms contracts=1
+KILLED M0009 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1113 ms contracts=1
+KILLED M0010 tests/dispatch.rs::every_write_command_demands_confirmation exit=101 1163 ms contracts=1
+mutants killed=10 survived=0 error=0; oracle runs=12; mapped covered=11/205; uncovered=194
+UNCOVERED T0001,T0002,T0003,T0004,T0005,T0008,T0009,T0010,T0012,T0013,T0014,T0015,T0020,T0025,T0030,T0031,T0032,T0034,T0035,T0038,T0039,T0045,T0058,T0059,T0061,T0064,T0070,T0075,T0083,T0095,T0103,T0104,T0108,T0119,T0122,T0124,T0127,T0128,T0132,T0137,T0138,T0139,T0140,T0141,T0142,T0143,T0144,T0145,T0146,T0147,T0148,T0149,T0150,T0151,T0152,T0153,T0154,T0155,T0156,T0157,T0159,T0160,T0161,T0162,T0163,T0164,T0165,T0166,T0167,T0168,T0170,T0171,T0172,T0173,T0174,T0175,T0176,T0177,T0179,T0183,T0184,T0186,T0187,T0188,T0189,T0190,T0191,T0193,T0194,T0195,T0196,T0200,T0201,T0202,T0203,T0204,T0206,T0207,T0208,T0209,T0211,T0212,T0213,T0214,T0218,T0219,T0220,T0221,T0223,T0226,T0230,T0231,T0232,T0234,T0236,T0238,T0239,T0240,T0241,T0242,T0243,T0244,T0245,T0246,T0247,T0248,T0252,T0253,T0254,T0255,T0256,T0258,T0259,T0260,T0265,T0266,T0267,T0268,T0269,T0274,T0275,T0276,T0277,T0278,T0279,T0280,T0281,T0282,T0286,T0287,T0288,T0289,T0290,T0291,T0292,T0296,T0298,T0299,T0301,T0302,T0303,T0304,T0308,T0309,T0310,T0311,T0313,T0314,T0315,T0316,T0317,T0318,T0319,T0320,T0321,T0322,T0323,T0328,T0329,T0330,T0331,T0332,T0333,T0334,T0335,T0336,T0338,T0341,T0346,T0357,T0358,T0400,T0401,T0402

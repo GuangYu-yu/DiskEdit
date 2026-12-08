@@ -1,0 +1,4 @@
+KILLED M0604 src/platform/linux/carrier/protocol.rs::write_disk_rejects_a_foreign_session_or_bad_hex exit=101 785 ms contracts=1
+COMPILE_ERROR M0606 tests/online.rs::a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery exit=101 309 ms contracts=0
+KILLED M0607 tests/online.rs::a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device exit=101 1165 ms contracts=1
+M0608: 生产源码不存在：src/app/execute/relocate_session.rs

@@ -1,0 +1,32 @@
+[1m[33mwarning[0m[1m: unused variable: `platform`[0m
+  [1m[94m--> [0msrc/app/cli/mod.rs:25:22
+   [1m[94m|[0m
+[1m[94m25[0m [1m[94m|[0m pub fn dispatch_with(platform: &dyn Platform, args: impl IntoIterator<Item = OsString>) -> u8 {
+   [1m[94m|[0m                      [1m[33m^^^^^^^^[0m [1m[33mhelp: if this is intentional, prefix it with an underscore: `_platform`[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib) generated 1 warning (run `cargo fix --lib -p DiskEdit` to apply 1 suggestion)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+[1m[92m     Running[0m tests/dispatch.rs (target/debug/deps/dispatch-2eef6abe4c46259b)
+
+running 1 test
+test every_write_command_demands_confirmation ... FAILED
+
+failures:
+
+---- every_write_command_demands_confirmation stdout ----
+
+thread 'every_write_command_demands_confirmation' (11175) panicked at tests/dispatch.rs:348:9:
+assertion `left == right` failed: `undo disk.img` 缺 --yes 应是用法错误
+  left: Some(1)
+ right: Some(2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    every_write_command_demands_confirmation
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test dispatch`

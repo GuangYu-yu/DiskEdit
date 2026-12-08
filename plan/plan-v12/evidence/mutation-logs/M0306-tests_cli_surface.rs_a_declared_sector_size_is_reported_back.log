@@ -1,0 +1,22 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+[1m[92m     Running[0m tests/cli_surface.rs (target/debug/deps/cli_surface-75cac9ca6c1e1bad)
+
+running 1 test
+test a_declared_sector_size_is_reported_back ... FAILED
+
+failures:
+
+---- a_declared_sector_size_is_reported_back stdout ----
+
+thread 'a_declared_sector_size_is_reported_back' (18415) panicked at tests/cli_surface.rs:290:5:
+{"damaged":false,"disk_guid":"9C1AC8BB-77A2-BD41-AFE9-968D183A5497","label":"gpt","partitions":[],"sector_size":4097,"size_bytes":4194304}
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_declared_sector_size_is_reported_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.11s
+
+[1m[91merror[0m: test failed, to rerun pass `--test cli_surface`

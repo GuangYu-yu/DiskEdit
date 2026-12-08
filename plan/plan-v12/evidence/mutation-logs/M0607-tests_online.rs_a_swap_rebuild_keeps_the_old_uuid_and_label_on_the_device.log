@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.13s
+[1m[92m     Running[0m tests/online.rs (target/debug/deps/online-b193fa66763ff281)
+
+running 1 test
+test a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device ... FAILED
+
+failures:
+
+---- a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device stdout ----
+
+thread 'a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device' (30865) panicked at tests/online.rs:2011:5:
+assertion `left == right` failed
+  left: [(Program(Mkswap), ["-U", "53574150-0000-0000-0000-000000000000", "-L", "SWAP", "/dev/sda"])]
+ right: [(Program(Mkswap), ["-U", "11111111-1111-1111-1111-111111111111", "-L", "SWAP", "/dev/sda"])]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 51 filtered out; finished in 0.11s
+
+[1m[91merror[0m: test failed, to rerun pass `--test online`

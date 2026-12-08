@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.96s
+[1m[92m     Running[0m tests/facts.rs (target/debug/deps/facts-0c179e5430a76f91)
+
+running 1 test
+test exit_codes_are_declared_only_in_exit_rs ... FAILED
+
+failures:
+
+---- exit_codes_are_declared_only_in_exit_rs stdout ----
+
+thread 'exit_codes_are_declared_only_in_exit_rs' (2140) panicked at tests/facts.rs:684:5:
+assertion `left == right` failed: 退出码只在 src/app/report/exit.rs 声明：[("src/app/mod.rs", ["MUTANT_EXIT_CODE"]), ("src/app/report/exit.rs", ["SUCCESS", "INTERNAL", "USAGE", "REFUSED", "ENVIRONMENT", "PARTIAL", "UNSUPPORTED"])]
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    exit_codes_are_declared_only_in_exit_rs
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.02s
+
+[1m[91merror[0m: test failed, to rerun pass `--test facts`

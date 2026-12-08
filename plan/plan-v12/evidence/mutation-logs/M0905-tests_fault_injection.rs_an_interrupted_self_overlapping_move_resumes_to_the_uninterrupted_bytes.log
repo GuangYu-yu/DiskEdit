@@ -1,0 +1,31 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[33mwarning[0m[1m: unused variable: `at`[0m
+   [1m[94m--> [0msrc/app/execute/relocate.rs:162:50
+    [1m[94m|[0m
+[1m[94m162[0m [1m[94m|[0m             relocate::Resume::Continue { cursor: at } => cursor = 0,
+    [1m[94m|[0m                                                  [1m[33m^^[0m [1m[33mhelp: if this is intentional, prefix it with an underscore: `_at`[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib) generated 1 warning (run `cargo fix --lib -p DiskEdit` to apply 1 suggestion)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.20s
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/deps/fault_injection-601fdd6c2c04fe03)
+
+running 1 test
+test an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes ... FAILED
+
+failures:
+
+---- an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes stdout ----
+
+thread 'an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes' (39835) panicked at tests/fault_injection.rs:809:5:
+续跑应完成：Some("the record already holds table preimages but the copy is not finished")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.36s
+
+[1m[91merror[0m: test failed, to rerun pass `--test fault_injection`

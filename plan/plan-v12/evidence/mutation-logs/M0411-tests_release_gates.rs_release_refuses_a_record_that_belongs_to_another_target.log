@@ -1,0 +1,36 @@
+[1m[92m   Compiling[0m diskedit-core v0.0.0 (/tmp/mutant-tree/crates/core)
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[33mwarning[0m[1m: variant `DifferentTarget` is never constructed[0m
+  [1m[94m--> [0msrc/app/recovery.rs:16:5
+   [1m[94m|[0m
+[1m[94m14[0m [1m[94m|[0m pub(crate) enum ReleaseBlock {
+   [1m[94m|[0m                 [1m[94m------------[0m [1m[94mvariant in this enum[0m
+[1m[94m15[0m [1m[94m|[0m     Empty,
+[1m[94m16[0m [1m[94m|[0m     DifferentTarget(ManualReason),
+   [1m[94m|[0m     [1m[33m^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `ReleaseBlock` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+   [1m[94m= [0m[1mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib) generated 1 warning
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.44s
+[1m[92m     Running[0m tests/release_gates.rs (target/debug/deps/release_gates-5829d4781d623f93)
+
+running 1 test
+test release_refuses_a_record_that_belongs_to_another_target ... FAILED
+
+failures:
+
+---- release_refuses_a_record_that_belongs_to_another_target stdout ----
+
+thread 'release_refuses_a_record_that_belongs_to_another_target' (24698) panicked at tests/release_gates.rs:148:9:
+a record for another target must be refused, got Execute { plan: Plan { steps: [Step { kind: RecoverRecords { mode: Release { discard_replay: true } }, regions: [] }], digest: [235, 85, 89, 18, 158, 236, 40, 13, 136, 149, 124, 13, 220, 89, 223, 122, 226, 149, 175, 242, 249, 158, 46, 75, 7, 4, 155, 100, 177, 95, 231, 238], identity: Some(Fingerprint { strength: Strong, bytes: [66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66], declared: false }), request: None, occupancy: None, stamp: None, geometry: [] }, note: "released the recovery record without touching the target" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    release_refuses_a_record_that_belongs_to_another_target
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test release_gates`

@@ -1,0 +1,13 @@
+KILLED M0101 tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner exit=101 1147 ms contracts=2
+KILLED M0103 tests/write_path.rs::only_the_write_channel_calls_the_raw_write exit=101 1094 ms contracts=2
+KILLED M0104 tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic exit=101 1215 ms contracts=2
+KILLED M0105 tests/modern_gates.rs::a_module_level_allow_stays_inside_the_platform_boundary exit=101 1175 ms contracts=1
+KILLED M0106 tests/modern_gates.rs::every_allow_is_registered_with_a_reason exit=101 1102 ms contracts=2
+COMPILE_ERROR M0107 tests/modern_gates.rs::production_code_does_not_transmute exit=101 429 ms contracts=0
+KILLED M0108 tests/modern_gates.rs::persistent_write_primitives_stay_in_the_platform exit=101 1044 ms contracts=1
+SURVIVED M0109 tests/modern_gates.rs::conservative_true_defaults_are_registered exit=0 1110 ms contracts=0
+KILLED M0110 tests/modern_gates.rs::a_missing_file_type_is_never_flattened_to_false exit=101 1130 ms contracts=1
+KILLED M0111 tests/facts.rs::exit_codes_are_declared_only_in_exit_rs exit=101 1204 ms contracts=1
+KILLED M0112 tests/invariants.rs::occupancy_admission_is_decided_in_one_place exit=101 1124 ms contracts=1
+mutants killed=9 survived=1 error=1; oracle runs=11; mapped covered=13/205; uncovered=192
+UNCOVERED T0001,T0002,T0003,T0004,T0005,T0009,T0012,T0013,T0015,T0025,T0031,T0035,T0038,T0039,T0045,T0058,T0064,T0070,T0075,T0083,T0095,T0103,T0104,T0108,T0110,T0111,T0112,T0113,T0114,T0115,T0116,T0117,T0118,T0119,T0120,T0121,T0122,T0124,T0127,T0128,T0132,T0137,T0138,T0139,T0140,T0141,T0142,T0143,T0144,T0145,T0146,T0147,T0148,T0149,T0150,T0151,T0152,T0153,T0154,T0155,T0156,T0157,T0159,T0160,T0161,T0162,T0163,T0164,T0165,T0166,T0167,T0168,T0170,T0171,T0172,T0173,T0174,T0175,T0176,T0177,T0179,T0183,T0184,T0186,T0187,T0188,T0189,T0190,T0191,T0193,T0194,T0195,T0196,T0200,T0201,T0202,T0203,T0204,T0206,T0207,T0208,T0209,T0211,T0212,T0213,T0214,T0218,T0219,T0220,T0221,T0223,T0226,T0230,T0231,T0232,T0234,T0236,T0238,T0239,T0240,T0241,T0242,T0243,T0244,T0245,T0246,T0247,T0248,T0252,T0253,T0254,T0255,T0256,T0258,T0259,T0260,T0265,T0266,T0267,T0268,T0269,T0274,T0275,T0276,T0277,T0278,T0279,T0280,T0281,T0282,T0286,T0287,T0288,T0289,T0290,T0291,T0292,T0296,T0298,T0299,T0301,T0302,T0303,T0304,T0308,T0309,T0310,T0311,T0313,T0314,T0315,T0316,T0317,T0318,T0319,T0320,T0321,T0322,T0323,T0328,T0329,T0330,T0331,T0334,T0338,T0341,T0346,T0357,T0358,T0400,T0401,T0402

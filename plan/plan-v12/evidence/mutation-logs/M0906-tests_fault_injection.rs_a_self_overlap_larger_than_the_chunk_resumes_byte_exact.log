@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.27s
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/deps/fault_injection-601fdd6c2c04fe03)
+
+running 1 test
+test a_self_overlap_larger_than_the_chunk_resumes_byte_exact ... FAILED
+
+failures:
+
+---- a_self_overlap_larger_than_the_chunk_resumes_byte_exact stdout ----
+
+thread 'a_self_overlap_larger_than_the_chunk_resumes_byte_exact' (40426) panicked at tests/fault_injection.rs:851:5:
+续跑应完成：Some("the record already holds table preimages but the copy is not finished")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_self_overlap_larger_than_the_chunk_resumes_byte_exact
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.29s
+
+[1m[91merror[0m: test failed, to rerun pass `--test fault_injection`

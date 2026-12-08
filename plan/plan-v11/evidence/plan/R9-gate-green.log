@@ -1,0 +1,13 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/deps/capability_single_source-880cb15acc9bb388)
+
+running 6 tests
+test capability_execution_files_do_not_name_programs ... ok
+test catalog_rows_are_internally_consistent ... ok
+test every_write_sequence_comes_from_the_catalog ... ok
+test execute_does_not_redeclare_the_size_readback_table ... ok
+test platform_does_not_remap_content_kinds_to_programs ... ok
+test app_does_not_hardcode_family_capability ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+

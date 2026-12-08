@@ -1,0 +1,11 @@
+KILLED M0301 tests/cli_surface.rs::every_help_entry_point_renders_the_same_text exit=101 1174 ms contracts=3
+KILLED M0302 tests/cli_surface.rs::help_documents_every_declared_option exit=101 1590 ms contracts=1
+KILLED M0303 tests/cli_surface.rs::help_never_mentions_cylinder_geometry exit=101 1223 ms contracts=2
+KILLED M0304 tests/cli_surface.rs::help_topic_accepts_exactly_a_declared_name exit=101 1076 ms contracts=1
+KILLED M0305 tests/cli_surface.rs::top_level_help_lists_every_declared_entry exit=101 1030 ms contracts=2
+SURVIVED M0306 tests/report_fields.rs::layout_json_and_text_cover_every_defined_field exit=0 1012 ms contracts=0
+KILLED M0306 tests/cli_surface.rs::layout_reports_the_declared_sector_size_and_total_size exit=101 474 ms contracts=2
+KILLED M0306 tests/cli_surface.rs::a_declared_sector_size_is_reported_back exit=101 139 ms contracts=1
+KILLED M0307 tests/report_fields.rs::layout_json_and_text_cover_every_defined_field exit=101 934 ms contracts=1
+mutants killed=29 survived=0 error=0; oracle runs=159; mapped covered=159/205; uncovered=46
+UNCOVERED T0009,T0012,T0013,T0015,T0025,T0031,T0038,T0039,T0045,T0058,T0064,T0070,T0075,T0083,T0127,T0128,T0137,T0174,T0176,T0179,T0184,T0195,T0223,T0243,T0244,T0245,T0246,T0247,T0248,T0252,T0258,T0290,T0298,T0299,T0303,T0304,T0311,T0314,T0334,T0338,T0341,T0346,T0357,T0400,T0401,T0402

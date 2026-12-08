@@ -1,0 +1,40 @@
+id	verdict	oracle	notes
+T0298	gap	-	无 tests/ 锚点：续跑判据在 src/app/decide/command/new.rs::decide（PriorState::Present(prior) if prior.pending 且 plan_digest 相同 → resume）。最小补测：构造 pending 且 digest 相同的 NewSnapshot 调 decide，断言 Execute；执行后断言记录被清、表已写。
+T0299	gap	-	无 tests/ 锚点：同一分支 digest 不等 → Refusal::RecordConflict（src/app/decide/command/new.rs::decide）。最小补测：断言拒绝 3、记录字节不变、目标未写。
+T0300	obsolete	-	当前已不阻塞：src/app/decide/command/new.rs::decide 中 PriorState::Present(_) => false，已提交记录不再拦 new。等价证据 tests/fault_injection.rs::a_commit_that_cannot_clear_its_record_leaves_a_terminal_record 断言该记录被 recover 判为 Disposition::Discard。
+T0301	gap	-	无 tests/ 锚点：add 遇 pending 记录走 src/app/decide/command/edit.rs::finish（digest 不同 → RecordConflict，退出 3，不再是旧的 5）。最小补测：镜像上放合法 pending 记录后跑 add，断言 3、目标字节不变、记录原样保留。
+T0302	gap	-	release 半边有 tests/release_gates.rs::cli::release_honours_the_replayable_boundary（释放入隔离区），但“undo 拒绝并指向 release”的一半无 tests/ 锚点。最小补测：带可回放区间的记录先跑 undo 断言 3 且文案指向 release，再跑 release --discard-replay 断言 0 并生成 record.N.abandoned。
+T0303	gap	-	仅 src/app/execute/undo/tests.rs::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release 覆盖（拒绝、记录保留、提示重跑），tests/ 无锚点。最小补测：记录仅含不可逆进度帧时跑 replay，断言拒绝、目标未写、记录保留。
+T0304	gap	-	仅 src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay 覆盖，tests/ 无锚点。最小补测：记录缺表写后字节时跑 replay，断言拒绝、目标未写、记录保留。
+T0305	obsolete	-	旧的重叠区间证明（Reloc delta / 旧布局区间相交）已不存在：当前 replay 只凭记录里的表写后字节（src/app/execute/undo.rs::rollback 走 Payload::After，无 overlap 判据）。保留的相邻拒绝是前缀不符，见 tests/fault_injection.rs::a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing（“前缀不符时不得写目标”）。
+T0306	obsolete	-	swap 目的区压旧区间的判据随 overlap 计算一起移除；当前按记录 postimage 回放（src/app/execute/undo.rs::rollback），无 swap 或区间相交分支，最近的拒绝闸仍是 tests/fault_injection.rs::a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing。
+T0307	obsolete	-	“落后游标且目的区不碰旧区间才回放”的前提已不存在：当前 replay 不枚举未写目的区，只看记录是否有表写后字节。回放成功路径由 src/app/execute/undo/tests.rs::a_recorded_table_write_is_completed_to_the_postimage 断言，tests/ 无集成锚点。
+T0308	mapped	tests/release_gates.rs::cli::release_honours_the_replayable_boundary	断言“释放应把记录移入隔离区”，并断言 release 后活动记录消失（assert!(!record.exists())）；旧的 .abandoned 命名现为 record.N.abandoned。
+T0309	gap	-	无 CLI 重跑锚点：tests/release_gates.rs::a_confirmed_absent_record_is_still_nothing_to_release 只断言缺席记录 → Unchanged 且 note 含 “nothing to release”，未验证第二次 release 后旧归档字节不变。最小补测：先 release 一次再 release 一次，断言 0、无新归档、record.1.abandoned 字节不变。
+T0310	gap	-	编号顺延由 src/app/execute/undo/tests.rs::a_second_release_does_not_overwrite_the_first_archive（record.1/record.2.abandoned）与 src/app/execute/release.rs::abandon 覆盖，但没有“已存在 .abandoned 时不覆盖”的 tests/ 锚点。最小补测：预置 record.1.abandoned 后 release，断言原字节保留、新记录写入 record.2.abandoned。
+T0311	mapped	tests/release_gates.rs::release_refuses_a_record_that_belongs_to_another_target	断言 Refusal::RecordForeign 且 why 含 “different target”（assert!(why.contains(\"different target\"))），即别的目标的记录不得被放弃。
+T0312	obsolete	-	当前对可确认的外部布局采取显式放弃而非拒绝：tests/release_gates.rs::a_foreign_layout_is_released_only_as_an_explicit_abandon 断言 foreign magic → Decision::Execute（注释“a confirmable foreign layout may be released”）；旧“拒绝且不重命名任何条目”的路径已移除。
+T0313	mapped	tests/release_gates.rs::cli::undo_and_release_refuse_an_unreadable_record_location	记录位置被目录占住（非普通文件）时 release 退 3 且不归档，断言“不可读的记录必须拒绝释放”；旧用符号链接，条目类型不同但落在同一拒绝类别。
+T0314	mapped	tests/release_gates.rs::release_requires_discard_when_the_ranges_cannot_be_enumerated	断言未加 --discard-replay 时 RecoveryRefused 且 why 含 “discard-replay”，加开关后 Decision::Execute（“--discard-replay must allow the release”）。
+T0315	gap	-	无“改名后仍列出并释放旧现场”的 tests/ 锚点；当前身份取 dev+ino+len（tests/case_runner.rs::image_fingerprint），改名不改键但未测。最小补测：写记录后 rename 镜像，跑 records show 断言 present，再 release 断言 0 并归档。
+T0316	gap	-	仅 src/app/execute/undo/tests.rs::only_the_directory_derived_from_the_identity_is_consulted 覆盖（别身份目录的记录不受影响），tests/ 无锚点。最小补测：两个镜像各放记录，对 A 跑 release，断言 B 的记录仍在、A 的枚举不含 B。
+T0317	gap	-	无“记录目录存在但没有记录 → records show 退 0 且报 absent”的 tests/ 锚点。当前实现在 src/app/decide/plan/records.rs::show 的 (None,None) => RecordVerdict::Absent；tests/cases/mod.rs 只覆盖锚目录缺失退 3。最小补测：建 key 目录后 records show，断言 0 且输出含 “record: absent”。
+T0318	gap	-	当前 records show 只输出 present（字节数; plan digest），不再有 commit/action 字段（src/app/report/text.rs::show）；tests/ 无“在场记录 → 0 + present”的锚点（tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record 只覆盖拒绝）。最小补测：放合法记录后 records show，断言 0 且含 “record: present”。
+T0319	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	断言未知 magic 退 3 且 stderr 含 “not recognized”（“格式不认必须拒绝”）；旧还区分长度/CRC 正常但载荷形状不符，当前同归 RecordDamaged。
+T0320	mapped	tests/case_runner.rs::a_write_refuses_when_the_record_cannot_be_decoded	断言不可解码记录上 add 退 3（“记录不可解码必须拒绝写入”），证明写命令不会把坏记录当成无记录而续跑；旧用 move/resize，当前用 add 覆盖同一准入。
+T0321	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	外来记录退 3 且 stderr 含 “belongs to a different target”（“外来记录必须拒绝”）。
+T0322	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	截断与 CRC 两类损坏分别断言 “shorter than its declared length” 与 “CRC does not match”；旧区分 Header/Payload 区域，当前只报结构类别。
+T0323	mapped	tests/case_runner.rs::records_show_refuses_a_damaged_or_foreign_record	记录位置为目录时退 3（“非普通记录条目必须拒绝”）；符号链接那半由 tests/record_site.rs::a_symbolic_link_at_the_last_component_is_not_a_record 断言 NotARecoveryFile。
+T0324	gap	-	无 permission-denied 的 records show tests/ 锚点，且需非 root 读者（旧用例在 root 下自跳过）；tests/release_gates.rs::cli::undo_and_release_refuse_an_unreadable_record_location 用目录占位模拟不可读，覆盖 release/undo 而非 show。最小补测：chmod 000 记录后以非 root 跑 records show，断言 3 且 stderr 含不可读。
+T0325	obsolete	-	旧七态枚举（valid/unfinished/damaged/identity_mismatch/unknown_format/backend_mismatch）已不存在：当前 RecordEntry 只有 id/path/bytes/decoded，列表不再给 state。等价闸：tests/records_four_states.rs::list_reports_a_present_record、::list_reports_an_absent_record_as_empty、::list_does_not_turn_an_unreadable_record_into_an_empty_list。
+T0326	obsolete	-	当前 committed 记录由 undo 直接清理且不写目标、按成功收尾（src/app/execute/undo/tests.rs::cleanup_refuses_when_the_record_changed_under_the_lock 断言 record 被删、目标仍为 0x55），旧的“退 5 + already committed 文案”已不存在；prepared 归档半边仍由 tests/release_gates.rs::cli::release_honours_the_replayable_boundary 覆盖。
+T0327	obsolete	-	当前 check 不读恢复记录（src/app/execute/diagnose.rs::run 只跑工具），旧“记录仍占有目标则 check 拒绝”的闸已移除；现有 check 面由 tests/case_runner.rs::check_reports_the_reason_it_cannot_act 覆盖（只测不支持类型）。
+T0343	obsolete	-	旧 vm_crash 的夹具自检（Fixture::build + 目的区间算式）随文件删除；同类几何夹具现由 tests/fixtures/mod.rs 与 tests/real_kernel.rs::real_kernel_behaviour_suite 的分区几何断言承担，无独立产品契约可对账。
+T0344	residual	-	ack 持久性只能在真实 QEMU 载体 + SIGKILL 下判。tests/carrier.rs::the_carrier_writes_whole_disk_segments_without_the_host_capability 虽走真实载体写入，但没有“ack 后立刻杀 QEMU、字节仍在盘上”的盘面断言。
+T0345	residual	-	guest 自退出终止 QEMU 属真实 QEMU 会话行为。当前 tests/carrier.rs 的用例走 online_grow/write_disk，未断言会话终止方式与时限。
+T0346	mapped	tests/online.rs::a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery	断言工具无退出状态 → ExecutionState::NeedsRecovery、exit::PARTIAL(5)，且“工具已启动但没有结局时，不可逆意图记录必须留在原处”；旧是 QEMU 杀工具，当前是同语义的“工具无结局”路径。
+T0347	residual	-	SIGINT 后无 QEMU 孤儿（PDEATHSIG）只能在真实进程/QEMU 环境判；当前无对应测试。
+T0348	residual	-	fdset × 缓存的判据是“ack 后 SIGKILL 字节仍在盘上”，需真实 QEMU；tests/carrier.rs::a_target_either_opens_with_direct_io_or_reports_the_gap 只断言 O_DIRECT 标志，不覆盖写回持久性。
+T0349	residual	-	两条放置路径的差分需真实 QEMU + 非 root + 免密 sudo；当前无对应测试。
+T0350	gap	-	无“QEMU 出现后替换路径、写入仍落原文件”的端到端 tests/ 锚点。最接近的 tests/carrier.rs::the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path 只断言已打开 fd 的 dev/ino 指向原文件、不按路径重开。最小补测：载体会话中把已打开镜像改名并放等长诱饵，断言 ext4 magic 在改名前 inode、诱饵全零。
+T0351	residual	-	载体中断后由原生命令接手需真实 QEMU + test-faults + 非 root/sudo；tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes 只覆盖原生中断后续跑，不含载体→原生交接。

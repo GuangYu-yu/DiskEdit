@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m diskedit-core v0.0.0 (/tmp/mutant-tree/crates/core)
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.42s
+[1m[92m     Running[0m tests/refusal_claims.rs (target/debug/deps/refusal_claims-3949ef2ae4832f93)
+
+running 1 test
+test gpt_placement_rejects_address_space_overflow ... FAILED
+
+failures:
+
+---- gpt_placement_rejects_address_space_overflow stdout ----
+
+thread 'gpt_placement_rejects_address_space_overflow' (37219) panicked at tests/refusal_claims.rs:392:5:
+assertion failed: matches!(fixed_start(&[], 34, u64::MAX, 1, 1000, u64::MAX - 100),
+    Err(EditError::PastAddressSpace { .. }))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    gpt_placement_rejects_address_space_overflow
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test refusal_claims`

@@ -1,0 +1,4 @@
+# 编号	行为	基线证据	理由	撤回条件	测试位置
+D1	门禁面新增“规划文件必须存在”	commit 560df1e 的 tests/plan_contract.rs	评审要求先规划后动工；文件存在是机器能判的最小形态	若规划目录被明确移出仓库，删除该用例并同步本行	tests/plan_contract.rs::the_remediation_plan_is_present
+D2	门禁用例头部加 covers 标注	commit 560df1e 的 tests/refusal_surface.rs	覆盖门禁要求用例声明认领编号，只改注释不改断言	若覆盖门禁改用别的认领方式，删除标注并同步本行	tests/refusal_surface.rs
+D3	不变量用例头部加 covers 标注	commit 560df1e 的 tests/invariants.rs	覆盖门禁要求用例声明认领编号，只改注释不改断言	若覆盖门禁改用别的认领方式，删除标注并同步本行	tests/invariants.rs

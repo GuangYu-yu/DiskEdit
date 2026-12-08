@@ -1,0 +1,42 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/deps/capability_single_source-880cb15acc9bb388)
+
+running 6 tests
+test capability_execution_files_do_not_name_programs ... ok
+test catalog_rows_are_internally_consistent ... ok
+test every_write_sequence_comes_from_the_catalog ... ok
+test execute_does_not_redeclare_the_size_readback_table ... ok
+test platform_does_not_remap_content_kinds_to_programs ... FAILED
+test app_does_not_hardcode_family_capability ... FAILED
+
+failures:
+
+---- platform_does_not_remap_content_kinds_to_programs stdout ----
+
+thread 'platform_does_not_remap_content_kinds_to_programs' (29002) panicked at tests/capability_single_source.rs:206:5:
+平台层出现能力表的第二份表示：[
+    "src/platform/index_program_probe.rs 在平台层构造程序身份：平台只消费 core 给出的身份",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- app_does_not_hardcode_family_capability stdout ----
+
+thread 'app_does_not_hardcode_family_capability' (28997) panicked at tests/capability_single_source.rs:154:5:
+能力单点闸发现回潮：[
+    "src/capability_probe.rs:2 应用层写出程序身份种类或构造入口；身份只能来自 core 的步骤：use diskedit_core::fs::{ContentKind, Program, ProgramKind};",
+    "src/capability_probe.rs:7 应用层写出程序身份种类或构造入口；身份只能来自 core 的步骤：ContentKind::Swap => ProgramKind::Mkswap,",
+    "src/capability_probe.rs:8 应用层写出程序身份种类或构造入口；身份只能来自 core 的步骤：ContentKind::Lvm2Pv => ProgramKind::Pvs,",
+    "src/capability_probe.rs:9 应用层写出程序身份种类或构造入口；身份只能来自 core 的步骤：ContentKind::Filesystem(_) => ProgramKind::Mke2fs,",
+    "src/capability_probe.rs:10 应用层写出程序身份种类或构造入口；身份只能来自 core 的步骤：_ => ProgramKind::Blkid,",
+    "src/capability_probe.rs:12 应用层写出程序身份 `Program::from_kind`；程序只能来自 core 的步骤：Program::from_kind(kind)",
+    "src/capability_probe.rs:12 应用层写出程序身份种类或构造入口；身份只能来自 core 的步骤：Program::from_kind(kind)",
+]
+
+
+failures:
+    app_does_not_hardcode_family_capability
+    platform_does_not_remap_content_kinds_to_programs
+
+test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+[1m[91merror[0m: test failed, to rerun pass `--test capability_single_source`

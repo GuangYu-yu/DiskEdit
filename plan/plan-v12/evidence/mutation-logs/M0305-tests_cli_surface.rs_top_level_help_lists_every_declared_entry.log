@@ -1,0 +1,66 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.97s
+[1m[92m     Running[0m tests/cli_surface.rs (target/debug/deps/cli_surface-75cac9ca6c1e1bad)
+
+running 1 test
+test top_level_help_lists_every_declared_entry ... FAILED
+
+failures:
+
+---- top_level_help_lists_every_declared_entry stdout ----
+
+thread 'top_level_help_lists_every_declared_entry' (17767) panicked at tests/cli_surface.rs:77:9:
+顶层帮助缺少 layout：diskedit - disk / image editor
+
+Commands:
+      diskedit layout <TARGET> [--sector-size N] [--json]
+  records list   list recovery record directory entries
+      diskedit records list [TARGET] [--root ROOT]
+  records verify verify one recovery record
+      diskedit records verify <TARGET> <ID>
+  records show   show the recovery record site of a target
+      diskedit records show <TARGET>
+  undo           roll back the recorded write and remove the recovery record
+      diskedit undo <TARGET> --yes
+  replay         replay the recorded table regions of a completed move
+      diskedit replay <TARGET> --yes
+  release        give up a recovery record and keep the writes it describes
+      diskedit release <TARGET> [--discard-replay] --yes
+  resize         resize a partition and its filesystem
+      diskedit resize <TARGET>[:N] <SIZE> [--allow-move] [--chunk N] [--grow-lv] [--lv NAME] [--no-fs] --yes
+      diskedit resize <TARGET>:N --end LBA [--align A] [--no-fs] --yes
+      diskedit resize <TARGET>:N --grow-to-end [--align A] [--no-fs] --yes
+      diskedit resize <TARGET>:N --fs-only --yes
+      diskedit resize <MOUNTPOINT> [BYTES] --fs-only --yes
+  move           relocate a partition
+      diskedit move <TARGET>:N --start <LBA|end|align> [--chunk N] --yes [--align A]
+  copy           copy a partition to a new location and add its entry
+      diskedit copy <TARGET>:N --start <LBA|end> [--chunk N] --yes [--align A] [--name S] [--keep-partuuid]
+  delete         delete a partition entry
+      diskedit delete <TARGET>:N --yes
+  set            set a partition or filesystem attribute
+      diskedit set <TARGET>:N name S --yes
+      diskedit set <TARGET>:N label S --yes
+      diskedit set <TARGET>:N uuid [U] --yes [--random]
+      diskedit set <TARGET>:N flag F on|off --yes
+      diskedit set <TARGET>:N type GUID|0xXX --yes
+  check          check the filesystem in a partition
+      diskedit check <TARGET>:N
+  mkfs           create a filesystem in a partition
+      diskedit mkfs <TARGET>:N <FS> --yes [--label S]
+
+Low-level:
+  new            create a fresh partition table
+      diskedit new <TARGET> [--table gpt|mbr] --yes [--overwrite-data]
+  add            add a partition
+      diskedit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S] [--type-guid G] [--dry-run] --yes
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    top_level_help_lists_every_declared_entry
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.03s
+
+[1m[91merror[0m: test failed, to rerun pass `--test cli_surface`

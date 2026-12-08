@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.02s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/deps/diskedit-63c41291487d39ef)
+
+running 1 test
+test platform::linux::carrier::tests::state_files_are_private_and_written_atomically ... FAILED
+
+failures:
+
+---- platform::linux::carrier::tests::state_files_are_private_and_written_atomically stdout ----
+
+thread 'platform::linux::carrier::tests::state_files_are_private_and_written_atomically' (35471) panicked at src/platform/linux/carrier/mod.rs:177:9:
+assertion `left == right` failed: 状态根只对属主开放
+  left: 493
+ right: 448
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    platform::linux::carrier::tests::state_files_are_private_and_written_atomically
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 269 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`

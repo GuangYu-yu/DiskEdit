@@ -1,0 +1,23 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+[1m[92m     Running[0m tests/cli_surface.rs (target/debug/deps/cli_surface-75cac9ca6c1e1bad)
+
+running 1 test
+test layout_reports_the_declared_sector_size_and_total_size ... FAILED
+
+failures:
+
+---- layout_reports_the_declared_sector_size_and_total_size stdout ----
+
+thread 'layout_reports_the_declared_sector_size_and_total_size' (18407) panicked at tests/cli_surface.rs:279:5:
+{"damaged":false,"disk_guid":"22588262-CF4B-1845-8A6A-AD98E38842DE","label":"gpt","partitions":[],"sector_size":513,"size_bytes":4194304}
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    layout_reports_the_declared_sector_size_and_total_size
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.14s
+
+[1m[91merror[0m: test failed, to rerun pass `--test cli_surface`

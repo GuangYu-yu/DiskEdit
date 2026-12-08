@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.08s
+[1m[92m     Running[0m tests/arithmetic.rs (target/debug/deps/arithmetic-df16d0ac227a8d58)
+
+running 1 test
+test the_decision_layer_uses_explicit_checked_arithmetic ... FAILED
+
+failures:
+
+---- the_decision_layer_uses_explicit_checked_arithmetic stdout ----
+
+thread 'the_decision_layer_uses_explicit_checked_arithmetic' (59622) panicked at tests/arithmetic.rs:68:5:
+判定层出现了静默截断算术，改为显式检查并给出拒绝：[
+    "/tmp/mutant-tree/src/app/decide/mod.rs: saturating_sub(",
+]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    the_decision_layer_uses_explicit_checked_arithmetic
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.02s
+
+[1m[91merror[0m: test failed, to rerun pass `--test arithmetic`

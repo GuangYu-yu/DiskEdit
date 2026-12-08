@@ -1,0 +1,13 @@
+REUSE M0405 tests/record_platform.rs::a_hard_link_is_read_as_the_same_record killed
+REUSE M0406 tests/new_decide.rs::the_same_request_continues_a_provisional_record killed
+REUSE M0407 tests/new_decide.rs::a_different_request_does_not_continue_the_record killed
+KILLED M0410 tests/record_recovery.rs::a_record_whose_target_length_changed_is_refused exit=101 1388 ms contracts=1
+KILLED M0411 tests/release_gates.rs::release_refuses_a_record_that_belongs_to_another_target exit=101 1132 ms contracts=1
+KILLED M0412 tests/release_gates.rs::release_requires_discard_when_the_ranges_cannot_be_enumerated exit=101 1088 ms contracts=1
+COMPILE_ERROR M0409 tests/records_four_states.rs::list_reports_an_absent_record_as_empty exit=101 436 ms contracts=0
+KILLED M0501 src/app/execute/undo/tests.rs::a_recorded_table_write_is_completed_to_the_postimage exit=101 987 ms contracts=1
+KILLED M0502 src/app/execute/undo/tests.rs::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release exit=101 993 ms contracts=1
+SURVIVED M0503 src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay exit=0 948 ms contracts=0
+KILLED M0504 src/app/execute/state.rs::the_only_way_out_of_unwritten_is_arming exit=101 1136 ms contracts=1
+mutants killed=42 survived=1 error=1; oracle runs=174; mapped covered=172/205; uncovered=33
+UNCOVERED T0009,T0012,T0013,T0015,T0025,T0031,T0038,T0039,T0045,T0064,T0070,T0075,T0083,T0127,T0128,T0176,T0179,T0184,T0195,T0223,T0246,T0252,T0258,T0290,T0304,T0334,T0338,T0341,T0346,T0357,T0400,T0401,T0402

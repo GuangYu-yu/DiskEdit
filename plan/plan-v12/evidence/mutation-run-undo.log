@@ -1,0 +1,3 @@
+worktree 必须干净；请先处理：
+ M src/platform/linux/record.rs
+

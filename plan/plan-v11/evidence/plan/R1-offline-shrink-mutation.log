@@ -1,0 +1,46 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 4.23s
+[1m[92m     Running[0m tests/online.rs (target/debug/build/DiskEdit/934b249064ebac9b/out/online-934b249064ebac9b)
+
+running 7 tests
+test an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table ... FAILED
+test an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools ... ok
+test an_offline_ext_shrink_is_verified_against_the_landing ... FAILED
+test offline_ext_shrink_above_the_probed_minimum_plans_the_shrink ... ok
+test offline_ext_shrink_below_the_probed_minimum_is_refused_before_any_write ... ok
+test offline_ext_shrink_with_an_unreadable_minimum_is_refused_as_unknown ... ok
+test an_unreadable_offline_ext_shrink_landing_is_partial ... FAILED
+
+failures:
+
+---- an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table stdout ----
+
+thread 'an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table' (63058) panicked at tests/online.rs:1836:5:
+assertion `left == right` failed
+  left: Committed
+ right: NeedsRecovery
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- an_offline_ext_shrink_is_verified_against_the_landing stdout ----
+
+thread 'an_offline_ext_shrink_is_verified_against_the_landing' (63057) panicked at tests/online.rs:1807:5:
+assertion `left == right` failed: 收缩后必须用只读探针回读落点
+  left: [E2fsck, Resize2fs]
+ right: [E2fsck, Resize2fs, Dumpe2fs]
+
+---- an_unreadable_offline_ext_shrink_landing_is_partial stdout ----
+
+thread 'an_unreadable_offline_ext_shrink_landing_is_partial' (63110) panicked at tests/online.rs:1861:5:
+assertion `left == right` failed
+  left: Committed
+ right: NeedsRecovery
+
+
+failures:
+    an_offline_ext_shrink_is_verified_against_the_landing
+    an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table
+    an_unreadable_offline_ext_shrink_landing_is_partial
+
+test result: FAILED. 4 passed; 3 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.62s
+
+[1m[91merror[0m: test failed, to rerun pass `--test online`

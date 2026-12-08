@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.24s
+[1m[92m     Running[0m tests/modern_gates.rs (target/debug/deps/modern_gates-2ab838270ec01a7c)
+
+running 1 test
+test scanner_primitives_are_not_redeclared_in_test_targets ... FAILED
+
+failures:
+
+---- scanner_primitives_are_not_redeclared_in_test_targets stdout ----
+
+thread 'scanner_primitives_are_not_redeclared_in_test_targets' (45342) panicked at tests/modern_gates.rs:191:5:
+assertion `left == right` failed
+  left: []
+ right: ["tests/synthetic_replay.rs 重新定义了 fn code_only("]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    scanner_primitives_are_not_redeclared_in_test_targets
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.02s
+
+[1m[91merror[0m: test failed, to rerun pass `--test modern_gates`

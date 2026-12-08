@@ -1,0 +1,13 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.84s
+[1m[92m     Running[0m tests/capability_single_source.rs (target/debug/build/DiskEdit/905ced8b25870051/out/capability_single_source-905ced8b25870051)
+
+running 4 tests
+test catalog_rows_are_internally_consistent ... ok
+test every_write_sequence_comes_from_the_catalog ... ok
+test execute_does_not_redeclare_the_size_readback_table ... ok
+test app_does_not_hardcode_family_capability ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+EXIT=0

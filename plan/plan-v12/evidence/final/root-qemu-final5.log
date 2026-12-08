@@ -1,0 +1,30 @@
+qemu exit=0
+test real_kernel_behaviour_suite ... === PREFLIGHT set=job user=0 kernel=6.8.0-155-generic ===
+=== PREFLIGHT DONE ===
+PASS s01_offline_ext4_grow
+PASS s02_offline_ext4_shrink
+PASS s03_mbr_ext4_grow
+PASS s04_btrfs_grow
+PASS s05_online_ext4_grow
+PASS s06_swap_grow
+PASS s07_lvm_online_pv_grow
+PASS s08_move_preserves_data
+PASS s09_alias_refused
+PASS s10_table_edits
+PASS s11_mkfs_and_check
+PASS s12_online_xfs_grow
+PASS s13_vfat_mkfs
+PASS s14_multidevice_btrfs_refused
+PASS s15_ntfs_mkfs_check
+PASS s16_exfat_mkfs_check
+PASS s17_f2fs_mkfs_check
+PASS s18_ntfs_grow
+PASS s19_f2fs_grow
+PASS s20_vfat_grow_refused
+PASS s21_ntfs_shrink
+PASS s22_btrfs_shrink
+PASS s23_lvm_offline_chain
+PASS s24_set_label_uuid
+=== REAL_KERNEL_SUMMARY set=job planned=24 ran=24 pass=24 fail=0 failed=[] ===
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 489.20s
+ROOT_QEMU_EXIT=0

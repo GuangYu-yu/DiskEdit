@@ -1,0 +1,6 @@
+SURVIVED M0701 tests/modern_gates.rs::the_sysfs_partition_attribute_is_parsed_losslessly exit=0 1156 ms contracts=0
+KILLED M0702 tests/residue.rs::cli_sources_have_no_retired_face_tokens exit=101 1110 ms contracts=1
+SURVIVED M0703 tests/generated_docs.rs::root_docs_belong_to_a_registered_class exit=0 337 ms contracts=0
+KILLED M0704 tests/properties.rs::relocation_spans_cover_the_source_exactly_once exit=101 1051 ms contracts=1
+mutants killed=52 survived=4 error=0; oracle runs=185; mapped covered=181/205; uncovered=24
+UNCOVERED T0009,T0012,T0013,T0015,T0025,T0031,T0039,T0045,T0064,T0070,T0075,T0083,T0127,T0128,T0184,T0195,T0246,T0252,T0290,T0304,T0334,T0400,T0401,T0402

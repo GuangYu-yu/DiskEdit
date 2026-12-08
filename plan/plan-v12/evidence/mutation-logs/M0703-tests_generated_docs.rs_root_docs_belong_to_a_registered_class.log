@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.99s
+[1m[92m     Running[0m tests/generated_docs.rs (target/debug/deps/generated_docs-bf7bc1ba3853befc)
+
+running 1 test
+test root_docs_belong_to_a_registered_class ... FAILED
+
+failures:
+
+---- root_docs_belong_to_a_registered_class stdout ----
+
+thread 'root_docs_belong_to_a_registered_class' (33138) panicked at tests/generated_docs.rs:209:5:
+文档归属未登记: ["docsgen 登记的生成文件不存在: docs/en/reference-mutant.md"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    root_docs_belong_to_a_registered_class
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.03s
+
+[1m[91merror[0m: test failed, to rerun pass `--test generated_docs`

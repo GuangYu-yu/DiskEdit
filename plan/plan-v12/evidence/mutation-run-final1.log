@@ -1,0 +1,2 @@
+KILLED M0801 tests/cli_guards.rs::the_hidden_worker_requires_a_token_and_is_not_in_help exit=101 1138 ms contracts=1
+M0803: old 片段命中 2 次，要求恰好 1 次：src/app/execute/table.rs

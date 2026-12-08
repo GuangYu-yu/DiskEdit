@@ -1,0 +1,79 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+[1m[92m     Running[0m tests/carrier.rs (target/debug/deps/carrier-ae53f9728500816f)
+
+running 9 tests
+test a_target_either_opens_with_direct_io_or_reports_the_gap ... ok
+test bounded::a_delivered_frame_is_still_read_within_the_deadline ... ok
+test bounded::a_half_written_frame_still_times_out ... ok
+test bounded::a_peer_that_never_reads_limits_writes_to_the_deadline ... ok
+test bounded::a_silent_peer_times_out_and_releases_the_channel ... ok
+test the_argv_observation_reads_acceleration_and_network_isolation ... ok
+test the_carrier_grows_a_mounted_filesystem_without_the_host_capability ... Filesystem at /dev/vda1 is mounted on /tmp/diskedit.online.3e41967a9ba37a4b; on-line resizing required
+old_desc_blocks = 1, new_desc_blocks = 1
+The filesystem on /dev/vda1 is now 32768 (1k) blocks long.
+
+resize2fs 1.47.0 (5-Feb-2023)
+Filesystem volume name:   <none>
+Last mounted on:          <not available>
+Filesystem UUID:          6f407953-2c2a-46bd-8cb6-ec3cf77a154b
+Filesystem magic number:  0xEF53
+Filesystem revision #:    1 (dynamic)
+Filesystem features:      has_journal ext_attr resize_inode dir_index filetype needs_recovery extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
+Filesystem flags:         signed_directory_hash 
+Default mount options:    user_xattr acl
+Filesystem state:         clean
+Errors behavior:          Continue
+Filesystem OS type:       Linux
+Inode count:              8192
+Block count:              32768
+Reserved block count:     1474
+Overhead clusters:        3468
+Free blocks:              29286
+Free inodes:              8181
+First block:              1
+Block size:               1024
+Fragment size:            1024
+Group descriptor size:    64
+Reserved GDT blocks:      127
+Blocks per group:         8192
+Fragments per group:      8192
+Inodes per group:         2048
+Inode blocks per group:   512
+Flex block group size:    16
+Filesystem created:       Tue Dec  8 00:50:45 2026
+Last mount time:          Tue Dec  8 00:50:52 2026
+Last write time:          Tue Dec  8 00:50:52 2026
+Mount count:              1
+Maximum mount count:      -1
+Last checked:             Tue Dec  8 00:50:45 2026
+Check interval:           0 (<none>)
+Lifetime writes:          149 kB
+Reserved blocks uid:      0 (user unknown)
+Reserved blocks gid:      0 (group unknown)
+First inode:              11
+Inode size:	          256
+Required extra isize:     32
+Desired extra isize:      32
+Journal inode:            8
+Default directory hash:   half_md4
+Directory Hash Seed:      f71e2eab-1a7c-479e-a25f-aed24bf33c6d
+Journal backup:           inode blocks
+Checksum type:            crc32c
+Checksum:                 0xaa743879
+Journal features:         journal_64bit journal_checksum_v3
+Total journal size:       1024k
+Total journal blocks:     1024
+Max transaction length:   1024
+Fast commit length:       0
+Journal sequence:         0x00000003
+Journal start:            0
+Journal checksum type:    crc32c
+Journal checksum:         0x0d362f25
+
+dumpe2fs 1.47.0 (5-Feb-2023)
+ok
+test the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path ... ok
+test the_carrier_writes_whole_disk_segments_without_the_host_capability ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.50s
+

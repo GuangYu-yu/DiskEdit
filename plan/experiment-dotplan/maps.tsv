@@ -1,0 +1,15 @@
+# 类型	编号	门禁	测试位置	拒侧入口	撤回条件
+criterion	C1	G1	src/platform/linux/occupancy.rs	an_unreadable_occupancy_source_is_unknown_not_idle	改回旧的 if-let 折叠并跑 G1
+criterion	C2	G2	crates/core/src/table/gpt/parse.rs	a_backup_entry_array_off_its_canonical_position_is_rejected	删掉主数组位置校验并跑 G2
+criterion	C3	G1	src/app/execute/transaction.rs	an_irreversible_step_is_marked_before_it_runs_and_resumes_by_the_marker	把意图帧移到工具启动之后并跑 G1
+criterion	C4	G1	src/app/decide/command/resize/table.rs	an_aligned_grow_that_would_shrink_is_refused	删掉 grow_requested 守卫并跑 G1
+criterion	C5	G1	src/app/cli/parse.rs	fs_only_rejects_no_fs_as_mutually_exclusive	删掉互斥检查并跑 G1
+criterion	C6	G5	tests/refusal_surface.rs	every_refusal_variant_is_constructed_outside_the_declaration	合并回 PlanDigestMismatch 并跑 G5
+criterion	C7	G1	src/app/lvm/mod.rs	pv_size_row_is_parsed_strictly	把判据换回 dev_size 并跑 G1
+criterion	C8	G1	src/app/execute/filesystem/property.rs	an_attribute_without_readback_is_refused_before_writing	把回读检查移回写入之后并跑 G1
+criterion	C9	G1	src/app/execute/transaction.rs	an_irreversible_completion_cannot_be_appended_twice	删掉 completed 检查并跑 G1
+criterion	C10	G6	tests/plan_contract.rs	the_remediation_plan_is_present	删除 .plan 并跑 G6
+criterion	C11	G7	src/app/report/exit.rs	refusal_codes_follow_the_baseline_classes	改回旧的退出码映射并跑 G7
+criterion	C12	G8	tests/invariants.rs	unknown_format_is_not_the_same_as_absence	删掉写前长度校验并跑 G8
+criterion	C13	G3	tests/plan_contract.rs	the_ci_jobs_are_the_expected_set	从 CI 删掉 clippy 并跑 G3
+criterion	C14	G4	tests/plan_contract.rs	the_ci_jobs_are_the_expected_set	从 CI 删掉 fmt 并跑 G4

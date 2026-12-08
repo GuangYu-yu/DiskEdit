@@ -1,0 +1,33 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[33mwarning[0m[1m: unreachable pattern[0m
+   [1m[94m--> [0msrc/platform/linux/procfs.rs:116:13
+    [1m[94m|[0m
+[1m[94m115[0m [1m[94m|[0m             Err(_) => {}
+    [1m[94m|[0m             [1m[94m------[0m [1m[94mmatches all the relevant values[0m
+[1m[94m116[0m [1m[94m|[0m             Err(error) => return Err(PlatformError::io(&path, error)),
+    [1m[94m|[0m             [1m[33m^^^^^^^^^^[0m [1m[33mno value can reach this[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib test) generated 1 warning
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.84s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/deps/diskedit-63c41291487d39ef)
+
+running 1 test
+test platform::linux::procfs::tests::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped ... FAILED
+
+failures:
+
+---- platform::linux::procfs::tests::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped stdout ----
+
+thread 'platform::linux::procfs::tests::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped' (49198) panicked at src/platform/linux/procfs.rs:164:55:
+存活进程不可读必须上抛: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    platform::linux::procfs::tests::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 269 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`

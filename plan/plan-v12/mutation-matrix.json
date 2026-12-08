@@ -1,0 +1,1062 @@
+{
+  "schema_version": 1,
+  "base_commit": "701b84e1862a19bf23e51a730668ce2b34cbb65b",
+  "notes": [
+    "每个 old 片段必须在 file 中唯一出现；new 是候选副本中的临时替换，surface=gate 时允许临时修改 tests 或 Cargo.toml，运行后逐字节恢复。",
+    "oracles 可写字符串（认领该 oracle 对应的全部 mapped 行）或对象 {oracle, contracts}。",
+    "contracts 为数组时仅按 oracle 测试失败认领指定合同；为对象时值是必须出现在失败输出中的片段。",
+    "只有测试二进制实际运行并失败才记 killed；编译失败、未授权超时、基线失败均不认领。allow_killed_by_timeout 仅用于预期测试自身限时但外部 watchdog 仍未终止的阻塞契约。",
+    "retired=true 的条目不得执行或计入当前变异总数；removal_reason 必须说明错误指向或等价关系。",
+    "candidate_digest 逐文件绑定当前 src/crates/tests/docs/Cargo 等候选输入的内容；恢复证据记录变异前文件哈希与整树 digest。摘要只由内容决定，提交本身不改变摘要。"
+  ],
+  "mutants": [
+    {
+      "id": "M0001",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"move\", false)?;",
+      "new": "confirm_gate(&tokens, \"move\", true)?;",
+      "description": "move 缺少 --yes 时越过解析期确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0110"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0002",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"copy\", false)?;",
+      "new": "confirm_gate(&tokens, \"copy\", true)?;",
+      "description": "copy 缺少 --yes 时越过解析期确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0111"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0003",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"resize\", dry_run)?;",
+      "new": "confirm_gate(&tokens, \"resize\", true)?;",
+      "description": "resize 各形态缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0112"
+          ]
+        },
+        {
+          "oracle": "tests/case_runner.rs::resize_rewrites_the_table_and_refuses_unsafe_shrinks",
+          "contracts": [
+            "T0113"
+          ]
+        },
+        {
+          "oracle": "tests/cli_guards.rs::resize_guards_are_named_and_do_not_write",
+          "contracts": [],
+          "not_killed_reason": "该 oracle 的缺 --yes 拒侧是 --fs-only 形态，走 fs-only 确认分支；M0003 改的是位置式 resize 的 dry_run 实参。T0119/T0148 由 M0200 与各自专门守卫覆盖，不能把这次幸存误记为确认门缺失。位置式缺 --yes 由同变异的 case_runner oracle 杀死。"
+        }
+      ]
+    },
+    {
+      "id": "M0004",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"new\", false)?;",
+      "new": "confirm_gate(&tokens, \"new\", true)?;",
+      "description": "new 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/case_runner.rs::new_writes_a_readable_table_and_refuses_to_clobber",
+          "contracts": [
+            "T0114"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0005",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"add\", dry_run)?;",
+      "new": "confirm_gate(&tokens, \"add\", true)?;",
+      "description": "add 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0115"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0006",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"delete\", false)?;",
+      "new": "confirm_gate(&tokens, \"delete\", true)?;",
+      "description": "delete 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0116"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0007",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"set\", false)?;",
+      "new": "confirm_gate(&tokens, \"set\", true)?;",
+      "description": "set 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0117"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0008",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"mkfs\", false)?;",
+      "new": "confirm_gate(&tokens, \"mkfs\", true)?;",
+      "description": "mkfs 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0118"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0009",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"undo\", false)?;",
+      "new": "confirm_gate(&tokens, \"undo\", true)?;",
+      "description": "undo 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0120"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0010",
+      "file": "src/app/cli/parse.rs",
+      "old": "confirm_gate(&tokens, \"release\", false)?;",
+      "new": "confirm_gate(&tokens, \"release\", true)?;",
+      "description": "release 缺少 --yes 时越过确认门",
+      "oracles": [
+        {
+          "oracle": "tests/dispatch.rs::every_write_command_demands_confirmation",
+          "contracts": [
+            "T0121"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0101",
+      "file": "src/app/decide/mod.rs",
+      "old": "pub(crate) const MIB: u64 = 1024 * 1024;",
+      "new": "pub(crate) const MIB: u64 = 1024 * 1024;\nconst MUTANT_PLATFORM_ASSUMPTION: &str = \"std::process::Command\";",
+      "description": "判定层新增未登记的平台命令假设",
+      "oracles": [
+        {
+          "oracle": "tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner",
+          "contracts": [
+            "T0008",
+            "T0020"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0103",
+      "file": "src/app/decide/mod.rs",
+      "old": "pub(crate) const MIB: u64 = 1024 * 1024;",
+      "new": "pub(crate) const MIB: u64 = 1024 * 1024;\n#[allow(dead_code)]\nfn mutant_raw_write(handle: &mut dyn crate::platform::TargetHandle) {\n    let _ = handle.write_at(0, &[]);\n}",
+      "description": "判定层绕过 WriteChannel 直接调用原始 write_at",
+      "oracles": [
+        {
+          "oracle": "tests/write_path.rs::only_the_write_channel_calls_the_raw_write",
+          "contracts": [
+            "T0010",
+            "T0061"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0104",
+      "file": "src/app/decide/mod.rs",
+      "old": "pub(crate) const MIB: u64 = 1024 * 1024;",
+      "new": "pub(crate) const MIB: u64 = 1024 * 1024;\n#[allow(dead_code)]\nfn mutant_saturating(value: u64) -> u64 { value.saturating_sub(1) }",
+      "description": "判定层新增 saturating_sub 静默截断",
+      "oracles": [
+        {
+          "oracle": "tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic",
+          "contracts": [
+            "T0014",
+            "T0333"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0105",
+      "file": "src/app/mod.rs",
+      "old": "//! 应用层：命令行、观察、判定、执行、报告，以及共享的 LVM 与恢复领域。",
+      "new": "#![allow(dead_code)]\n//! 应用层：命令行、观察、判定、执行、报告，以及共享的 LVM 与恢复领域。",
+      "description": "平台之外新增模块级 allow",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::a_module_level_allow_stays_inside_the_platform_boundary",
+          "contracts": [
+            "T0034"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0106",
+      "file": "src/app/mod.rs",
+      "old": "pub mod cli;",
+      "new": "pub mod cli;\n#[allow(dead_code)]\nconst MUTANT_UNREGISTERED_ALLOW: () = ();",
+      "description": "新增未登记的 allow 属性",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::every_allow_is_registered_with_a_reason",
+          "contracts": [
+            "T0030",
+            "T0032"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0107",
+      "file": "src/app/mod.rs",
+      "old": "pub mod cli;",
+      "new": "pub mod cli;\n#[allow(dead_code)]\nfn mutant_transmute_marker(value: u64) -> u64 { value }",
+      "description": "生产代码新增 transmute",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::production_code_does_not_transmute",
+          "contracts": [
+            "T0095"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0108",
+      "file": "src/app/mod.rs",
+      "old": "pub mod cli;",
+      "new": "pub mod cli;\n#[allow(dead_code)]\nfn mutant_persistent_write(path: &std::path::Path) { let _ = std::fs::write(path, []); }",
+      "description": "应用层新增持久化写原语",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::persistent_write_primitives_stay_in_the_platform",
+          "contracts": [
+            "T0059"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0109",
+      "file": "src/app/mod.rs",
+      "old": "pub mod cli;",
+      "new": "pub mod cli;\n#[allow(dead_code)]\nfn mutant_unregistered_true_default() -> bool { Result::<bool, std::io::Error>::Ok(true).unwrap_or(true) }",
+      "description": "新增未登记的 unwrap_or(true) 站点",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::conservative_true_defaults_are_registered",
+          "contracts": [
+            "T0035"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0110",
+      "file": "src/app/observe/new.rs",
+      "old": "pub fn capture_new<P: TargetIo + RecordStore + OccupancyProbe + ToolRunner + ?Sized>(",
+      "new": "fn mutant_missing_file_type(metadata: std::io::Result<std::fs::Metadata>) -> bool { metadata.map(|m| m.is_file()).unwrap_or(false) }\npub fn capture_new<P: TargetIo + RecordStore + OccupancyProbe + ToolRunner + ?Sized>(",
+      "description": "文件类型读取失败被 unwrap_or(false) 折成否定",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::a_missing_file_type_is_never_flattened_to_false",
+          "contracts": [
+            "T0332"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0111",
+      "file": "src/app/mod.rs",
+      "old": "pub mod cli;",
+      "new": "pub mod cli;\npub const MUTANT_EXIT_CODE: u8 = 9;",
+      "description": "退出码常量在 exit.rs 之外新增第二处声明",
+      "oracles": [
+        {
+          "oracle": "tests/facts.rs::exit_codes_are_declared_only_in_exit_rs",
+          "contracts": [
+            "T0335"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0112",
+      "file": "src/app/mod.rs",
+      "old": "pub mod cli;",
+      "new": "pub mod cli;\n#[allow(dead_code)]\nfn mutant_occupancy(value: &crate::platform::Occupancy) { let _ = matches!(value, crate::platform::Occupancy::Idle); }",
+      "description": "占用准入在登记判据之外新增 Occupancy 匹配",
+      "oracles": [
+        {
+          "oracle": "tests/invariants.rs::occupancy_admission_is_decided_in_one_place",
+          "contracts": [
+            "T0336"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M0200",
+      "file": "src/app/cli/mod.rs",
+      "old": "    match parse::parse(&argv) {",
+      "new": "    return exit::INTERNAL;\n    #[allow(unreachable_code)]\n    match parse::parse(&argv) {",
+      "description": "命令解析后分派入口统一返回内部错误，用于探测经过真实 CLI 分派的 oracle",
+      "oracles": [
+        "*"
+      ]
+    },
+    {
+      "id": "M0301",
+      "file": "src/app/cli/mod.rs",
+      "old": "            print_command_help(command);",
+      "new": "            print_help();",
+      "description": "命令详情帮助错误地输出顶层帮助",
+      "oracles": [
+        "tests/cli_surface.rs::every_help_entry_point_renders_the_same_text"
+      ]
+    },
+    {
+      "id": "M0302",
+      "file": "src/app/cli/mod.rs",
+      "old": "        for option in options {",
+      "new": "        for option in options.iter().take(options.len().saturating_sub(1)) {",
+      "description": "详情帮助漏掉最后一个声明选项",
+      "oracles": [
+        "tests/cli_surface.rs::help_documents_every_declared_option"
+      ]
+    },
+    {
+      "id": "M0303",
+      "file": "src/app/cli/mod.rs",
+      "old": "    println!(\"diskedit - disk / image editor\");",
+      "new": "    println!(\"diskedit - cylinder geometry editor\");",
+      "description": "帮助输出重新出现 cylinder 禁词",
+      "oracles": [
+        "tests/cli_surface.rs::help_never_mentions_cylinder_geometry"
+      ]
+    },
+    {
+      "id": "M0304",
+      "file": "src/app/cli/mod.rs",
+      "old": "        None => usage(),\n    }\n}\n\n/// 顶层帮助",
+      "new": "        None => { print_help(); exit::SUCCESS }\n    }\n}\n\n/// 顶层帮助",
+      "description": "未知帮助主题被当成成功",
+      "oracles": [
+        "tests/cli_surface.rs::help_topic_accepts_exactly_a_declared_name"
+      ]
+    },
+    {
+      "id": "M0305",
+      "file": "src/app/cli/mod.rs",
+      "old": "            println!(\"  {:14} {}\", command.name, command.summary);",
+      "new": "            if command.name != \"layout\" { println!(\"  {:14} {}\", command.name, command.summary); }",
+      "description": "顶层帮助漏掉 layout 命令",
+      "oracles": [
+        "tests/cli_surface.rs::top_level_help_lists_every_declared_entry"
+      ]
+    },
+    {
+      "id": "M0306",
+      "file": "src/app/report/json.rs",
+      "old": "        json!(report.sector_size),",
+      "new": "        json!(report.sector_size + 1),",
+      "description": "JSON 报告改错 sector_size 字段",
+      "oracles": [
+        {
+          "oracle": "tests/report_fields.rs::layout_json_and_text_cover_every_defined_field",
+          "contracts": [],
+          "not_killed_reason": "该测试只比较 JSON 键集合与 LayoutField::ALL，不检查 sector_size 数值；M0306 保持键不变，因此幸存是 oracle 形状边界而非变异未生效。数值错误由同变异的 layout/a_declared_sector_size CLI oracle 杀死，T0206 的字段存在性由 M0307 杀死。"
+        },
+        "tests/cli_surface.rs::layout_reports_the_declared_sector_size_and_total_size",
+        "tests/cli_surface.rs::a_declared_sector_size_is_reported_back"
+      ]
+    },
+    {
+      "id": "M0307",
+      "file": "src/app/report/text.rs",
+      "old": "        field_line(LayoutField::SectorSize, report.sector_size),",
+      "new": "        field_line(LayoutField::SizeBytes, report.sector_size),",
+      "description": "文本报告重复 size_bytes 而漏掉 sector_size 行",
+      "oracles": [
+        "tests/report_fields.rs::layout_json_and_text_cover_every_defined_field"
+      ]
+    },
+    {
+      "id": "M0401",
+      "file": "src/platform/linux/record.rs",
+      "old": "libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY",
+      "new": "libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY",
+      "description": "末级记录打开去掉 O_NOFOLLOW",
+      "oracles": [
+        "tests/record_site.rs::a_symbolic_link_at_the_last_component_is_not_a_record"
+      ]
+    },
+    {
+      "id": "M0402",
+      "file": "src/platform/linux/record.rs",
+      "old": "    if !metadata.file_type().is_file() {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }",
+      "new": "    if metadata.file_type().is_dir() {\n        return Ok(RecordEntry::Contents(Vec::new()));\n    }\n    if !metadata.file_type().is_file() {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }",
+      "description": "目录占位被误报为可读取的空记录",
+      "oracles": [
+        "tests/record_site.rs::a_directory_at_the_record_path_is_not_a_record"
+      ]
+    },
+    {
+      "id": "M0403",
+      "file": "src/platform/linux/record.rs",
+      "old": "        Some(libc::ENXIO) if matches!(level, Entry::Last) => Ok(RecordEntry::NotARecoveryFile),",
+      "new": "        Some(libc::ENXIO) if matches!(level, Entry::Last) => Err(io::Error::from_raw_os_error(libc::ENXIO)),",
+      "description": "socket/FIFO 的 ENXIO 被当成不可读错误而非非记录",
+      "oracles": [
+        "tests/record_platform.rs::a_socket_is_not_a_recovery_file"
+      ]
+    },
+    {
+      "id": "M0404",
+      "file": "src/platform/linux/record.rs",
+      "old": "                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,",
+      "new": "                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,",
+      "description": "父目录逐级打开去掉 O_NOFOLLOW",
+      "oracles": [
+        "tests/record_site.rs::a_symbolic_link_in_the_parent_chain_is_not_a_record"
+      ]
+    },
+    {
+      "id": "M0405",
+      "file": "src/platform/linux/record.rs",
+      "old": "    if !metadata.file_type().is_file() {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }",
+      "new": "    if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }\n    if !metadata.file_type().is_file() {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }",
+      "description": "普通记录内容被错误分类",
+      "oracles": [
+        "tests/record_platform.rs::a_hard_link_is_read_as_the_same_record"
+      ]
+    },
+    {
+      "id": "M0406",
+      "file": "src/app/decide/command/new.rs",
+      "old": "        PriorState::Present(prior) if prior.pending => {\n            if prior.plan_digest != request_digest {",
+      "new": "        PriorState::Present(prior) if prior.pending => {\n            if true || prior.plan_digest != request_digest {",
+      "description": "相同请求的 pending 记录不再进入续跑",
+      "oracles": [
+        "tests/new_decide.rs::the_same_request_continues_a_provisional_record"
+      ]
+    },
+    {
+      "id": "M0407",
+      "file": "src/app/decide/command/new.rs",
+      "old": "            if prior.plan_digest != request_digest {",
+      "new": "            if prior.plan_digest == request_digest {",
+      "description": "不同请求的 pending 摘要比较被反转",
+      "oracles": [
+        "tests/new_decide.rs::a_different_request_does_not_continue_the_record"
+      ]
+    },
+    {
+      "id": "M0408",
+      "file": "src/platform/linux/record.rs",
+      "old": "            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,",
+      "new": "            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY,",
+      "description": "FIFO 打开去掉 O_NONBLOCK，可能阻塞",
+      "oracles": [
+        "tests/record_site.rs::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block"
+      ],
+      "timeout": 10,
+      "allow_killed_by_timeout": true,
+      "expected_test_timeout_seconds": 2
+    },
+    {
+      "id": "M0410",
+      "file": "crates/core/src/record/recover.rs",
+      "old": "    if body.length_generation == 0 || current != body.length_generation {",
+      "new": "    if false && (body.length_generation == 0 || current != body.length_generation) {",
+      "description": "目标长度代次不符时仍继续恢复",
+      "oracles": [
+        "tests/record_recovery.rs::a_record_whose_target_length_changed_is_refused"
+      ]
+    },
+    {
+      "id": "M0411",
+      "file": "src/app/recovery.rs",
+      "old": "            ManualReason::DifferentTarget => Err(ReleaseBlock::DifferentTarget(why)),",
+      "new": "            ManualReason::DifferentTarget => Ok(()),",
+      "description": "外来目标记录也允许 release",
+      "oracles": [
+        "tests/release_gates.rs::release_refuses_a_record_that_belongs_to_another_target"
+      ]
+    },
+    {
+      "id": "M0412",
+      "file": "src/app/recovery.rs",
+      "old": "            | ManualReason::GenerationMismatch => {\n                if discard_replay {",
+      "new": "            | ManualReason::GenerationMismatch => {\n                if true {",
+      "description": "无法枚举可回放区间时即使未给 discard-replay 也放行",
+      "oracles": [
+        "tests/release_gates.rs::release_requires_discard_when_the_ranges_cannot_be_enumerated"
+      ]
+    },
+    {
+      "id": "M0409",
+      "file": "src/app/decide/plan/records.rs",
+      "old": "    let report = RecordsReport {\n        root,\n        records,",
+      "new": "    let report = RecordsReport {\n        root,\n        records: if snapshot.is_some_and(|s| s.record.bytes.is_none() && s.record.unavailable.is_none()) { vec![entry(std::path::Path::new(\"mutant-absent\"), b\"x\")] } else { records },",
+      "description": "确认缺席的记录被伪造成一条列表项",
+      "oracles": [
+        "tests/records_four_states.rs::list_reports_an_absent_record_as_empty"
+      ]
+    },
+    {
+      "id": "M0501",
+      "file": "src/app/execute/undo.rs",
+      "old": "                    Payload::After\n",
+      "new": "                    Payload::Original\n",
+      "description": "Replay 错误地回写原像而不是补完表区写后字节",
+      "oracles": [
+        "src/app/execute/undo/tests.rs::a_recorded_table_write_is_completed_to_the_postimage"
+      ]
+    },
+    {
+      "id": "M0502",
+      "file": "src/app/execute/undo.rs",
+      "old": "            if mode == RecoverMode::ReplayTableOnly\n                && items.is_empty()\n                && frames.iter().any(|frame| frame.irreversible)\n            {",
+      "new": "            if false && mode == RecoverMode::ReplayTableOnly\n                && items.is_empty()\n                && frames.iter().any(|frame| frame.irreversible)\n            {",
+      "description": "无表写后像的不可逆移动不再给出专属拒绝",
+      "oracles": [
+        "src/app/execute/undo/tests.rs::a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release"
+      ]
+    },
+    {
+      "id": "M0503",
+      "file": "src/app/execute/undo.rs",
+      "old": "            if items.is_empty() {\n                return Err((",
+      "new": "            if false && items.is_empty() {\n                return Err((",
+      "description": "缺少表写后字节时仍继续 replay",
+      "oracles": [
+        "src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay"
+      ],
+      "notes": "old/new 与 M1005 相同；保留原 id 以兼容历史证据，按指纹归并。"
+    },
+    {
+      "id": "M0504",
+      "file": "src/app/execute/state.rs",
+      "old": "        if self.state != from {",
+      "new": "        if false && self.state != from {",
+      "description": "状态机允许从任意状态跳转到后续状态",
+      "oracles": [
+        "src/app/execute/state.rs::the_only_way_out_of_unwritten_is_arming"
+      ]
+    },
+    {
+      "id": "M0601",
+      "file": "src/app/execute/transaction.rs",
+      "old": "        if self.minted.contains(&step) {",
+      "new": "        if false && self.minted.contains(&step) {",
+      "description": "同一步骤允许重复铸造写令牌",
+      "oracles": [
+        "tests/fault_injection.rs::a_step_cannot_mint_a_second_write_token"
+      ]
+    },
+    {
+      "id": "M0602",
+      "file": "src/app/execute/transaction.rs",
+      "old": "        match self.platform.remove_record(&self.file) {",
+      "new": "        match if true { Err(crate::platform::PlatformError::io(&self.file, std::io::Error::other(\"mutant\"))) } else { self.platform.remove_record(&self.file) } {",
+      "description": "提交后故意保留记录",
+      "oracles": [
+        "tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record"
+      ]
+    },
+    {
+      "id": "M0603",
+      "file": "src/app/execute/relocate.rs",
+      "old": "        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,",
+      "new": "        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::Refused,",
+      "description": "源读 I/O 失败被错误归类为拒绝而不是环境失败",
+      "oracles": [
+        "tests/fault_injection.rs::a_failed_source_read_changes_nothing_and_reports_no_mutation"
+      ]
+    },
+    {
+      "id": "M0605",
+      "file": "src/app/execute/filesystem/swap.rs",
+      "old": "    let uuid = &fields[..FIELD];",
+      "new": "    let uuid = &fields[FIELD..];",
+      "description": "swap UUID 从错误的字段范围解析",
+      "oracles": [
+        "tests/online.rs::a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device"
+      ]
+    },
+    {
+      "id": "M0604",
+      "file": "src/platform/linux/carrier/protocol.rs",
+      "old": ") -> PlatformResult<(u64, Vec<DiskWrite>)> {\n    if frame.get(\"sid\").and_then(Value::as_str) != Some(sid) {",
+      "new": ") -> PlatformResult<(u64, Vec<DiskWrite>)> {\n    if false && frame.get(\"sid\").and_then(Value::as_str) != Some(sid) {",
+      "description": "decode_write_disk 不再核对会话号",
+      "oracles": [
+        "src/platform/linux/carrier/protocol.rs::write_disk_rejects_a_foreign_session_or_bad_hex"
+      ]
+    },
+    {
+      "id": "M0606",
+      "file": "src/app/execute/filesystem/online.rs",
+      "old": "            ToolOutcome::Succeeded => verify_online_size(platform, online),",
+      "new": "            ToolOutcome::Succeeded | ToolOutcome::Indeterminate(_) => verify_online_size(platform, online),",
+      "description": "无退出状态被当成成功并继续提交",
+      "oracles": [
+        "tests/online.rs::a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery"
+      ]
+    },
+    {
+      "id": "M0607",
+      "file": "src/app/execute/filesystem/swap.rs",
+      "old": "    let uuid = &fields[..FIELD];",
+      "new": "    let uuid = &fields[FIELD..];",
+      "description": "swap UUID 从卷标字段解析",
+      "oracles": [
+        "tests/online.rs::a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device"
+      ]
+    },
+    {
+      "id": "M0608",
+      "file": "src/app/execute/transaction/relocate_session.rs",
+      "old": "        match self.platform.remove_record(&self.file) {",
+      "new": "        match if true { Err(crate::platform::PlatformError::io(&self.file, std::io::Error::other(\"mutant\"))) } else { self.platform.remove_record(&self.file) } {",
+      "description": "搬移会话提交后保留记录",
+      "oracles": [
+        "tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record"
+      ]
+    },
+    {
+      "id": "M0701",
+      "file": "src/platform/linux/mount.rs",
+      "old": "            Ok(number) => number,",
+      "new": "            Ok(number) => number as u32,",
+      "description": "sysfs 分区号经 as u32 截断",
+      "oracles": [
+        "tests/modern_gates.rs::the_sysfs_partition_attribute_is_parsed_losslessly"
+      ]
+    },
+    {
+      "id": "M0702",
+      "file": "src/app/cli/mod.rs",
+      "old": "    println!(\"diskedit - disk / image editor\");",
+      "new": "    println!(\"diskedit - disk / image editor (diskedit info)\");",
+      "description": "CLI 源码重新出现已退役的 diskedit info 命令面",
+      "oracles": [
+        "tests/residue.rs::cli_sources_have_no_retired_face_tokens"
+      ]
+    },
+    {
+      "id": "M0703",
+      "file": "src/bin/docsgen.rs",
+      "old": "        (\"docs/en/reference.md\", reference()),",
+      "new": "        (\"docs/en/reference-mutant.md\", reference()),",
+      "description": "生成文档路径漂移，导致根文档登记不全",
+      "oracles": [
+        "tests/generated_docs.rs::root_docs_belong_to_a_registered_class"
+      ]
+    },
+    {
+      "id": "M0704",
+      "file": "crates/core/src/table/relocate.rs",
+      "old": "    let chunk_lba = effective / sector_size;",
+      "new": "    let chunk_lba = effective / sector_size + 1;",
+      "description": "搬移块大小向上多算一个扇区，破坏源区间恰好覆盖",
+      "oracles": [
+        "tests/properties.rs::relocation_spans_cover_the_source_exactly_once"
+      ]
+    },
+    {
+      "id": "M0705",
+      "file": "src/app/execute/preflight.rs",
+      "old": "    if current != expected {",
+      "new": "    if false && current != expected {",
+      "description": "执行前不再核对表区摘要，目标变化后仍继续写入",
+      "oracles": [
+        "tests/fault_injection.rs::a_target_that_changed_since_the_plan_is_not_written"
+      ]
+    },
+    {
+      "id": "M0801",
+      "file": "src/platform/linux/carrier/worker.rs",
+      "old": "            eprintln!(\"missing environment variable {TOKEN}\");\n            return 3;",
+      "new": "            eprintln!(\"missing environment variable {TOKEN}\");\n            return 0;",
+      "description": "worker 缺 token 时错误返回成功",
+      "oracles": [
+        "tests/cli_guards.rs::the_hidden_worker_requires_a_token_and_is_not_in_help"
+      ]
+    },
+    {
+      "id": "M0802",
+      "file": "src/platform/linux/carrier/mod.rs",
+      "old": "            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))",
+      "new": "            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))",
+      "description": "记录目录被放开为 0755",
+      "oracles": [
+        "src/platform/linux/carrier/mod.rs::state_files_are_private_and_written_atomically"
+      ]
+    },
+    {
+      "id": "M0803",
+      "file": "src/app/execute/table.rs",
+      "old": "    session\n        .register(plan.request_digest(), &registered)\n        .map_err(|error| (error, false))?;\n\n    let step_number = u64::try_from(step_index).expect(\"步骤号可表示\");",
+      "new": "    if false {\n        session\n            .register(plan.request_digest(), &registered)\n            .map_err(|error| (error, false))?;\n    }\n\n    let step_number = u64::try_from(step_index).expect(\"步骤号可表示\");",
+      "description": "原生表写路径跳过第一次 preimage 登记（execute_plan，非 carrier 分支）",
+      "oracles": [
+        "tests/fault_injection.rs::the_table_preimage_is_recorded_before_the_table_write"
+      ],
+      "notes": "上下文只命中 src/app/execute/table.rs::execute_plan 的第一次 register；oracle 同时直接驱动 table::run 与 relocate::run，分别覆盖 table.rs 与 relocate.rs 的独立登记点。"
+    },
+    {
+      "id": "M0804",
+      "file": "src/platform/linux/record.rs",
+      "old": "        Some(libc::ENXIO) if matches!(level, Entry::Last) => Ok(RecordEntry::NotARecoveryFile),",
+      "new": "        Some(libc::ENXIO) if matches!(level, Entry::Last) => Ok(RecordEntry::Contents(Vec::new())),",
+      "description": "Unix socket 的 ENXIO 被分类为空内容而不是非记录",
+      "oracles": [
+        {
+          "oracle": "tests/record_platform.rs::a_socket_is_not_a_recovery_file",
+          "contracts": [
+            "T0247"
+          ]
+        }
+      ],
+      "notes": "Linux FIFO 在 O_NONBLOCK|O_RDONLY 下 openat 成功，随后由 fstat 判为非普通文件；ENXIO 变体的真实可达输入是 Unix socket，旧 FIFO oracle 错误。"
+    },
+    {
+      "id": "M0805",
+      "file": "crates/core/src/table/edit.rs",
+      "old": "    let end = start\n        .checked_add(sectors - 1)\n        .ok_or(EditError::PastAddressSpace {\n            start,\n            sectors,\n            limit: u64::MAX,\n        })?;",
+      "new": "    let end = start.wrapping_add(sectors - 1);",
+      "description": "显式起点的末端加法回绕，不再拒绝地址空间溢出",
+      "oracles": [
+        "tests/refusal_claims.rs::gpt_placement_rejects_address_space_overflow"
+      ]
+    },
+    {
+      "id": "M0901",
+      "file": "crates/core/src/record/recover.rs",
+      "old": "        Some(frame) if frame.kind == FrameKind::Committed => Disposition::Discard {",
+      "new": "        Some(frame) if false && frame.kind == FrameKind::Committed => Disposition::Discard {",
+      "description": "Committed 帧不再直接给出 Discard，破坏全前缀恢复结论",
+      "oracles": [
+        "tests/invariants.rs::every_record_prefix_has_one_deterministic_recovery_plan"
+      ]
+    },
+    {
+      "id": "M0902",
+      "file": "src/app/cli/mod.rs",
+      "old": "    if !platform.is_directory(root) {",
+      "new": "    if !platform.is_directory( root ) {",
+      "description": "改变已登记 is_directory 消费点的源码锚点",
+      "oracles": [
+        "tests/probe_census.rs::every_probe_consumer_is_registered_in_a_refusal_direction"
+      ]
+    },
+    {
+      "id": "M0903",
+      "file": "src/app/mod.rs",
+      "old": "pub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {",
+      "new": "fn mint() {}\n\npub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {",
+      "description": "在登记铸造点之外新增第二份 mint 定义",
+      "oracles": [
+        "tests/single_construction.rs::each_name_is_registered_at_its_owning_file"
+      ]
+    },
+    {
+      "id": "M0904",
+      "file": "src/app/mod.rs",
+      "old": "pub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {",
+      "new": "const MUTANT_CARRIER_ROLE: &str = \"impl CarrierHost for LinuxPlatform\";\n\npub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {",
+      "description": "CarrierHost 角色出现第二个未登记实现位置",
+      "oracles": [
+        "tests/structure_boundaries.rs::every_linux_role_lives_in_exactly_one_named_file"
+      ],
+      "retired": true,
+      "removal_reason": "错误指向：src/app/mod.rs 的普通字符串常量不是 impl；结构闸只扫描 src/platform/linux 下真实源码，且 without_comments 不清除字符串。保留 M1001 作为该角色的有效错误文件变异。"
+    },
+    {
+      "id": "M0905",
+      "file": "src/app/execute/relocate.rs",
+      "old": "            relocate::Resume::Continue { cursor: at } => cursor = at,",
+      "new": "            relocate::Resume::Continue { cursor: at } => cursor = 0,",
+      "description": "续跑丢弃已确认块游标并从头搬移",
+      "oracles": [
+        "tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes"
+      ]
+    },
+    {
+      "id": "M0906",
+      "file": "src/app/execute/relocate.rs",
+      "old": "            relocate::Resume::Continue { cursor: at } => cursor = at,",
+      "new": "            relocate::Resume::Continue { cursor: at } => cursor = at.saturating_sub(1),",
+      "description": "续跑丢弃已确认块游标并从头搬移",
+      "oracles": [
+        "tests/fault_injection.rs::a_self_overlap_larger_than_the_chunk_resumes_byte_exact"
+      ]
+    },
+    {
+      "id": "M0907",
+      "file": "src/app/report/exit.rs",
+      "old": "        ExecutionState::CommittedUnsynced | ExecutionState::NeedsRecovery => PARTIAL,",
+      "new": "        ExecutionState::CommittedUnsynced => PARTIAL,\n        ExecutionState::NeedsRecovery => SUCCESS,",
+      "description": "待恢复状态被映射成成功码",
+      "oracles": [
+        "tests/contract.rs::outcomes_and_refusals_map_to_the_seven_codes"
+      ]
+    },
+    {
+      "id": "M0908",
+      "file": "src/app/execute/filesystem/verify.rs",
+      "old": "    if total > expected || expected - total >= size {",
+      "new": "    if total > expected || expected - total > 0 {",
+      "description": "收缩回读落点与请求有任意差额即拒绝",
+      "oracles": [
+        "tests/online.rs::an_offline_ext_shrink_is_verified_against_the_landing"
+      ]
+    },
+    {
+      "id": "M1001",
+      "file": "src/platform/linux/target.rs",
+      "old": "use super::LinuxPlatform;",
+      "new": "const MUTANT_CARRIER_IMPL: &str = \"impl CarrierHost for LinuxPlatform\";\nuse super::LinuxPlatform;",
+      "description": "CarrierHost 实现文本出现在非登记文件",
+      "oracles": [
+        "tests/structure_boundaries.rs::every_linux_role_lives_in_exactly_one_named_file"
+      ]
+    },
+    {
+      "id": "M1002",
+      "file": "src/platform/linux/record.rs",
+      "old": "    if !metadata.file_type().is_file() {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }",
+      "new": "    if false && !metadata.file_type().is_file() {\n        return Ok(RecordEntry::NotARecoveryFile);\n    }",
+      "description": "FIFO/目录等非普通文件继续按内容读取",
+      "oracles": [
+        "tests/record_site.rs::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block"
+      ]
+    },
+    {
+      "id": "M1003",
+      "file": "src/app/execute/relocate.rs",
+      "old": "    session\n        .register_table(&registered)\n        .map_err(|(error, _)| (error, wrote))?;",
+      "new": "    if false { session\n        .register_table(&registered)\n        .map_err(|(error, _)| (error, wrote))?; }",
+      "description": "原生表写路径完全跳过 preimage 登记",
+      "oracles": [
+        "tests/fault_injection.rs::the_table_preimage_is_recorded_before_the_table_write"
+      ]
+    },
+    {
+      "id": "M1004",
+      "file": "src/app/execute/undo.rs",
+      "old": "            if mode == RecoverMode::ReplayTableOnly\n                && items.is_empty()\n                && frames.iter().any(|frame| frame.irreversible)",
+      "new": "            if false && mode == RecoverMode::ReplayTableOnly\n                && items.is_empty()\n                && frames.iter().any(|frame| frame.irreversible)",
+      "description": "绕过不可逆移动无表写后像的专属拒绝",
+      "oracles": [
+        "src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay"
+      ],
+      "notes": "只关闭 irreversible 专属分支；当前强化 oracle 同时跑 true/false 两个记录，因此仍会被通用 no restorable preimage 分支拒绝，单独存活不代表 T0304 缺口。M1006 同时关闭两个分支才是 T0304 的有效杀手。"
+    },
+    {
+      "id": "M1005",
+      "file": "src/app/execute/undo.rs",
+      "old": "            if items.is_empty() {",
+      "new": "            if false && items.is_empty() {",
+      "description": "空原像记录的通用拒绝也被绕过",
+      "oracles": [
+        "src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay"
+      ],
+      "notes": "只关闭通用空原像分支；irreversible=true 用例仍由专属分支拒绝。T0304 的两个分支由 M0502/M1004 与 M1005/M1006 分别验证。"
+    },
+    {
+      "id": "M1006",
+      "file": "src/app/execute/undo.rs",
+      "old": "            if mode == RecoverMode::ReplayTableOnly\n                && items.is_empty()\n                && frames.iter().any(|frame| frame.irreversible)\n            {\n                return Err((\n                    ExecError::Record(\n                        \"the move copied data but the record holds no table write to \\\n                         complete; rerun the same command to finish it, or use `release` \\\n                         to abandon the record\"\n                            .to_owned(),\n                    ),\n                    false,\n                ));\n            }\n            // 能证明目标未写的空原像记录，恢复器已判成 `Discard`；走到这里的空\n            // 原像记录无法证明目标未被写，不能静默清掉。\n            if items.is_empty() {",
+      "new": "            if false && mode == RecoverMode::ReplayTableOnly\n                && items.is_empty()\n                && frames.iter().any(|frame| frame.irreversible)\n            {\n                return Err((\n                    ExecError::Record(\n                        \"the move copied data but the record holds no table write to \\\n                         complete; rerun the same command to finish it, or use `release` \\\n                         to abandon the record\"\n                            .to_owned(),\n                    ),\n                    false,\n                ));\n            }\n            // 能证明目标未写的空原像记录，恢复器已判成 `Discard`；走到这里的空\n            // 原像记录无法证明目标未被写，不能静默清掉。\n            if false && items.is_empty() {",
+      "description": "同时绕过无表写后像的专属拒绝与空原像通用拒绝",
+      "oracles": [
+        "src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay"
+      ],
+      "notes": "同时关闭两个空原像拒绝；强化后的 true/false 两组用例都必须失败，才能证明整个 oracle 的拒绝面被杀死。"
+    },
+    {
+      "id": "M1007",
+      "file": "src/bin/docsgen.rs",
+      "old": "        Some(\"--dump\") => {\n            let json = serde_json::to_string(&files()).expect(\"序列化生成文件\");",
+      "new": "        Some(\"--dump\") => {\n            if true { std::process::exit(4); }\n            let json = serde_json::to_string(&files()).expect(\"序列化生成文件\");",
+      "description": "docsgen --dump 异常退出，文档归属测试无法取得生成文件集合",
+      "oracles": [
+        "tests/generated_docs.rs::root_docs_belong_to_a_registered_class"
+      ]
+    },
+    {
+      "id": "M1101",
+      "surface": "gate",
+      "file": "tests/arithmetic.rs",
+      "old": "if code.contains(needle) {",
+      "new": "if false && code.contains(needle) {",
+      "description": "禁用算术扫描器的 contains 判定，使合成 saturating 表达式不再被报告",
+      "oracles": [
+        {
+          "oracle": "tests/arithmetic.rs::the_guard_flags_a_synthetic_saturating_expression",
+          "contracts": [
+            "T0015"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1102",
+      "surface": "gate",
+      "file": "tests/support/mod.rs",
+      "old": "fn literal(bytes: &[u8], start: usize) -> Option<usize> {",
+      "new": "fn literal(bytes: &[u8], start: usize) -> Option<usize> {\n    if start < bytes.len() { return None; }",
+      "description": "code_only 的字面量识别整体失效，raw/普通字符串与字符内容进入结构扫描",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::code_only_blanks_raw_and_prefixed_literals",
+          "contracts": [
+            "T0075"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1103",
+      "surface": "gate",
+      "file": "tests/modern_gates.rs",
+      "old": "if trimmed.starts_with(primitive) {",
+      "new": "if false && trimmed.starts_with(primitive) {",
+      "description": "禁用测试目标重复扫描判定，合成第二份 code_only 定义不再被报告",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::scanner_primitives_are_not_redeclared_in_test_targets",
+          "contracts": [
+            "T0083"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1104",
+      "surface": "gate",
+      "file": "tests/modern_gates.rs",
+      "old": "if window.contains(\"as u32\") {",
+      "new": "if false && window.contains(\"as u32\") {",
+      "description": "禁用 sysfs 扫描的 as u32 截断判定，合成转换不再被报告",
+      "oracles": [
+        {
+          "oracle": "tests/modern_gates.rs::the_sysfs_partition_attribute_is_parsed_losslessly",
+          "contracts": [
+            "T0334"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1105",
+      "surface": "gate",
+      "file": "Cargo.toml",
+      "old": "let_underscore_must_use = \"deny\"",
+      "new": "let_underscore_must_use = \"allow\"",
+      "description": "关闭 let_underscore_must_use 的 deny 声明",
+      "oracles": [
+        {
+          "oracle": "tests/inventory.rs::declared_lints_are_enabled",
+          "contracts": [
+            "T0031"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1106",
+      "surface": "prod",
+      "file": "src/app/decide/plan/confirmed.rs",
+      "old": "pub struct ConfirmedPlan {\n    steps: Vec<Step>,\n    digest: [u8; 32],\n    request_digest: [u8; 32],\n    identity: Fingerprint,\n    /// 确认时身份观测的来源与代次；执行层据此判断重验观测是否落在同一序列上。\n    identity_source: Source,\n    identity_generation: Generation,\n    occupancy: Option<OccupancySnapshot>,\n    stamp: Option<[u8; 32]>,\n    geometry: Vec<PartitionGeometry>,\n}",
+      "new": "pub struct ConfirmedPlan {\n    pub steps: Vec<Step>,\n    pub digest: [u8; 32],\n    pub request_digest: [u8; 32],\n    pub identity: Fingerprint,\n    /// 确认时身份观测的来源与代次；执行层据此判断重验观测是否落在同一序列上。\n    pub identity_source: Source,\n    pub identity_generation: Generation,\n    pub occupancy: Option<OccupancySnapshot>,\n    pub stamp: Option<[u8; 32]>,\n    pub geometry: Vec<PartitionGeometry>,\n}",
+      "description": "ConfirmedPlan 九个字段全部公开，使填满字段的外部伪造字面量可以通过编译",
+      "oracles": [
+        {
+          "oracle": "tests/ui.rs::compile_failures",
+          "contracts": [
+            "T0009"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1107",
+      "surface": "prod",
+      "file": "crates/core/src/record/recover.rs",
+      "old": "pub struct CleanupPermit(());",
+      "new": "pub struct CleanupPermit(pub ());",
+      "description": "CleanupPermit 内部元组字段公开，外部调用方可以伪造清理凭据",
+      "oracles": [
+        {
+          "oracle": "tests/ui.rs::compile_failures",
+          "contracts": [
+            "T0039"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1108",
+      "file": "src/platform/linux/procfs.rs",
+      "old": "            Err(_) if process_exited(&directory) => {}",
+      "new": "            Err(_) => {}",
+      "description": "所有 mountinfo 读取失败都被当成进程退出，真实权限/IO 故障折成空闲",
+      "oracles": [
+        {
+          "oracle": "src/platform/linux/procfs.rs::an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped",
+          "contracts": []
+        }
+      ]
+    }
+  ],
+  "uncovered_reasons": {}
+}

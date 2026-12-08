@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+[1m[92m     Running[0m tests/case_runner.rs (target/debug/deps/case_runner-1f7e8258dabcd775)
+
+running 1 test
+test resize_rewrites_the_table_and_refuses_unsafe_shrinks ... FAILED
+
+failures:
+
+---- resize_rewrites_the_table_and_refuses_unsafe_shrinks stdout ----
+
+thread 'resize_rewrites_the_table_and_refuses_unsafe_shrinks' (51938) panicked at tests/case_runner.rs:407:5:
+assertion `left == right` failed: 缺 --yes 应是用法错误
+  left: 3
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    resize_rewrites_the_table_and_refuses_unsafe_shrinks
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.06s
+
+[1m[91merror[0m: test failed, to rerun pass `--test case_runner`

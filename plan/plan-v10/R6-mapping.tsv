@@ -1,0 +1,8 @@
+old_script	asserted_behaviour	current_counterpart	verdict	root_needed
+record_tree_partial_write.sh	表区部分写后记录只保留表原像、源数据不丢	tests/fault_injection.rs::a_relocation_interruption_leaves_only_table_preimages_and_keeps_old_source	covered	no
+interrupt_resume.sh	自重叠搬移中断后按记录续跑，全字节等于未中断运行且清记录	tests/fault_injection.rs::an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes	covered	no
+mount_cleanup_pending.sh	umount 失败时保留临时目录与记录，不改写扩容成功；文案差异挂 J6	src/app/execute/filesystem/resize.rs::unmount_failure_leaves_the_mount_temp_dir_in_place	covered-behaviour,J6-wording	no
+resize_end_fault_paths.sh	resize --end 在表写/复制各点失败按部分完成并留记录	tests/fault_injection.rs::a_failed_table_write_after_the_move_reports_partial,tests/fault_injection.rs::a_failed_table_flush_reports_partial,tests/case_runner.rs::resize_rewrites_the_table_and_refuses_unsafe_shrinks	covered	no
+pv_shrink.sh	PV 缩容后 pv_size 不超过目标，分区末端落位，LV 数据完整	src/app/execute/lvm/mod.rs::a_shrink_reads_the_pv_size_back_before_reporting_success	covered-with-fake	no
+lvm_gate.sh	一块 PV 有多个顶层 LV 且未给 --lv 时必须拒绝且不写	src/app/lvm/mod.rs::a_pv_with_multiple_lvs_requires_an_explicit_selection	covered-new	no
+blockdev_4kn.sh	块设备弱身份/扇区尺寸路径按拒绝或部分完成，不静默成功	tests/fault_injection.rs::a_target_with_an_unsupported_sector_size_is_refused_as_unsupported,tests/fault_injection.rs::a_block_device_without_a_reported_sector_size_is_refused	covered	no

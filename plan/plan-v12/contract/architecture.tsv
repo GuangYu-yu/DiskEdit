@@ -1,0 +1,98 @@
+id	verdict	oracle	notes
+T0006	obsolete	crates/core/src/record/frame.rs::Frame	旧 Record::audit / audit_tail 段落已不存在；现记录为 Frame 序列（Preimage/Committed），无 placement 审计段，没有任何等价物需要登记读者
+T0007	obsolete	crates/core/src/record/frame.rs::Frame	旧 audit_tail 与 swap_audit_tail 符号在 src 与 crates 中零命中；记录模型重写后不需要 is_placement_audit 覆盖面闸
+T0008	mapped	tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner	同一不变量：libc、/sys/、partx 等平台假设只允许出现在登记的 platform 文件；app_layer_edges_match_the_declared_dag 另钉住分层 DAG
+T0009	mapped	src/app/decide/plan/confirmed.rs::confirm	ConfirmedPlan 字段私有且仅 confirm 可构造；tests/ui.rs::compile_failures 用 confirmed_plan_cannot_be_forged / cannot_be_cloned 编译失败测试钉住
+T0010	mapped	tests/write_path.rs::only_the_write_channel_calls_the_raw_write	同一不变量：目标字节只能经 WriteChannel 写入，allow 列表仅 write.rs 与 platform 子树；the_guard_flags_a_synthetic_bypass 证明闸非空转
+T0011	gap	tests/layer_direction.rs::app_layer_edges_match_the_declared_dag	旧 exec/native 的“步骤实现唯一调用者”grep 闸随模块消失；当前只锁 app 顶层模块边，不限制 cli/dispatch 直接调用各 execute 步骤模块
+T0012	mapped	tests/structure_boundaries.rs::every_linux_role_lives_in_exactly_one_named_file	CarrierHost 角色被钉在 carrier/mod.rs 单一命名文件，等价于旧的“驱动循环只在 carrier 模块”
+T0013	mapped	tests/single_construction.rs::each_name_is_registered_at_its_owning_file	mint 只在 token.rs 定义并登记；fault_injection::a_step_cannot_mint_a_second_write_token 钉住单次发放
+T0014	gap	tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic	现闸只禁 decide/lvm 的 saturating_* 与 unwrap_or_default，不覆盖裸 + - * 与更广模块；旧“全量运算必须显式检查或登记”无等价 census
+T0015	gap	tests/arithmetic.rs::the_guard_flags_a_synthetic_saturating_expression	只有 saturating 合成样例，没有裸算术的负向控制，无法证明算术闸能抓到新增裸运算
+T0016	gap	tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic	旧 checked+allow 记法随 ledger 消失，当前无 allow 类注释解析
+T0017	gap	tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic	旧类枚举与账本行级解析不存在，无法区分加法/减法/乘法类别
+T0018	gap	tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic	无逻辑行/锚点机制，插入空行导致账本漂移的防护不存在
+T0019	gap	tests/arithmetic.rs::the_decision_layer_uses_explicit_checked_arithmetic	checked_* 结果被折叠回值无 census；例如 filesystem/property.rs 的 unwrap_or_default 未被扫描
+T0020	mapped	tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner	同一不变量：std::process::Command 被 FORBIDDEN 列表限制在 platform 子树；口径从“单文件”放宽为“platform 子树”
+T0021	gap	tests/layer_direction.rs::guard_detector_matches_identifiers_not_substrings	检测器有标识符级自测，但没有“gate 外 Command 构造被报告”的构造级负向样例
+T0022	obsolete	tests/process_surface.rs::platform_commands_never_go_through_a_shell	该“测试”只是旧文件原始字符串样例中的 fn fixture() 文本，不是真实 #[test]，无源码对应
+T0023	obsolete	tests/process_surface.rs::platform_commands_never_go_through_a_shell	同上，fixture_linux 是样例字符串片段而非测试函数
+T0024	gap	tests/layer_direction.rs::platform_assumptions_stay_within_their_registered_owner	平台假设扫描只经 comments_only，不剥离 #[cfg(test)] 块，旧“测试块不被误报”的断言无等价物
+T0025	mapped	tests/invariants.rs::every_record_prefix_has_one_deterministic_recovery_plan	完成答案唯一来源现在是纯函数 recover() 返回 Disposition；该测试遍历所有记录前缀钉住确定性/一致性
+T0026	obsolete	crates/core/src/record/recover.rs::recover	已无 Record::committed 缓存或访问器；完成态由 recover() 派生，不存在需要保持私有的 committed 位
+T0027	obsolete	crates/core/src/record/recover.rs::recover	completion_verdict 读者 census 随缓存位一起消失，读者数量不再构成风险
+T0028	obsolete	crates/core/src/record/recover.rs::recover	无 completion 白名单登记，等写法重报机制无依附对象
+T0029	obsolete	crates/core/src/record/recover.rs::recover	无“未登记读者”概念，判定改为纯派生
+T0030	gap	src/platform/linux/carrier/qemu.rs::Guest	树上仍有 3 处 #[allow]（qemu 的 too_many_arguments、platform/mod.rs 的 unsafe_code、fs/program.rs 的 non_upper_case_globals），无登记/审计闸
+T0031	mapped	tests/inventory.rs::declared_lints_are_enabled	意图丢弃 must_use 由 Cargo.toml 的 let_underscore_must_use=deny 直接编译失败；该测试钉住声明的 lint 全部启用
+T0032	gap	tests/declarations.rs::code_markers_match_the_residual_declarations	accepted-residual 只解析 ID，不要求登记项给出 why；旧“每条例外必须说明原因”无等价检查
+T0033	obsolete	src/platform/mod.rs::Platform	当前树无任何 #[cfg_attr(..., allow(...))] 构造（grep 零命中），该规则无依附对象；新增 allow 交由 T0030 的登记闸负责
+T0034	gap	src/platform/mod.rs::Platform	module 级 #![allow(unsafe_code)] 实际存在，无“module 级 allow 仅限测试清理”的规则或登记
+T0035	gap	src/app/execute/transaction.rs::commit	unwrap_or(true) 见 transaction.rs、observe/new.rs，无 fold-to-bool 站点 census
+T0036	gap	src/app/execute/undo.rs::discard	let Ok / if let Ok 的读失败跳过点散落多处，无登记表
+T0037	gap	src/app/execute/undo.rs::discard	无“skip 点必须携带上游保证”的登记字段
+T0038	mapped	crates/core/src/record/recover.rs::CleanupPermit	旧 RecoveryEngine::commit(evidence, false) 常量开关已不存在；清理入口强制 CleanupPermit（私有字段，仅 recover 签发），类型层面杜绝常量绕过
+T0039	mapped	src/app/execute/undo.rs::discard	discard() 必须接收 _permit: CleanupPermit，唯一签发点在 recover，等价于旧 settle_companion 调用点登记
+T0040	obsolete	tests/support/mod.rs::code_only	旧 Fact 折叠 census 与其逻辑行拼接器已删除；tests/support 无 logical_lines 原语
+T0041	obsolete	tests/support/mod.rs::code_only	同上，跨行 join 机制无依附对象
+T0042	obsolete	tests/support/mod.rs::code_only	同上
+T0043	obsolete	tests/support/mod.rs::code_only	同上
+T0044	obsolete	tests/support/mod.rs::code_only	同上
+T0045	mapped	tests/probe_census.rs::every_probe_consumer_is_registered_in_a_refusal_direction	三态“缺失”折叠为 bool 的现值等价物：每个平台探测的 false 消费点必须登记并指向拒绝方向
+T0046	gap	crates/core/src/evidence.rs::Observation	Observation/Evidence 无条件 derive PartialEq/Eq，无 census 禁止用 == 或作为集合键比较三态；旧“仅测试下可比”约束无等价闸
+T0047	obsolete	tests/support/mod.rs::code_only	Fact census 的 audit-allow 账本随 Fact 类型消失，无 allowance 可锚定
+T0048	obsolete	tests/support/mod.rs::code_only	无折叠 census，合成违规样例无对应
+T0049	obsolete	tests/support/mod.rs::code_only	同上
+T0050	gap	tests/support/mod.rs::code_only	Result/IO 折叠（.ok()、let Ok、unwrap_or）散落多处且无 census；probe_census 只覆盖平台 bool 探测
+T0051	obsolete	tests/support/mod.rs::code_only	旧折叠类别枚举已删除，无可文档化类别
+T0052	gap	tests/support/mod.rs::code_only	无 Result 折叠匹配器，未登记折叠不会被报告
+T0053	gap	tests/support/mod.rs::code_only	无折叠登记表，已登记项免报逻辑不存在
+T0054	gap	tests/support/mod.rs::code_only	无锚点 census，行位移不断言
+T0055	gap	tests/support/mod.rs::code_only	无悬空登记检测
+T0056	gap	src/app/decide/plan/step.rs::Displacement	重叠判定 overlaps 是单一方法，但 relocate/decide 多模块可各自计算，无“只判定一次”的闸
+T0057	gap	src/app/decide/admission/replay.rs::decide	replay 方向判定集中在 decide()，但没有结构闸禁止第二处判定或枚举覆盖遗漏
+T0058	mapped	src/app/execute/state.rs::StateMachine	持久化状态只能经状态机转移；tests/ui.rs::compile_failures 的 outcome_cannot_be_forged 钉住 Outcome 不可外部伪造
+T0059	gap	tests/write_path.rs::only_the_write_channel_calls_the_raw_write	闸只扫 .write_at；fs::write/rename/remove_file/create_new/set_len 等持久化写原语未纳入，platform 外新增一条写路径可漏过
+T0060	gap	src/app/cli/mod.rs::check	“未写任何字节”类措辞出现在 report/text.rs 与 cli/mod.rs 两处，无“只能由结果呈现器声明”的扫描
+T0061	mapped	tests/write_path.rs::only_the_write_channel_calls_the_raw_write	表写入经 WriteChannel.write；.write_at 仅允许 write.rs 与 platform，等价于“表写走受控入口”
+T0062	obsolete	src/app/execute/write.rs::WriteChannel	当前不存在 off-plan 写：表写、回滚、undo 都经同一 WriteChannel，无需单独登记离计划写点
+T0063	obsolete	src/app/execute/mod.rs::ExecError	旧 UnsupportedReason 枚举已删，Unsupported 改为携带 String；Refusal 变体可达性另由 refusal_surface/exit_codes 覆盖
+T0064	mapped	src/app/execute/mod.rs::Outcome	Outcome 字段私有、仅命名构造器可建；Partial 语义由 NeedsRecovery 表示，tests/ui.rs::compile_failures 的 outcome_cannot_be_forged 钉住唯一构造
+T0065	gap	crates/core/src/record/recover.rs::Disposition	Disposition/replay 各变体的生产可达性无 census；invariants 只覆盖整记录 Discard 一条路径
+T0066	obsolete	crates/core/src/record/recover.rs::CleanupPermit	旧 NoPermitReason 枚举已删；许可由 CleanupPermit 单点签发，无“无许可原因”变体可枚举
+T0067	obsolete	src/app/execute/transaction.rs::commit	旧 CommitRefusal 枚举已删，提交失败走 ExecError/Outcome
+T0068	obsolete	src/app/execute/mod.rs::ExecError	旧 CleanupError 两变体枚举已删，清理失败并入 ExecError::Record/Io
+T0069	obsolete	src/app/execute/transaction.rs::commit	旧 RecoveryEngine::commit(Evidence...) 调用点不存在，无“commit 调用者传入可识别值”的对象
+T0070	mapped	tests/generated_docs.rs::root_docs_belong_to_a_registered_class	docs 根条目必须落在 generated/BILINGUAL/MONOLINGUAL 登记类；generated_docs_match_their_sources 另钉住路径生成单一来源
+T0071	obsolete	tests/case_runner.rs::every_case_matches_its_observable_result	tests/wsl 脚本套件与其“逐脚本事实习得”已整体移除，无 wsl_runner 模块
+T0072	gap	src/platform/linux/carrier/manifest.rs::resolve	“cannot read {}”措辞同时出现在 app/cli/mod.rs、carrier/manifest.rs 以及 platform/linux/occupancy.rs，无“错误句只在 support 一处”的闸
+T0073	gap	crates/core/src/record/frame.rs::FrameKind	FrameKind 的 as_byte 与 from_byte 是两张手写 match 表，无“编码/解码同表生成”的闸
+T0074	gap	crates/core/src/record/frame.rs::FrameKind	无 tag 表反向检查的匹配器
+T0075	gap	tests/support/mod.rs::code_only	code_only 会空格化 raw string，但无任何测试证明 r#"..."# 内内容被忽略，扫描器正确性无负向控制
+T0076	gap	crates/core/src/table/mbr/primary.rs::MBR_ENTRY_BASE	446 只以 MBR_ENTRY_BASE 常量存在于 primary.rs，但无闸禁止其他文件再写 446；测试里也有独立 446 fixture
+T0077	gap	crates/core/src/geometry/units.rs::sectors_floor	512/MiB 字面量无基线扫描；units 提供类型化换算但未禁止散落常量
+T0078	gap	crates/core/src/geometry/units.rs::sectors_floor	无数字基线匹配器
+T0079	gap	src/platform/linux/carrier/manifest.rs::resolve	无措辞二次副本检测
+T0080	gap	crates/core/src/table/mbr/primary.rs::MBR_ENTRY_BASE	无 MBR 偏移二次副本检测
+T0081	gap	src/app/decide/plan/refusal.rs::describe	refusal 文案集中在 refusal.rs，但报告句散在 report/text.rs，无“每句唯一属主”扫描
+T0082	gap	src/app/report/text.rs::recovery	无诊断句握手的正向/负向检测
+T0083	gap	tests/support/mod.rs::code_only	多个测试重复定义 non_test_code/rust_sources/relative_path（grep 命中多份），无“扫描原语只在 tests/support”闸
+T0084	gap	src/platform/linux/tools.rs::executable	外部工具启动点分布在 tools.rs/mount.rs/carrier/qemu.rs/unix/process.rs，无“只经注册表/唯一 runner”闸
+T0085	gap	src/platform/linux/tools.rs::executable	无闸禁止 tools.rs 之外出现工具名字面量；layer_direction 只在 platform 子树外禁用
+T0086	gap	src/app/execute/digest.rs::hash_region	无 host_usize 类单一换算点；src 中有 31 处裸 as usize（grep 计数），无登记/扫描
+T0087	gap	tests/support/mod.rs::code_only	无宽度换算匹配器
+T0088	gap	tests/support/mod.rs::code_only	无锚点/行号容错 census
+T0089	gap	tests/support/mod.rs::code_only	无逐字重复免锚检查
+T0090	gap	tests/support/mod.rs::code_only	无悬空登记检查
+T0091	gap	src/app/execute/digest.rs::hash_region	无“换算函数唯一定义”对象（host_usize 不存在）
+T0092	gap	tests/support/mod.rs::code_only	code_only 存在但未用于 cast census，注释剥离与 cast 扫描未连接
+T0093	gap	tests/support/mod.rs::code_only	无 cast census，空白容忍无从断言
+T0094	gap	tests/support/mod.rs::code_only	无 cast census，注释中 host_usize 不路由的断言不存在
+T0095	gap	src/app/execute/write.rs::WriteChannel	当前树无 transmute（grep 零命中）但也无禁止闸，新增即无保护
+T0096	gap	src/app/execute/write.rs::WriteChannel	无 as _ 通配转换 census
+T0097	gap	tests/support/mod.rs::code_only	无换算 census 匹配器
+T0098	gap	tests/support/mod.rs::code_only	无等写法识别
+T0099	gap	src/app/execute/digest.rs::hash_region	无“每次换算调用都处理失败”的 census
+T0100	gap	tests/support/mod.rs::code_only	无匹配器
+T0101	gap	tests/support/mod.rs::code_only	无匹配器
+T0102	gap	tests/support/mod.rs::code_only	无匹配器

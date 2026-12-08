@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.86s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/deps/diskedit-63c41291487d39ef)
+
+running 1 test
+test app::execute::undo::tests::a_partial_move_without_a_table_write_is_refused_by_replay ... FAILED
+
+failures:
+
+---- app::execute::undo::tests::a_partial_move_without_a_table_write_is_refused_by_replay stdout ----
+
+thread 'app::execute::undo::tests::a_partial_move_without_a_table_write_is_refused_by_replay' (43614) panicked at src/app/execute/undo/tests.rs:425:9:
+irreversible=true 应包含 no table write to complete：Some("the record holds no restorable preimage; keep it for inspection and use `release` only after confirming the target's state")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    app::execute::undo::tests::a_partial_move_without_a_table_write_is_refused_by_replay
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 269 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`

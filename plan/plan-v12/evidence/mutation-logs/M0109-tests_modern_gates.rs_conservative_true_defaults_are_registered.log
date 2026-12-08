@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.00s
+[1m[92m     Running[0m tests/modern_gates.rs (target/debug/deps/modern_gates-2ab838270ec01a7c)
+
+running 1 test
+test conservative_true_defaults_are_registered ... FAILED
+
+failures:
+
+---- conservative_true_defaults_are_registered stdout ----
+
+thread 'conservative_true_defaults_are_registered' (65170) panicked at tests/modern_gates.rs:305:5:
+assertion `left == right` failed: unwrap_or(true) 的站点与登记不一致；新增站点必须说明为什么缺证据时按“成立”处理
+  left: ["src/app/execute/transaction.rs", "src/app/mod.rs", "src/app/observe/new.rs"]
+ right: ["src/app/execute/transaction.rs", "src/app/observe/new.rs"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    conservative_true_defaults_are_registered
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.06s
+
+[1m[91merror[0m: test failed, to rerun pass `--test modern_gates`

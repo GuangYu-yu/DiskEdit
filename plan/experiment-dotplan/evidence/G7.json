@@ -1,0 +1,28 @@
+{
+ "name": "G7",
+ "kind": "test",
+ "command": "cargo test --test contract",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:43.238081+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "ccb6a155cb9dfb4582df8b7ba9771076818e7203577dfdc085307a936a302c43",
+ "output_bytes": 648,
+ "failed_names": [],
+ "output_tail": "\nrunning 6 tests\ntest a_missing_root_is_refused_everywhere ... ok\ntest a_missing_target_is_not_an_empty_list ... ok\ntest exported_surface_has_the_documented_shape ... ok\ntest command_surface_has_sixteen_named_entries ... ok\ntest help_and_usage_choose_the_documented_process_codes ... ok\ntest outcomes_and_refusals_map_to_the_seven_codes ... ok\n\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n\n\u001b[1m\u001b[92m    Finished\u001b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.02s\n\u001b[1m\u001b[92m     Running\u001b[0m tests/contract.rs (target/debug/build/DiskEdit/1b38d67509ccc42f/out/contract-1b38d67509ccc42f)\n",
+ "passed": 6,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "e816991f4637e7e7",
+ "attempt": 2,
+ "first_ok": true,
+ "ok": true,
+ "reasons": []
+}

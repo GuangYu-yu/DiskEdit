@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.32s
+[1m[92m     Running[0m tests/release_gates.rs (target/debug/deps/release_gates-5829d4781d623f93)
+
+running 1 test
+test release_requires_discard_when_the_ranges_cannot_be_enumerated ... FAILED
+
+failures:
+
+---- release_requires_discard_when_the_ranges_cannot_be_enumerated stdout ----
+
+thread 'release_requires_discard_when_the_ranges_cannot_be_enumerated' (25203) panicked at tests/release_gates.rs:198:9:
+an unenumerable record must not be released silently, got Execute { plan: Plan { steps: [Step { kind: RecoverRecords { mode: Release { discard_replay: false } }, regions: [] }], digest: [58, 48, 166, 144, 52, 198, 204, 116, 159, 101, 93, 136, 55, 40, 158, 39, 129, 16, 204, 228, 131, 113, 85, 41, 172, 193, 115, 71, 71, 17, 99, 62], identity: Some(Fingerprint { strength: Strong, bytes: [66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66, 66], declared: false }), request: None, occupancy: None, stamp: None, geometry: [] }, note: "released the recovery record without touching the target" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    release_requires_discard_when_the_ranges_cannot_be_enumerated
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test release_gates`

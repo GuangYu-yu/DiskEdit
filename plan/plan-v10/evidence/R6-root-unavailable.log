@@ -1,0 +1,8 @@
+executor: local sandbox (uid 0, non-interactive)
+command: modprobe loop; ls /dev/loop-control; losetup -f
+result:
+  zsh:1: command not found: modprobe
+  ls: cannot access '/dev/loop-control': No such file or directory
+  losetup: cannot find an unused loop device: No such file or directory
+conclusion: 本地无 loop 设备与 modprobe，real_kernel 根套件无法执行；
+R6 的真机执行证据必须由 CI root job 产出，故 R6 保持 open。

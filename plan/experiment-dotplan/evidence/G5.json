@@ -1,0 +1,28 @@
+{
+ "name": "G5",
+ "kind": "test",
+ "command": "cargo test --test refusal_surface",
+ "exit_code": 0,
+ "commit": "560df1ece320d83d250ab3aa98944199059ce009",
+ "tree": "b4ecb934d4e686ee",
+ "gates": "",
+ "time": "2026-12-06T23:42:42.479196+00:00",
+ "env": {
+  "platform": "Linux-5.15.120.byteatom-ck.16-x86_64-with-glibc2.39",
+  "python": "3.14.8",
+  "cwd": "/workspace"
+ },
+ "output_sha256": "cc99430adfa49665c17b1939a28b762cfb6d88b296d6898bfa1c3f80c2ea1748",
+ "output_bytes": 407,
+ "failed_names": [],
+ "output_tail": "\nrunning 1 test\ntest every_refusal_variant_is_constructed_outside_the_declaration ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n\n\n\u001b[1m\u001b[92m    Finished\u001b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.05s\n\u001b[1m\u001b[92m     Running\u001b[0m tests/refusal_surface.rs (target/debug/build/DiskEdit/c9858186283b5f12/out/refusal_surface-c9858186283b5f12)\n",
+ "passed": 1,
+ "failed": 0,
+ "ignored": 0,
+ "schema": "gate.py/1",
+ "digest": "8c1e3fd9fa09869f",
+ "attempt": 2,
+ "first_ok": true,
+ "ok": true,
+ "reasons": []
+}

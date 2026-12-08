@@ -1,0 +1,9 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.94s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/DiskEdit/f0af15df4befc330/out/diskedit-f0af15df4befc330)
+
+running 1 test
+test app::lvm::tests::a_pv_with_multiple_lvs_requires_an_explicit_selection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 269 filtered out; finished in 0.00s
+

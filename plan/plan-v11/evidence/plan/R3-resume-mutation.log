@@ -1,0 +1,22 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/workspace)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.91s
+[1m[92m     Running[0m tests/fault_injection.rs (target/debug/build/DiskEdit/13685764feb16958/out/fault_injection-13685764feb16958)
+
+running 1 test
+test an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes ... FAILED
+
+failures:
+
+---- an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes stdout ----
+
+thread 'an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes' (19927) panicked at tests/fault_injection.rs:798:5:
+续跑应完成：Some("the record already holds table preimages but the copy is not finished")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.43s
+
+[1m[91merror[0m: test failed, to rerun pass `--test fault_injection`

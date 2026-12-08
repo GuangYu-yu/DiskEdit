@@ -1,0 +1,3 @@
+KILLED M0705 tests/fault_injection.rs::a_target_that_changed_since_the_plan_is_not_written exit=101 1227 ms contracts=2
+mutants killed=53 survived=4 error=0; oracle runs=186; mapped covered=183/205; uncovered=22
+UNCOVERED T0009,T0012,T0013,T0015,T0025,T0031,T0039,T0045,T0064,T0070,T0075,T0083,T0127,T0128,T0184,T0195,T0246,T0252,T0290,T0304,T0334,T0400

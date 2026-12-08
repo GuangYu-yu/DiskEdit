@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.29s
+[1m[92m     Running[0m tests/record_site.rs (target/debug/deps/record_site-b57305416fe2a8b8)
+
+running 1 test
+test linux::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block ... FAILED
+
+failures:
+
+---- linux::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block stdout ----
+
+thread 'linux::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block' (42744) panicked at tests/record_site.rs:196:9:
+assertion `left == right` failed: FIFO 不算记录，也不能把读取挂住
+  left: Contents([])
+ right: NotARecoveryFile
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    linux::a_fifo_at_the_record_path_is_not_a_record_and_does_not_block
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test record_site`

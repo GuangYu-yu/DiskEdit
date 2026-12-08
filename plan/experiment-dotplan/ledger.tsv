@@ -1,0 +1,11 @@
+# 项	步	状态	证据	说明
+R1-occupancy	S1	closed	.plan/evidence/receipt.json	/proc 读失败不再折成空闲；占用三态只留一个判据
+R2-gpt	S2	closed	.plan/evidence/receipt.json	GPT 主数组位置锚定 LBA 2；add_slot 从当前容器推出可用区间
+R3-online	S3	closed	.plan/evidence/receipt.json	在线扩缩先落不可逆意图；replay 只回放表区原像
+I2-align	S4	closed	.plan/evidence/receipt.json	对齐不得把扩请求变成缩请求
+I3-no-fs	S4	closed	.plan/evidence/receipt.json	--fs-only 与 --no-fs 互斥
+I5-refusal	S5	closed	.plan/evidence/receipt.json	计划装配错误拆成独立拒绝变体
+I6-lvm	S6	closed	.plan/evidence/receipt.json	PV 扩容判 pv_size；缩容后读回
+I8-property	S6	closed	.plan/evidence/receipt.json	没有回读出口的属性在写入前拒绝
+I9-transaction	S7	closed	.plan/evidence/receipt.json	完成帧只能追加一次
+PLAN-gate	S0	closed	.plan/evidence/receipt.json	tests/plan_contract.rs 要求规划文件存在

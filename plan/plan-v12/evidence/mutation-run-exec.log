@@ -1,0 +1,6 @@
+KILLED M0409 tests/records_four_states.rs::list_reports_an_absent_record_as_empty exit=101 1152 ms contracts=1
+SURVIVED M0503 src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay exit=0 800 ms contracts=0
+KILLED M0601 tests/fault_injection.rs::a_step_cannot_mint_a_second_write_token exit=101 1185 ms contracts=1
+SURVIVED M0602 tests/fault_injection.rs::a_clean_run_commits_and_cleans_the_record exit=0 1513 ms contracts=0
+KILLED M0603 tests/fault_injection.rs::a_failed_source_read_changes_nothing_and_reports_no_mutation exit=101 1019 ms contracts=1
+M0604: old 片段命中 3 次，要求恰好 1 次：src/platform/linux/carrier/protocol.rs

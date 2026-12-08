@@ -1,0 +1,4 @@
+KILLED M1003 tests/fault_injection.rs::the_table_preimage_is_recorded_before_the_table_write exit=101 1625 ms contracts=1
+KILLED M1006 src/app/execute/undo/tests.rs::a_partial_move_without_a_table_write_is_refused_by_replay exit=101 946 ms contracts=1
+mutants killed=67 survived=9 error=1; oracle runs=206; mapped covered=197/205; uncovered=8
+UNCOVERED T0009,T0015,T0031,T0039,T0070,T0075,T0083,T0334

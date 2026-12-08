@@ -1,0 +1,27 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+[1m[92m     Running[0m tests/modern_gates.rs (target/debug/deps/modern_gates-2ab838270ec01a7c)
+
+running 1 test
+test code_only_blanks_raw_and_prefixed_literals ... FAILED
+
+failures:
+
+---- code_only_blanks_raw_and_prefixed_literals stdout ----
+
+thread 'code_only_blanks_raw_and_prefixed_literals' (45235) panicked at tests/modern_gates.rs:234:5:
+raw string 内容应被抹掉：                    
+                             
+fn real() { let a = r#"fn hidden() {}"#; }
+fn more() { let b = br"fn binary() {}"; let c = b'x'; }
+fn quoted() -> &'static str { "fn ordinary() {}" }
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    code_only_blanks_raw_and_prefixed_literals
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test modern_gates`

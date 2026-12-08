@@ -1,0 +1,33 @@
+[1m[33mwarning[0m[1m: unused variable: `platform`[0m
+  [1m[94m--> [0msrc/app/cli/mod.rs:25:22
+   [1m[94m|[0m
+[1m[94m25[0m [1m[94m|[0m pub fn dispatch_with(platform: &dyn Platform, args: impl IntoIterator<Item = OsString>) -> u8 {
+   [1m[94m|[0m                      [1m[33m^^^^^^^^[0m [1m[33mhelp: if this is intentional, prefix it with an underscore: `_platform`[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m: `DiskEdit` (lib) generated 1 warning (run `cargo fix --lib -p DiskEdit` to apply 1 suggestion)
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+[1m[92m     Running[0m tests/cli_guards.rs (target/debug/deps/cli_guards-b23ea26d0e39c5c8)
+
+running 1 test
+test check_refusals_name_the_partition_and_write_nothing ... FAILED
+
+failures:
+
+---- check_refusals_name_the_partition_and_write_nothing stdout ----
+
+thread 'check_refusals_name_the_partition_and_write_nothing' (10518) panicked at tests/cli_guards.rs:109:5:
+assertion `left == right` failed: 
+  left: 1
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    check_refusals_name_the_partition_and_write_nothing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.16s
+
+[1m[91merror[0m: test failed, to rerun pass `--test cli_guards`

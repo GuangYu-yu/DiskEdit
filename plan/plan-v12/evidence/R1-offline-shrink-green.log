@@ -1,0 +1,14 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+[1m[92m     Running[0m tests/online.rs (target/debug/build/DiskEdit/934b249064ebac9b/out/online-934b249064ebac9b)
+
+running 7 tests
+test an_offline_ext_shrink_is_verified_against_the_landing ... ok
+test an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools ... ok
+test an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table ... ok
+test offline_ext_shrink_above_the_probed_minimum_plans_the_shrink ... ok
+test offline_ext_shrink_below_the_probed_minimum_is_refused_before_any_write ... ok
+test offline_ext_shrink_with_an_unreadable_minimum_is_refused_as_unknown ... ok
+test an_unreadable_offline_ext_shrink_landing_is_partial ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.57s
+

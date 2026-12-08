@@ -1,0 +1,9 @@
+# 本项目门禁；由 .plan/契约.md 的 Done 引用。命令与 CI 使用的同一条。
+G1	model	test	251			cargo test -p DiskEdit --lib
+G2	model	test	221			cargo test -p diskedit-core --lib
+G3	model	lint	1			cargo clippy --workspace --all-targets --all-features -- -D warnings
+G4	model	lint	1			cargo fmt --all --check -- --verbose
+G5	model	test	1			cargo test --test refusal_surface
+G6	model	test	7			cargo test --test plan_contract
+G7	model	test	6			cargo test --test contract
+G8	model	test	3			cargo test --test invariants

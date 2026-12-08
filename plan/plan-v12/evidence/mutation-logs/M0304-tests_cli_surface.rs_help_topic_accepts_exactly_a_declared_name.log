@@ -1,0 +1,24 @@
+[1m[92m   Compiling[0m DiskEdit v0.0.0 (/tmp/mutant-tree)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1.16s
+[1m[92m     Running[0m tests/cli_surface.rs (target/debug/deps/cli_surface-75cac9ca6c1e1bad)
+
+running 1 test
+test help_topic_accepts_exactly_a_declared_name ... FAILED
+
+failures:
+
+---- help_topic_accepts_exactly_a_declared_name stdout ----
+
+thread 'help_topic_accepts_exactly_a_declared_name' (17205) panicked at tests/cli_surface.rs:267:5:
+assertion `left == right` failed: 多余位置参数应退 2：
+  left: 0
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    help_topic_accepts_exactly_a_declared_name
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.04s
+
+[1m[91merror[0m: test failed, to rerun pass `--test cli_surface`
