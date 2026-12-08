@@ -7,8 +7,12 @@ pub mod program;
 
 pub use attrs::{UuidSupport, label_problem, label_program, uuid_program, uuid_support};
 pub use catalog::{
-    LabelParse, LabelReadback, MountNeed, OnlineGrow, Profile, ShrinkFloor, Support, Verb,
-    online_grow, online_shrink, profile,
+    Arg, ArgSpec, LOSETUP_STEP, LVM_LV_EXTEND, LVM_LV_REPORT, LVM_PV_REPORT, LVM_PV_RESIZE,
+    LVM_VG_REPORT, LabelParse, LabelReadback, MOUNT_STEP, MinSizeParse, MountNeed, MoveRepair,
+    OnlineGrow, ProbeTarget, Profile, PropertyArg, PropertyTemplate, SWAP_REBUILD_STEP,
+    ShrinkFloor, ShrinkPrecondition, SizeParse, SizeReadback, Step, Support, UMOUNT_STEP,
+    UuidParse, UuidRead, UuidWrite, Verb, lvm_observation_programs, mkfs_invocation, online_grow,
+    online_shrink, profile,
 };
 pub use profile::{ContentKind, FsKind, MkfsKind};
-pub use program::{Access, Determinism, Program};
+pub use program::{Access, Determinism, Program, ProgramKind};

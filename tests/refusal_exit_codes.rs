@@ -9,7 +9,7 @@ use std::path::Path;
 
 use diskedit::app::decide::Refusal;
 use diskedit::app::report::exit;
-use diskedit_core::fs::Program;
+use diskedit_core::fs::{Program, ProgramKind};
 
 mod support;
 
@@ -97,7 +97,7 @@ const REGISTRY: &[RegistryEntry] = &[
         requested: 0,
     }),
     ("ToolMissing", || Refusal::ToolMissing {
-        program: Program::E2fsck,
+        program: Program::from_kind(ProgramKind::E2fsck),
     }),
     ("PlatformCannotRunTools", || {
         Refusal::PlatformCannotRunTools { why: String::new() }

@@ -155,7 +155,9 @@ fn registered_names_are_unique() {
 #[test]
 fn each_name_is_registered_at_its_owning_file() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sources = rust_sources(base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    let sources = support::rust_sources(base, false, &mut errors)
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     audit(MINT_POINTS, &sources, base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
 }
 
@@ -245,15 +247,6 @@ fn audit(
     } else {
         Err(errors)
     }
-}
-
-/// 生产源码：`src` 与各 crate 的 `src`；读不到任何一处都是错误，不当作空。
-fn rust_sources(base: &Path) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
-    let mut errors = Vec::new();
-    let roots = support::root_src_and_crate_srcs(base, &mut errors);
-    let mut files = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())?;
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(files)
 }
 
 /// 按类别统计登记名的定义次数。

@@ -237,7 +237,9 @@ const SITES: &[Site] = &[
 #[test]
 fn every_probe_consumer_is_registered_in_a_refusal_direction() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sources = rust_sources(base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    let sources = support::rust_sources(base, false, &mut errors)
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     audit(&sources, base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
 }
 
@@ -346,13 +348,4 @@ fn count_snapshot_field_reads(code: &str) -> usize {
         from = absolute + marker.len();
     }
     count
-}
-
-/// 生产源码：`src` 与各 crate 的 `src`；读不到任何一处都是错误，不当作空。
-fn rust_sources(base: &Path) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
-    let mut errors = Vec::new();
-    let roots = support::root_src_and_crate_srcs(base, &mut errors);
-    let mut files = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())?;
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(files)
 }

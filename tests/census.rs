@@ -12,7 +12,7 @@
 //! 类型表达不了的部分：编译器只在具体使用点报类型错误，无法阻止后人把派生重新加回
 //! 类型定义上；派生面与显式构造子用法由本文本闸登记。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod support;
 
@@ -45,7 +45,9 @@ const NON_IDENTITY_ACCESSORS: &[&str] = &[
 #[test]
 fn identity_types_do_not_derive_equality_and_are_not_compared_by_operator() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sources = rust_sources(base).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let mut errors = Vec::new();
+    let sources = support::rust_sources(base, true, &mut errors)
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     let mut errors = Vec::new();
     for (path, source) in &sources {
         audit(path, source, &mut errors);
@@ -77,7 +79,7 @@ fn identity_acceptance_lives_in_one_predicate() {
 }
 
 fn audit_acceptance_split(path: &Path, source: &str, errors: &mut Vec<String>) {
-    let code = support::code_only(&non_test_code(source));
+    let code = support::code_only(&support::non_test_code(source));
     let relative = path
         .strip_prefix(env!("CARGO_MANIFEST_DIR"))
         .unwrap_or(path)
@@ -121,7 +123,7 @@ fn occupied_end_past_usable_is_checked_only_in_last_usable() {
 }
 
 fn audit_usable_boundary(path: &Path, source: &str, errors: &mut Vec<String>) {
-    let code = support::code_only(&non_test_code(source));
+    let code = support::code_only(&support::non_test_code(source));
     let relative = path
         .strip_prefix(env!("CARGO_MANIFEST_DIR"))
         .unwrap_or(path)
@@ -199,18 +201,6 @@ fn function_bodies(code: &str) -> Vec<(&str, &str)> {
         rest = &after[at + body.len() + 2..];
     }
     bodies
-}
-
-/// 裁掉 `#[cfg(test)] mod tests` 之后的测试夹具代码。
-fn non_test_code(source: &str) -> String {
-    let mut out = Vec::new();
-    for line in source.lines() {
-        if line.trim_start().starts_with("mod tests") {
-            break;
-        }
-        out.push(line);
-    }
-    out.join("\n")
 }
 
 fn audit(path: &Path, source: &str, errors: &mut Vec<String>) {
@@ -320,8 +310,8 @@ fn verification_paths_never_default_to_passing() {
         .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     let mut errors = Vec::new();
     for (path, source) in &sources {
-        let relative = relative_path(base, path);
-        let code = support::code_only(&non_test_code(source));
+        let relative = support::relative_path(base, path);
+        let code = support::code_only(&support::non_test_code(source));
         if code.contains("unwrap_or(1)") {
             errors.push(format!(
                 "{relative} 用 `unwrap_or(1)` 为缺失的核对依据补默认值；读不到依据必须拒绝"
@@ -362,8 +352,8 @@ fn recorded_preimage_integrity_lives_in_one_core_predicate() {
         .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     let mut errors = Vec::new();
     for (path, source) in &sources {
-        let relative = relative_path(base, path);
-        let code = support::code_only(&non_test_code(source));
+        let relative = support::relative_path(base, path);
+        let code = support::code_only(&support::non_test_code(source));
         for needle in ["content_digest16", "preimage.digest", "region.digest"] {
             if code.contains(needle) {
                 errors.push(format!(
@@ -397,8 +387,8 @@ fn external_tool_outcomes_are_three_state_and_deadline_bound() {
     let mut errors = Vec::new();
     let mut definitions = 0;
     for (path, source) in &sources {
-        let relative = relative_path(base, path);
-        let code = support::code_only(&non_test_code(source));
+        let relative = support::relative_path(base, path);
+        let code = support::code_only(&support::non_test_code(source));
         definitions += code.matches("enum ToolOutcome").count();
         for (needle, why) in [
             ("code: Option<i32>", "退出码又被折回可缺失的两态"),
@@ -436,8 +426,8 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
         .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     let mut recover_definitions = 0;
     for (path, source) in &sources {
-        let relative = relative_path(base, path);
-        let code = support::code_only(&non_test_code(source));
+        let relative = support::relative_path(base, path);
+        let code = support::code_only(&support::non_test_code(source));
         if code.contains("with_stamp") {
             errors.push(format!(
                 "{relative} 重新引入了事后绑定整表摘要的 `with_stamp`；摘要必须在 `Plan::write` 构造期给出"
@@ -470,20 +460,4 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
         "写计划摘要凭据回潮：\n{}",
         errors.join("\n")
     );
-}
-
-fn relative_path(base: &Path, path: &Path) -> String {
-    path.strip_prefix(base)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
-/// 生产源码：`src`、`tests` 与各 crate 的 `src`；读不到任何一处都是错误，不当作空。
-fn rust_sources(base: &Path) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
-    let mut errors = Vec::new();
-    let roots = support::root_src_tests_and_crate_srcs(base, &mut errors);
-    let mut files = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())?;
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(files)
 }

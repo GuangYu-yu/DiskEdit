@@ -7,7 +7,7 @@
 //! 落成一条内容属性步骤交给文件系统执行路径；任何越界或形态不符都在写盘之前拒绝。
 
 use diskedit_core::fs::{
-    ContentKind, FsKind, LabelReadback, Support, catalog, label_problem, uuid_support,
+    ContentKind, LabelReadback, MoveRepair, Support, catalog, label_problem, uuid_support,
 };
 use diskedit_core::table::Guid;
 use diskedit_core::table::create::Segment;
@@ -124,10 +124,12 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     repair::append_protective(&mut segments, repaired.protective_mbr);
     // 平移后 NTFS 的 HiddenSectors 必须跟着改；内容类型取自本次观察，读不出
     // 内容（未识别）时不改，保持与原分区一致的保守行为。
-    let ntfs = snapshot
-        .view
-        .find(number)
-        .is_some_and(|partition| partition.content == ContentKind::Filesystem(FsKind::Ntfs));
+    let ntfs = snapshot.view.find(number).is_some_and(|partition| {
+        matches!(
+            catalog::profile(partition.content).move_repair,
+            MoveRepair::NtfsHiddenSectors
+        )
+    });
     let data_region = match region_of(new_start, new_end, *sector_size) {
         Ok(range) => range,
         Err(refusal) => return Decision::Refuse(refusal),

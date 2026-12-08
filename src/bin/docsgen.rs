@@ -483,7 +483,7 @@ fn capability_matrix() -> String {
     out.push_str("\n## Programs\n\nExternal programs the catalogue refers to, by identity:\n\n");
     let programs: Vec<String> = Program::ALL
         .iter()
-        .map(|program| format!("`{program:?}`"))
+        .map(|program| format!("`{:?}`", program.kind()))
         .collect();
     out.push_str(&programs.join(", "));
     let writable = diskedit::platform::WRITING_HOSTS.join(", ");

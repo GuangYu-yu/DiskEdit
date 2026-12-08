@@ -85,11 +85,18 @@ pub(super) fn own_mountinfo() -> PlatformResult<Vec<MountEntry>> {
 
 /// 其他可读挂载命名空间的 `mountinfo`。
 ///
-/// 进程已退出（`NotFound`）正常跳过；`mountinfo` 存在却读不出来是"查询失败"，上行
-/// 为错误，由调用方转成 `Unknown`——不能静默跳过，否则跨命名空间的占用会被读成空闲。
+/// 进程在枚举与读取之间退出时，`procfs` 可能返回 `NotFound`，也可能对退出中的
+/// 进程返回 `InvalidInput`。读取失败后重新检查进程状态：已经消失或成为僵尸的进程
+/// 跳过；仍存活却读不出来是"查询失败"，上抛为错误，由调用方转成 `Unknown`——
+/// 不能静默跳过，否则跨命名空间的占用会被读成空闲。
 pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
+    other_mountinfo_at(Path::new("/proc"), std::process::id())
+}
+
+/// 枚举 `proc_root` 下的进程；测试用临时目录注入退出态与不可读的 mountinfo。
+fn other_mountinfo_at(proc_root: &Path, self_pid: u32) -> PlatformResult<Vec<NamespaceMounts>> {
     let entries =
-        std::fs::read_dir("/proc").map_err(|error| PlatformError::io(Path::new("/proc"), error))?;
+        std::fs::read_dir(proc_root).map_err(|error| PlatformError::io(proc_root, error))?;
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -98,23 +105,114 @@ pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if pid == std::process::id() {
+        if pid == self_pid {
             continue;
         }
-        let path = Path::new("/proc").join(&name).join("mountinfo");
+        let directory = proc_root.join(&name);
+        let path = directory.join("mountinfo");
         match read_mountinfo(&path) {
             Ok(entries) => found.push((Some(pid), entries)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) if process_exited(&directory) => {}
             Err(error) => return Err(PlatformError::io(&path, error)),
         }
     }
     Ok(found)
 }
 
+/// `/proc/<pid>` 已不存在，或进程已是僵尸/退出态。
+///
+/// 僵尸仍保留 `/proc/<pid>` 目录，但已经没有可查询的挂载命名空间；只看目录是否
+/// 存在会把它误判成“仍活着但读取失败”。`exists()` 会吞掉权限与 I/O 错误，因此
+/// 这里只把确定的退出证据当成消失，其余状态继续按读取失败上抛。
+fn process_exited(directory: &Path) -> bool {
+    match std::fs::metadata(directory) {
+        Ok(_) => {}
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    }
+    let Ok(stat) = std::fs::read_to_string(directory.join("stat")) else {
+        return false;
+    };
+    process_state(&stat).is_some_and(|state| matches!(state, b'Z' | b'X' | b'x'))
+}
+
+/// 从 `/proc/<pid>/stat` 取出进程状态；`comm` 可包含空格与右括号，故从最后一个
+/// 右括号之后解析。
+fn process_state(stat: &str) -> Option<u8> {
+    let close = stat.rfind(')')?;
+    stat[close + 1..]
+        .split_whitespace()
+        .next()
+        .and_then(|field| field.as_bytes().first().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::linux::testutil::temporary_root;
+
+    #[test]
+    fn an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped() {
+        let root = temporary_root("procfs-enumerate");
+        let proc_root = root.join("proc");
+        let live = proc_root.join("243");
+        std::fs::create_dir_all(live.join("mountinfo")).expect("不可读 mountinfo 可建");
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) R 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("存活状态可写");
+        let error = other_mountinfo_at(&proc_root, 1).expect_err("存活进程不可读必须上抛");
+        assert!(error.to_string().contains("mountinfo"), "{error}");
+
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) Z 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("僵尸状态可写");
+        assert!(
+            other_mountinfo_at(&proc_root, 1)
+                .expect("退出进程应跳过")
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_process_that_exited_is_skipped_but_an_unreadable_live_one_is_not() {
+        let root = temporary_root("procfs-gone");
+        let gone = root.join("999999");
+        assert!(
+            process_exited(&gone),
+            "目录已经消失时，EINVAL 与 NotFound 都属于进程退出竞态"
+        );
+
+        let live = root.join("live");
+        std::fs::create_dir_all(&live).expect("进程目录可建");
+        assert!(
+            !process_exited(&live),
+            "没有退出证据时，读取故障不能被吞成空闲"
+        );
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) R 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("存活状态可写");
+        assert!(!process_exited(&live), "运行中的进程不能跳过");
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) Z 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("僵尸状态可写");
+        assert!(process_exited(&live), "僵尸进程没有可查询的挂载命名空间");
+
+        let unreadable = live.join("mountinfo");
+        std::fs::create_dir_all(&unreadable).expect("用目录制造读取失败");
+        assert!(
+            read_mountinfo(&unreadable).is_err(),
+            "夹具必须真的让 mountinfo 读取失败"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
 
     #[test]
     fn mount_source_eq_decodes_escape_slash_and_canonicalizes_both_sides() {

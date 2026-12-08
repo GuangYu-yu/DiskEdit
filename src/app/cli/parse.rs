@@ -76,7 +76,12 @@ fn command_tokens(args: &[String], name: &str) -> Result<Tokens, UsageError> {
             }
         }
     }
-    Tokens::scan(args, &values, &switches)
+    let hyphen_slots: &[usize] = match name {
+        // SIZE 槽位接受以 `-` 开头的相对尺寸；其余位置上的单横线记号是旗标笔误。
+        "resize" => &[1],
+        _ => &[],
+    };
+    Tokens::scan(args, &values, &switches, hyphen_slots)
 }
 
 /// 解析一条命令：路由与解析器都取自命令面声明。
@@ -851,6 +856,7 @@ impl Tokens {
         args: &[String],
         value_flags: &[&str],
         bool_flags: &[&str],
+        hyphen_slots: &[usize],
     ) -> Result<Self, UsageError> {
         let mut positionals = Vec::new();
         let mut options: Vec<(String, String)> = Vec::new();
@@ -883,9 +889,17 @@ impl Tokens {
                         Some(value) => value,
                         None => {
                             index += 1;
-                            args.get(index)
+                            let value = args
+                                .get(index)
                                 .cloned()
-                                .ok_or_else(|| UsageError::new(format!("{name} needs a value")))?
+                                .ok_or_else(|| UsageError::new(format!("{name} needs a value")))?;
+                            // 值旗标的取值不得是另一个旗标：`--name --align=none` 是
+                            // 漏写取值，不是把 `--align=none` 当成名字。需要以 `-`
+                            // 开头的值时用 `--name=--value` 的内联形式。
+                            if value.starts_with('-') && value != "-" {
+                                return Err(UsageError::new(format!("{name} needs a value")));
+                            }
+                            value
                         }
                     };
                     push_option(&mut options, name, value)?;
@@ -894,6 +908,14 @@ impl Tokens {
                 }
                 index += 1;
                 continue;
+            }
+            // 单横线记号只在 SIZE 槽位或 `--` 之后才是值；其余位置是旗标笔误，
+            // 必须在打开目标之前以用法错误拒绝。
+            if argument.starts_with('-')
+                && argument != "-"
+                && !hyphen_slots.contains(&positionals.len())
+            {
+                return Err(UsageError::new(format!("unknown flag `{argument}`")));
             }
             positionals.push(argument.clone());
             index += 1;

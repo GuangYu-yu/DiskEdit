@@ -398,26 +398,43 @@ fn a_torn_table_write_is_completed_to_the_postimage() {
 
 #[test]
 fn a_partial_move_without_a_table_write_is_refused_by_replay() {
-    // 数据步已经不可逆地写过，记录里却没有表区写后字节：向前完成无处可写，退回旧表
-    // 又会让自重叠搬移留下的唯一副本失去指向。保留记录，交用户重跑或显式 release。
-    let memory = Memory::with_target(vec![0xAAu8; SECTOR]);
-    let mut progress = intent_frame();
-    progress.seq = 1;
-    progress.kind = FrameKind::Progress;
-    progress.completed = true;
-    progress.irreversible = true;
-    memory.put(
-        &record_path(),
-        memory.record_bytes(&[intent_frame(), progress]),
-    );
-    let plan = confirmed(
-        RecoverMode::ReplayTableOnly,
-        vec![Region::sized(0, SECTOR as u64).unwrap()],
-    );
-    let outcome = run(&memory, Path::new("memory"), &plan);
-    assert!(!recovered(&outcome), "{:?}", outcome.reason());
-    assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
-    assert_eq!(memory.target_bytes().as_slice(), &[0xAAu8; SECTOR]);
+    // 同样没有可回写原像，帧标志决定拒绝成因：不可逆的数据搬移给出
+    // “重跑或 release”提示；没有 irreversible 标记时走通用无原像拒绝。
+    for irreversible in [true, false] {
+        let memory = Memory::with_target(vec![0xAAu8; SECTOR]);
+        let mut progress = intent_frame();
+        progress.seq = 1;
+        progress.kind = FrameKind::Progress;
+        progress.completed = true;
+        progress.irreversible = irreversible;
+        memory.put(
+            &record_path(),
+            memory.record_bytes(&[intent_frame(), progress]),
+        );
+        let plan = confirmed(
+            RecoverMode::ReplayTableOnly,
+            vec![Region::sized(0, SECTOR as u64).unwrap()],
+        );
+        let outcome = run(&memory, Path::new("memory"), &plan);
+        assert!(!recovered(&outcome), "{:?}", outcome.reason());
+        let (expected, forbidden) = if irreversible {
+            ("no table write to complete", "no restorable preimage")
+        } else {
+            ("no restorable preimage", "no table write to complete")
+        };
+        assert!(
+            outcome.reason().is_some_and(|why| why.contains(expected)),
+            "irreversible={irreversible} 应包含 {expected}：{:?}",
+            outcome.reason()
+        );
+        assert!(
+            !outcome.reason().is_some_and(|why| why.contains(forbidden)),
+            "irreversible={irreversible} 不得落入另一分支 {forbidden}：{:?}",
+            outcome.reason()
+        );
+        assert!(memory.get(&record_path()).is_some(), "拒绝后必须保留记录");
+        assert_eq!(memory.target_bytes().as_slice(), &[0xAAu8; SECTOR]);
+    }
 }
 
 #[test]

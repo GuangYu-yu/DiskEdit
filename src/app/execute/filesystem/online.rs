@@ -11,9 +11,8 @@ use crate::app::observe::records::hex16;
 use std::path::Path;
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::fs::{ContentKind, FsKind, OnlineGrow, Program, online_grow, profile};
+use diskedit_core::fs::{ContentKind, FsKind, Program, online_grow, online_shrink, profile};
 
-use super::resize::btrfs_size;
 use super::verify::{SizeDirection, verify_size};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::{MountControl, Platform, ToolOutcome};
@@ -279,80 +278,26 @@ pub(super) fn confirm_mount<P: MountControl + ?Sized>(
 
 /// 在线扩缩用的程序与参数。
 ///
-/// 程序身份取自档案表的在线列，本函数只决定它拿设备还是挂载点、以及各工具自己的
-/// 参数形态；档案表说没有在线方式时返回 `None`，不在执行层另留一份能力判断。
+/// 程序身份与参数模板都取自档案的在线列；本函数只把模板里的设备、挂载点与目标
+/// 字节数代入，不再按程序名另拼 argv。档案说没有在线方式时返回 `None`，因此
+/// "档案支持在线扩缩、执行层却没有参数形态"的分叉无法出现。
 pub(super) fn online_invocation(online: &Online<'_>) -> Option<(Program, Vec<String>)> {
-    let mount = online.mount_point.display().to_string();
-    let device = online.device.display().to_string();
     let kind = ContentKind::Filesystem(online.filesystem);
-    if online.shrink {
-        // 在线收缩要求档案允许收缩，且该内容的在线形态本身以挂载点为参数。
+    let step = if online.shrink {
+        // 在线收缩要求档案允许收缩，且该内容的在线形态本身存在。
         if !profile(kind).shrink.is_supported() {
             return None;
         }
-        return match online_grow(kind) {
-            OnlineGrow::MountPoint(Program::Btrfs) => Some((
-                Program::Btrfs,
-                vec![
-                    "filesystem".to_owned(),
-                    "resize".to_owned(),
-                    btrfs_size(online.bytes),
-                    mount,
-                ],
-            )),
-            OnlineGrow::Device(_) | OnlineGrow::MountPoint(_) | OnlineGrow::Unsupported(_) => None,
-        };
-    }
-    let program = online_grow(kind).program()?;
-    let args = match program {
-        Program::Resize2fs => vec![device],
-        Program::XfsGrowfs => vec![mount],
-        Program::Btrfs => vec![
-            "filesystem".to_owned(),
-            "resize".to_owned(),
-            "max".to_owned(),
-            mount,
-        ],
-        // 档案表给出的程序在这里还没有参数形态：返回 `None` 让执行按不支持停下，
-        // 而不是猜一份 argv。
-        Program::E2fsck
-        | Program::Dumpe2fs
-        | Program::Mke2fs
-        | Program::Tune2fs
-        | Program::Ntfsresize
-        | Program::Ntfsfix
-        | Program::Ntfslabel
-        | Program::FsckF2fs
-        | Program::ResizeF2fs
-        | Program::XfsRepair
-        | Program::XfsAdmin
-        | Program::Btrfstune
-        | Program::Fatresize
-        | Program::Fatlabel
-        | Program::FsckVfat
-        | Program::Exfatlabel
-        | Program::FsckExfat
-        | Program::Mkswap
-        | Program::Swaplabel
-        | Program::Pvs
-        | Program::Lvs
-        | Program::Vgs
-        | Program::Pvresize
-        | Program::Lvextend
-        | Program::MkfsVfat
-        | Program::MkfsExfat
-        | Program::MkfsNtfs
-        | Program::MkfsXfs
-        | Program::MkfsBtrfs
-        | Program::MkfsF2fs
-        | Program::Mount
-        | Program::Umount
-        | Program::Losetup
-        | Program::Sfdisk
-        | Program::Partx
-        | Program::Blkid => return None,
+        online_shrink(kind)?
+    } else {
+        online_grow(kind).step()?
     };
-    Some((program, args))
+    let device = online.device.display().to_string();
+    let mount = online.mount_point.display().to_string();
+    let args = step
+        .expand(Some(&device), Some(&mount), online.bytes)
+        .expect("catalog online steps carry a template for the device/mount operands");
+    Some((step.program, args))
 }
 
 /// 在线形态被拒绝的理由；与档案表保持同一句话。
@@ -405,18 +350,20 @@ pub(super) fn verify_online_size(
     platform: &dyn Platform,
     online: &Online<'_>,
 ) -> Result<(), (ExecError, bool)> {
-    let probe = if online.filesystem == FsKind::Xfs {
-        online.mount_point
-    } else {
-        online.device
-    };
     let direction = if online.shrink {
         SizeDirection::Shrink
     } else {
         SizeDirection::Grow
     };
-    verify_size(platform, online.filesystem, probe, online.bytes, direction)
-        .map_err(|error| (error, true))
+    verify_size(
+        platform,
+        online.filesystem,
+        online.device,
+        Some(online.mount_point),
+        online.bytes,
+        direction,
+    )
+    .map_err(|error| (error, true))
 }
 /// 本机没有在线工具时交给虚拟机载体；没有载体就按"不支持"拒绝，而不是照常尝试。
 pub(super) fn run_online_carrier(
@@ -487,7 +434,7 @@ pub(super) fn run_online_carrier(
 mod tests {
     use std::path::Path;
 
-    use diskedit_core::fs::{ContentKind, FsKind, Program, online_grow, profile};
+    use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, online_grow, profile};
 
     use super::*;
 
@@ -536,12 +483,12 @@ mod tests {
     fn online_grow_hands_the_tool_the_device_or_the_mount_point_it_asks_for() {
         let ext =
             online_invocation(&online_step_facts(FsKind::Ext, false)).expect("ext 有在线扩容");
-        assert_eq!(ext.0, Program::Resize2fs);
+        assert_eq!(ext.0, Program::from_kind(ProgramKind::Resize2fs));
         assert_eq!(ext.1, vec!["dev0".to_owned()]);
 
         let xfs =
             online_invocation(&online_step_facts(FsKind::Xfs, false)).expect("xfs 有在线扩容");
-        assert_eq!(xfs.0, Program::XfsGrowfs);
+        assert_eq!(xfs.0, Program::from_kind(ProgramKind::XfsGrowfs));
         assert_eq!(xfs.1, vec!["/mnt".to_owned()]);
 
         let btrfs =

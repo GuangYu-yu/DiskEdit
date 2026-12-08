@@ -5,7 +5,7 @@
 
 use super::{admission, beyond_table, finish, refuse, refuse_selector, unusable};
 
-use diskedit_core::fs::{ContentKind, FsKind, ShrinkFloor, Support, Verb, catalog};
+use diskedit_core::fs::{ContentKind, MoveRepair, Support, Verb, catalog};
 use diskedit_core::table::create::Segment;
 use diskedit_core::table::edit::{self, GptTable};
 
@@ -199,14 +199,17 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             Ok(planned) => moves = planned,
             Err(refusal) => return Decision::Refuse(refusal),
         }
-        // 被搬分区的内容类型取自本次观察：NTFS 的 HiddenSectors 必须跟着新起点走。
+        // 被搬分区的内容类型取自本次观察：档案登记了平移修复项的族必须跟着新起点走。
         for relocation in &mut moves {
             relocation.ntfs_hidden =
                 snapshot
                     .view
                     .find(relocation.number)
                     .is_some_and(|partition| {
-                        partition.content == ContentKind::Filesystem(FsKind::Ntfs)
+                        matches!(
+                            catalog::profile(partition.content).move_repair,
+                            MoveRepair::NtfsHiddenSectors
+                        )
                     });
         }
     } else if resize.allow_move && grow {
@@ -234,10 +237,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     // 的族（ext、ntfs、btrfs）在离线采集阶段取到最小尺寸：目标小于最小值即拒绝，
     // 探针本身失败按"最小值未知"拒绝，两者都发生在任何写盘之前。layout、dry-run
     // 与 MBR 路径共用同一判据。
-    let floor_probed = matches!(
-        catalog::profile(partition.content).shrink_floor,
-        ShrinkFloor::Probed
-    );
+    let floor_probed = catalog::profile(partition.content).shrink_floor.is_probed();
     // 在线形态不做下限判断：收缩下限由 `btrfs filesystem resize` 在执行期判。
     if shrink && !resize.no_fs && floor_probed && snapshot.online.is_none() {
         match &snapshot.min_bytes {
@@ -763,15 +763,16 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
             }),
         };
     };
-    match catalog::profile(content).support(Verb::Grow) {
-        Support::Tools(required) => {
-            for program in required {
+    let profile = catalog::profile(content);
+    match profile.support(Verb::Grow) {
+        Support::Tools(_) => {
+            for program in profile.required_programs(Verb::Grow) {
                 if !snapshot
                     .tools
                     .iter()
-                    .any(|(known, available)| known == program && *available)
+                    .any(|(known, available)| *known == program && *available)
                 {
-                    return Decision::Refuse(Refusal::ToolMissing { program: *program });
+                    return Decision::Refuse(Refusal::ToolMissing { program });
                 }
             }
         }

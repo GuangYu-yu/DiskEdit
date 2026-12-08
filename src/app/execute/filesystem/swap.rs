@@ -4,7 +4,7 @@ use crate::app::execute::ExecError;
 
 use std::path::Path;
 
-use diskedit_core::fs::Program;
+use diskedit_core::fs::SWAP_REBUILD_STEP;
 
 use super::resize::run_checked;
 use crate::app::decide::{ConfirmedPlan, StepKind};
@@ -130,7 +130,7 @@ pub(super) fn rebuild(
         read_swap_identity(platform, target, start_bytes).map_err(|error| (error, true))?;
     let mut args = swap_invocation(&identity);
     args.push(device.display().to_string());
-    run_checked(platform, Program::Mkswap, &args)
+    run_checked(platform, SWAP_REBUILD_STEP.program, &args)
         .map(|_| ())
         .map_err(|(error, _)| (error, true))
 }

@@ -87,6 +87,8 @@ pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use diskedit_core::fs::ProgramKind;
+
     use super::*;
 
     #[test]
@@ -129,7 +131,7 @@ mod tests {
         assert_eq!(exit_of_refusal(&Refusal::PlanDigestMismatch), INTERNAL);
         assert_eq!(
             exit_of_refusal(&Refusal::ToolMissing {
-                program: diskedit_core::fs::Program::E2fsck
+                program: diskedit_core::fs::Program::from_kind(ProgramKind::E2fsck)
             }),
             UNSUPPORTED
         );

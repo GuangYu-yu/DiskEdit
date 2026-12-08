@@ -4,7 +4,7 @@
 //! 不拼命令行，也不判断宿主工具是否可用。能力是否落地由档案表的 `attrs` 列给出，
 //! 命令行与执行层都消费同一份结论。
 
-use super::catalog::{Support, profile};
+use super::catalog::profile;
 use super::profile::{ContentKind, FsKind};
 use super::program::Program;
 
@@ -47,11 +47,6 @@ impl UuidSupport {
 /// swap 只有指定值形式、ntfs 只能生成 serial（且不是 Windows 卷 UUID）。
 pub const fn uuid_support(kind: ContentKind) -> UuidSupport {
     match kind {
-        ContentKind::Filesystem(FsKind::Ext | FsKind::Xfs | FsKind::Btrfs) => {
-            UuidSupport::ExplicitAndGenerated
-        }
-        ContentKind::Swap => UuidSupport::ExplicitOnly,
-        ContentKind::Filesystem(FsKind::Ntfs) => UuidSupport::GeneratedOnly,
         ContentKind::Luks => UuidSupport::No(
             "target is a LUKS container, not a filesystem — the header UUID is changed with \
              `cryptsetup luksUUID --uuid`; this tool sets filesystem UUIDs only",
@@ -60,29 +55,43 @@ pub const fn uuid_support(kind: ContentKind) -> UuidSupport {
             "target is a BitLocker volume, not a filesystem — Windows manages it (manage-bde); \
              this tool only identifies it",
         ),
-        ContentKind::Filesystem(_) | ContentKind::Lvm2Pv | ContentKind::Unknown => {
-            UuidSupport::No("not wired to a tool — use the filesystem's own utility")
-        }
+        ContentKind::Filesystem(_)
+        | ContentKind::Swap
+        | ContentKind::Lvm2Pv
+        | ContentKind::Unknown => match profile(kind).uuid_write {
+            Some(write) => match (write.explicit.is_some(), write.generated.is_some()) {
+                (true, true) => UuidSupport::ExplicitAndGenerated,
+                (true, false) => UuidSupport::ExplicitOnly,
+                (false, true) => UuidSupport::GeneratedOnly,
+                (false, false) => {
+                    UuidSupport::No("not wired to a tool — use the filesystem's own utility")
+                }
+            },
+            None => UuidSupport::No("not wired to a tool — use the filesystem's own utility"),
+        },
     }
 }
 
 /// 一次 UUID 写入请求需要的程序；请求形式落不到工具时为 `None`。
 pub const fn uuid_program(kind: ContentKind, generate: bool) -> Option<Program> {
-    match (kind, generate) {
-        (ContentKind::Filesystem(FsKind::Ext), _) => Some(Program::Tune2fs),
-        (ContentKind::Filesystem(FsKind::Xfs), _) => Some(Program::XfsAdmin),
-        (ContentKind::Filesystem(FsKind::Btrfs), _) => Some(Program::Btrfstune),
-        (ContentKind::Swap, false) => Some(Program::Swaplabel),
-        (ContentKind::Filesystem(FsKind::Ntfs), true) => Some(Program::Ntfslabel),
-        _ => None,
+    match profile(kind).uuid_write {
+        Some(write) => {
+            let supported = if generate {
+                write.generated.is_some()
+            } else {
+                write.explicit.is_some()
+            };
+            if supported { Some(write.program) } else { None }
+        }
+        None => None,
     }
 }
 
 /// 写卷标需要的程序；内容没有卷标工具时为 `None`。
 pub const fn label_program(kind: ContentKind) -> Option<Program> {
-    match profile(kind).attrs {
-        Support::Tools(&[program]) => Some(program),
-        Support::Tools(_) | Support::NotApplicable | Support::Unsupported(_) => None,
+    match profile(kind).label_write {
+        Some(write) => Some(write.program),
+        None => None,
     }
 }
 

@@ -696,6 +696,166 @@ fn a_relocation_interruption_leaves_only_table_preimages_and_keeps_old_source() 
     assert_eq!(&target[1024..3072], &initial[1024..3072], "旧源区不得清零");
 }
 
+/// 把一次中断后的目标字节与记录原样搬到一台没有故障的宿主上，模拟重新运行。
+fn resumed_memory(memory: &Memory) -> Memory {
+    let resumed = Memory::new(memory.target.lock().unwrap().clone(), Faults::default());
+    *resumed.files.lock().unwrap() = memory.files.lock().unwrap().clone();
+    resumed
+}
+
+/// 搬移区间必须落在摘要取样窗口（首尾各 1 MiB）之外，否则数据步本身就会改掉
+/// 计划里的表摘要，续跑在写前核对阶段被当成"目标已变"。
+const RESUME_TOTAL: u64 = 8192;
+const RESUME_SOURCE_LBA: u64 = 2048;
+
+fn resume_bytes() -> Vec<u8> {
+    (0..RESUME_TOTAL * SECTOR)
+        .map(|i| (i % 251) as u8 ^ 0x5a)
+        .collect()
+}
+
+fn resume_stamp(bytes: &[u8]) -> [u8; 32] {
+    let parts: Vec<Vec<u8>> = stamp_regions(RESUME_TOTAL * SECTOR, SECTOR)
+        .into_iter()
+        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
+        .collect();
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    table_stamp(&refs)
+}
+
+/// 右移 `offset` 扇区、四个扇区的自重叠搬移，外加 LBA8 的单扇区表写入步。
+fn resume_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
+    resume_plan_with_offset(stamp, 2)
+}
+
+fn resume_plan_with_offset(
+    stamp: [u8; 32],
+    offset_sectors: i64,
+) -> diskedit::app::decide::ConfirmedPlan {
+    let source = Region::sized(RESUME_SOURCE_LBA * SECTOR, 4 * SECTOR).expect("源区间");
+    let destination = Region::sized(
+        (RESUME_SOURCE_LBA + offset_sectors as u64) * SECTOR,
+        4 * SECTOR,
+    )
+    .expect("目标区间");
+    let data = Step::new(
+        StepKind::MovePartition {
+            partition: 1,
+            source_lba: RESUME_SOURCE_LBA,
+            offset_sectors,
+            chunk: 2 * SECTOR,
+            ntfs_hidden: false,
+        },
+        vec![source, destination],
+    );
+
+    let table_region = Region::sized(8 * SECTOR, SECTOR).expect("表区间");
+    let table = Step::new(
+        StepKind::WriteTable {
+            format: TableFormat::Mbr,
+            segment_size: SECTOR,
+            stamp,
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: vec![0x33; SECTOR as usize],
+            }],
+        },
+        vec![table_region],
+    );
+
+    let plan = Plan::write(
+        vec![data, table],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp,
+    )
+    .expect("写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    confirm(plan, true, &current).expect("确认应成立")
+}
+
+fn run_resume(faults: Faults) -> (Outcome, Memory) {
+    let bytes = resume_bytes();
+    let memory = Memory::new(bytes.clone(), faults);
+    let plan = resume_plan(resume_stamp(&bytes));
+    let outcome = relocate::run(&memory, Path::new("memory"), &plan);
+    (outcome, memory)
+}
+
+#[test]
+fn an_interrupted_self_overlapping_move_resumes_to_the_uninterrupted_bytes() {
+    // 两个数据块都已写过、表写入失败：源区已被自重叠的目标字节覆盖，只能从记录
+    // 里的块游标续跑；从头重放会读到被覆盖的源。续跑结果必须与未中断运行逐字节相同。
+    let (interrupted, memory) = run_resume(Faults {
+        fail_write: Some(3),
+        ..Faults::default()
+    });
+    assert_partial(&interrupted, "表写中断");
+    let decoded = decode(&read_record(&memory)).expect("记录应可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .any(|frame| frame.kind == FrameKind::Progress),
+        "中断前必须已落块游标：{:?}",
+        decoded.frames
+    );
+
+    let (clean, clean_memory) = run_resume(Faults::default());
+    assert!(clean.succeeded(), "未中断运行应完成：{:?}", clean.reason());
+
+    let resumed = resumed_memory(&memory);
+    let plan = resume_plan(resume_stamp(&resume_bytes()));
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert!(outcome.succeeded(), "续跑应完成：{:?}", outcome.reason());
+    assert!(
+        resumed.files.lock().unwrap().get(&record_path()).is_none(),
+        "续跑成功后必须清掉记录"
+    );
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        *clean_memory.target.lock().unwrap(),
+        "续跑结果必须与未中断运行逐字节相同"
+    );
+}
+
+#[test]
+fn a_self_overlap_larger_than_the_chunk_resumes_byte_exact() {
+    // 位移三扇区、块两扇区：源与目标错开但重叠，位移大于块长。中断后只能从记录
+    // 里的块游标续跑，结果必须与未中断运行逐字节相同。
+    let bytes = resume_bytes();
+    let memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            fail_write: Some(3),
+            ..Faults::default()
+        },
+    );
+    let plan = resume_plan_with_offset(resume_stamp(&bytes), 3);
+    let interrupted = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&interrupted, "表写中断");
+
+    let clean_memory = Memory::new(bytes.clone(), Faults::default());
+    let clean = relocate::run(
+        &clean_memory,
+        Path::new("memory"),
+        &resume_plan_with_offset(resume_stamp(&bytes), 3),
+    );
+    assert!(clean.succeeded(), "未中断运行应完成：{:?}", clean.reason());
+
+    let resumed = resumed_memory(&memory);
+    let outcome = relocate::run(
+        &resumed,
+        Path::new("memory"),
+        &resume_plan_with_offset(resume_stamp(&bytes), 3),
+    );
+    assert!(outcome.succeeded(), "续跑应完成：{:?}", outcome.reason());
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        *clean_memory.target.lock().unwrap(),
+        "续跑结果必须与未中断运行逐字节相同"
+    );
+}
+
 #[test]
 fn the_table_preimage_is_recorded_before_the_table_write() {
     // 第三次写是表步：写失败时记录里必须已经有覆盖表区间的原像帧。
@@ -712,7 +872,41 @@ fn the_table_preimage_is_recorded_before_the_table_write() {
                 region.offset <= 8 * SECTOR && 9 * SECTOR <= region.offset + region.len
             })
     });
-    assert!(covered, "表写前必须已落表区原像：{:?}", decoded.frames);
+    assert!(covered, "搬移表写前必须已落表区原像：{:?}", decoded.frames);
+
+    // 普通 table::run 与 relocate 各有独立的 register 调用点，必须分别驱动。
+    // 第一次目标写就是表写；失败后记录保留，可直接检查原像帧。
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let table_memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            fail_write: Some(1),
+            ..Faults::default()
+        },
+    );
+    let table_outcome = table::run(&table_memory, Path::new("memory"), &plan);
+    assert_eq!(
+        table_outcome.state(),
+        ExecutionState::Unwritten,
+        "首次写调用失败时尚未写目标：{:?}",
+        table_outcome.reason()
+    );
+    assert_eq!(exit_of(&table_outcome), ENVIRONMENT);
+    assert_eq!(*table_memory.target.lock().unwrap(), bytes);
+    let decoded = decode(&read_record(&table_memory)).expect("普通表写记录应可解码");
+    let covered = decoded.frames.iter().any(|frame| {
+        frame.kind == FrameKind::Preimage
+            && frame
+                .regions
+                .iter()
+                .any(|region| region.offset == 0 && region.len == SECTOR)
+    });
+    assert!(
+        covered,
+        "普通表写前必须已落 LBA0 原像：{:?}",
+        decoded.frames
+    );
 }
 
 #[test]
@@ -727,7 +921,25 @@ fn a_clean_run_commits_and_cleans_the_record() {
     assert_eq!(exit_of(&outcome), SUCCESS);
     assert!(
         memory.files.lock().unwrap().is_empty(),
-        "提交后记录应被清理"
+        "搬移提交后记录应被清理"
+    );
+
+    // 普通表写与搬移会话各有独立的 commit/remove 实现，必须分别驱动；
+    // 只跑搬移路径不能证明表写事务也清理了自己的记录。
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let table_memory = Memory::new(bytes, Faults::default());
+    let table_outcome = table::run(&table_memory, Path::new("memory"), &plan);
+    assert_eq!(
+        table_outcome.state(),
+        ExecutionState::Committed,
+        "{:?}",
+        table_outcome.reason()
+    );
+    assert_eq!(exit_of(&table_outcome), SUCCESS);
+    assert!(
+        table_memory.files.lock().unwrap().is_empty(),
+        "普通表写提交后记录应被清理"
     );
 }
 
@@ -1052,7 +1264,21 @@ fn a_commit_that_cannot_clear_its_record_leaves_a_terminal_record() {
             ..Faults::default()
         },
     );
-    let _ = table::run(&memory, Path::new("memory"), &plan);
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "记录已提交但清理失败必须按已写待恢复上报：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(exit_of(&outcome), PARTIAL);
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|why| why.contains("injected record remove failure")),
+        "必须保留清理失败成因：{:?}",
+        outcome.reason()
+    );
     let path = PathBuf::from("/state")
         .join("images")
         .join(hex16(IDENTITY))

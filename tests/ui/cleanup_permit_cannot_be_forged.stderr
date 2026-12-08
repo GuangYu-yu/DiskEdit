@@ -1,0 +1,11 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/cleanup_permit_cannot_be_forged.rs:5:19
+  |
+5 |     let _permit = CleanupPermit(());
+  |                   ^^^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> crates/core/src/record/recover.rs
+  |
+  | pub struct CleanupPermit(());
+  |                          ^^ private field

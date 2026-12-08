@@ -2,7 +2,7 @@
 
 use super::{finish, refuse};
 
-use diskedit_core::fs::{ContentKind, Program};
+use diskedit_core::fs::{ContentKind, catalog};
 
 use crate::app::decide::admission::usage::held_by_someone;
 use crate::app::observe::resize::ResizeSnapshot;
@@ -155,17 +155,9 @@ pub(super) mod proven {
 
 /// PV 链所需的外部程序必须在现场采集时都可用。
 pub(super) fn require_lvm_tools(snapshot: &ResizeSnapshot, grow_lv: bool) -> Result<(), Refusal> {
-    let mut required = Vec::new();
-    required.push(Program::Pvs);
-    required.push(Program::Pvresize);
-    if grow_lv {
-        required.push(Program::Lvs);
-        required.push(Program::Lvextend);
-    }
-    if !snapshot.target.kind.is_block_device() {
-        required.push(Program::Losetup);
-    }
-    for program in required {
+    let image = !snapshot.target.kind.is_block_device();
+    for program in catalog::lvm_observation_programs(grow_lv, image) {
+        let program = *program;
         if !snapshot
             .tools
             .iter()

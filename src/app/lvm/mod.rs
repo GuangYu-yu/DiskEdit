@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use diskedit_core::fs::Program;
+use diskedit_core::fs::{LVM_LV_REPORT, LVM_PV_REPORT, LVM_VG_REPORT, Program};
 
 use crate::platform::{DeviceMatch, PlatformError, TargetIo, ToolOutcome, ToolRunner};
 
@@ -491,7 +491,7 @@ pub fn vg_of<P: ToolRunner + TargetIo + ?Sized>(
 ) -> Result<Option<String>, LvmError> {
     let stdout = tool_stdout(
         platform,
-        Program::Pvs,
+        LVM_PV_REPORT.program,
         &[
             "--reportformat".to_string(),
             "json".to_string(),
@@ -518,7 +518,7 @@ pub fn lvs_on_pv<P: ToolRunner + TargetIo + ?Sized>(
 ) -> Result<Vec<(String, String)>, LvmError> {
     let stdout = tool_stdout(
         platform,
-        Program::Lvs,
+        LVM_LV_REPORT.program,
         &[
             "--reportformat".to_string(),
             "json".to_string(),
@@ -541,7 +541,7 @@ pub fn lvs_on_pv<P: ToolRunner + TargetIo + ?Sized>(
 pub fn vg_extent_size<P: ToolRunner + ?Sized>(platform: &P, vg: &str) -> Result<u64, LvmError> {
     let stdout = tool_stdout(
         platform,
-        Program::Vgs,
+        LVM_VG_REPORT.program,
         &[
             "--reportformat".to_string(),
             "json".to_string(),
@@ -580,7 +580,7 @@ pub fn lv_state<P: ToolRunner + TargetIo + ?Sized>(
     }
     let stdout = tool_stdout(
         platform,
-        Program::Lvs,
+        LVM_LV_REPORT.program,
         &[
             "--noheadings".to_string(),
             "--nosuffix".to_string(),
@@ -623,7 +623,7 @@ pub fn pv_size_report<P: ToolRunner + TargetIo + ?Sized>(
 ) -> Result<PvSizeReport, LvmError> {
     let stdout = tool_stdout(
         platform,
-        Program::Pvs,
+        LVM_PV_REPORT.program,
         &[
             "--noheadings".to_string(),
             "--nosuffix".to_string(),
@@ -659,7 +659,7 @@ pub fn pv_allocated_end_bytes<P: ToolRunner + TargetIo + ?Sized>(
     let extent = vg_extent_size(platform, &vg)?;
     let stdout = tool_stdout(
         platform,
-        Program::Pvs,
+        LVM_PV_REPORT.program,
         &[
             "--segments".to_string(),
             "--noheadings".to_string(),
@@ -750,6 +750,8 @@ pub fn select_lv<P: ToolRunner + TargetIo + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    use diskedit_core::fs::ProgramKind;
+
     use super::*;
 
     const PVS_JSON: &str = r#"{
@@ -806,6 +808,42 @@ mod tests {
         };
         let error = parse_lvs_on_pv(LVS_JSON, "dev/sda3", &m).expect_err("身份不可证明");
         assert!(error.to_string().contains("cannot prove"), "{error}");
+    }
+
+    /// 一块 PV 上有多个顶层 LV 且未给 `--lv`：必须拒绝并点名候选，且在选取前不运行
+    /// 任何写类工具（收缩程序不得出现）。
+    #[test]
+    fn a_pv_with_multiple_lvs_requires_an_explicit_selection() {
+        use crate::platform::testing::FakePlatform;
+        use crate::platform::{DeviceMatch, ToolOutcome, ToolRun};
+
+        let platform = FakePlatform {
+            device_match: DeviceMatch::Same,
+            ..FakePlatform::with_replies(vec![
+                ToolRun {
+                    outcome: ToolOutcome::Succeeded,
+                    stdout: PVS_JSON.to_owned(),
+                    stderr: String::new(),
+                },
+                ToolRun {
+                    outcome: ToolOutcome::Succeeded,
+                    stdout: LVS_JSON.to_owned(),
+                    stderr: String::new(),
+                },
+            ])
+        };
+        let error = select_lv(&platform, "dev/sda3", None).expect_err("多个顶层 LV 必须拒绝");
+        let text = error.to_string();
+        assert!(text.contains("multiple LVs"), "{text}");
+        assert!(text.contains("--lv NAME"), "{text}");
+        assert!(text.contains("root") && text.contains("data"), "{text}");
+        let calls = platform.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|(program, _)| *program != Program::from_kind(ProgramKind::Pvresize)),
+            "选择失败前不得运行收缩程序：{calls:?}"
+        );
     }
 
     #[test]

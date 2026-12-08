@@ -12,7 +12,7 @@ use super::{ExecError, FailureKind, Outcome};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::app::lvm::{self, LvmError, lv_state, pv_size_report, select_lv, tool_stdout};
 use crate::platform::{Platform, TargetIo, ToolRunner};
-use diskedit_core::fs::Program;
+use diskedit_core::fs::{LVM_LV_EXTEND, LVM_PV_RESIZE};
 
 /// 意图记录里的固定标签：一次 PV 元数据改写。
 const LVM_INTENT: &[u8] = b"lvm-pv";
@@ -300,7 +300,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
         None
     };
     let before = pv_size_report(platform, dev)?;
-    tool_stdout(platform, Program::Pvresize, &[dev.to_string()])?;
+    tool_stdout(platform, LVM_PV_RESIZE.program, &[dev.to_string()])?;
     let report = pv_size_report(platform, dev)?;
     // 吸收判据只看这次设备增长：数据区从 `pe_start` 起，尾部可能还有一份固定
     // 大小的元数据副本，用 `dev_size - pe_start` 推上限会把这份预留误判成
@@ -359,7 +359,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
     };
     tool_stdout(
         platform,
-        Program::Lvextend,
+        LVM_LV_EXTEND.program,
         &[
             "-l".to_string(),
             format!("+{want}"),
@@ -394,7 +394,7 @@ fn shrink_pv<P: ToolRunner + TargetIo + ?Sized>(
     })?;
     tool_stdout(
         platform,
-        Program::Pvresize,
+        LVM_PV_RESIZE.program,
         &[
             "--yes".to_string(),
             "--setphysicalvolumesize".to_string(),

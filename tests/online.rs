@@ -25,7 +25,7 @@ use diskedit::platform::{
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::fs::{ContentKind, FsKind, Program};
+use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind};
 use diskedit_core::record::decode;
 use diskedit_core::region::Region;
 use diskedit_core::table::stamp::{stamp_regions, table_stamp};
@@ -227,6 +227,7 @@ impl diskedit::platform::TargetIo for Fake {
         // 只读句柄提供磁盘的扇区事实；在线扩容经载体交接时宿主据此填写请求。
         Ok(Box::new(MemHandle {
             bytes: Arc::new(Mutex::new(Vec::new())),
+            writes: Arc::new(Mutex::new(Vec::new())),
         }))
     }
 
@@ -442,7 +443,13 @@ fn online_grow_succeeds_only_after_the_read_back_reaches_the_partition() {
     let outcome = filesystem::run_online(&fake, &plan());
     assert_eq!(outcome.state(), ExecutionState::Committed);
     assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
-    assert_eq!(fake.calls(), vec![Program::Resize2fs, Program::Dumpe2fs]);
+    assert_eq!(
+        fake.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Resize2fs),
+            Program::from_kind(ProgramKind::Dumpe2fs)
+        ]
+    );
 }
 
 #[test]
@@ -501,7 +508,10 @@ fn a_tool_without_an_exit_status_is_indeterminate_and_needs_recovery() {
     let outcome = filesystem::run_online(&fake, &plan());
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
-    assert_eq!(fake.calls(), vec![Program::Resize2fs]);
+    assert_eq!(
+        fake.calls(),
+        vec![Program::from_kind(ProgramKind::Resize2fs)]
+    );
     let record = fake
         .remaining_record()
         .expect("工具已启动但没有结局时，不可逆意图记录必须留在原处");
@@ -522,7 +532,13 @@ fn a_failed_read_back_is_partial_even_when_the_tool_exited_zero() {
     let outcome = filesystem::run_online(&fake, &plan());
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
-    assert_eq!(fake.calls(), vec![Program::Resize2fs, Program::Dumpe2fs]);
+    assert_eq!(
+        fake.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Resize2fs),
+            Program::from_kind(ProgramKind::Dumpe2fs)
+        ]
+    );
 }
 
 #[test]
@@ -579,7 +595,13 @@ fn an_online_btrfs_grow_is_verified_from_the_superblock() {
     let outcome = filesystem::run_online(&fake, &plan_for(FsKind::Btrfs));
     assert_eq!(outcome.state(), ExecutionState::Committed);
     assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
-    assert_eq!(fake.calls(), vec![Program::Btrfs, Program::Btrfs]);
+    assert_eq!(
+        fake.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Btrfs),
+            Program::from_kind(ProgramKind::Btrfs)
+        ]
+    );
 }
 
 #[test]
@@ -677,9 +699,9 @@ fn online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
         selector: Some(PartitionSelector::Number(1)),
         selected: Some(partition),
         tools: vec![
-            (Program::E2fsck, true),
-            (Program::Resize2fs, true),
-            (Program::Dumpe2fs, true),
+            (Program::from_kind(ProgramKind::E2fsck), true),
+            (Program::from_kind(ProgramKind::Resize2fs), true),
+            (Program::from_kind(ProgramKind::Dumpe2fs), true),
         ],
         lvm: None,
         online: Some(OnlineFacts {
@@ -806,7 +828,9 @@ fn btrfs_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     if let TableView::Mbr(view) = &mut snapshot.view {
         view.partitions[0].content = content;
     }
-    snapshot.tools.push((Program::Btrfs, true));
+    snapshot
+        .tools
+        .push((Program::from_kind(ProgramKind::Btrfs), true));
     snapshot
 }
 
@@ -870,10 +894,14 @@ fn a_missing_shrink_floor_tool_is_refused_as_tool_missing() {
     let mut btrfs = btrfs_snapshot(2048, 1024);
     btrfs.online = None;
     btrfs.partition_usage = None;
-    btrfs.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::Btrfs)));
+    btrfs.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::from_kind(
+        ProgramKind::Btrfs,
+    ))));
 
     let mut ext = offline_ext_snapshot(2048, 1024);
-    ext.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::Resize2fs)));
+    ext.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::from_kind(
+        ProgramKind::Resize2fs,
+    ))));
 
     let mut ntfs = offline_ext_snapshot(2048, 1024);
     let content = ContentKind::Filesystem(FsKind::Ntfs);
@@ -883,12 +911,14 @@ fn a_missing_shrink_floor_tool_is_refused_as_tool_missing() {
     if let TableView::Mbr(view) = &mut ntfs.view {
         view.partitions[0].content = content;
     }
-    ntfs.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::Ntfsresize)));
+    ntfs.min_bytes = Some(Err(MinimumSizeError::ToolMissing(Program::from_kind(
+        ProgramKind::Ntfsresize,
+    ))));
 
     for (snapshot, program) in [
-        (btrfs, Program::Btrfs),
-        (ext, Program::Resize2fs),
-        (ntfs, Program::Ntfsresize),
+        (btrfs, Program::from_kind(ProgramKind::Btrfs)),
+        (ext, Program::from_kind(ProgramKind::Resize2fs)),
+        (ntfs, Program::from_kind(ProgramKind::Ntfsresize)),
     ] {
         let decision = diskedit::app::decide::command::resize::decide(
             &snapshot,
@@ -907,8 +937,12 @@ fn a_missing_shrink_floor_tool_is_refused_as_tool_missing() {
 #[test]
 fn an_offline_ext_shrink_without_a_probed_floor_is_refused_even_with_tools() {
     let mut snapshot = offline_ext_snapshot(2048, 1024);
-    snapshot.tools.push((Program::Resize2fs, true));
-    snapshot.tools.push((Program::Dumpe2fs, true));
+    snapshot
+        .tools
+        .push((Program::from_kind(ProgramKind::Resize2fs), true));
+    snapshot
+        .tools
+        .push((Program::from_kind(ProgramKind::Dumpe2fs), true));
     snapshot.min_bytes = None;
     let decision = diskedit::app::decide::command::resize::decide(
         &snapshot,
@@ -1153,7 +1187,7 @@ fn online_btrfs_shrink_plans_filesystem_then_table_then_kernel_view() {
 #[test]
 fn online_btrfs_shrink_without_the_tool_is_refused_before_any_write() {
     let mut snapshot = btrfs_snapshot(2048, 1024);
-    snapshot.tools = vec![(Program::Btrfs, false)];
+    snapshot.tools = vec![(Program::from_kind(ProgramKind::Btrfs), false)];
     let request = resize_request(None, Some(2500));
     let diskedit::app::decide::Decision::Refuse(refusal) =
         diskedit::app::decide::command::resize::decide(&snapshot, &request)
@@ -1199,6 +1233,7 @@ fn online_grow_without_free_space_is_refused() {
 
 struct MemHandle {
     bytes: Arc<Mutex<Vec<u8>>>,
+    writes: Arc<Mutex<Vec<(u64, usize)>>>,
 }
 
 impl TargetHandle for MemHandle {
@@ -1240,6 +1275,7 @@ impl TargetHandle for MemHandle {
             return Err(PlatformError::parse("write past the memory image"));
         }
         bytes[start..end].copy_from_slice(buf);
+        self.writes.lock().unwrap().push((offset, buf.len()));
         Ok(buf.len())
     }
     fn barrier(&mut self) -> PlatformResult<()> {
@@ -1259,6 +1295,7 @@ struct LivePlatform {
     replies: Mutex<std::collections::VecDeque<Call>>,
     calls: Mutex<Vec<Program>>,
     arg_calls: Mutex<Vec<(Program, Vec<String>)>>,
+    writes: Arc<Mutex<Vec<(u64, usize)>>>,
     kind: TargetKind,
     ready: bool,
 }
@@ -1273,6 +1310,7 @@ impl LivePlatform {
             replies: Mutex::new(replies.into()),
             calls: Mutex::new(Vec::new()),
             arg_calls: Mutex::new(Vec::new()),
+            writes: Arc::new(Mutex::new(Vec::new())),
             kind: TargetKind::File,
             ready: false,
         }
@@ -1296,6 +1334,11 @@ impl LivePlatform {
 
     fn live_calls(&self) -> Vec<(u32, u64, u64)> {
         self.live.lock().unwrap().clone()
+    }
+
+    /// 经目标句柄落下的写入区间；外部工具不在此列。
+    fn target_writes(&self) -> Vec<(u64, usize)> {
+        self.writes.lock().unwrap().clone()
     }
 }
 
@@ -1412,6 +1455,7 @@ impl diskedit::platform::TargetIo for LivePlatform {
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         Ok(Box::new(MemHandle {
             bytes: Arc::new(Mutex::new(self.image.lock().unwrap().clone())),
+            writes: Arc::clone(&self.writes),
         }))
     }
 
@@ -1622,7 +1666,10 @@ fn online_resize_writes_the_table_then_resizes_the_kernel_view_then_the_filesyst
     assert_eq!(platform.live_calls(), vec![(1, 2048 * 512, 6144 * 512)]);
     assert_eq!(
         platform.calls(),
-        vec![Program::Resize2fs, Program::Dumpe2fs]
+        vec![
+            Program::from_kind(ProgramKind::Resize2fs),
+            Program::from_kind(ProgramKind::Dumpe2fs)
+        ]
     );
 }
 
@@ -1702,7 +1749,13 @@ fn online_btrfs_shrink_shrinks_the_filesystem_before_writing_the_table() {
     let outcome = resize::run_online(&platform, &plan);
     assert_eq!(outcome.state(), ExecutionState::Committed);
     assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
-    assert_eq!(platform.calls(), vec![Program::Btrfs, Program::Btrfs]);
+    assert_eq!(
+        platform.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Btrfs),
+            Program::from_kind(ProgramKind::Btrfs)
+        ]
+    );
     assert_eq!(platform.live_calls(), vec![(1, 2048 * 512, SHRUNK_BYTES)]);
 }
 
@@ -1714,7 +1767,10 @@ fn a_failed_btrfs_shrink_leaves_the_table_and_kernel_view_alone() {
     let outcome = resize::run_online(&platform, &plan);
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
-    assert_eq!(platform.calls(), vec![Program::Btrfs]);
+    assert_eq!(
+        platform.calls(),
+        vec![Program::from_kind(ProgramKind::Btrfs)]
+    );
     assert!(
         platform.live_calls().is_empty(),
         "the table must not shrink"
@@ -1735,10 +1791,137 @@ fn a_btrfs_shrink_that_stopped_short_never_shrinks_the_partition() {
     let outcome = resize::run_online(&platform, &plan);
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
-    assert_eq!(platform.calls(), vec![Program::Btrfs, Program::Btrfs]);
+    assert_eq!(
+        platform.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Btrfs),
+            Program::from_kind(ProgramKind::Btrfs)
+        ]
+    );
     assert!(
         platform.live_calls().is_empty(),
         "the table must not shrink"
+    );
+}
+
+// --- 离线 ext 收缩的执行回读 -------------------------------------------------
+
+/// 离线 ext 收缩计划：先缩文件系统，再写分区表。
+fn offline_ext_shrink_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+    let region = Region::sized(0, 512).expect("表区区间可构造");
+    let shrink = Step::new(
+        StepKind::ShrinkFilesystem {
+            partition: 1,
+            filesystem: FsKind::Ext,
+            bytes: SHRUNK_BYTES,
+        },
+        vec![Region::sized(2048 * 512, SHRUNK_BYTES).expect("收缩区间可构造")],
+    );
+    let table = Step::new(
+        StepKind::WriteTable {
+            format: TableFormat::Mbr,
+            segment_size: 512,
+            stamp: image_stamp(bytes),
+            segments: vec![TableSegment {
+                region,
+                bytes: vec![0xAA; 512],
+            }],
+        },
+        vec![region],
+    );
+    let plan = Plan::write(
+        vec![shrink, table],
+        IDENTITY.try_strong().expect("强身份"),
+        image_stamp(bytes),
+    )
+    .expect("离线收缩计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    confirm(plan, true, &current).expect("计划可确认")
+}
+
+#[test]
+fn an_offline_ext_shrink_is_verified_against_the_landing() {
+    let bytes = vec![0u8; DISK_BYTES as usize];
+    // 请求 453 扇区（231936 字节）；回读 56 个 4096 字节块 = 229376 字节，落在请求值内。
+    let platform = LivePlatform::new_block(
+        bytes.clone(),
+        vec![
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(0), geometry(56, 4096)),
+        ],
+    );
+    let plan = offline_ext_shrink_execution_plan(&bytes);
+    let outcome = resize::run(&platform, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Committed);
+    assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+    assert_eq!(
+        platform.calls(),
+        vec![
+            Program::from_kind(ProgramKind::E2fsck),
+            Program::from_kind(ProgramKind::Resize2fs),
+            Program::from_kind(ProgramKind::Dumpe2fs)
+        ],
+        "收缩后必须用只读探针回读落点"
+    );
+    assert!(
+        platform
+            .target_writes()
+            .iter()
+            .any(|(offset, len)| *offset == 0 && *len == 512),
+        "收缩成功后必须写分区表：{:?}",
+        platform.target_writes()
+    );
+}
+
+#[test]
+fn an_offline_ext_shrink_that_did_not_reach_the_request_keeps_the_table() {
+    let bytes = vec![0u8; DISK_BYTES as usize];
+    // 回读 57 个 4096 字节块 = 233472 字节 > 请求 231936：工具没有缩到位。
+    let platform = LivePlatform::new_block(
+        bytes.clone(),
+        vec![
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(0), geometry(57, 4096)),
+        ],
+    );
+    let plan = offline_ext_shrink_execution_plan(&bytes);
+    let outcome = resize::run(&platform, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
+    assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+    assert!(
+        platform
+            .target_writes()
+            .iter()
+            .all(|(offset, _)| *offset != 0),
+        "文件系统没缩到位时不得写表：{:?}",
+        platform.target_writes()
+    );
+}
+
+#[test]
+fn an_unreadable_offline_ext_shrink_landing_is_partial() {
+    let bytes = vec![0u8; DISK_BYTES as usize];
+    let platform = LivePlatform::new_block(
+        bytes.clone(),
+        vec![
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(1), String::new()),
+        ],
+    );
+    let plan = offline_ext_shrink_execution_plan(&bytes);
+    let outcome = resize::run(&platform, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
+    assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
+    assert!(
+        platform
+            .target_writes()
+            .iter()
+            .all(|(offset, _)| *offset != 0),
+        "回读不可得时不得写表：{:?}",
+        platform.target_writes()
     );
 }
 
@@ -1755,7 +1938,7 @@ fn swap_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     if let TableView::Mbr(view) = &mut snapshot.view {
         view.partitions[0].content = content;
     }
-    snapshot.tools = vec![(Program::Mkswap, true)];
+    snapshot.tools = vec![(Program::from_kind(ProgramKind::Mkswap), true)];
     snapshot
 }
 
@@ -1828,7 +2011,7 @@ fn a_swap_rebuild_keeps_the_old_uuid_and_label_on_the_device() {
     assert_eq!(
         platform.arg_calls(),
         vec![(
-            Program::Mkswap,
+            Program::from_kind(ProgramKind::Mkswap),
             vec![
                 "-U".to_owned(),
                 "11111111-1111-1111-1111-111111111111".to_owned(),
@@ -1854,7 +2037,7 @@ fn a_swap_rebuild_that_fails_keeps_the_identity_it_passed_and_needs_recovery() {
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
     let args = platform.arg_calls();
     assert_eq!(args.len(), 1, "只跑一次重建：{args:?}");
-    assert_eq!(args[0].0, Program::Mkswap);
+    assert_eq!(args[0].0, Program::from_kind(ProgramKind::Mkswap));
     assert!(
         args[0].1.contains(&"-U".to_owned()) && args[0].1.contains(&"-L".to_owned()),
         "重建必须带上旧首部的身份：{:?}",
@@ -1945,7 +2128,10 @@ fn pv_online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
     if let TableView::Mbr(view) = &mut snapshot.view {
         view.partitions[0].content = content;
     }
-    snapshot.tools = vec![(Program::Pvs, true), (Program::Pvresize, true)];
+    snapshot.tools = vec![
+        (Program::from_kind(ProgramKind::Pvs), true),
+        (Program::from_kind(ProgramKind::Pvresize), true),
+    ];
     snapshot.lvm = Some(LvmFacts {
         selection: None,
         allocated_end: Ok(0),
@@ -2093,7 +2279,10 @@ fn pv_online_runs_the_pv_chain_only_after_the_kernel_view() {
     assert_eq!(platform.live_calls(), vec![(1, 2048 * 512, PV_NEW_BYTES)]);
     assert_eq!(
         platform.calls(),
-        vec![Program::Pvs, Program::Pvresize],
+        vec![
+            Program::from_kind(ProgramKind::Pvs),
+            Program::from_kind(ProgramKind::Pvresize)
+        ],
         "PV 链（含写前读数）在内核同步之后才跑"
     );
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);

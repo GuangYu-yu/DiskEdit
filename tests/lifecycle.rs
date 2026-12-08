@@ -16,7 +16,7 @@ use diskedit::platform::{
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::fs::Program;
+use diskedit_core::fs::{Program, ProgramKind};
 use diskedit_core::record::{self, FrameKind};
 use diskedit_core::region::Region;
 use diskedit_core::table::Guid;
@@ -402,7 +402,11 @@ fn a_failed_swap_rebuild_is_not_success_and_leaves_no_completed_marker() {
     assert!(!outcome.succeeded(), "工具失败不得报成功：{outcome:?}");
     assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
     assert_eq!(exit::exit_of(&outcome), exit::PARTIAL);
-    assert_eq!(platform.calls(), vec![Program::Mkswap], "只跑一次重建");
+    assert_eq!(
+        platform.calls(),
+        vec![Program::from_kind(ProgramKind::Mkswap)],
+        "只跑一次重建"
+    );
 
     // 记录必须还在，且没有任何帧被标成"已完成"：重建步骤没有收尾。
     let records = platform.record_bytes();

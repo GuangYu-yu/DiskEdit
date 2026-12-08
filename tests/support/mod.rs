@@ -387,6 +387,61 @@ pub fn root_src_and_crates(base: &Path) -> Vec<PathBuf> {
     vec![base.join("src"), base.join("crates")]
 }
 
+/// 仓库相对路径，统一用 `/` 分隔。
+pub fn relative_path(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// 生产源码；`include_tests` 为真时把 `tests/` 也纳入。
+///
+/// 所有架构目标共用这一份遍历：扫描原语只在这里定义，新增目标不得另抄一份。
+pub fn rust_sources(
+    base: &Path,
+    include_tests: bool,
+    errors: &mut Vec<String>,
+) -> Result<Vec<(PathBuf, String)>, Vec<String>> {
+    let roots = if include_tests {
+        root_src_tests_and_crate_srcs(base, errors)
+    } else {
+        root_src_and_crate_srcs(base, errors)
+    };
+    let mut files = collect_text(&roots, &WalkOptions::rust_text_track_errors())?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
+/// 去掉所有 `#[cfg(test)]` 块，只留生产代码。
+///
+/// 按花括号配深跳过整块，而不是见到 `mod tests` 就截断：被测函数之后可能仍有
+/// 生产项，测试模块也可能不在文件末尾。
+pub fn non_test_code(source: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    let mut depth = 0i32;
+    for line in source.lines() {
+        if !skipping {
+            if line.trim() == "#[cfg(test)]" {
+                skipping = true;
+                depth = 0;
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
+            depth += opens - closes;
+            if depth == 0 && closes > 0 {
+                skipping = false;
+            }
+        }
+    }
+    out
+}
+
 /// 各 crate 的 `src/` 子目录；读不到 `crates/` 时把失败记进 `errors`。
 pub fn crate_src_roots(base: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
     let mut roots = Vec::new();

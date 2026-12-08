@@ -7,7 +7,9 @@ use std::ffi::OsString;
 use std::io::{BufReader, IsTerminal, stdin, stdout};
 use std::path::Path;
 
-use diskedit_core::fs::{FsKind, Program};
+use diskedit_core::fs::{
+    ContentKind, FsKind, MOUNT_STEP, ProbeTarget, UMOUNT_STEP, online_grow, profile,
+};
 use serde_json::Value;
 
 use crate::platform::{Platform, TargetIo, host, remove_empty_directory_best_effort};
@@ -201,7 +203,7 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
         Err(error) => return Reply::Failed(error.to_string()),
     };
     let mounted = match platform.run(
-        Program::Mount,
+        MOUNT_STEP.program,
         &[device.display().to_string(), mount.display().to_string()],
         crate::platform::TOOL_DEADLINE,
     ) {
@@ -223,38 +225,23 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
 
     let mount_text = mount.display().to_string();
     let device_text = device.display().to_string();
-    let invocation = match request.filesystem {
-        FsKind::Ext => Some((Program::Resize2fs, vec![device_text.clone()])),
-        FsKind::Xfs => Some((Program::XfsGrowfs, vec![mount_text.clone()])),
-        FsKind::Btrfs => Some((
-            Program::Btrfs,
-            vec![
-                "filesystem".to_owned(),
-                "resize".to_owned(),
-                "max".to_owned(),
-                mount_text.clone(),
-            ],
-        )),
-        FsKind::Squashfs
-        | FsKind::Erofs
-        | FsKind::F2fs
-        | FsKind::Exfat
-        | FsKind::Vfat
-        | FsKind::Ntfs
-        | FsKind::HfsPlus
-        | FsKind::Apfs
-        | FsKind::Bcachefs
-        | FsKind::Jfs
-        | FsKind::Reiserfs
-        | FsKind::Udf => None,
+    let content = ContentKind::Filesystem(request.filesystem);
+    let step = match online_grow(content).step() {
+        Some(step) => step,
+        None => {
+            return Reply::Failed(format!(
+                "{} has no online grow program",
+                request.filesystem.as_str()
+            ));
+        }
     };
+    let invocation = step.expand(Some(&device_text), Some(&mount_text), request.bytes);
     let reply = match invocation {
         None => Reply::Failed(format!(
-            "{} has no online grow program",
+            "{} has no online grow argument form",
             request.filesystem.as_str()
         )),
-        Some((program, args)) => match platform.run(program, &args, crate::platform::TOOL_DEADLINE)
-        {
+        Some(args) => match platform.run(step.program, &args, crate::platform::TOOL_DEADLINE) {
             Ok(run) if run.succeeded() => {
                 if request.filesystem == FsKind::Ext {
                     match read_ext_geometry(platform, &device_text, request.bytes) {
@@ -270,7 +257,7 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
             }
             Ok(run) => Reply::Failed(format!(
                 "{} {}: {}",
-                platform.tool_name(program),
+                platform.tool_name(step.program),
                 run.outcome_text(),
                 run.stderr.trim()
             )),
@@ -281,7 +268,7 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
     // 临时挂载点只在卸载成功后回收：卸载失败、被信号终止或出错都保留目录，
     // 避免文件系统仍挂着时删掉挂载点而留下残留。
     match platform.run(
-        Program::Umount,
+        UMOUNT_STEP.program,
         &[mount_text],
         crate::platform::TOOL_DEADLINE,
     ) {
@@ -306,12 +293,17 @@ fn read_ext_geometry(
     device: &str,
     expected: u64,
 ) -> Result<crate::platform::OnlineReport, String> {
+    let Some((program, flags, _, ProbeTarget::Device)) =
+        profile(ContentKind::Filesystem(FsKind::Ext))
+            .size_readback
+            .probe()
+    else {
+        return Err("the ext size probe is not registered".to_owned());
+    };
+    let mut args: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+    args.push(device.to_owned());
     let run = platform
-        .run(
-            Program::Dumpe2fs,
-            &["-h".to_owned(), device.to_owned()],
-            crate::platform::TOOL_DEADLINE,
-        )
+        .run(program, &args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| error.to_string())?;
     if !run.succeeded() {
         return Err(format!(

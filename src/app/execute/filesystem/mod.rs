@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
+use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, mkfs_invocation};
 use diskedit_core::region::Region;
 
 use super::transaction::RecordSession;
@@ -28,7 +28,6 @@ const ERASE_WINDOW_BYTES: u64 = 1 << 30;
 /// 单次擦除写入的字节数。
 const WIPE_CHUNK: usize = 1 << 20;
 
-mod mkfs;
 mod online;
 mod property;
 mod resize;
@@ -39,7 +38,6 @@ mod wipe;
 #[cfg(test)]
 mod testing;
 
-use mkfs::mkfs_invocation;
 use online::execute_online;
 use property::{
     no_readback_error, read_uuid, readback_available, set_property, uuid_read_invocation,

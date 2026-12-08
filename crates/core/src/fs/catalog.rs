@@ -4,14 +4,84 @@
 //! [`profile`] 对 [`ContentKind`] 的匹配是穷尽的——新增种类不写表就无法编译。
 //! `Support::Tools` 里的程序按执行顺序排列，这就是该能力的步骤程序。
 
-use super::profile::{ContentKind, FsKind};
+use super::profile::{ContentKind, FsKind, MkfsKind};
 use super::program::Program;
+
+/// 步骤参数：固定文本，或执行时按操作数代入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arg {
+    /// 固定文本。
+    Literal(&'static str),
+    /// 被操作的设备节点。
+    Device,
+    /// 临时挂载点。
+    MountPoint,
+    /// 目标字节数的十进制表示。
+    Bytes,
+    /// 目标字节数按 512 字节扇区计，带 `s` 后缀。
+    Sectors,
+    /// 目标字节数按 KiB 计，带 `k` 后缀。
+    Kilobytes,
+}
+
+/// 一条步骤的参数来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgSpec {
+    /// 参数由调用点在运行时构造；本能力只登记程序。
+    Caller,
+    /// 按顺序代入的固定参数模板。
+    Template(&'static [Arg]),
+}
+
+/// 一条执行步骤：外部程序及其参数来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub program: Program,
+    pub args: ArgSpec,
+}
+
+impl Step {
+    /// 只登记程序、参数由调用点构造的步骤。
+    pub const fn caller(program: Program) -> Self {
+        Self {
+            program,
+            args: ArgSpec::Caller,
+        }
+    }
+
+    /// 把参数模板代入操作数；模板要求而调用点没给的形态返回 `None`。
+    ///
+    /// 这是模板语义的唯一实现：执行层只提供设备、挂载点与目标字节数，
+    /// 不再各自解释 `Arg` 变体。
+    pub fn expand(
+        self,
+        device: Option<&str>,
+        mount: Option<&str>,
+        bytes: u64,
+    ) -> Option<Vec<String>> {
+        let ArgSpec::Template(args) = self.args else {
+            return None;
+        };
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            out.push(match arg {
+                Arg::Literal(text) => (*text).to_owned(),
+                Arg::Device => device?.to_owned(),
+                Arg::MountPoint => mount?.to_owned(),
+                Arg::Bytes => bytes.to_string(),
+                Arg::Sectors => format!("{}s", bytes / 512),
+                Arg::Kilobytes => format!("{}k", bytes / 1024),
+            });
+        }
+        Some(out)
+    }
+}
 
 /// 一项能力。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
-    /// 需要这些程序，按执行顺序排列。
-    Tools(&'static [Program]),
+    /// 需要这些步骤，按执行顺序排列。
+    Tools(&'static [Step]),
     /// 本操作对该内容没有可作用的对象，不是失败。
     NotApplicable,
     /// 认得出来但本实现不做，理由随变体携带。
@@ -19,10 +89,10 @@ pub enum Support {
 }
 
 impl Support {
-    /// 需要的程序序列；不适用与不支持都没有程序。
-    pub const fn tools(self) -> Option<&'static [Program]> {
+    /// 需要的步骤；不适用与不支持都没有步骤。
+    pub const fn steps(self) -> Option<&'static [Step]> {
         match self {
-            Self::Tools(tools) => Some(tools),
+            Self::Tools(steps) => Some(steps),
             Self::NotApplicable | Self::Unsupported(_) => None,
         }
     }
@@ -61,22 +131,62 @@ pub enum MountNeed {
     GrowAndShrink,
 }
 
-/// 收缩下限是否由只读探针采集。
+/// 收缩下限探针输出的解析策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinSizeParse {
+    /// `resize2fs -P` 的最小块数 × `dumpe2fs -h` 的 `Block size`。
+    ExtGeometry,
+    /// `ntfsresize --info` 的 `You might resize at … bytes`。
+    NtfsInfo,
+    /// 平台从 btrfs 超级块读出的本设备已分配字节数。
+    BtrfsSuperblock,
+}
+
+/// 收缩下限的采集方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShrinkFloor {
-    /// 收缩前采集最小尺寸探针，写前核对下限。
-    Probed,
+    /// 收缩前运行这些只读程序，按登记策略解析出最小尺寸；写前核对下限。
+    Probed {
+        programs: &'static [Program],
+        parse: MinSizeParse,
+    },
     /// 收缩不由最小尺寸探针收口（在线收缩、换区重建或本就不支持收缩）。
     Direct,
 }
 
+impl ShrinkFloor {
+    /// 需要的最小尺寸探针程序；不需要探针时为 `None`。
+    pub const fn programs(self) -> Option<&'static [Program]> {
+        match self {
+            Self::Probed { programs, .. } => Some(programs),
+            Self::Direct => None,
+        }
+    }
+
+    /// 探针输出的解析策略；不需要探针时为 `None`。
+    pub const fn parse(self) -> Option<MinSizeParse> {
+        match self {
+            Self::Probed { parse, .. } => Some(parse),
+            Self::Direct => None,
+        }
+    }
+
+    /// 是否由只读探针采集下限。
+    pub const fn is_probed(self) -> bool {
+        matches!(self, Self::Probed { .. })
+    }
+}
+
 /// 在已有挂载上扩容文件系统的方式。
+///
+/// 变体携带完整步骤：程序身份与参数模板同源，执行层不再按程序名另拼 argv。这样
+/// "档案声明支持在线扩容、执行层却没有参数形态"的分叉无法被构造。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnlineGrow {
     /// 程序以分区设备为参数。
-    Device(Program),
+    Device(Step),
     /// 程序以挂载点为参数。
-    MountPoint(Program),
+    MountPoint(Step),
     /// 该内容没有在线扩容方式，理由随变体携带。
     Unsupported(&'static str),
 }
@@ -85,7 +195,15 @@ impl OnlineGrow {
     /// 需要的程序；不支持时为 `None`。
     pub const fn program(self) -> Option<Program> {
         match self {
-            Self::Device(program) | Self::MountPoint(program) => Some(program),
+            Self::Device(step) | Self::MountPoint(step) => Some(step.program),
+            Self::Unsupported(_) => None,
+        }
+    }
+
+    /// 完整步骤；不支持时为 `None`。
+    pub const fn step(self) -> Option<Step> {
+        match self {
+            Self::Device(step) | Self::MountPoint(step) => Some(step),
             Self::Unsupported(_) => None,
         }
     }
@@ -151,6 +269,135 @@ impl LabelReadback {
     }
 }
 
+/// 尺寸探针读哪个对象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeTarget {
+    /// 分区或文件系统所在的设备节点。
+    Device,
+    /// 已挂载的挂载点；由内核视图回答尺寸。
+    MountPoint,
+}
+
+/// 尺寸探针输出的解析策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeParse {
+    /// `dumpe2fs -h` 的 `Block count` 与 `Block size`。
+    ExtGeometry,
+    /// `ntfsresize --info` 的 `Current volume size` 与 `Cluster size`。
+    NtfsVolume,
+    /// `btrfs inspect-internal dump-super` 的 `total_bytes` 与 `sectorsize`。
+    BtrfsSuperblock,
+    /// `xfs_growfs -n` 的 `data` 行 `bsize` 与 `blocks`。
+    XfsDataGeometry,
+}
+
+/// 写类尺寸工具返回后的回读核对方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeReadback {
+    /// 用只读探针回读实际尺寸，按方向核对目标字节数。
+    Probe {
+        program: Program,
+        flags: &'static [&'static str],
+        parse: SizeParse,
+        target: ProbeTarget,
+    },
+    /// 本实现没有尺寸回读出口；写类工具的退出码即结果，原因随变体携带。
+    ExitCode(&'static str),
+}
+
+impl SizeReadback {
+    /// 回读探针的程序、固定旗标、解析策略与读取对象；无探针时为 `None`。
+    pub const fn probe(self) -> Option<(Program, &'static [&'static str], SizeParse, ProbeTarget)> {
+        match self {
+            Self::Probe {
+                program,
+                flags,
+                parse,
+                target,
+            } => Some((program, flags, parse, target)),
+            Self::ExitCode(_) => None,
+        }
+    }
+
+    /// 是否存在只读尺寸探针。
+    pub const fn is_probe(self) -> bool {
+        matches!(self, Self::Probe { .. })
+    }
+
+    /// 没有探针时的固定原因；有探针时为 `None`。
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Probe { .. } => None,
+            Self::ExitCode(why) => Some(why),
+        }
+    }
+}
+
+/// 内容属性写入的参数来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyArg {
+    /// 固定文本。
+    Literal(&'static str),
+    /// 被操作的设备节点。
+    Device,
+    /// 调用方给出的卷标或 UUID 文本。
+    Value,
+}
+
+/// 卷标写入的命令与参数模板。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropertyTemplate {
+    pub program: Program,
+    pub args: &'static [PropertyArg],
+}
+
+/// UUID 写入命令：显式值与生成值各一份参数模板。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UuidWrite {
+    pub program: Program,
+    /// 写入调用方指定的 UUID 值；不支持该形式时为 `None`。
+    pub explicit: Option<&'static [PropertyArg]>,
+    /// 要求目标生成新 UUID；不支持该形式时为 `None`。
+    pub generated: Option<&'static [PropertyArg]>,
+}
+
+/// UUID 回读输出的解析策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UuidParse {
+    /// 取带指定前缀的一行，前缀之后的文本为 UUID。
+    Labelled(&'static str),
+    /// 取 `uuid:` 字段之后第一个空白分隔词。
+    AfterUuidField,
+    /// 取以 `serial number` 开头的行，冒号之后的文本（ntfs 卷序列号）。
+    NtfsSerial,
+}
+
+/// UUID 回读命令与解析策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UuidRead {
+    pub program: Program,
+    pub args: &'static [PropertyArg],
+    pub parse: UuidParse,
+}
+
+/// 平移后需要随新起点修复的表内附加字段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveRepair {
+    /// 平移不改变内容元数据。
+    None,
+    /// NTFS 的 HiddenSectors 必须跟着新起点走。
+    NtfsHiddenSectors,
+}
+
+/// 收缩前必须证明目标空闲的占用前提。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShrinkPrecondition {
+    /// 执行层不额外核对占用。
+    None,
+    /// 收缩前必须证明目标没有挂载、swap 或多设备成员。
+    IdleOnly,
+}
+
 /// 一类内容的能力档案。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -163,6 +410,18 @@ pub struct Profile {
     pub shrink_floor: ShrinkFloor,
     /// 卷标写后的回读核对方式。
     pub label_readback: LabelReadback,
+    /// 尺寸写后的回读核对方式。
+    pub size_readback: SizeReadback,
+    /// 卷标写入的命令与参数；本实现不写卷标时为 `None`。
+    pub label_write: Option<PropertyTemplate>,
+    /// UUID 写入的命令与参数；本实现不写 UUID 时为 `None`。
+    pub uuid_write: Option<UuidWrite>,
+    /// UUID 回读的命令与解析策略；没有回读出口时为 `None`。
+    pub uuid_read: Option<UuidRead>,
+    /// 平移后需要修复的表内附加字段。
+    pub move_repair: MoveRepair,
+    /// 收缩前必须满足的占用前提。
+    pub shrink_occupancy: ShrinkPrecondition,
 }
 
 impl Profile {
@@ -176,15 +435,165 @@ impl Profile {
             Verb::Mkfs => self.mkfs,
         }
     }
+
+    /// 执行 `verb` 会调用的程序：步骤程序按序，另含写后尺寸回读探针。
+    ///
+    /// 探针是写后核对的一步，却不在写类序列里（它只读）；预检需要它，所以在这里
+    /// 由同一档案行补齐，避免预检再维护一份"必需程序"清单。
+    pub fn required_programs(&self, verb: Verb) -> Vec<Program> {
+        let mut programs = Vec::new();
+        if let Support::Tools(steps) = self.support(verb) {
+            for step in steps {
+                if !programs.contains(&step.program) {
+                    programs.push(step.program);
+                }
+            }
+        }
+        if matches!(verb, Verb::Grow | Verb::Shrink)
+            && let Some((program, _, _, _)) = self.size_readback.probe()
+            && !programs.contains(&program)
+        {
+            programs.push(program);
+        }
+        programs
+    }
 }
 
-const EXT_RESIZE: &[Program] = &[Program::E2fsck, Program::Resize2fs, Program::Dumpe2fs];
-const NTFS_RESIZE: &[Program] = &[Program::Ntfsresize];
-const BTRFS: &[Program] = &[Program::Btrfs];
-const F2FS_GROW: &[Program] = &[Program::FsckF2fs, Program::ResizeF2fs];
-const XFS_GROW: &[Program] = &[Program::XfsGrowfs];
-const LVM_SHRINK: &[Program] = &[Program::Pvs, Program::Vgs, Program::Pvresize];
-const SWAP_REBUILD: &[Program] = &[Program::Mkswap];
+const fn template(program: Program, args: &'static [Arg]) -> Step {
+    Step {
+        program,
+        args: ArgSpec::Template(args),
+    }
+}
+
+/// Ext 扩容：检查后离线放大。尺寸核对由档案的 `size_readback` 另行给出。
+const EXT_GROW: &[Step] = &[
+    template(Program::E2fsck, &[Arg::Literal("-fp"), Arg::Device]),
+    template(Program::Resize2fs, &[Arg::Device]),
+];
+/// Ext 收缩：检查后按 512 字节扇区数离线缩小。
+const EXT_SHRINK: &[Step] = &[
+    template(Program::E2fsck, &[Arg::Literal("-fp"), Arg::Device]),
+    template(Program::Resize2fs, &[Arg::Device, Arg::Sectors]),
+];
+const NTFS_GROW: &[Step] = &[template(
+    Program::Ntfsresize,
+    &[Arg::Literal("-f"), Arg::Literal("-f"), Arg::Device],
+)];
+const NTFS_SHRINK: &[Step] = &[template(
+    Program::Ntfsresize,
+    &[
+        Arg::Literal("-f"),
+        Arg::Literal("--size"),
+        Arg::Bytes,
+        Arg::Device,
+    ],
+)];
+const F2FS_GROW: &[Step] = &[
+    template(Program::FsckF2fs, &[Arg::Device]),
+    template(Program::ResizeF2fs, &[Arg::Device]),
+];
+/// 在线扩容/收缩的步骤与离线路径共用同一份参数模板：同一个程序、同一组参数，
+/// 不因为经过挂载点而另写一遍 argv 形态。
+const EXT_ONLINE_GROW: Step = template(Program::Resize2fs, &[Arg::Device]);
+const XFS_ONLINE_GROW: Step = template(Program::XfsGrowfs, &[Arg::MountPoint]);
+const BTRFS_ONLINE_GROW: Step = template(
+    Program::Btrfs,
+    &[
+        Arg::Literal("filesystem"),
+        Arg::Literal("resize"),
+        Arg::Literal("max"),
+        Arg::MountPoint,
+    ],
+);
+const BTRFS_ONLINE_SHRINK: Step = template(
+    Program::Btrfs,
+    &[
+        Arg::Literal("filesystem"),
+        Arg::Literal("resize"),
+        Arg::Kilobytes,
+        Arg::MountPoint,
+    ],
+);
+const XFS_GROW: &[Step] = &[XFS_ONLINE_GROW];
+const BTRFS_GROW: &[Step] = &[BTRFS_ONLINE_GROW];
+const BTRFS_SHRINK: &[Step] = &[BTRFS_ONLINE_SHRINK];
+const BTRFS_ATTRS: &[Step] = &[Step::caller(Program::Btrfs)];
+const BTRFS_CHECK: &[Step] = &[Step::caller(Program::Btrfs)];
+const BTRFS_MKFS: &[Step] = &[Step::caller(Program::MkfsBtrfs)];
+const EXT_ATTRS: &[Step] = &[Step::caller(Program::Tune2fs)];
+const EXT_CHECK: &[Step] = &[Step::caller(Program::E2fsck)];
+const EXT_MKFS: &[Step] = &[Step::caller(Program::Mke2fs)];
+const XFS_ATTRS: &[Step] = &[Step::caller(Program::XfsAdmin)];
+const XFS_CHECK: &[Step] = &[Step::caller(Program::XfsRepair)];
+const XFS_MKFS: &[Step] = &[Step::caller(Program::MkfsXfs)];
+const F2FS_MKFS: &[Step] = &[Step::caller(Program::MkfsF2fs)];
+const NTFS_ATTRS: &[Step] = &[Step::caller(Program::Ntfslabel)];
+const NTFS_CHECK: &[Step] = &[Step::caller(Program::Ntfsfix)];
+const NTFS_MKFS: &[Step] = &[Step::caller(Program::MkfsNtfs)];
+const VFAT_ATTRS: &[Step] = &[Step::caller(Program::Fatlabel)];
+const VFAT_CHECK: &[Step] = &[Step::caller(Program::FsckVfat)];
+const VFAT_MKFS: &[Step] = &[Step::caller(Program::MkfsVfat)];
+const EXFAT_ATTRS: &[Step] = &[Step::caller(Program::Exfatlabel)];
+const EXFAT_CHECK: &[Step] = &[Step::caller(Program::FsckExfat)];
+const EXFAT_MKFS: &[Step] = &[Step::caller(Program::MkfsExfat)];
+const SWAP_ATTRS: &[Step] = &[Step::caller(Program::Swaplabel)];
+/// swap 区的重建步骤：保留旧身份重做一个 swap 区，等价于按旧身份建卷。
+/// 程序身份只此一份，执行层不再另写 `Mkswap`。
+pub const SWAP_REBUILD_STEP: Step = Step::caller(Program::Mkswap);
+const SWAP_REBUILD: &[Step] = &[SWAP_REBUILD_STEP];
+/// LVM 观测、挂载与写链的单个步骤：程序身份只在 core 登记，执行层只消费。
+/// 观测集合与执行调用点引用同一组常量，避免"预检查的程序"与"实际跑的程序"分叉。
+pub const LVM_PV_REPORT: Step = Step::caller(Program::Pvs);
+pub const LVM_VG_REPORT: Step = Step::caller(Program::Vgs);
+pub const LVM_LV_REPORT: Step = Step::caller(Program::Lvs);
+pub const LVM_PV_RESIZE: Step = Step::caller(Program::Pvresize);
+pub const LVM_LV_EXTEND: Step = Step::caller(Program::Lvextend);
+/// 临时挂载/卸载与 loop 绑定的框架步骤。
+pub const MOUNT_STEP: Step = Step::caller(Program::Mount);
+pub const UMOUNT_STEP: Step = Step::caller(Program::Umount);
+pub const LOSETUP_STEP: Step = Step::caller(Program::Losetup);
+
+const LVM_SHRINK: &[Step] = &[LVM_PV_REPORT, LVM_VG_REPORT, LVM_PV_RESIZE];
+
+/// 建卷的程序身份与参数形态。
+///
+/// 程序身份取自该种类 `Mkfs` 行的步骤，固定旗标与文件系统类型属于命令形态，
+/// 也只在 core 登记这一份；执行层只把设备路径追加到末尾。`None` 表示该种类
+/// 没有可用的建卷工具。
+pub fn mkfs_invocation(kind: MkfsKind, label: Option<&str>) -> Option<(Program, Vec<String>)> {
+    let program = profile(kind.content())
+        .support(Verb::Mkfs)
+        .steps()?
+        .first()?
+        .program;
+    let (force, filesystem_type, label_flag) = match kind {
+        MkfsKind::Ext2 => (false, Some("ext2"), "-L"),
+        MkfsKind::Ext3 => (false, Some("ext3"), "-L"),
+        MkfsKind::Ext4 => (false, Some("ext4"), "-L"),
+        MkfsKind::Xfs => (true, None, "-L"),
+        MkfsKind::Btrfs => (true, None, "-L"),
+        MkfsKind::F2fs => (true, None, "-l"),
+        MkfsKind::Vfat => (false, None, "-n"),
+        MkfsKind::Exfat => (false, None, "-L"),
+        MkfsKind::Ntfs => (false, None, "-L"),
+        MkfsKind::Swap => (false, None, "-L"),
+        MkfsKind::Lvm2Pv => return None,
+    };
+    let mut args = Vec::new();
+    if force {
+        args.push("-f".to_owned());
+    }
+    if let Some(filesystem_type) = filesystem_type {
+        args.push("-t".to_owned());
+        args.push(filesystem_type.to_owned());
+    }
+    if let Some(label) = label {
+        args.push(label_flag.to_owned());
+        args.push(label.to_owned());
+    }
+    Some((program, args))
+}
 
 /// 各族卷标写后的回读出口：程序、固定旗标与输出解析策略。
 const EXT_LABEL_READ: LabelReadback = LabelReadback::Verified {
@@ -226,6 +635,214 @@ const SWAP_LABEL_READ: LabelReadback = LabelReadback::Verified {
     parse: LabelParse::Labelled { prefix: "LABEL:" },
 };
 
+/// 各族尺寸回读的探针、旗标、解析策略与读取对象。
+const EXT_SIZE_READ: SizeReadback = SizeReadback::Probe {
+    program: Program::Dumpe2fs,
+    flags: &["-h"],
+    parse: SizeParse::ExtGeometry,
+    target: ProbeTarget::Device,
+};
+const NTFS_SIZE_READ: SizeReadback = SizeReadback::Probe {
+    program: Program::Ntfsresize,
+    flags: &["--info", "--force"],
+    parse: SizeParse::NtfsVolume,
+    target: ProbeTarget::Device,
+};
+const BTRFS_SIZE_READ: SizeReadback = SizeReadback::Probe {
+    program: Program::Btrfs,
+    flags: &["inspect-internal", "dump-super", "-f"],
+    parse: SizeParse::BtrfsSuperblock,
+    target: ProbeTarget::Device,
+};
+const XFS_SIZE_READ: SizeReadback = SizeReadback::Probe {
+    program: Program::XfsGrowfs,
+    flags: &["-n"],
+    parse: SizeParse::XfsDataGeometry,
+    target: ProbeTarget::MountPoint,
+};
+/// F2fs 的尺寸工具没有只读查询；写后以工具退出码为结果，见残留 `D-DECIDABLE`。
+const F2FS_SIZE_READ: SizeReadback = SizeReadback::ExitCode(
+    "f2fs exposes no read-only size query; the resize tool's exit code is the result (D-DECIDABLE)",
+);
+const NO_SIZE_READ: SizeReadback =
+    SizeReadback::ExitCode("this content has no read-back size probe");
+
+/// 各族收缩下限探针的程序与解析策略。
+const EXT_SHRINK_FLOOR: ShrinkFloor = ShrinkFloor::Probed {
+    programs: &[Program::Resize2fs, Program::Dumpe2fs],
+    parse: MinSizeParse::ExtGeometry,
+};
+const NTFS_SHRINK_FLOOR: ShrinkFloor = ShrinkFloor::Probed {
+    programs: &[Program::Ntfsresize],
+    parse: MinSizeParse::NtfsInfo,
+};
+const BTRFS_SHRINK_FLOOR: ShrinkFloor = ShrinkFloor::Probed {
+    programs: &[Program::Btrfs],
+    parse: MinSizeParse::BtrfsSuperblock,
+};
+
+/// LVM PV 链在判定前需要观测的程序集合。
+///
+/// `grow_lv` 决定是否沿链扩展 LV；`image` 表示目标不是块设备，需先绑定临时 loop。
+pub const fn lvm_observation_programs(grow_lv: bool, image: bool) -> &'static [Program] {
+    match (grow_lv, image) {
+        (false, false) => &[LVM_PV_REPORT.program, LVM_PV_RESIZE.program],
+        (true, false) => &[
+            LVM_PV_REPORT.program,
+            LVM_PV_RESIZE.program,
+            LVM_LV_REPORT.program,
+            LVM_LV_EXTEND.program,
+        ],
+        (false, true) => &[
+            LVM_PV_REPORT.program,
+            LVM_PV_RESIZE.program,
+            Program::Losetup,
+        ],
+        (true, true) => &[
+            LVM_PV_REPORT.program,
+            LVM_PV_RESIZE.program,
+            LVM_LV_REPORT.program,
+            LVM_LV_EXTEND.program,
+            Program::Losetup,
+        ],
+    }
+}
+
+const fn label_write(program: Program, args: &'static [PropertyArg]) -> PropertyTemplate {
+    PropertyTemplate { program, args }
+}
+
+const EXT_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::Tune2fs,
+    &[
+        PropertyArg::Literal("-L"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ],
+);
+const XFS_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::XfsAdmin,
+    &[
+        PropertyArg::Literal("-L"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ],
+);
+const BTRFS_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::Btrfs,
+    &[
+        PropertyArg::Literal("filesystem"),
+        PropertyArg::Literal("label"),
+        PropertyArg::Device,
+        PropertyArg::Value,
+    ],
+);
+const NTFS_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::Ntfslabel,
+    &[PropertyArg::Device, PropertyArg::Value],
+);
+const VFAT_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::Fatlabel,
+    &[PropertyArg::Device, PropertyArg::Value],
+);
+const EXFAT_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::Exfatlabel,
+    &[PropertyArg::Device, PropertyArg::Value],
+);
+const SWAP_LABEL_WRITE: PropertyTemplate = label_write(
+    Program::Swaplabel,
+    &[
+        PropertyArg::Literal("-L"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ],
+);
+
+const EXT_UUID_WRITE: UuidWrite = UuidWrite {
+    program: Program::Tune2fs,
+    explicit: Some(&[
+        PropertyArg::Literal("-U"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ]),
+    generated: Some(&[
+        PropertyArg::Literal("-U"),
+        PropertyArg::Literal("random"),
+        PropertyArg::Device,
+    ]),
+};
+const XFS_UUID_WRITE: UuidWrite = UuidWrite {
+    program: Program::XfsAdmin,
+    explicit: Some(&[
+        PropertyArg::Literal("-U"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ]),
+    generated: Some(&[
+        PropertyArg::Literal("-U"),
+        PropertyArg::Literal("generate"),
+        PropertyArg::Device,
+    ]),
+};
+const BTRFS_UUID_WRITE: UuidWrite = UuidWrite {
+    program: Program::Btrfstune,
+    explicit: Some(&[
+        PropertyArg::Literal("-f"),
+        PropertyArg::Literal("-U"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ]),
+    generated: Some(&[
+        PropertyArg::Literal("-f"),
+        PropertyArg::Literal("-u"),
+        PropertyArg::Device,
+    ]),
+};
+const SWAP_UUID_WRITE: UuidWrite = UuidWrite {
+    program: Program::Swaplabel,
+    explicit: Some(&[
+        PropertyArg::Literal("-U"),
+        PropertyArg::Value,
+        PropertyArg::Device,
+    ]),
+    generated: None,
+};
+const NTFS_UUID_WRITE: UuidWrite = UuidWrite {
+    program: Program::Ntfslabel,
+    explicit: None,
+    generated: Some(&[PropertyArg::Literal("--new-serial"), PropertyArg::Device]),
+};
+
+const EXT_UUID_READ: UuidRead = UuidRead {
+    program: Program::Tune2fs,
+    args: &[PropertyArg::Literal("-l"), PropertyArg::Device],
+    parse: UuidParse::Labelled("Filesystem UUID:"),
+};
+const XFS_UUID_READ: UuidRead = UuidRead {
+    program: Program::XfsAdmin,
+    args: &[PropertyArg::Literal("-u"), PropertyArg::Device],
+    parse: UuidParse::Labelled("UUID ="),
+};
+const BTRFS_UUID_READ: UuidRead = UuidRead {
+    program: Program::Btrfs,
+    args: &[
+        PropertyArg::Literal("filesystem"),
+        PropertyArg::Literal("show"),
+        PropertyArg::Device,
+    ],
+    parse: UuidParse::AfterUuidField,
+};
+const NTFS_UUID_READ: UuidRead = UuidRead {
+    program: Program::Ntfslabel,
+    args: &[PropertyArg::Literal("-v"), PropertyArg::Device],
+    parse: UuidParse::NtfsSerial,
+};
+const SWAP_UUID_READ: UuidRead = UuidRead {
+    program: Program::Swaplabel,
+    args: &[PropertyArg::Device],
+    parse: UuidParse::Labelled("UUID:"),
+};
+
 const READ_ONLY: &str = "read-only identification; this build does not modify this filesystem";
 const LUKS_GROW: &str = "LUKS container — open it, grow the inner filesystem on the mapped device, then grow the partition (cryptsetup)";
 const LUKS_SHRINK: &str = "LUKS container — shrink the inner filesystem on the mapped device and resize the LUKS header first (cryptsetup)";
@@ -242,80 +859,122 @@ const LVM_MKFS: &str = "LVM2 PVs are created with pvcreate, not mkfs";
 pub const fn profile(kind: ContentKind) -> Profile {
     match kind {
         ContentKind::Filesystem(FsKind::Ext) => Profile {
-            grow: Support::Tools(EXT_RESIZE),
-            shrink: Support::Tools(EXT_RESIZE),
-            attrs: Support::Tools(&[Program::Tune2fs]),
-            check: Support::Tools(&[Program::E2fsck]),
-            mkfs: Support::Tools(&[Program::Mke2fs]),
+            grow: Support::Tools(EXT_GROW),
+            shrink: Support::Tools(EXT_SHRINK),
+            attrs: Support::Tools(EXT_ATTRS),
+            check: Support::Tools(EXT_CHECK),
+            mkfs: Support::Tools(EXT_MKFS),
             mount: MountNeed::Never,
-            shrink_floor: ShrinkFloor::Probed,
+            shrink_floor: EXT_SHRINK_FLOOR,
             label_readback: EXT_LABEL_READ,
+            size_readback: EXT_SIZE_READ,
+            label_write: Some(EXT_LABEL_WRITE),
+            uuid_write: Some(EXT_UUID_WRITE),
+            uuid_read: Some(EXT_UUID_READ),
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Filesystem(FsKind::Xfs) => Profile {
             grow: Support::Tools(XFS_GROW),
             shrink: Support::Unsupported(
                 "xfs cannot shrink; rebuild the filesystem at the smaller size instead",
             ),
-            attrs: Support::Tools(&[Program::XfsAdmin]),
-            check: Support::Tools(&[Program::XfsRepair]),
-            mkfs: Support::Tools(&[Program::MkfsXfs]),
+            attrs: Support::Tools(XFS_ATTRS),
+            check: Support::Tools(XFS_CHECK),
+            mkfs: Support::Tools(XFS_MKFS),
             mount: MountNeed::Grow,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: XFS_LABEL_READ,
+            size_readback: XFS_SIZE_READ,
+            label_write: Some(XFS_LABEL_WRITE),
+            uuid_write: Some(XFS_UUID_WRITE),
+            uuid_read: Some(XFS_UUID_READ),
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Filesystem(FsKind::Btrfs) => Profile {
-            grow: Support::Tools(BTRFS),
-            shrink: Support::Tools(BTRFS),
-            attrs: Support::Tools(BTRFS),
-            check: Support::Tools(BTRFS),
-            mkfs: Support::Tools(&[Program::MkfsBtrfs]),
+            grow: Support::Tools(BTRFS_GROW),
+            shrink: Support::Tools(BTRFS_SHRINK),
+            attrs: Support::Tools(BTRFS_ATTRS),
+            check: Support::Tools(BTRFS_CHECK),
+            mkfs: Support::Tools(BTRFS_MKFS),
             mount: MountNeed::GrowAndShrink,
-            shrink_floor: ShrinkFloor::Probed,
+            shrink_floor: BTRFS_SHRINK_FLOOR,
             label_readback: BTRFS_LABEL_READ,
+            size_readback: BTRFS_SIZE_READ,
+            label_write: Some(BTRFS_LABEL_WRITE),
+            uuid_write: Some(BTRFS_UUID_WRITE),
+            uuid_read: Some(BTRFS_UUID_READ),
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::IdleOnly,
         },
         ContentKind::Filesystem(FsKind::F2fs) => Profile {
             grow: Support::Tools(F2FS_GROW),
             shrink: Support::Unsupported("f2fs shrink is not wired to a tool"),
             attrs: Support::Unsupported("f2fs attributes are not wired to a tool"),
             check: Support::Unsupported("the f2fs checker has no read-only mode"),
-            mkfs: Support::Tools(&[Program::MkfsF2fs]),
+            mkfs: Support::Tools(F2FS_MKFS),
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(
                 "f2fs labels are not wired to a read-back tool",
             ),
+            size_readback: F2FS_SIZE_READ,
+            label_write: None,
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Filesystem(FsKind::Ntfs) => Profile {
-            grow: Support::Tools(NTFS_RESIZE),
-            shrink: Support::Tools(NTFS_RESIZE),
-            attrs: Support::Tools(&[Program::Ntfslabel]),
-            check: Support::Tools(&[Program::Ntfsfix]),
-            mkfs: Support::Tools(&[Program::MkfsNtfs]),
+            grow: Support::Tools(NTFS_GROW),
+            shrink: Support::Tools(NTFS_SHRINK),
+            attrs: Support::Tools(NTFS_ATTRS),
+            check: Support::Tools(NTFS_CHECK),
+            mkfs: Support::Tools(NTFS_MKFS),
             mount: MountNeed::Never,
-            shrink_floor: ShrinkFloor::Probed,
+            shrink_floor: NTFS_SHRINK_FLOOR,
             label_readback: NTFS_LABEL_READ,
+            size_readback: NTFS_SIZE_READ,
+            label_write: Some(NTFS_LABEL_WRITE),
+            uuid_write: Some(NTFS_UUID_WRITE),
+            uuid_read: Some(NTFS_UUID_READ),
+            move_repair: MoveRepair::NtfsHiddenSectors,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Filesystem(FsKind::Vfat) => Profile {
             grow: Support::Unsupported(
                 "the FAT resizer crashes on a partition device view; vfat grow is not offered",
             ),
             shrink: Support::Unsupported("vfat shrink is not wired to a tool"),
-            attrs: Support::Tools(&[Program::Fatlabel]),
-            check: Support::Tools(&[Program::FsckVfat]),
-            mkfs: Support::Tools(&[Program::MkfsVfat]),
+            attrs: Support::Tools(VFAT_ATTRS),
+            check: Support::Tools(VFAT_CHECK),
+            mkfs: Support::Tools(VFAT_MKFS),
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: VFAT_LABEL_READ,
+            size_readback: NO_SIZE_READ,
+            label_write: Some(VFAT_LABEL_WRITE),
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Filesystem(FsKind::Exfat) => Profile {
             grow: Support::Unsupported("exfat grow is not wired to a tool"),
             shrink: Support::Unsupported("exfat shrink is not wired to a tool"),
-            attrs: Support::Tools(&[Program::Exfatlabel]),
-            check: Support::Tools(&[Program::FsckExfat]),
-            mkfs: Support::Tools(&[Program::MkfsExfat]),
+            attrs: Support::Tools(EXFAT_ATTRS),
+            check: Support::Tools(EXFAT_CHECK),
+            mkfs: Support::Tools(EXFAT_MKFS),
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: EXFAT_LABEL_READ,
+            size_readback: NO_SIZE_READ,
+            label_write: Some(EXFAT_LABEL_WRITE),
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Filesystem(
             FsKind::Squashfs
@@ -335,16 +994,28 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(READ_ONLY),
+            size_readback: NO_SIZE_READ,
+            label_write: None,
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Swap => Profile {
             grow: Support::Tools(SWAP_REBUILD),
             shrink: Support::Unsupported("swap 区域没有原地收缩；按目标尺寸重建"),
-            attrs: Support::Tools(&[Program::Swaplabel]),
+            attrs: Support::Tools(SWAP_ATTRS),
             check: Support::Unsupported("swap has no filesystem check"),
             mkfs: Support::Tools(SWAP_REBUILD),
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: SWAP_LABEL_READ,
+            size_readback: NO_SIZE_READ,
+            label_write: Some(SWAP_LABEL_WRITE),
+            uuid_write: Some(SWAP_UUID_WRITE),
+            uuid_read: Some(SWAP_UUID_READ),
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Lvm2Pv => Profile {
             grow: Support::NotApplicable,
@@ -355,6 +1026,12 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(NO_ATTRS),
+            size_readback: NO_SIZE_READ,
+            label_write: None,
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Luks => Profile {
             grow: Support::Unsupported(LUKS_GROW),
@@ -365,6 +1042,12 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(NO_ATTRS),
+            size_readback: NO_SIZE_READ,
+            label_write: None,
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::BitLocker => Profile {
             grow: Support::Unsupported(BITLOCKER),
@@ -375,6 +1058,12 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(NO_ATTRS),
+            size_readback: NO_SIZE_READ,
+            label_write: None,
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
         ContentKind::Unknown => Profile {
             grow: Support::Unsupported(UNRECOGNIZED),
@@ -385,6 +1074,12 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(UNRECOGNIZED),
+            size_readback: NO_SIZE_READ,
+            label_write: None,
+            uuid_write: None,
+            uuid_read: None,
+            move_repair: MoveRepair::None,
+            shrink_occupancy: ShrinkPrecondition::None,
         },
     }
 }
@@ -392,9 +1087,9 @@ pub const fn profile(kind: ContentKind) -> Profile {
 /// 一类内容的在线扩容方式。匹配穷尽，新增 [`ContentKind`] 分量必须在此给出结论。
 pub const fn online_grow(kind: ContentKind) -> OnlineGrow {
     match kind {
-        ContentKind::Filesystem(FsKind::Ext) => OnlineGrow::Device(Program::Resize2fs),
-        ContentKind::Filesystem(FsKind::Xfs) => OnlineGrow::MountPoint(Program::XfsGrowfs),
-        ContentKind::Filesystem(FsKind::Btrfs) => OnlineGrow::MountPoint(Program::Btrfs),
+        ContentKind::Filesystem(FsKind::Ext) => OnlineGrow::Device(EXT_ONLINE_GROW),
+        ContentKind::Filesystem(FsKind::Xfs) => OnlineGrow::MountPoint(XFS_ONLINE_GROW),
+        ContentKind::Filesystem(FsKind::Btrfs) => OnlineGrow::MountPoint(BTRFS_ONLINE_GROW),
         ContentKind::Filesystem(
             FsKind::Squashfs
             | FsKind::Erofs
@@ -423,11 +1118,11 @@ pub const fn online_grow(kind: ContentKind) -> OnlineGrow {
     }
 }
 
-/// 一类内容的在线收缩程序；`None` 表示该内容不能在已挂载状态收缩。
+/// 一类内容的在线收缩步骤；`None` 表示该内容不能在已挂载状态收缩。
 /// 匹配穷尽，新增 [`ContentKind`] 分量必须在此给出结论。
-pub const fn online_shrink(kind: ContentKind) -> Option<Program> {
+pub const fn online_shrink(kind: ContentKind) -> Option<Step> {
     match kind {
-        ContentKind::Filesystem(FsKind::Btrfs) => Some(Program::Btrfs),
+        ContentKind::Filesystem(FsKind::Btrfs) => Some(BTRFS_ONLINE_SHRINK),
         ContentKind::Filesystem(_)
         | ContentKind::Swap
         | ContentKind::Lvm2Pv
@@ -441,8 +1136,8 @@ pub const fn online_shrink(kind: ContentKind) -> Option<Program> {
 mod tests {
     use super::*;
 
-    fn tools(kind: ContentKind, verb: Verb) -> Option<&'static [Program]> {
-        profile(kind).support(verb).tools()
+    fn steps(kind: ContentKind, verb: Verb) -> Option<&'static [Step]> {
+        profile(kind).support(verb).steps()
     }
 
     #[test]
@@ -457,18 +1152,37 @@ mod tests {
     }
 
     #[test]
-    fn ext_resize_program_runs_check_resize_then_verify() {
+    fn ext_resize_runs_check_then_resize_and_probes_afterwards() {
         assert_eq!(
-            tools(ContentKind::Filesystem(FsKind::Ext), Verb::Grow),
-            Some(EXT_RESIZE)
+            steps(ContentKind::Filesystem(FsKind::Ext), Verb::Grow),
+            Some(EXT_GROW)
         );
         assert_eq!(
-            tools(ContentKind::Filesystem(FsKind::Ext), Verb::Shrink),
-            Some(EXT_RESIZE)
+            steps(ContentKind::Filesystem(FsKind::Ext), Verb::Shrink),
+            Some(EXT_SHRINK)
         );
-        assert_eq!(EXT_RESIZE[0], Program::E2fsck);
-        assert_eq!(EXT_RESIZE[1], Program::Resize2fs);
-        assert_eq!(EXT_RESIZE[2], Program::Dumpe2fs);
+        assert_eq!(EXT_GROW[0].program, Program::E2fsck);
+        assert_eq!(EXT_GROW[1].program, Program::Resize2fs);
+        assert_eq!(EXT_SHRINK[1].program, Program::Resize2fs);
+        // 尺寸核对是写后探针，不是写类序列的一步。
+        assert_eq!(
+            profile(ContentKind::Filesystem(FsKind::Ext))
+                .size_readback
+                .probe()
+                .map(|(program, _, _, _)| program),
+            Some(Program::Dumpe2fs)
+        );
+    }
+
+    /// 扩与缩只在目标操作数上不同：Ext 收缩多一个扇区参数，扫描/检查步骤共用。
+    #[test]
+    fn ext_grow_and_shrink_differ_in_the_target_argument() {
+        assert_eq!(EXT_GROW[0], EXT_SHRINK[0]);
+        assert_eq!(EXT_GROW[1].args, ArgSpec::Template(&[Arg::Device]));
+        assert_eq!(
+            EXT_SHRINK[1].args,
+            ArgSpec::Template(&[Arg::Device, Arg::Sectors])
+        );
     }
 
     #[test]
@@ -483,16 +1197,16 @@ mod tests {
     fn btrfs_shrinks_and_mounts_both_ways() {
         let row = profile(ContentKind::Filesystem(FsKind::Btrfs));
         assert_eq!(row.mount, MountNeed::GrowAndShrink);
-        assert_eq!(row.shrink, Support::Tools(BTRFS));
-        assert_eq!(row.shrink_floor, ShrinkFloor::Probed);
+        assert_eq!(row.shrink, Support::Tools(BTRFS_SHRINK));
+        assert_eq!(row.shrink_floor, BTRFS_SHRINK_FLOOR);
     }
 
     #[test]
     fn lvm_shrink_proves_extents_before_resizing() {
-        assert_eq!(tools(ContentKind::Lvm2Pv, Verb::Shrink), Some(LVM_SHRINK));
-        assert_eq!(LVM_SHRINK[0], Program::Pvs);
-        assert_eq!(LVM_SHRINK[1], Program::Vgs);
-        assert_eq!(LVM_SHRINK[2], Program::Pvresize);
+        assert_eq!(steps(ContentKind::Lvm2Pv, Verb::Shrink), Some(LVM_SHRINK));
+        assert_eq!(LVM_SHRINK[0].program, Program::Pvs);
+        assert_eq!(LVM_SHRINK[1].program, Program::Vgs);
+        assert_eq!(LVM_SHRINK[2].program, Program::Pvresize);
         assert_eq!(profile(ContentKind::Lvm2Pv).grow, Support::NotApplicable);
     }
 
@@ -554,18 +1268,58 @@ mod tests {
     }
 
     #[test]
+    fn mkfs_invocations_follow_the_family() {
+        assert_eq!(
+            mkfs_invocation(MkfsKind::Ext4, None),
+            Some((Program::Mke2fs, vec!["-t".to_owned(), "ext4".to_owned()]))
+        );
+        assert_eq!(
+            mkfs_invocation(MkfsKind::Xfs, None),
+            Some((Program::MkfsXfs, vec!["-f".to_owned()]))
+        );
+        assert_eq!(
+            mkfs_invocation(MkfsKind::Btrfs, None),
+            Some((Program::MkfsBtrfs, vec!["-f".to_owned()]))
+        );
+        assert_eq!(
+            mkfs_invocation(MkfsKind::F2fs, Some("data")),
+            Some((
+                Program::MkfsF2fs,
+                vec!["-f".to_owned(), "-l".to_owned(), "data".to_owned()]
+            ))
+        );
+        assert_eq!(
+            mkfs_invocation(MkfsKind::Vfat, Some("BOOT")),
+            Some((Program::MkfsVfat, vec!["-n".to_owned(), "BOOT".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn lvm_mkfs_has_no_tool() {
+        assert!(mkfs_invocation(MkfsKind::Lvm2Pv, None).is_none());
+    }
+
+    #[test]
     fn only_the_mountable_families_grow_online() {
         assert_eq!(
-            online_grow(ContentKind::Filesystem(FsKind::Ext)),
-            OnlineGrow::Device(Program::Resize2fs)
+            online_grow(ContentKind::Filesystem(FsKind::Ext)).program(),
+            Some(Program::Resize2fs)
         );
         assert_eq!(
-            online_grow(ContentKind::Filesystem(FsKind::Xfs)),
-            OnlineGrow::MountPoint(Program::XfsGrowfs)
+            online_grow(ContentKind::Filesystem(FsKind::Xfs)).program(),
+            Some(Program::XfsGrowfs)
         );
         assert_eq!(
-            online_grow(ContentKind::Filesystem(FsKind::Btrfs)),
-            OnlineGrow::MountPoint(Program::Btrfs)
+            online_grow(ContentKind::Filesystem(FsKind::Btrfs)).program(),
+            Some(Program::Btrfs)
+        );
+        assert_eq!(
+            online_grow(ContentKind::Filesystem(FsKind::Ext)).step(),
+            Some(EXT_ONLINE_GROW)
+        );
+        assert_eq!(
+            online_grow(ContentKind::Filesystem(FsKind::Btrfs)).step(),
+            Some(BTRFS_ONLINE_GROW)
         );
         for kind in [
             ContentKind::Filesystem(FsKind::Ntfs),
@@ -587,11 +1341,12 @@ mod tests {
                 Verb::Check,
                 Verb::Mkfs,
             ] {
-                if let Some(tools) = row.support(verb).tools() {
-                    for program in tools {
+                if let Some(steps) = row.support(verb).steps() {
+                    for step in steps {
                         assert!(
-                            Program::ALL.contains(program),
-                            "{program:?} referenced by {kind:?} {verb:?} is not registered"
+                            Program::ALL.contains(&step.program),
+                            "{:?} referenced by {kind:?} {verb:?} is not registered",
+                            step.program
                         );
                     }
                 }
@@ -602,6 +1357,12 @@ mod tests {
                     "{program:?} label read-back by {kind:?} is not registered"
                 );
             }
+            if let Some((program, _, _, _)) = row.size_readback.probe() {
+                assert!(
+                    Program::ALL.contains(&program),
+                    "{program:?} size read-back by {kind:?} is not registered"
+                );
+            }
         }
     }
 
@@ -609,7 +1370,7 @@ mod tests {
     fn every_label_write_family_has_a_verified_readback() {
         for kind in ContentKind::ALL {
             let row = profile(kind);
-            if row.support(Verb::Attrs).tools().is_some() {
+            if row.support(Verb::Attrs).steps().is_some() {
                 let Some((program, flags, parse)) = row.label_readback.verified() else {
                     panic!("{kind:?} writes a label but registers no read-back");
                 };
@@ -627,6 +1388,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 可扩或可缩的族必须表态尺寸回读：要么有探针，要么明确“以退出码为结果”。
+    #[test]
+    fn every_resizable_family_registers_a_size_readback() {
+        for kind in ContentKind::ALL {
+            let row = profile(kind);
+            let resizable = row.support(Verb::Grow).steps().is_some()
+                || row.support(Verb::Shrink).steps().is_some();
+            if resizable {
+                assert!(
+                    row.size_readback.is_probe() || row.size_readback.reason().is_some(),
+                    "{kind:?} 可扩缩却没有尺寸回读结论"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn size_readback_descriptors_match_the_family_contract() {
+        assert_eq!(
+            profile(ContentKind::Filesystem(FsKind::Ext)).size_readback,
+            SizeReadback::Probe {
+                program: Program::Dumpe2fs,
+                flags: &["-h"],
+                parse: SizeParse::ExtGeometry,
+                target: ProbeTarget::Device,
+            }
+        );
+        assert_eq!(
+            profile(ContentKind::Filesystem(FsKind::Xfs)).size_readback,
+            SizeReadback::Probe {
+                program: Program::XfsGrowfs,
+                flags: &["-n"],
+                parse: SizeParse::XfsDataGeometry,
+                target: ProbeTarget::MountPoint,
+            }
+        );
+        assert_eq!(
+            profile(ContentKind::Filesystem(FsKind::F2fs)).size_readback,
+            F2FS_SIZE_READ
+        );
+        assert!(
+            profile(ContentKind::Lvm2Pv)
+                .size_readback
+                .reason()
+                .is_some()
+        );
     }
 
     #[test]

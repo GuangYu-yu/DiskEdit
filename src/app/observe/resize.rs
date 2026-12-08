@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use diskedit_core::fs::{ContentKind, FsKind, Program, Support, Verb, catalog};
+use diskedit_core::fs::{ContentKind, MinSizeParse, Program, ShrinkFloor, Verb, catalog};
 
 use crate::app::lvm::{self, LvSelection, LvmError};
 use crate::platform::{
@@ -183,7 +183,10 @@ pub fn capture_resize<
         (None, None) => Vec::new(),
     };
     if is_pv && !resize.no_fs && online.is_none() {
-        for program in lvm_programs(resize.grow_lv, target.kind) {
+        for program in
+            catalog::lvm_observation_programs(resize.grow_lv, target.kind == TargetKind::File)
+        {
+            let program = *program;
             if !programs.contains(&program) {
                 programs.push(program);
             }
@@ -349,19 +352,6 @@ fn capture_mounted<
     })
 }
 
-/// PV 链需要的只读工具。
-fn lvm_programs(grow_lv: bool, kind: TargetKind) -> Vec<Program> {
-    let mut programs = vec![Program::Pvs, Program::Pvresize];
-    if grow_lv {
-        programs.push(Program::Lvs);
-        programs.push(Program::Lvextend);
-    }
-    if kind == TargetKind::File {
-        programs.push(Program::Losetup);
-    }
-    programs
-}
-
 /// 采集 PV 的只读现场；工具缺失时如实记录，不尝试调用。
 fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
     platform: &P,
@@ -372,9 +362,11 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
     tools: &[(Program, bool)],
 ) -> LvmFacts {
     let available = |program: Program| tools.iter().any(|(known, ok)| *known == program && *ok);
-    if let Some(program) = lvm_programs(grow_lv, target.kind)
-        .into_iter()
-        .find(|program| !available(*program))
+    if let Some(program) =
+        catalog::lvm_observation_programs(grow_lv, target.kind == TargetKind::File)
+            .iter()
+            .copied()
+            .find(|program| !available(*program))
     {
         let error = LvmError::ToolMissing(format!(
             "LVM tooling missing: {} not found in PATH (install lvm2)",
@@ -444,34 +436,20 @@ fn offline_min_bytes<P: ToolRunner + MountControl + OccupancyProbe + ?Sized>(
     let available = |program: Program| tools.iter().any(|(known, ok)| *known == program && *ok);
     let missing = |program: Program| Some(Err(MinimumSizeError::ToolMissing(program)));
     let probe = |result: Result<u64, String>| Some(result.map_err(MinimumSizeError::Probe));
-    match partition.content {
-        ContentKind::Filesystem(FsKind::Ext) => {
-            for program in [Program::Resize2fs, Program::Dumpe2fs] {
-                if !available(program) {
-                    return missing(program);
-                }
-            }
-            probe(probe_min_bytes(platform, target, partition))
+    let ShrinkFloor::Probed { programs, parse } = catalog::profile(partition.content).shrink_floor
+    else {
+        return None;
+    };
+    for program in programs {
+        if !available(*program) {
+            return missing(*program);
         }
-        ContentKind::Filesystem(FsKind::Ntfs) => {
-            if !available(Program::Ntfsresize) {
-                return missing(Program::Ntfsresize);
-            }
-            probe(probe_ntfs_min_bytes(platform, target, partition))
-        }
-        ContentKind::Filesystem(FsKind::Btrfs) => {
-            if !available(Program::Btrfs) {
-                return missing(Program::Btrfs);
-            }
-            probe(probe_btrfs_min_bytes(platform, target, partition))
-        }
-        ContentKind::Filesystem(_)
-        | ContentKind::Swap
-        | ContentKind::Lvm2Pv
-        | ContentKind::Luks
-        | ContentKind::BitLocker
-        | ContentKind::Unknown => None,
     }
+    probe(match parse {
+        MinSizeParse::ExtGeometry => probe_min_bytes(platform, target, partition, programs),
+        MinSizeParse::NtfsInfo => probe_ntfs_min_bytes(platform, target, partition, programs),
+        MinSizeParse::BtrfsSuperblock => probe_btrfs_min_bytes(platform, target, partition),
+    })
 }
 
 /// 请求方向是否为收缩：显式 `--end` 小于当前末端，或尺寸规格指向更小。
@@ -543,11 +521,15 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
+    programs: &[Program],
 ) -> Result<u64, String> {
+    let [resize, dumpe] = programs else {
+        return Err("the ext minimum-size probe needs two programs".to_owned());
+    };
     let device = probe_device(platform, target, partition)?;
     let run = platform
         .run(
-            Program::Resize2fs,
+            *resize,
             &["-P".to_owned(), device.path().to_owned()],
             crate::platform::TOOL_DEADLINE,
         )
@@ -569,7 +551,7 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     })?;
     let run = platform
         .run(
-            Program::Dumpe2fs,
+            *dumpe,
             &["-h".to_owned(), device.path().to_owned()],
             crate::platform::TOOL_DEADLINE,
         )
@@ -595,11 +577,15 @@ fn probe_ntfs_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
+    programs: &[Program],
 ) -> Result<u64, String> {
+    let [tool] = programs else {
+        return Err("the ntfs minimum-size probe needs one program".to_owned());
+    };
     let device = probe_device(platform, target, partition)?;
     let run = platform
         .run(
-            Program::Ntfsresize,
+            *tool,
             &[
                 "--info".to_owned(),
                 "--force".to_owned(),
@@ -672,12 +658,9 @@ fn programs_for(content: ContentKind) -> Vec<Program> {
     let profile = catalog::profile(content);
     let mut programs: Vec<Program> = Vec::new();
     for verb in [Verb::Grow, Verb::Shrink] {
-        let Support::Tools(tools) = profile.support(verb) else {
-            continue;
-        };
-        for program in tools {
-            if !programs.contains(program) {
-                programs.push(*program);
+        for program in profile.required_programs(verb) {
+            if !programs.contains(&program) {
+                programs.push(program);
             }
         }
     }

@@ -418,6 +418,10 @@ macro_rules! unsupported_platform {
     };
 }
 
+// 环境级 residual：下列行为不在本仓库的常规 CI 环境中验证，结论文本随记号保留。
+// accepted-residual: D-ENV-WSL — WSL 的挂载与路径语义只在真实 WSL 主机上验证。
+// accepted-residual: D-ENV-ROOT — 需要 root 与 loop 设备的端到端路径只在具备该能力的主机上验证。
+// accepted-residual: D-ENV-QEMU — 载体与 QEMU 的端到端接管只在具备 bundle 的主机上运行。
 unsupported_platform!(UnsupportedPlatform, "this host");
 
 // 平台子树必须在宏定义之后声明：子模块里的裸词宏调用依赖定义先于模块展开。

@@ -3,7 +3,7 @@
 //! 外部程序能否运行是宿主事实，与分区内容一起一次采齐；判定层据此给出
 //! `ToolMissing`，而不是等执行时才发现。这里不决定任何做法，只如实记录。
 
-use diskedit_core::fs::{ContentKind, MountNeed, Program, Verb, catalog};
+use diskedit_core::fs::{ContentKind, MOUNT_STEP, MountNeed, Program, UMOUNT_STEP, Verb, catalog};
 
 use crate::platform::{
     MountControl, MountFacts, Occupancy, OccupancyProbe, RecordStore, TargetIo, ToolRunner,
@@ -94,7 +94,7 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
         && let Some(partition) = &selected
         && catalog::profile(partition.content).mount != MountNeed::Never
     {
-        for program in [Program::Mount, Program::Umount] {
+        for program in [MOUNT_STEP.program, UMOUNT_STEP.program] {
             if !tools.iter().any(|(known, _)| *known == program) {
                 tools.push((program, platform.tool_available(program)));
             }
@@ -173,7 +173,7 @@ fn capture_mounted<
     let tools = selected
         .as_ref()
         .map_or_else(Vec::new, |partition| {
-            programs(catalog::profile(partition.content).support(Verb::Grow))
+            catalog::profile(partition.content).required_programs(Verb::Grow)
         })
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
@@ -250,10 +250,10 @@ fn selector_of(command: &Command) -> Option<PartitionSelector> {
 fn required_programs(command: &Command, selected: Option<&PartitionFacts>) -> Vec<Program> {
     match command {
         Command::Mkfs { filesystem, .. } => {
-            programs(catalog::profile(filesystem.content()).support(Verb::Mkfs))
+            catalog::profile(filesystem.content()).required_programs(Verb::Mkfs)
         }
         Command::Resize(resize) if resize.fs_only => selected.map_or_else(Vec::new, |partition| {
-            programs(catalog::profile(partition.content).support(Verb::Grow))
+            catalog::profile(partition.content).required_programs(Verb::Grow)
         }),
         Command::Layout { .. }
         | Command::RecordsList { .. }
@@ -271,8 +271,4 @@ fn required_programs(command: &Command, selected: Option<&PartitionFacts>) -> Ve
         | Command::New { .. }
         | Command::Add(_) => Vec::new(),
     }
-}
-
-fn programs(support: catalog::Support) -> Vec<Program> {
-    support.tools().map_or_else(Vec::new, <[Program]>::to_vec)
 }

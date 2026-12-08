@@ -6,7 +6,9 @@ use crate::app::execute::ExecError;
 
 use std::path::Path;
 
-use diskedit_core::fs::{FsKind, Program};
+use diskedit_core::fs::{
+    ContentKind, FsKind, ProbeTarget, Program, SizeParse, SizeReadback, catalog,
+};
 
 use crate::platform::{Platform, ToolOutcome, ToolRun, ToolRunner};
 
@@ -17,62 +19,48 @@ pub(super) enum SizeDirection {
     Shrink,
 }
 
-/// 尺寸判据的唯一入口：按文件系统族运行只读探针，并按方向核对目标字节数。
+/// 尺寸判据的唯一入口：按档案登记的探针回读，并按方向核对目标字节数。
 ///
-/// `probe_path` 是探针要读的对象：XFS 的 `-n` 读挂载点，其余族读设备。
-/// 没有只读探针的族返回 [`ExecError::Unsupported`]，绝不凭工具退出码当作成功。
+/// 探针、旗标、解析策略与读取对象都来自 [`catalog::Profile::size_readback`]；
+/// 本模块不按族名判断。没有只读探针的族返回 [`ExecError::Unsupported`]，绝不凭
+/// 工具退出码当作成功。
 pub(super) fn verify_size(
     platform: &dyn Platform,
     kind: FsKind,
-    probe_path: &Path,
+    device: &Path,
+    mounted: Option<&Path>,
     expected: u64,
     direction: SizeDirection,
 ) -> Result<(), ExecError> {
-    let path = probe_path.display().to_string();
-    match kind {
-        FsKind::Ext => {
-            let run = probe(platform, Program::Dumpe2fs, &["-h".to_owned(), path])?;
-            verify_ext_size(&run, expected)
-        }
-        FsKind::Ntfs => {
-            let run = probe(
-                platform,
-                Program::Ntfsresize,
-                &["--info".to_owned(), "--force".to_owned(), path],
-            )?;
-            verify_ntfs_size(&run, expected, direction)
-        }
-        FsKind::Btrfs => {
-            let run = probe(
-                platform,
-                Program::Btrfs,
-                &[
-                    "inspect-internal".to_owned(),
-                    "dump-super".to_owned(),
-                    "-f".to_owned(),
-                    path,
-                ],
-            )?;
-            verify_btrfs_size(&run, expected, direction == SizeDirection::Shrink)
-        }
-        FsKind::Xfs => {
-            let run = probe(platform, Program::XfsGrowfs, &["-n".to_owned(), path])?;
-            verify_xfs_size(&run, expected)
-        }
-        FsKind::Squashfs
-        | FsKind::Erofs
-        | FsKind::F2fs
-        | FsKind::Exfat
-        | FsKind::Vfat
-        | FsKind::HfsPlus
-        | FsKind::Apfs
-        | FsKind::Bcachefs
-        | FsKind::Jfs
-        | FsKind::Reiserfs
-        | FsKind::Udf => Err(ExecError::Unsupported(format!(
+    let profile = catalog::profile(ContentKind::Filesystem(kind));
+    let readback: SizeReadback = profile.size_readback;
+    let Some((program, flags, parse, target)) = readback.probe() else {
+        return Err(ExecError::Unsupported(format!(
             "no read-back size probe is available for {}",
             kind.as_str()
-        ))),
+        )));
+    };
+    let probe_path = match target {
+        ProbeTarget::Device => device,
+        ProbeTarget::MountPoint => mounted.ok_or_else(|| {
+            ExecError::InvalidPlan(
+                "the size probe reads a mount point but no mount was established".to_owned(),
+            )
+        })?,
+    };
+    let mut args = flags
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .collect::<Vec<_>>();
+    args.push(probe_path.display().to_string());
+    let run = probe(platform, program, &args)?;
+    match parse {
+        SizeParse::ExtGeometry => verify_ext_size(&run, expected),
+        SizeParse::NtfsVolume => verify_ntfs_size(&run, expected, direction),
+        SizeParse::BtrfsSuperblock => {
+            verify_btrfs_size(&run, expected, direction == SizeDirection::Shrink)
+        }
+        SizeParse::XfsDataGeometry => verify_xfs_size(&run, expected),
     }
 }
 
@@ -111,13 +99,9 @@ pub(super) enum ToolDisposition {
     Indeterminate(ToolRun),
 }
 
-/// 该程序的退出码是否表示成功。检查器的 1 与 2 是"已修复/已修复需重启"，
-/// 校验通过的命令在脏文件系统上会给出这两个码。
+/// 该程序的退出码是否表示成功。策略由程序身份本身给出。
 pub(super) fn exit_is_clean(program: Program, code: i32) -> bool {
-    if let Program::E2fsck = program {
-        return (0..=2).contains(&code);
-    }
-    code == 0
+    program.exit_is_clean(code)
 }
 
 pub(super) fn run_outcome(
@@ -313,7 +297,7 @@ pub(super) fn ntfs_cluster_size(text: &str) -> Option<u64> {
 mod tests {
     use std::path::Path;
 
-    use diskedit_core::fs::{FsKind, Program};
+    use diskedit_core::fs::{FsKind, Program, ProgramKind};
 
     use super::super::testing::{Probe, geometry};
     use super::*;
@@ -325,11 +309,21 @@ mod tests {
         let device = Path::new("target-with-prefix");
 
         let ext = Probe::with(&geometry(100, 1024));
-        assert!(verify_size(&ext, FsKind::Ext, device, 100 * 1024, SizeDirection::Grow).is_ok());
+        assert!(
+            verify_size(
+                &ext,
+                FsKind::Ext,
+                device,
+                None,
+                100 * 1024,
+                SizeDirection::Grow
+            )
+            .is_ok()
+        );
         assert_eq!(
             ext.calls(),
             vec![(
-                Program::Dumpe2fs,
+                Program::from_kind(ProgramKind::Dumpe2fs),
                 vec!["-h".to_owned(), "target-with-prefix".to_owned()]
             )]
         );
@@ -340,6 +334,7 @@ mod tests {
                 &short,
                 FsKind::Ext,
                 device,
+                None,
                 100 * 1024 + 1024,
                 SizeDirection::Grow
             )
@@ -354,12 +349,16 @@ mod tests {
                 &ntfs,
                 FsKind::Ntfs,
                 device,
+                None,
                 104_857_600,
                 SizeDirection::Grow
             )
             .is_ok()
         );
-        assert_eq!(ntfs.calls()[0].0, Program::Ntfsresize);
+        assert_eq!(
+            ntfs.calls()[0].0,
+            Program::from_kind(ProgramKind::Ntfsresize)
+        );
 
         let btrfs = Probe::with("sectorsize             4096\ntotal_bytes            104857600\n");
         assert!(
@@ -367,19 +366,33 @@ mod tests {
                 &btrfs,
                 FsKind::Btrfs,
                 device,
+                None,
                 104_857_600,
                 SizeDirection::Shrink
             )
             .is_ok()
         );
-        assert_eq!(btrfs.calls()[0].0, Program::Btrfs);
+        assert_eq!(btrfs.calls()[0].0, Program::from_kind(ProgramKind::Btrfs));
 
         let mount = Path::new("/mnt");
         let xfs = Probe::with("data     bsize=4096 blocks=25600\n");
-        assert!(verify_size(&xfs, FsKind::Xfs, mount, 4096 * 25600, SizeDirection::Grow).is_ok());
+        assert!(
+            verify_size(
+                &xfs,
+                FsKind::Xfs,
+                device,
+                Some(mount),
+                4096 * 25600,
+                SizeDirection::Grow
+            )
+            .is_ok()
+        );
         assert_eq!(
             xfs.calls(),
-            vec![(Program::XfsGrowfs, vec!["-n".to_owned(), "/mnt".to_owned()])]
+            vec![(
+                Program::from_kind(ProgramKind::XfsGrowfs),
+                vec!["-n".to_owned(), "/mnt".to_owned()]
+            )]
         );
     }
 
@@ -390,6 +403,7 @@ mod tests {
             &probe,
             FsKind::F2fs,
             Path::new("target-with-prefix"),
+            None,
             1 << 20,
             SizeDirection::Grow,
         )
@@ -456,8 +470,15 @@ mod tests {
         use diskedit_core::fs::Access;
         // 执行器只经 Program 身份调用外部工具。写类工具都带写令牌参数，且文件系统
         // 改写后以尺寸探针回读核对；只读探针不改变目标。
-        assert_eq!(Program::Dumpe2fs.access(), Access::ReadOnly);
-        for program in [Program::E2fsck, Program::Resize2fs, Program::Mke2fs] {
+        assert_eq!(
+            Program::from_kind(ProgramKind::Dumpe2fs).access(),
+            Access::ReadOnly
+        );
+        for program in [
+            Program::from_kind(ProgramKind::E2fsck),
+            Program::from_kind(ProgramKind::Resize2fs),
+            Program::from_kind(ProgramKind::Mke2fs),
+        ] {
             assert_eq!(
                 program.access(),
                 Access::WritesTarget,
@@ -482,7 +503,7 @@ mod tests {
             stderr: String::new(),
         };
         assert!(matches!(
-            run_outcome(Program::Resize2fs, Ok(done.clone())),
+            run_outcome(Program::from_kind(ProgramKind::Resize2fs), Ok(done.clone())),
             ToolDisposition::Done(_)
         ));
 
@@ -491,7 +512,7 @@ mod tests {
             ..done.clone()
         };
         assert!(matches!(
-            run_outcome(Program::Resize2fs, Ok(failed)),
+            run_outcome(Program::from_kind(ProgramKind::Resize2fs), Ok(failed)),
             ToolDisposition::Failed(_)
         ));
 
@@ -500,13 +521,13 @@ mod tests {
             ..done
         };
         assert!(matches!(
-            run_outcome(Program::Resize2fs, Ok(signalled)),
+            run_outcome(Program::from_kind(ProgramKind::Resize2fs), Ok(signalled)),
             ToolDisposition::Indeterminate(_)
         ));
 
         assert!(matches!(
             run_outcome(
-                Program::Resize2fs,
+                Program::from_kind(ProgramKind::Resize2fs),
                 Err(PlatformError::not_supported("no tool"))
             ),
             ToolDisposition::NotStarted(_)
@@ -522,7 +543,7 @@ mod tests {
             stderr: String::new(),
         };
         assert!(matches!(
-            run_outcome(Program::E2fsck, Ok(repaired)),
+            run_outcome(Program::from_kind(ProgramKind::E2fsck), Ok(repaired)),
             ToolDisposition::Done(_)
         ));
         // 4 表示存在未修复的错误：不得当作修复成功。
@@ -532,11 +553,14 @@ mod tests {
             stderr: String::new(),
         };
         assert!(matches!(
-            run_outcome(Program::E2fsck, Ok(uncorrected)),
+            run_outcome(Program::from_kind(ProgramKind::E2fsck), Ok(uncorrected)),
             ToolDisposition::Failed(_)
         ));
-        assert!(exit_is_clean(Program::E2fsck, 2));
-        assert!(!exit_is_clean(Program::Resize2fs, 1));
+        assert!(exit_is_clean(Program::from_kind(ProgramKind::E2fsck), 2));
+        assert!(!exit_is_clean(
+            Program::from_kind(ProgramKind::Resize2fs),
+            1
+        ));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::fs::Program;
+use diskedit_core::fs::LOSETUP_STEP;
 
 use super::LinuxPlatform;
 use super::blkdev::{block_identity, block_view_writable};
@@ -56,8 +56,8 @@ impl MountControl for LinuxPlatform {
     }
 
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
-        let executable = tools::locate(Program::Losetup).ok_or_else(|| {
-            PlatformError::not_applicable(tools::locate_failure(Program::Losetup))
+        let executable = tools::locate(LOSETUP_STEP.program).ok_or_else(|| {
+            PlatformError::not_applicable(tools::locate_failure(LOSETUP_STEP.program))
         })?;
         let mut command = Command::new(executable);
         command
@@ -111,9 +111,9 @@ impl MountControl for LinuxPlatform {
 
 impl Drop for LoopBinding {
     fn drop(&mut self) {
-        let mut command = match tools::locate(Program::Losetup) {
+        let mut command = match tools::locate(LOSETUP_STEP.program) {
             Some(path) => Command::new(path),
-            None => Command::new(tools::executable(Program::Losetup)),
+            None => Command::new(tools::executable(LOSETUP_STEP.program)),
         };
         unix::process::lock_environment(&mut command);
         drop(command.arg("--detach").arg(&self.device).output());

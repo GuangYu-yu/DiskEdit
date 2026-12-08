@@ -4,7 +4,10 @@ use crate::app::execute::ExecError;
 
 use std::path::Path;
 
-use diskedit_core::fs::{ContentKind, FsKind, LabelParse, Program, profile};
+use diskedit_core::fs::{
+    ContentKind, LabelParse, Program, PropertyArg, PropertyTemplate, UuidParse, UuidRead,
+    UuidWrite, profile,
+};
 
 use super::resize::run_checked;
 use crate::app::decide::PropertyValue;
@@ -211,76 +214,45 @@ pub(super) fn label_text(value: &str) -> String {
     }
 }
 
-/// 属性写入的完整命令行（含设备）。卷标与 UUID 的写法在各工具里不同。
+/// 按档案模板展开属性命令参数；设备节点与调用方值只在模板要求处代入。
+fn property_args(args: &[PropertyArg], device: &Path, value: &str) -> Vec<String> {
+    args.iter()
+        .map(|arg| match arg {
+            PropertyArg::Literal(text) => (*text).to_owned(),
+            PropertyArg::Device => device.display().to_string(),
+            PropertyArg::Value => value.to_owned(),
+        })
+        .collect()
+}
+
+/// 属性写入的完整命令行（含设备）。卷标与 UUID 的模板取自档案。
 pub(super) fn attr_invocation(
     property: ContentProperty,
     value: &PropertyValue,
     content: ContentKind,
     device: &Path,
 ) -> Option<(Program, Vec<String>)> {
-    let dev = device.display().to_string();
-    let text = match value {
-        PropertyValue::Text(text) => Some(text.clone()),
-        PropertyValue::Generate => None,
-    };
     match property {
         ContentProperty::Label => {
-            let label = text?;
-            Some(match content {
-                ContentKind::Filesystem(FsKind::Ext) => {
-                    (Program::Tune2fs, vec!["-L".into(), label, dev])
-                }
-                ContentKind::Filesystem(FsKind::Xfs) => {
-                    (Program::XfsAdmin, vec!["-L".into(), label, dev])
-                }
-                ContentKind::Filesystem(FsKind::Btrfs) => (
-                    Program::Btrfs,
-                    vec!["filesystem".into(), "label".into(), dev, label],
-                ),
-                ContentKind::Filesystem(FsKind::Ntfs) => (Program::Ntfslabel, vec![dev, label]),
-                ContentKind::Filesystem(FsKind::Vfat) => (Program::Fatlabel, vec![dev, label]),
-                ContentKind::Filesystem(FsKind::Exfat) => (Program::Exfatlabel, vec![dev, label]),
-                ContentKind::Swap => (Program::Swaplabel, vec!["-L".into(), label, dev]),
-                ContentKind::Filesystem(_)
-                | ContentKind::Lvm2Pv
-                | ContentKind::Luks
-                | ContentKind::BitLocker
-                | ContentKind::Unknown => return None,
-            })
+            let PropertyValue::Text(label) = value else {
+                return None;
+            };
+            let write: Option<PropertyTemplate> = profile(content).label_write;
+            let write = write?;
+            Some((write.program, property_args(write.args, device, label)))
         }
-        ContentProperty::Uuid => Some(match (content, value) {
-            (ContentKind::Filesystem(FsKind::Ext), PropertyValue::Text(uuid)) => {
-                (Program::Tune2fs, vec!["-U".into(), uuid.clone(), dev])
-            }
-            (ContentKind::Filesystem(FsKind::Ext), PropertyValue::Generate) => {
-                (Program::Tune2fs, vec!["-U".into(), "random".into(), dev])
-            }
-            (ContentKind::Filesystem(FsKind::Xfs), PropertyValue::Text(uuid)) => {
-                (Program::XfsAdmin, vec!["-U".into(), uuid.clone(), dev])
-            }
-            (ContentKind::Filesystem(FsKind::Xfs), PropertyValue::Generate) => {
-                (Program::XfsAdmin, vec!["-U".into(), "generate".into(), dev])
-            }
-            (ContentKind::Filesystem(FsKind::Btrfs), PropertyValue::Text(uuid)) => (
-                Program::Btrfstune,
-                vec!["-f".into(), "-U".into(), uuid.clone(), dev],
-            ),
-            (ContentKind::Filesystem(FsKind::Btrfs), PropertyValue::Generate) => {
-                (Program::Btrfstune, vec!["-f".into(), "-u".into(), dev])
-            }
-            (ContentKind::Swap, PropertyValue::Text(uuid)) => {
-                (Program::Swaplabel, vec!["-U".into(), uuid.clone(), dev])
-            }
-            (ContentKind::Filesystem(FsKind::Ntfs), PropertyValue::Generate) => {
-                (Program::Ntfslabel, vec!["--new-serial".into(), dev])
-            }
-            (ContentKind::Filesystem(_), PropertyValue::Text(_) | PropertyValue::Generate)
-            | (ContentKind::Swap, PropertyValue::Generate)
-            | (ContentKind::Lvm2Pv, _)
-            | (ContentKind::Luks, _)
-            | (ContentKind::BitLocker, _)
-            | (ContentKind::Unknown, _) => return None,
-        }),
+        ContentProperty::Uuid => {
+            let write: Option<UuidWrite> = profile(content).uuid_write;
+            let write = write?;
+            let args = match value {
+                PropertyValue::Text(uuid) => {
+                    let args = write.explicit?;
+                    (args, uuid.as_str())
+                }
+                PropertyValue::Generate => (write.generated?, ""),
+            };
+            Some((write.program, property_args(args.0, device, args.1)))
+        }
     }
 }
 
@@ -289,22 +261,9 @@ pub(super) fn uuid_read_invocation(
     kind: ContentKind,
     device: &Path,
 ) -> Option<(Program, Vec<String>)> {
-    let dev = device.display().to_string();
-    match kind {
-        ContentKind::Filesystem(FsKind::Ext) => Some((Program::Tune2fs, vec!["-l".into(), dev])),
-        ContentKind::Filesystem(FsKind::Xfs) => Some((Program::XfsAdmin, vec!["-u".into(), dev])),
-        ContentKind::Filesystem(FsKind::Btrfs) => Some((
-            Program::Btrfs,
-            vec!["filesystem".into(), "show".into(), dev],
-        )),
-        ContentKind::Filesystem(FsKind::Ntfs) => Some((Program::Ntfslabel, vec!["-v".into(), dev])),
-        ContentKind::Swap => Some((Program::Swaplabel, vec![dev])),
-        ContentKind::Filesystem(_)
-        | ContentKind::Lvm2Pv
-        | ContentKind::Luks
-        | ContentKind::BitLocker
-        | ContentKind::Unknown => None,
-    }
+    let read: Option<UuidRead> = profile(kind).uuid_read;
+    let read = read?;
+    Some((read.program, property_args(read.args, device, "")))
 }
 
 /// 只读回读一次 UUID；读失败发生在任何写入之前，按"未动过目标"返回。
@@ -338,18 +297,19 @@ pub(super) fn read_uuid<P: ToolRunner + ?Sized>(
 
 /// 从回读输出里取 UUID 文本。
 pub(super) fn uuid_from_output(kind: ContentKind, text: &str) -> Option<String> {
-    let raw = match kind {
-        ContentKind::Filesystem(FsKind::Ext) => labelled_line(text, "Filesystem UUID:")?.to_owned(),
-        ContentKind::Filesystem(FsKind::Xfs) => labelled_line(text, "UUID =")?.to_owned(),
-        ContentKind::Swap => labelled_line(text, "UUID:")?.to_owned(),
-        ContentKind::Filesystem(FsKind::Btrfs) => {
+    let read: Option<UuidRead> = profile(kind).uuid_read;
+    let read = read?;
+    let parse = read.parse;
+    let raw = match parse {
+        UuidParse::Labelled(prefix) => labelled_line(text, prefix)?.to_owned(),
+        UuidParse::AfterUuidField => {
             let at = text.find("uuid:")?;
             text[at + "uuid:".len()..]
                 .split_whitespace()
                 .next()?
                 .to_string()
         }
-        ContentKind::Filesystem(FsKind::Ntfs) => {
+        UuidParse::NtfsSerial => {
             // `ntfslabel -v` 在 `Serial number : <hex>` 行打印 8 字节卷序列号
             // （小写、无前缀）；裸 `ntfsinfo` 不打印序列号、无参数还会直接失败，
             // 不能当读回出口。
@@ -360,11 +320,6 @@ pub(super) fn uuid_from_output(kind: ContentKind, text: &str) -> Option<String> 
             })?;
             line.split_once(':')?.1.trim().to_owned()
         }
-        ContentKind::Filesystem(_)
-        | ContentKind::Lvm2Pv
-        | ContentKind::Luks
-        | ContentKind::BitLocker
-        | ContentKind::Unknown => return None,
     };
     let value = raw.trim();
     (!value.is_empty()).then(|| normalize_uuid(value))
@@ -412,7 +367,7 @@ pub(super) fn uuid_verdict(
 mod tests {
     use std::path::Path;
 
-    use diskedit_core::fs::{ContentKind, FsKind, Program, uuid_program};
+    use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, uuid_program};
 
     use super::super::testing::{Probe, tool_run};
     use super::*;
@@ -427,37 +382,37 @@ mod tests {
         for (kind, program, args) in [
             (
                 ContentKind::Filesystem(FsKind::Ext),
-                Program::Tune2fs,
+                Program::from_kind(ProgramKind::Tune2fs),
                 vec!["-L", "LABEL", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Xfs),
-                Program::XfsAdmin,
+                Program::from_kind(ProgramKind::XfsAdmin),
                 vec!["-L", "LABEL", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Btrfs),
-                Program::Btrfs,
+                Program::from_kind(ProgramKind::Btrfs),
                 vec!["filesystem", "label", "fake1", "LABEL"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Ntfs),
-                Program::Ntfslabel,
+                Program::from_kind(ProgramKind::Ntfslabel),
                 vec!["fake1", "LABEL"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Vfat),
-                Program::Fatlabel,
+                Program::from_kind(ProgramKind::Fatlabel),
                 vec!["fake1", "LABEL"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Exfat),
-                Program::Exfatlabel,
+                Program::from_kind(ProgramKind::Exfatlabel),
                 vec!["fake1", "LABEL"],
             ),
             (
                 ContentKind::Swap,
-                Program::Swaplabel,
+                Program::from_kind(ProgramKind::Swaplabel),
                 vec!["-L", "LABEL", "fake1"],
             ),
         ] {
@@ -484,35 +439,39 @@ mod tests {
         for (kind, program, args) in [
             (
                 ContentKind::Filesystem(FsKind::Ext),
-                Program::Tune2fs,
+                Program::from_kind(ProgramKind::Tune2fs),
                 vec!["-l", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Xfs),
-                Program::XfsAdmin,
+                Program::from_kind(ProgramKind::XfsAdmin),
                 vec!["-l", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Btrfs),
-                Program::Btrfs,
+                Program::from_kind(ProgramKind::Btrfs),
                 vec!["filesystem", "show", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Ntfs),
-                Program::Ntfslabel,
+                Program::from_kind(ProgramKind::Ntfslabel),
                 vec!["fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Vfat),
-                Program::Fatlabel,
+                Program::from_kind(ProgramKind::Fatlabel),
                 vec!["fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Exfat),
-                Program::Exfatlabel,
+                Program::from_kind(ProgramKind::Exfatlabel),
                 vec!["fake1"],
             ),
-            (ContentKind::Swap, Program::Swaplabel, vec!["fake1"]),
+            (
+                ContentKind::Swap,
+                Program::from_kind(ProgramKind::Swaplabel),
+                vec!["fake1"],
+            ),
         ] {
             let (got_program, got_args, _) =
                 label_read_invocation(kind, device).expect("档案登记了回读出口");
@@ -593,9 +552,9 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         let calls = probe.calls();
         assert_eq!(calls.len(), 2, "写后必须再回读一次");
-        assert_eq!(calls[0].0, Program::Tune2fs);
+        assert_eq!(calls[0].0, Program::from_kind(ProgramKind::Tune2fs));
         assert_eq!(calls[0].1, vec!["-L", "DATA", "fake1"]);
-        assert_eq!(calls[1].0, Program::Tune2fs);
+        assert_eq!(calls[1].0, Program::from_kind(ProgramKind::Tune2fs));
         assert_eq!(calls[1].1, vec!["-l", "fake1"]);
     }
 
@@ -660,37 +619,37 @@ mod tests {
             (
                 ContentKind::Filesystem(FsKind::Ext),
                 &uuid,
-                Program::Tune2fs,
+                Program::from_kind(ProgramKind::Tune2fs),
                 vec!["-U", "00010203-0405-0607-0809-0a0b0c0d0e0f", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Ext),
                 &generate,
-                Program::Tune2fs,
+                Program::from_kind(ProgramKind::Tune2fs),
                 vec!["-U", "random", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Xfs),
                 &generate,
-                Program::XfsAdmin,
+                Program::from_kind(ProgramKind::XfsAdmin),
                 vec!["-U", "generate", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Btrfs),
                 &generate,
-                Program::Btrfstune,
+                Program::from_kind(ProgramKind::Btrfstune),
                 vec!["-f", "-u", "fake1"],
             ),
             (
                 ContentKind::Swap,
                 &uuid,
-                Program::Swaplabel,
+                Program::from_kind(ProgramKind::Swaplabel),
                 vec!["-U", "00010203-0405-0607-0809-0a0b0c0d0e0f", "fake1"],
             ),
             (
                 ContentKind::Filesystem(FsKind::Ntfs),
                 &generate,
-                Program::Ntfslabel,
+                Program::from_kind(ProgramKind::Ntfslabel),
                 vec!["--new-serial", "fake1"],
             ),
         ] {
@@ -830,7 +789,7 @@ mod tests {
         let device = Path::new("fake1");
         let kind = ContentKind::Filesystem(FsKind::Ntfs);
         let (program, args) = uuid_read_invocation(kind, device).expect("ntfs 必须登记回读出口");
-        assert_eq!(program, Program::Ntfslabel);
+        assert_eq!(program, Program::from_kind(ProgramKind::Ntfslabel));
         assert_eq!(args, vec!["-v", "fake1"]);
         let text = "Serial number : 73fb1cfc74d88ec4\nVolume label :  \n";
         assert_eq!(

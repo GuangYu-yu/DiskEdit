@@ -175,8 +175,26 @@ mod linux {
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("路径无 NUL");
         let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
         assert_eq!(made, 0, "FIFO 可建");
+
+        // 在独立线程里调用，并用有界等待把“打开 FIFO 被阻塞”变成断言失败。
+        // 不能用 thread::scope：作用域退出会等待这个永远阻塞的线程。超时后直接
+        // panic，测试进程结束时由 OS 关闭描述符；JoinHandle 丢弃即分离。
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            sender
+                .send(platform.read_record(&path))
+                .expect("测试接收端仍在等待");
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| {
+                panic!("FIFO 读取超过 2 秒：打开路径必须带 O_NONBLOCK，且不能等待写入端")
+            });
+        if let Err(error) = reader.join() {
+            panic!("FIFO 读取线程 panic：{error:?}");
+        }
         assert_eq!(
-            platform.read_record(&path).expect("FIFO 可回答"),
+            result.expect("FIFO 可回答"),
             RecordEntry::NotARecoveryFile,
             "FIFO 不算记录，也不能把读取挂住"
         );

@@ -11,7 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use diskedit_core::fs::Program;
+use diskedit_core::fs::{Program, ProgramKind};
 
 use super::LinuxPlatform;
 use crate::platform::{
@@ -20,46 +20,46 @@ use crate::platform::{
 
 /// 可执行名。
 pub fn executable(program: Program) -> &'static str {
-    match program {
-        Program::E2fsck => "e2fsck",
-        Program::Resize2fs => "resize2fs",
-        Program::Dumpe2fs => "dumpe2fs",
-        Program::Mke2fs => "mke2fs",
-        Program::Tune2fs => "tune2fs",
-        Program::Ntfsresize => "ntfsresize",
-        Program::Ntfsfix => "ntfsfix",
-        Program::Ntfslabel => "ntfslabel",
-        Program::FsckF2fs => "fsck.f2fs",
-        Program::ResizeF2fs => "resize.f2fs",
-        Program::XfsGrowfs => "xfs_growfs",
-        Program::XfsRepair => "xfs_repair",
-        Program::XfsAdmin => "xfs_admin",
-        Program::Btrfs => "btrfs",
-        Program::Btrfstune => "btrfstune",
-        Program::Fatresize => "fatresize",
-        Program::Fatlabel => "fatlabel",
-        Program::FsckVfat => "fsck.vfat",
-        Program::Exfatlabel => "exfatlabel",
-        Program::FsckExfat => "fsck.exfat",
-        Program::Mkswap => "mkswap",
-        Program::Swaplabel => "swaplabel",
-        Program::Pvs => "pvs",
-        Program::Lvs => "lvs",
-        Program::Vgs => "vgs",
-        Program::Pvresize => "pvresize",
-        Program::Lvextend => "lvextend",
-        Program::MkfsVfat => "mkfs.vfat",
-        Program::MkfsExfat => "mkfs.exfat",
-        Program::MkfsNtfs => "mkfs.ntfs",
-        Program::MkfsXfs => "mkfs.xfs",
-        Program::MkfsBtrfs => "mkfs.btrfs",
-        Program::MkfsF2fs => "mkfs.f2fs",
-        Program::Mount => "mount",
-        Program::Umount => "umount",
-        Program::Losetup => "losetup",
-        Program::Sfdisk => "sfdisk",
-        Program::Partx => "partx",
-        Program::Blkid => "blkid",
+    match program.kind() {
+        ProgramKind::E2fsck => "e2fsck",
+        ProgramKind::Resize2fs => "resize2fs",
+        ProgramKind::Dumpe2fs => "dumpe2fs",
+        ProgramKind::Mke2fs => "mke2fs",
+        ProgramKind::Tune2fs => "tune2fs",
+        ProgramKind::Ntfsresize => "ntfsresize",
+        ProgramKind::Ntfsfix => "ntfsfix",
+        ProgramKind::Ntfslabel => "ntfslabel",
+        ProgramKind::FsckF2fs => "fsck.f2fs",
+        ProgramKind::ResizeF2fs => "resize.f2fs",
+        ProgramKind::XfsGrowfs => "xfs_growfs",
+        ProgramKind::XfsRepair => "xfs_repair",
+        ProgramKind::XfsAdmin => "xfs_admin",
+        ProgramKind::Btrfs => "btrfs",
+        ProgramKind::Btrfstune => "btrfstune",
+        ProgramKind::Fatresize => "fatresize",
+        ProgramKind::Fatlabel => "fatlabel",
+        ProgramKind::FsckVfat => "fsck.vfat",
+        ProgramKind::Exfatlabel => "exfatlabel",
+        ProgramKind::FsckExfat => "fsck.exfat",
+        ProgramKind::Mkswap => "mkswap",
+        ProgramKind::Swaplabel => "swaplabel",
+        ProgramKind::Pvs => "pvs",
+        ProgramKind::Lvs => "lvs",
+        ProgramKind::Vgs => "vgs",
+        ProgramKind::Pvresize => "pvresize",
+        ProgramKind::Lvextend => "lvextend",
+        ProgramKind::MkfsVfat => "mkfs.vfat",
+        ProgramKind::MkfsExfat => "mkfs.exfat",
+        ProgramKind::MkfsNtfs => "mkfs.ntfs",
+        ProgramKind::MkfsXfs => "mkfs.xfs",
+        ProgramKind::MkfsBtrfs => "mkfs.btrfs",
+        ProgramKind::MkfsF2fs => "mkfs.f2fs",
+        ProgramKind::Mount => "mount",
+        ProgramKind::Umount => "umount",
+        ProgramKind::Losetup => "losetup",
+        ProgramKind::Sfdisk => "sfdisk",
+        ProgramKind::Partx => "partx",
+        ProgramKind::Blkid => "blkid",
     }
 }
 
@@ -67,46 +67,46 @@ pub fn executable(program: Program) -> &'static str {
 ///
 /// 只放"这项检查必须带上、与目标无关"的旗标；目标路径由调用方追加在末尾。
 pub fn check_arguments(program: Program) -> &'static [&'static str] {
-    match program {
-        Program::E2fsck => &["-f", "-n"],
-        Program::XfsRepair => &["-n"],
-        Program::Btrfs => &["check", "--readonly"],
-        Program::FsckVfat => &["-n"],
-        Program::FsckExfat => &["-n"],
-        Program::Ntfsfix => &["-n"],
-        Program::Resize2fs
-        | Program::FsckF2fs
-        | Program::Dumpe2fs
-        | Program::Mke2fs
-        | Program::Tune2fs
-        | Program::Ntfsresize
-        | Program::Ntfslabel
-        | Program::ResizeF2fs
-        | Program::XfsGrowfs
-        | Program::XfsAdmin
-        | Program::Btrfstune
-        | Program::Fatresize
-        | Program::Fatlabel
-        | Program::Exfatlabel
-        | Program::Mkswap
-        | Program::Swaplabel
-        | Program::Pvs
-        | Program::Lvs
-        | Program::Vgs
-        | Program::Pvresize
-        | Program::Lvextend
-        | Program::MkfsVfat
-        | Program::MkfsExfat
-        | Program::MkfsNtfs
-        | Program::MkfsXfs
-        | Program::MkfsBtrfs
-        | Program::MkfsF2fs
-        | Program::Mount
-        | Program::Umount
-        | Program::Losetup
-        | Program::Sfdisk
-        | Program::Partx
-        | Program::Blkid => &[],
+    match program.kind() {
+        ProgramKind::E2fsck => &["-f", "-n"],
+        ProgramKind::XfsRepair => &["-n"],
+        ProgramKind::Btrfs => &["check", "--readonly"],
+        ProgramKind::FsckVfat => &["-n"],
+        ProgramKind::FsckExfat => &["-n"],
+        ProgramKind::Ntfsfix => &["-n"],
+        ProgramKind::Resize2fs
+        | ProgramKind::FsckF2fs
+        | ProgramKind::Dumpe2fs
+        | ProgramKind::Mke2fs
+        | ProgramKind::Tune2fs
+        | ProgramKind::Ntfsresize
+        | ProgramKind::Ntfslabel
+        | ProgramKind::ResizeF2fs
+        | ProgramKind::XfsGrowfs
+        | ProgramKind::XfsAdmin
+        | ProgramKind::Btrfstune
+        | ProgramKind::Fatresize
+        | ProgramKind::Fatlabel
+        | ProgramKind::Exfatlabel
+        | ProgramKind::Mkswap
+        | ProgramKind::Swaplabel
+        | ProgramKind::Pvs
+        | ProgramKind::Lvs
+        | ProgramKind::Vgs
+        | ProgramKind::Pvresize
+        | ProgramKind::Lvextend
+        | ProgramKind::MkfsVfat
+        | ProgramKind::MkfsExfat
+        | ProgramKind::MkfsNtfs
+        | ProgramKind::MkfsXfs
+        | ProgramKind::MkfsBtrfs
+        | ProgramKind::MkfsF2fs
+        | ProgramKind::Mount
+        | ProgramKind::Umount
+        | ProgramKind::Losetup
+        | ProgramKind::Sfdisk
+        | ProgramKind::Partx
+        | ProgramKind::Blkid => &[],
     }
 }
 

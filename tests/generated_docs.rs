@@ -120,6 +120,9 @@ fn generated_docs_match_their_sources() {
 }
 
 /// 文档归属闸：根级条目必须属于生成产物、登记双语对或登记单语三类之一。
+/// 生成文件的内容一致性由 `generated_docs_match_their_sources` 负责；这里额外要求
+/// docsgen 自报的每个路径在磁盘上真实存在，避免路径改名后旧文件仍满足归属表、
+/// 而新路径只存在于 `--dump` 输出里。
 #[test]
 fn root_docs_belong_to_a_registered_class() {
     let root = root();
@@ -131,6 +134,20 @@ fn root_docs_belong_to_a_registered_class() {
         .map(|(path, _)| path.as_str())
         .chain(std::iter::once(I18N_CATALOGUE))
         .collect();
+    let write = std::env::var_os("DISKEDIT_WRITE_DOCS").is_some_and(|value| value == "1");
+    let mut errors: Vec<String> = if write {
+        // 写模式由 generated_docs_match_their_sources 落盘；此时新登记路径可能
+        // 尚不存在，不能与生成过程竞速。
+        Vec::new()
+    } else {
+        files
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .chain(std::iter::once(I18N_CATALOGUE))
+            .filter(|relative| !root.join(relative).is_file())
+            .map(|relative| format!("docsgen 登记的生成文件不存在: {relative}"))
+            .collect()
+    };
 
     let mut bilingual_en: BTreeSet<&str> = BTreeSet::new();
     let mut bilingual_zh: BTreeSet<&str> = BTreeSet::new();
@@ -146,7 +163,6 @@ fn root_docs_belong_to_a_registered_class() {
         assert!(root.join(path).is_file(), "登记的单语文档不存在: {path}");
     }
 
-    let mut errors: Vec<String> = Vec::new();
     for entry in support::top_level_entries(&docs) {
         let relative = entry
             .strip_prefix(&root)

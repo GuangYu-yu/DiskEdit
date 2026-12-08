@@ -51,14 +51,15 @@ pub(super) fn filesystem_step(
     // 的换区重建）。收缩没有对应能力，按目录里的不支持理由拒绝。
     if content == ContentKind::Swap {
         let verb = if shrink { Verb::Shrink } else { Verb::Grow };
-        match catalog::profile(content).support(verb) {
-            Support::Tools(required) => {
-                for program in required {
+        let profile = catalog::profile(content);
+        match profile.support(verb) {
+            Support::Tools(_) => {
+                for program in profile.required_programs(verb) {
                     if !tools
                         .iter()
-                        .any(|(known, available)| known == program && *available)
+                        .any(|(known, available)| *known == program && *available)
                     {
-                        return Err(Refusal::ToolMissing { program: *program });
+                        return Err(Refusal::ToolMissing { program });
                     }
                 }
             }
@@ -110,14 +111,15 @@ pub(super) fn filesystem_step(
         };
     };
     let verb = if shrink { Verb::Shrink } else { Verb::Grow };
-    match catalog::profile(content).support(verb) {
-        Support::Tools(required) => {
-            for program in required {
+    let profile = catalog::profile(content);
+    match profile.support(verb) {
+        Support::Tools(_) => {
+            for program in profile.required_programs(verb) {
                 if !tools
                     .iter()
-                    .any(|(known, available)| known == program && *available)
+                    .any(|(known, available)| *known == program && *available)
                 {
-                    return Err(Refusal::ToolMissing { program: *program });
+                    return Err(Refusal::ToolMissing { program });
                 }
             }
         }
@@ -271,7 +273,7 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
     }
     let filesystem = if shrink {
         // 在线收缩的族与程序由档案给出；档案没有在线收缩方式的内容仍拒绝。
-        let Some(program) = catalog::online_shrink(partition.content) else {
+        let Some(step) = catalog::online_shrink(partition.content) else {
             return Decision::Refuse(Refusal::OnlineShrink {
                 why: format!(
                     "{} cannot shrink while mounted; unmount it and shrink through the offline \
@@ -286,6 +288,7 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
                 what: partition.content.as_str().to_owned(),
             });
         };
+        let program = step.program;
         if !snapshot
             .tools
             .iter()
@@ -416,7 +419,8 @@ pub(super) fn online_filesystem(
         });
     };
     match catalog::online_grow(content) {
-        OnlineGrow::Device(program) | OnlineGrow::MountPoint(program) => {
+        OnlineGrow::Device(step) | OnlineGrow::MountPoint(step) => {
+            let program = step.program;
             if !tools
                 .iter()
                 .any(|(known, available)| *known == program && *available)
@@ -647,6 +651,8 @@ pub(super) fn filesystem_online(
 
 #[cfg(test)]
 mod tests {
+    use diskedit_core::fs::ProgramKind;
+
     use super::*;
     use crate::app::observe::records::RecordState;
     use crate::app::observe::table::{MbrView, PartitionView, TableView};
@@ -767,16 +773,15 @@ mod tests {
     fn a_missing_grow_tool_is_refused_before_any_region_work() {
         let snapshot = snapshot(
             ContentKind::Filesystem(FsKind::Ext),
-            vec![(Program::Resize2fs, false)],
+            vec![(Program::from_kind(ProgramKind::Resize2fs), false)],
         );
         assert!(matches!(
             decide_filesystem(
                 &snapshot,
                 &request(Some(PartitionSelector::Number(1)), false)
             ),
-            Decision::Refuse(Refusal::ToolMissing {
-                program: Program::Resize2fs
-            })
+            Decision::Refuse(Refusal::ToolMissing { program })
+                if program == Program::from_kind(ProgramKind::Resize2fs)
         ));
     }
 
@@ -784,7 +789,7 @@ mod tests {
     fn a_supported_filesystem_with_its_tool_plans_a_grow() {
         let snapshot = snapshot(
             ContentKind::Filesystem(FsKind::Ext),
-            vec![(Program::Resize2fs, true)],
+            vec![(Program::from_kind(ProgramKind::Resize2fs), true)],
         );
         let Decision::Execute { plan, .. } = decide_filesystem(
             &snapshot,

@@ -7,56 +7,42 @@ use crate::app::execute::ExecError;
 
 use std::path::Path;
 
-use diskedit_core::fs::{FsKind, Program};
+use diskedit_core::fs::{
+    Arg, ArgSpec, ContentKind, FsKind, MOUNT_STEP, Program, ShrinkPrecondition, Step, UMOUNT_STEP,
+    Verb, catalog,
+};
 
 use super::verify::{SizeDirection, ToolDisposition, run_outcome, verify_size};
 use crate::platform::{Platform, ToolRun, ToolRunner, remove_empty_directory_best_effort};
 
-pub(super) fn btrfs_size(bytes: u64) -> String {
-    format!("{}k", bytes / 1024)
+fn profile_for(kind: FsKind) -> catalog::Profile {
+    catalog::profile(ContentKind::Filesystem(kind))
 }
 
-/// 扩容的固定程序序列；挂载点形态另加临时挂载。
-pub(super) enum GrowPlan {
-    InPlace(Vec<(Program, Vec<String>)>),
-    Mounted(Vec<(Program, Vec<String>)>),
+/// 把步骤模板代入操作数；参数来源不是模板的步骤不属于本路径。
+pub(super) fn step_args(
+    step: Step,
+    device: &Path,
+    mount_point: Option<&Path>,
+    bytes: u64,
+) -> Result<Vec<String>, ExecError> {
+    let device = device.display().to_string();
+    let mount = mount_point.map(|path| path.display().to_string());
+    step.expand(Some(&device), mount.as_deref(), bytes)
+        .ok_or_else(|| {
+            ExecError::InvalidPlan(
+                "this step's arguments are supplied by a dedicated executor, not the resize path"
+                    .to_owned(),
+            )
+        })
 }
 
-pub(super) fn grow_plan(kind: FsKind) -> Option<GrowPlan> {
-    let ops = match kind {
-        FsKind::Ext => vec![
-            (Program::E2fsck, vec!["-fp".to_owned()]),
-            (Program::Resize2fs, Vec::new()),
-        ],
-        FsKind::Ntfs => vec![(Program::Ntfsresize, vec!["-f".to_owned(), "-f".to_owned()])],
-        FsKind::F2fs => vec![
-            (Program::FsckF2fs, Vec::new()),
-            (Program::ResizeF2fs, Vec::new()),
-        ],
-        // vfat 不在此列：FAT 扩容器在带偏移的分区设备视图上会断言崩溃，档案表按不支持拒绝。
-        FsKind::Xfs => return Some(GrowPlan::Mounted(vec![(Program::XfsGrowfs, Vec::new())])),
-        FsKind::Btrfs => {
-            return Some(GrowPlan::Mounted(vec![(
-                Program::Btrfs,
-                vec![
-                    "filesystem".to_owned(),
-                    "resize".to_owned(),
-                    "max".to_owned(),
-                ],
-            )]));
-        }
-        FsKind::Squashfs
-        | FsKind::Erofs
-        | FsKind::Vfat
-        | FsKind::Exfat
-        | FsKind::HfsPlus
-        | FsKind::Apfs
-        | FsKind::Bcachefs
-        | FsKind::Jfs
-        | FsKind::Reiserfs
-        | FsKind::Udf => return None,
-    };
-    Some(GrowPlan::InPlace(ops))
+/// 步骤模板是否要求挂载点；要求时必须走临时挂载形态。
+fn needs_mount_point(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step.args {
+        ArgSpec::Template(args) => args.contains(&Arg::MountPoint),
+        ArgSpec::Caller => false,
+    })
 }
 
 pub(super) fn grow(
@@ -65,39 +51,39 @@ pub(super) fn grow(
     device: &Path,
     bytes: u64,
 ) -> Result<(), (ExecError, bool)> {
-    let plan = grow_plan(kind).ok_or_else(|| {
-        (
+    let profile = profile_for(kind);
+    let Some(steps) = profile.support(Verb::Grow).steps() else {
+        return Err((
             ExecError::InvalidPlan("this filesystem has no grow program".to_owned()),
             false,
-        )
-    })?;
-    match plan {
-        GrowPlan::InPlace(ops) => {
-            let mut touched = false;
-            for (program, mut args) in ops {
-                args.push(device.display().to_string());
-                match run_checked(platform, program, &args) {
-                    Ok(_) => touched = true,
-                    Err((error, spawned)) => {
-                        return Err((error, touched || spawned));
-                    }
-                }
-            }
-            // 有只读探针的家族回读核对；F2fs 在档案表里没有探针，维持以工具退出码
-            // 为结果，不在执行层臆造一条命令。
-            if matches!(kind, FsKind::Ext | FsKind::Ntfs) {
-                verify_size(platform, kind, device, bytes, SizeDirection::Grow)
-                    .map_err(|error| (error, touched))?;
-            }
-            Ok(())
-        }
-        GrowPlan::Mounted(ops) => run_while_mounted(
+        ));
+    };
+    if needs_mount_point(steps) {
+        return run_while_mounted(
             platform,
             device,
-            &ops,
+            steps,
+            bytes,
             Some((kind, bytes, SizeDirection::Grow)),
-        ),
+        );
     }
+    let mut touched = false;
+    for step in steps {
+        let args = step_args(*step, device, None, bytes).map_err(|error| (error, touched))?;
+        match run_checked(platform, step.program, &args) {
+            Ok(_) => touched = true,
+            Err((error, spawned)) => {
+                return Err((error, touched || spawned));
+            }
+        }
+    }
+    // 有只读探针的族回读核对；没有探针的族（如 F2fs）维持以工具退出码为结果，
+    // 这条事实只在档案的 `size_readback` 里登记一次。
+    if profile.size_readback.is_probe() {
+        verify_size(platform, kind, device, None, bytes, SizeDirection::Grow)
+            .map_err(|error| (error, touched))?;
+    }
+    Ok(())
 }
 
 /// 收缩文件系统到指定字节数；只覆盖可离线收缩的族。
@@ -107,115 +93,66 @@ pub(super) fn shrink(
     device: &Path,
     bytes: u64,
 ) -> Result<(), (ExecError, bool)> {
-    let dev = device.display().to_string();
-    match kind {
-        FsKind::Ext => {
-            // 尺寸后缀 `s` 以 512 字节扇区计。
-            let sectors = bytes / 512;
-            run_sequence(
-                platform,
-                &[
-                    (Program::E2fsck, vec!["-fp".to_owned(), dev.clone()]),
-                    (Program::Resize2fs, vec![dev.clone(), format!("{sectors}s")]),
-                ],
-            )?;
-            verify_size(platform, kind, device, bytes, SizeDirection::Shrink)
-                .map_err(|error| (error, true))
-        }
-        FsKind::Ntfs => {
-            run_sequence(
-                platform,
-                &[(
-                    Program::Ntfsresize,
-                    vec!["-f".to_owned(), "--size".to_owned(), bytes.to_string(), dev],
-                )],
-            )?;
-            verify_size(platform, kind, device, bytes, SizeDirection::Shrink)
-                .map_err(|error| (error, true))
-        }
-        // 多设备 btrfs 收缩不受支持：任何成员设备都不能单独改小。占用证据在挂载前
-        // 由目标自己的 superblock 给出，所以未挂载也能拒绝，且不写任何字节。
-        FsKind::Btrfs => {
-            let occupancy = platform
-                .occupancy(device)
-                .map_err(|error| (ExecError::from(error), false))?;
-            match UsageReading::of(&occupancy) {
-                UsageReading::Idle => {}
-                UsageReading::Occupied(evidence) => {
-                    return Err((
-                        ExecError::Occupied(format!(
-                            "the btrfs filesystem is in use: {evidence}; unmount it first"
-                        )),
-                        false,
-                    ));
-                }
-                UsageReading::MultiDeviceMember(evidence) => {
-                    return Err((
-                        ExecError::Unsupported(format!(
-                            "cannot shrink this btrfs filesystem: {evidence}"
-                        )),
-                        false,
-                    ));
-                }
-                // Unknown 不是空闲：无法证明安全时按拒绝处理，不能让"没看到占用"
-                // 冒充"没有占用"。
-                UsageReading::Unknown(why) => {
-                    return Err((
-                        ExecError::UsageUnknown(format!(
-                            "cannot shrink this btrfs filesystem: {why}"
-                        )),
-                        false,
-                    ));
-                }
-            }
-            run_while_mounted(
-                platform,
-                device,
-                &[(
-                    Program::Btrfs,
-                    vec![
-                        "filesystem".to_owned(),
-                        "resize".to_owned(),
-                        btrfs_size(bytes),
-                    ],
-                )],
-                Some((kind, bytes, SizeDirection::Shrink)),
-            )
-        }
-        FsKind::Xfs
-        | FsKind::F2fs
-        | FsKind::Vfat
-        | FsKind::Squashfs
-        | FsKind::Erofs
-        | FsKind::Exfat
-        | FsKind::HfsPlus
-        | FsKind::Apfs
-        | FsKind::Bcachefs
-        | FsKind::Jfs
-        | FsKind::Reiserfs
-        | FsKind::Udf => Err((
+    let profile = profile_for(kind);
+    let Some(steps) = profile.support(Verb::Shrink).steps() else {
+        return Err((
             ExecError::InvalidPlan("this filesystem has no offline shrink program".to_owned()),
             false,
-        )),
-    }
-}
-
-pub(super) fn run_sequence(
-    platform: &dyn Platform,
-    ops: &[(Program, Vec<String>)],
-) -> Result<Option<(Program, ToolRun)>, (ExecError, bool)> {
-    let mut touched = false;
-    let mut last = None;
-    for (program, args) in ops {
-        match run_checked(platform, *program, args) {
-            Ok(run) => {
-                touched = true;
-                last = Some((*program, run));
+        ));
+    };
+    // 多设备 btrfs 收缩不受支持：任何成员设备都不能单独改小。占用证据在挂载前
+    // 由目标自己的 superblock 给出，所以未挂载也能拒绝，且不写任何字节。
+    if profile.shrink_occupancy == ShrinkPrecondition::IdleOnly {
+        let occupancy = platform
+            .occupancy(device)
+            .map_err(|error| (ExecError::from(error), false))?;
+        match UsageReading::of(&occupancy) {
+            UsageReading::Idle => {}
+            UsageReading::Occupied(evidence) => {
+                return Err((
+                    ExecError::Occupied(format!(
+                        "the btrfs filesystem is in use: {evidence}; unmount it first"
+                    )),
+                    false,
+                ));
             }
+            UsageReading::MultiDeviceMember(evidence) => {
+                return Err((
+                    ExecError::Unsupported(format!(
+                        "cannot shrink this btrfs filesystem: {evidence}"
+                    )),
+                    false,
+                ));
+            }
+            // Unknown 不是空闲：无法证明安全时按拒绝处理，不能让"没看到占用"
+            // 冒充"没有占用"。
+            UsageReading::Unknown(why) => {
+                return Err((
+                    ExecError::UsageUnknown(format!("cannot shrink this btrfs filesystem: {why}")),
+                    false,
+                ));
+            }
+        }
+    }
+    if needs_mount_point(steps) {
+        return run_while_mounted(
+            platform,
+            device,
+            steps,
+            bytes,
+            Some((kind, bytes, SizeDirection::Shrink)),
+        );
+    }
+    let mut touched = false;
+    for step in steps {
+        let args = step_args(*step, device, None, bytes).map_err(|error| (error, touched))?;
+        match run_checked(platform, step.program, &args) {
+            Ok(_) => touched = true,
             Err((error, spawned)) => return Err((error, touched || spawned)),
         }
     }
-    Ok(last)
+    verify_size(platform, kind, device, None, bytes, SizeDirection::Shrink)
+        .map_err(|error| (error, true))
 }
 
 /// 临时挂载后运行外部工具，再卸载；扩容与收缩共用。
@@ -226,7 +163,8 @@ pub(super) fn run_sequence(
 pub(super) fn run_while_mounted(
     platform: &dyn Platform,
     device: &Path,
-    ops: &[(Program, Vec<String>)],
+    steps: &[Step],
+    bytes: u64,
     verify: Option<(FsKind, u64, SizeDirection)>,
 ) -> Result<(), (ExecError, bool)> {
     let mount_point = platform
@@ -239,7 +177,11 @@ pub(super) fn run_while_mounted(
         device.display().to_string(),
         mount_point.display().to_string(),
     ];
-    let mounted = platform.run(Program::Mount, &mount_args, crate::platform::TOOL_DEADLINE);
+    let mounted = platform.run(
+        MOUNT_STEP.program,
+        &mount_args,
+        crate::platform::TOOL_DEADLINE,
+    );
     let mount_error = match mounted {
         Ok(run) if run.succeeded() => None,
         Ok(run) => Some(ExecError::Postcondition(format!(
@@ -256,10 +198,15 @@ pub(super) fn run_while_mounted(
 
     let mut touched = false;
     let mut failure = None;
-    for (program, args) in ops {
-        let mut args = args.clone();
-        args.push(mount_point.display().to_string());
-        match run_checked(platform, *program, &args) {
+    for step in steps {
+        let args = match step_args(*step, device, Some(mount_point.as_path()), bytes) {
+            Ok(args) => args,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
+        match run_checked(platform, step.program, &args) {
             Ok(_) => touched = true,
             Err((error, spawned)) => {
                 touched |= spawned;
@@ -271,20 +218,21 @@ pub(super) fn run_while_mounted(
     // 挂载期间的核对必须在卸载之前做；失败的核对算"工具已写过"。
     if failure.is_none()
         && let Some((kind, bytes, direction)) = verify
+        && let Err(error) = verify_size(
+            platform,
+            kind,
+            device,
+            Some(mount_point.as_path()),
+            bytes,
+            direction,
+        )
     {
-        let probe = if kind == FsKind::Xfs {
-            mount_point.as_path()
-        } else {
-            device
-        };
-        if let Err(error) = verify_size(platform, kind, probe, bytes, direction) {
-            touched = true;
-            failure = Some(error);
-        }
+        touched = true;
+        failure = Some(error);
     }
 
     let unmount = platform.run(
-        Program::Umount,
+        UMOUNT_STEP.program,
         &[mount_point.display().to_string()],
         crate::platform::TOOL_DEADLINE,
     );
@@ -342,7 +290,7 @@ pub(super) fn run_checked<P: ToolRunner + ?Sized>(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use diskedit_core::fs::{FsKind, Program};
+    use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, Verb};
 
     use super::super::failure;
     use super::super::testing::{Probe, fail_run, ok_run};
@@ -351,32 +299,45 @@ mod tests {
     use crate::platform::Occupancy;
 
     #[test]
-    fn grow_programs_are_fixed_per_family() {
-        let ext = grow_plan(FsKind::Ext).expect("ext 扩容");
-        match ext {
-            GrowPlan::InPlace(ops) => {
-                assert_eq!(ops[0].0, Program::E2fsck);
-                assert_eq!(ops[0].1, vec!["-fp".to_owned()]);
-                assert_eq!(ops[1].0, Program::Resize2fs);
-            }
-            GrowPlan::Mounted(_) => panic!("ext 不挂载扩容"),
-        }
-        match grow_plan(FsKind::Btrfs).expect("btrfs 扩容") {
-            GrowPlan::Mounted(ops) => {
-                assert_eq!(ops[0].0, Program::Btrfs);
-                assert_eq!(
-                    ops[0].1,
-                    vec![
-                        "filesystem".to_owned(),
-                        "resize".to_owned(),
-                        "max".to_owned()
-                    ]
-                );
-            }
-            GrowPlan::InPlace(_) => panic!("btrfs 经挂载扩容"),
-        }
-        assert!(grow_plan(FsKind::Vfat).is_none());
-        assert!(grow_plan(FsKind::Squashfs).is_none());
+    fn resize_sequences_are_expanded_from_the_catalog() {
+        let ext = profile_for(FsKind::Ext);
+        let steps = ext.support(Verb::Grow).steps().expect("ext 扩容");
+        assert_eq!(steps[0].program, Program::from_kind(ProgramKind::E2fsck));
+        assert_eq!(
+            step_args(steps[0], Path::new("dev"), None, 1 << 20).expect("参数"),
+            vec!["-fp".to_owned(), "dev".to_owned()]
+        );
+        assert_eq!(steps[1].program, Program::from_kind(ProgramKind::Resize2fs));
+        let shrink = ext.support(Verb::Shrink).steps().expect("ext 收缩");
+        assert_eq!(
+            step_args(shrink[1], Path::new("dev"), None, 1 << 20).expect("参数"),
+            vec!["dev".to_owned(), "2048s".to_owned()]
+        );
+
+        let btrfs = profile_for(FsKind::Btrfs);
+        let steps = btrfs.support(Verb::Grow).steps().expect("btrfs 扩容");
+        assert_eq!(steps[0].program, Program::from_kind(ProgramKind::Btrfs));
+        assert_eq!(
+            step_args(steps[0], Path::new("dev"), Some(Path::new("/mnt")), 1 << 20).expect("参数"),
+            vec![
+                "filesystem".to_owned(),
+                "resize".to_owned(),
+                "max".to_owned(),
+                "/mnt".to_owned()
+            ]
+        );
+        assert!(
+            catalog::profile(ContentKind::Filesystem(FsKind::Vfat))
+                .support(Verb::Grow)
+                .steps()
+                .is_none()
+        );
+        assert!(
+            catalog::profile(ContentKind::Filesystem(FsKind::Squashfs))
+                .support(Verb::Grow)
+                .steps()
+                .is_none()
+        );
     }
 
     #[test]
@@ -428,7 +389,7 @@ mod tests {
     fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
         let temp = PathBuf::from("target/fixtures/r14-mount-fail");
         let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run()]);
-        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], None).is_err());
+        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None).is_err());
         assert!(
             fake.removed().is_empty(),
             "卸载失败时临时目录必须保留，不得删除"
@@ -439,7 +400,7 @@ mod tests {
     fn unmount_success_removes_the_mount_temp_dir() {
         let temp = PathBuf::from("target/fixtures/r14-mount-ok");
         let fake = Probe::with_temp_dir(temp.clone(), vec![ok_run(), ok_run()]);
-        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], None).is_ok());
+        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None).is_ok());
         assert_eq!(fake.removed(), vec![temp]);
     }
 }

@@ -25,8 +25,8 @@ pub fn decide(snapshot: &Snapshot, selector: PartitionSelector) -> Decision {
     };
     let support = profile(partition.content).support(Verb::Check);
     let program = match support {
-        Support::Tools(tools) => match tools.first() {
-            Some(program) => *program,
+        Support::Tools(steps) => match steps.first() {
+            Some(step) => step.program,
             None => {
                 return Decision::Refuse(Refusal::ContentUnsupported {
                     what: format!("check on {}", partition.content.as_str()),

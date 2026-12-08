@@ -2,14 +2,11 @@
 //! 文件系统尺寸回读登记完整、能力文件自带测试、生产模块不隐式继承父作用域。
 //!
 //! 这些约束指向"下一次变更的落点"，不是文件长度。新增一种文件系统时，
-//! 尺寸回读必须落在 `verify.rs`；新增一个平台角色时，实现必须落在同名文件；
+//! 尺寸回读必须落在 `catalog::Profile::size_readback`；新增一个平台角色时，实现必须落在同名文件；
 //! 调度器只允许调用能力模块，不允许自己长出具体工具或文件系统分支。拆出的模块
 //! 必须写明自己依赖父项的什么，而不是靠 `use super::*;` 把整个父作用域搬进来。
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-use syn::visit::Visit;
 
 /// 六个平台角色及其唯一实现文件；路径相对 `src/platform/linux`。
 const ROLE_FILES: &[(&str, &str)] = &[
@@ -26,7 +23,7 @@ fn manifest_dir() -> PathBuf {
 }
 
 /// 收集目录下（含子目录）所有 `.rs` 文件。
-fn rust_sources(root: &Path) -> Vec<PathBuf> {
+fn rust_paths_under(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -87,74 +84,80 @@ fn glob_imports(source: &str) -> Vec<String> {
     found
 }
 
-/// 生产代码里以 `FsKind::` 取到的变体名；注释与字符串中出现的字样不算。
-fn filesystem_probe_kinds(source: &str) -> BTreeSet<String> {
-    struct Kinds(BTreeSet<String>);
-    impl<'ast> Visit<'ast> for Kinds {
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            let mut segments = path.segments.iter();
-            if segments
-                .next()
-                .is_some_and(|segment| segment.ident == "FsKind")
-                && let Some(variant) = segments.next()
-            {
-                self.0.insert(variant.ident.to_string());
+/// `files` 是相对 linux 根目录的路径与源码。保持原有的角色文本计数口径；
+/// 合成文件集让“重复实现”和“错误文件”两个拒绝分支可以独立自测。
+fn linux_role_violations(files: &[(String, String)]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (role, expected) in ROLE_FILES {
+        let needle = format!("impl {role} for LinuxPlatform");
+        let mut matches = Vec::new();
+        for (path, source) in files {
+            let count = source.matches(&needle).count();
+            for _ in 0..count {
+                matches.push(path.as_str());
             }
-            syn::visit::visit_path(self, path);
+        }
+        if matches.len() != 1 || matches[0] != *expected {
+            errors.push(format!(
+                "角色 {role} 必须恰好出现一次且位于 {expected}，实际为 {matches:?}"
+            ));
         }
     }
-    let file = syn::parse_file(source).expect("生产代码应可解析");
-    let mut kinds = Kinds(BTreeSet::new());
-    kinds.visit_file(&file);
-    kinds.0
+    errors
 }
 
 #[test]
 fn every_linux_role_lives_in_exactly_one_named_file() {
     let directory = manifest_dir().join("src/platform/linux");
-    let expected: BTreeMap<&str, &str> = ROLE_FILES.iter().copied().collect();
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_file: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let files: Vec<(String, String)> = rust_paths_under(&directory)
+        .into_iter()
+        .map(|path| {
+            let relative = path
+                .strip_prefix(&directory)
+                .expect("实现文件在 linux 子树内")
+                .to_string_lossy()
+                .replace('\\', "/");
+            (relative, read_source(&path))
+        })
+        .collect();
+    let errors = linux_role_violations(&files);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
 
-    for path in rust_sources(&directory) {
-        let text = read_source(&path);
-        for (role, _) in ROLE_FILES {
-            let needle = format!("impl {role} for LinuxPlatform");
-            let count = text.matches(&needle).count();
-            if count > 0 {
-                *counts.entry((*role).to_owned()).or_default() += count;
-                by_file
-                    .entry(path.clone())
-                    .or_default()
-                    .extend(std::iter::repeat_n((*role).to_owned(), count));
-            }
-        }
-    }
+#[test]
+fn the_linux_role_guard_rejects_synthetic_duplicates_and_wrong_owners() {
+    let valid: Vec<(String, String)> = ROLE_FILES
+        .iter()
+        .map(|(role, path)| {
+            (
+                (*path).to_owned(),
+                format!("impl {role} for LinuxPlatform {{}}"),
+            )
+        })
+        .collect();
+    assert!(linux_role_violations(&valid).is_empty());
 
-    for (role, file) in &expected {
-        assert_eq!(
-            counts.get(*role).copied().unwrap_or(0),
-            1,
-            "角色 {role} 必须恰好有一个 `impl {role} for LinuxPlatform`"
-        );
-        let owner = rust_sources(&directory)
-            .into_iter()
-            .find(|path| {
-                by_file
-                    .get(path)
-                    .is_some_and(|roles| roles.iter().any(|found| found == role))
-            })
-            .expect("角色有实现文件");
-        let relative = owner
-            .strip_prefix(&directory)
-            .expect("实现文件在 linux 子树内");
-        assert_eq!(
-            relative,
-            Path::new(file),
-            "角色 {role} 的实现必须在 {file}，实际在 {}",
-            relative.display()
-        );
-    }
+    let mut duplicate = valid.clone();
+    duplicate.push((
+        "target.rs".to_owned(),
+        "impl CarrierHost for LinuxPlatform {}".to_owned(),
+    ));
+    let errors = linux_role_violations(&duplicate);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].contains("CarrierHost"), "{}", errors[0]);
+    assert!(errors[0].contains("target.rs"), "{}", errors[0]);
+
+    let mut wrong_owner = valid;
+    let target = wrong_owner
+        .iter_mut()
+        .find(|(path, _)| path == "target.rs")
+        .expect("TargetIo 登记项");
+    target.1 = "impl CarrierHost for LinuxPlatform {}".to_owned();
+    let errors = linux_role_violations(&wrong_owner);
+    assert!(
+        errors.len() >= 2,
+        "TargetIo 丢失与 CarrierHost 错主都应报：{errors:#?}"
+    );
 }
 
 #[test]
@@ -171,14 +174,13 @@ fn the_filesystem_dispatcher_has_no_capability_literals() {
 }
 
 #[test]
-fn every_filesystem_registers_a_size_probe() {
-    let path = manifest_dir().join("src/app/execute/filesystem/verify.rs");
-    let source = read_source(&path);
-    let kinds = filesystem_probe_kinds(production_source(&source));
-    for kind in diskedit_core::fs::FsKind::ALL {
+fn every_filesystem_declares_a_size_readback() {
+    use diskedit_core::fs::{ContentKind, FsKind, catalog};
+    for kind in FsKind::ALL {
+        let readback = catalog::profile(ContentKind::Filesystem(kind)).size_readback;
         assert!(
-            kinds.contains(&format!("{kind:?}")),
-            "新增文件系统 {kind:?} 必须在 verify.rs 的代码里登记尺寸回读，否则扩容/收缩无法核对结果"
+            readback.is_probe() || readback.reason().is_some_and(|why| !why.is_empty()),
+            "新增文件系统 {kind:?} 必须在档案里登记尺寸回读（探针或明确原因），否则扩容/收缩无法核对结果"
         );
     }
 }
@@ -240,7 +242,9 @@ fn every_filesystem_capability_keeps_its_tests_next_to_it() {
         );
         checked += 1;
     }
-    assert!(checked >= 7, "至少应检查全部能力模块，实际 {checked}");
+    // 六个能力文件：online/property/resize/swap/verify/wipe。建卷形态已归 core 的
+    // 档案（catalog::mkfs_invocation），不再有 app 侧建卷模块。
+    assert!(checked >= 6, "至少应检查全部能力模块，实际 {checked}");
 }
 
 #[test]
@@ -285,7 +289,7 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
     let mut checked = 0;
     for root in roots {
         let directory = manifest_dir().join(root);
-        for path in rust_sources(&directory) {
+        for path in rust_paths_under(&directory) {
             if path.file_name().and_then(|name| name.to_str()) == Some("testing.rs") {
                 continue;
             }
@@ -310,7 +314,7 @@ fn split_modules_name_their_dependencies_instead_of_importing_globs() {
 #[test]
 fn execute_production_has_no_glob_imports() {
     let directory = manifest_dir().join("src/app/execute");
-    for path in rust_sources(&directory) {
+    for path in rust_paths_under(&directory) {
         if matches!(
             path.file_name().and_then(|name| name.to_str()),
             Some("tests.rs" | "testing.rs")
