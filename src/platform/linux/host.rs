@@ -60,8 +60,7 @@ impl HostEnvironment for LinuxPlatform {
         let suffix = self.entropy(8)?;
         let name = format!("diskedit.{tag}.{}", hex(&suffix));
         let path = std::env::temp_dir().join(name);
-        // 建立时即带 0700：后置条件在 `create` 这一次系统调用里成立，不存在"先按
-        // umask 建出来、再由调用方收敛"的中间窗口。
+        // 建立时即带 0700：后置条件在 `create` 这一次系统调用里成立。
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

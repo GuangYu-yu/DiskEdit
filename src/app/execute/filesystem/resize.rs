@@ -160,7 +160,7 @@ pub(super) fn shrink(
 /// `verify` 给出家族、目标字节数与方向：挂载期间的核对（XFS 的 `-n` 读挂载点）
 /// 必须在卸载之前完成；失败按"已写、待恢复"报告，但仍然先卸载。
 /// 临时目录的属主隔离由平台端口 [`crate::platform::HostEnvironment::temporary_directory`]
-/// 在建立时就保证，这里不做二次收敛。
+/// 在建立时保证。
 pub(super) fn run_while_mounted(
     platform: &dyn Platform,
     device: &Path,

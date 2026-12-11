@@ -69,7 +69,13 @@ pub fn read_frame_within(
             // `fill_buf` 在流末尾返回空切片：整条流结束才报关闭，行中结束按已有内容解析。
             Ok([]) => {
                 if line.is_empty() {
-                    return Err(PlatformError::parse("the carrier closed its output"));
+                    return Err(PlatformError::io(
+                        Path::new(CHANNEL),
+                        std::io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "the carrier closed its output",
+                        ),
+                    ));
                 }
                 break;
             }
@@ -94,9 +100,7 @@ pub fn read_frame_within(
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {
-                return Err(PlatformError::parse(format!(
-                    "cannot read a carrier frame: {error}"
-                )));
+                return Err(PlatformError::io(Path::new(CHANNEL), error));
             }
         }
     }
@@ -509,6 +513,15 @@ mod tests {
         let error = read_frame(&mut stream).expect_err("超限帧必须拒绝");
         assert!(error.to_string().contains("size limit"), "{error}");
         assert_eq!(stream.position(), MAX_FRAME as u64 + 1);
+    }
+
+    #[test]
+    fn a_closed_protocol_pipe_is_a_channel_io_error() {
+        let mut closed = std::io::Cursor::new(Vec::<u8>::new());
+        let error = read_frame_within(&mut closed, 0, Duration::from_millis(10))
+            .expect_err("空流必须报通道关闭");
+        assert!(matches!(error, PlatformError::Io { .. }), "{error:?}");
+        assert!(error.to_string().contains(CHANNEL), "{error}");
     }
 
     #[test]

@@ -59,5 +59,3 @@ codegen-units = 1
 strip = "symbols"
 debug = 0
 incremental = false
-# 磁盘工具不在热路径：裸算术溢出应 panic 而不是静默回绕。
-overflow-checks = true

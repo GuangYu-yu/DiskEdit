@@ -292,8 +292,7 @@ impl crate::platform::HostEnvironment for WindowsPlatform {
             name.push_str(&format!("{byte:02x}"));
         }
         let path = std::env::temp_dir().join(name);
-        // 本平台没有属主/组/其他位语义，`create_dir_all` 给出的默认 ACL 就是终态：
-        // 这里不为对齐 posix 位权而强行收紧，调用方也不应再追加收敛。
+        // 本平台没有属主/组/其他位语义，`create_dir_all` 给出的默认 ACL 即终态。
         std::fs::create_dir_all(&path).map_err(|error| PlatformError::io(&path, error))?;
         Ok(path)
     }

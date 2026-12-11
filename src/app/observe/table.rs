@@ -558,4 +558,90 @@ mod tests {
             vec![512, 4096, 2048, 1024]
         );
     }
+
+    /// 只在主头扇区上有内容的句柄，记录每一次读取的偏移与长度。
+    struct Recording {
+        bytes: Vec<u8>,
+        reads: std::cell::RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl TargetHandle for Recording {
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("<test gpt image>")
+        }
+
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn kind(&self) -> crate::platform::TargetKind {
+            crate::platform::TargetKind::File
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            None
+        }
+
+        fn sector_size(&self) -> Option<u64> {
+            None
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+            self.reads.borrow_mut().push((offset, buf.len()));
+            let start = offset as usize;
+            let end = (start + buf.len()).min(self.bytes.len());
+            let copied = end.saturating_sub(start);
+            buf[..copied].copy_from_slice(&self.bytes[start..end]);
+            Ok(copied)
+        }
+
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+            Err(PlatformError::not_supported("test handle is read-only"))
+        }
+
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_header_declaring_more_than_the_cap_is_refused_before_the_array_is_read() {
+        let header = GptHeader {
+            revision: 0x0001_0000,
+            primary_lba: 1,
+            backup_lba: 2047,
+            first_usable_lba: 34,
+            last_usable_lba: 2014,
+            disk_guid: Guid([7; 16]),
+            partition_entry_lba: 2,
+            number_of_partition_entries: MAX_ENTRIES + 1,
+            size_of_partition_entry: 128,
+            header_size: 92,
+            entry_array_crc32: 0,
+        };
+        let header_bytes = header
+            .serialize(512, &vec![0u8; ((MAX_ENTRIES + 1) as usize) * 128])
+            .expect("超过上限的头部本身可序列化");
+        let mut image = vec![0u8; 1 << 20];
+        image[512..1024].copy_from_slice(&header_bytes);
+        let handle = Recording {
+            bytes: image,
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+
+        match read_gpt(&handle, 512).expect("读 GPT 本身不失败") {
+            GptRead::Damaged(why) => assert!(why.contains("out of range"), "{why}"),
+            GptRead::Hit(_) => panic!("超过上限的计数不得读成一张表"),
+            GptRead::Absent => panic!("超过上限的计数不得当作没有 GPT"),
+        }
+        assert_eq!(
+            handle.reads.borrow().as_slice(),
+            [(512, 512)],
+            "只读主头所在扇区：条目数组在读取与分配之前就被拒绝"
+        );
+    }
 }
