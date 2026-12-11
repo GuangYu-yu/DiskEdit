@@ -4,11 +4,11 @@
 //! 装配出来的载体在 `carrier` 子模块里，本文件不碰 QEMU、串口与会话。
 
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::{LinuxPlatform, hex};
-use crate::platform::{Carrier, HostEnvironment, PlatformError, PlatformResult};
+use crate::platform::{Carrier, HostEnvironment, PlatformError, PlatformResult, ToolRunner};
 
 impl HostEnvironment for LinuxPlatform {
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
@@ -75,7 +75,6 @@ impl HostEnvironment for LinuxPlatform {
 mod tests {
     use super::*;
     use crate::platform::RecordStore;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn state_files_are_private_and_written_atomically() {
