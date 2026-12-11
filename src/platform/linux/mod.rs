@@ -1,10 +1,10 @@
 //! Linux 端口实现。
 //!
-//! 每个角色一个文件：目标是 [`target`] 的 `TargetIo`，占用是 [`occupancy`] 的
-//! `OccupancyProbe`，挂载与内核视图是 [`mount`] 的 `MountControl`，外部程序是
-//! [`tools`] 的 `ToolRunner`，记录是 [`record`] 的 `RecordStore`，载体是
-//! [`carrier`] 的 `CarrierHost`。共享的 sysfs 与 `/proc` 解析分别在 [`blkdev`]
-//! 与 [`procfs`] 里，角色文件不互相复制这些原语。
+//! 每个角色一个文件：目标是 `target` 的 `TargetIo`，占用是 `occupancy` 的
+//! `OccupancyProbe`，挂载与内核视图是 `mount` 的 `MountControl`，外部程序是
+//! `tools` 的 `ToolRunner`，记录是 `record` 的 `RecordStore`，载体是
+//! `carrier` 的 `CarrierHost`。共享的 sysfs 与 `/proc` 解析分别在 `blkdev`
+//! 与 `procfs` 里，角色文件不互相复制这些原语。
 //!
 //! 只有本子树出现系统调用、虚拟文件系统路径与具体可执行名；上层看到的是
 //! [`crate::platform::Platform`] 与 [`crate::platform::TargetHandle`] 的中立形状。

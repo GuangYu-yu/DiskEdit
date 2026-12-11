@@ -32,7 +32,7 @@ use crate::platform::{Platform, PlatformError};
 
 /// 执行一份已确认的计划：按计划形态挑选唯一执行器。
 ///
-/// 形态判定集中在 [`shape`]，优先级就是那里的判定次序；调用方只交出计划。
+/// 形态判定集中在 `shape`，优先级就是那里的判定次序；调用方只交出计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
     match shape(plan) {
         Shape::Recover(RecoverMode::Release { .. }) => release::run(platform, target, plan),

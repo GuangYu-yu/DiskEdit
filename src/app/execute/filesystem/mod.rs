@@ -182,7 +182,7 @@ pub(super) fn execute_plan(
         return Err(fail(no_readback_error(*property, *content)));
     }
 
-    let mkfs = match &action {
+    let make_invocation = match &action {
         FsAction::Make {
             filesystem, label, ..
         } => {
@@ -216,7 +216,7 @@ pub(super) fn execute_plan(
 
     match &action {
         FsAction::Make { .. } => {
-            let ((program, mut args), ranges) = mkfs.ok_or_else(|| {
+            let ((program, mut args), ranges) = make_invocation.ok_or_else(|| {
                 written(ExecError::InvalidPlan(
                     "the mkfs action has no invocation".to_owned(),
                 ))

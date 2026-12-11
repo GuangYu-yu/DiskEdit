@@ -4,7 +4,7 @@
 //! 身份一致、布局归属可确认、记录状态允许放弃、记录可完整解码。被拒绝的是记录体
 //! 固定前缀（body）读不出来的情形——`ShortBody`、`MalformedLength`、`BodyCrc`——以及
 //! 连头部都读不出的情形——`HeaderCrc`、`ShortHeader`；两者都映射为
-//! [`ReleaseBlock::Damaged`]，归属无从证明。`PayloadTooLarge` 同样被拒：载荷长度
+//! `ReleaseBlock::Damaged`，归属无从证明。`PayloadTooLarge` 同样被拒：载荷长度
 //! 超出可接受范围，记录的完整性无从证明。载荷前缀（payload）可读、但载荷 CRC 或完整帧
 //! 序列/长度代次无法认证时——`PayloadCrc`、`ShortPayload`、`Frames`、
 //! `GenerationMismatch`——归属已核对，只是可回放的区间无法枚举，属于显式传
