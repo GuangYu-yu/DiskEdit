@@ -20,6 +20,10 @@ use super::{direct_io_matches, fd_flags, protocol};
 /// 来宾看到的整盘设备。
 pub const GUEST_DISK: &str = "/dev/vda";
 
+/// 宿主与 QEMU 之间的协议管道（子进程的 stdin/stdout），不是来宾磁盘；
+/// 这条通道上的错误与目标设备无关。
+const PROTOCOL_CHANNEL: &str = "<qemu protocol channel>";
+
 /// 写出一帧的上限：管道可写即返回，只有对端长期不读才会触发。
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -96,7 +100,7 @@ impl Guest {
         if let Err(error) = make_nonblocking(&stdin, &stdout) {
             drop(child.kill());
             drop(child.wait());
-            return Err(PlatformError::io(Path::new(GUEST_DISK), error));
+            return Err(PlatformError::io(Path::new(PROTOCOL_CHANNEL), error));
         }
         let stdout = stdout.map(std::io::BufReader::new);
         Ok(Self {
@@ -121,7 +125,7 @@ impl Guest {
             .ok_or_else(|| PlatformError::parse("the guest has no protocol input"))?;
         let fd = stdin.as_raw_fd();
         protocol::emit_within(stdin, fd, frame, timeout)
-            .map_err(|error| PlatformError::io(Path::new(GUEST_DISK), error))
+            .map_err(|error| PlatformError::io(Path::new(PROTOCOL_CHANNEL), error))
     }
 
     pub fn read_within(&mut self, timeout: Duration) -> PlatformResult<serde_json::Value> {
