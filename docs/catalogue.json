@@ -48,6 +48,7 @@
         { "en": "## Concurrency boundary", "zh": "## 并发边界", "paragraphs": 1 },
         { "en": "## Device identity boundary", "zh": "## 设备身份边界", "paragraphs": 1 },
         { "en": "## Identity check of a recovery scene", "zh": "## 恢复场景的身份检查", "paragraphs": 3 },
+        { "en": "## GPT partition-table read boundary", "zh": "## GPT 分区表读取边界", "paragraphs": 1 },
         { "en": "## Record format", "zh": "## 记录格式", "paragraphs": 1 },
         { "en": "## Placement of the recovery record", "zh": "## 恢复记录的位置", "paragraphs": 1 },
         { "en": "## Behaviour changes in this release", "zh": "## 本版行为变更", "paragraphs": 2 },

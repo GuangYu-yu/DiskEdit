@@ -53,6 +53,10 @@ A record states which scene it belongs to in its payload prefix, and every path 
 
 Capacity, mount state and loop mapping have no separate copy in the record: where they participate in identity they are already fields of the fingerprint, so a target that no longer composes the same fingerprint is refused by the fingerprint check itself.
 
+## GPT partition-table read boundary
+
+A GPT table whose header declares more than 128 entries is refused both when read and when edited: the read path refuses against `MAX_ENTRIES` and the edit path with `TooManyEntries`. The reason is not to allocate from the count the disk declares, so an untrusted header field cannot decide the allocation size. A standard GPT table has exactly 128 entries, so the boundary only affects non-standard tables; supporting a larger entry array would require streaming reads.
+
 ## Record format
 
 A record is a 16-byte header plus one payload: the header holds the magic `DREC`, the payload length, the payload CRC and a header CRC over the first twelve bytes, and there is no separate version field. The payload opens with a fixed prefix — the target's 32-byte fingerprint, the length generation, the 32-byte request digest and a CRC over that prefix — followed by the frames. The length generation is the target's total byte count hashed with SHA-256 under the length-generation domain separator, first eight bytes with the lowest bit set; zero marks a record that carries no length evidence. Recovery compares the stored fingerprint with the current target and recomputes the generation from the target's current length: a zero value or a different value is refused as needing manual handling, so an offset recorded against another length is never replayed. A record whose magic is not `DREC` is reported as a foreign record and is never decoded; commands that would write refuse it with the refused status, and `release` archives it as `record.<N>.abandoned` in the same directory.
