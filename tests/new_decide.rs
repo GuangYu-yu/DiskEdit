@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use diskedit::app::decide::Decision;
 use diskedit::app::decide::command::new::decide;
-use diskedit::app::decide::plan::digest::request_digest;
 use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::table::{GptView, TableView};
 use diskedit::app::observe::{
@@ -45,6 +44,7 @@ fn snapshot(prior: PriorState) -> NewSnapshot {
             identity: Some(identity()),
         },
         occupancy: Occupancy::Idle,
+        partition_usage: Vec::new(),
         record: RecordState {
             directory: None,
             directory_exists: false,
@@ -68,25 +68,72 @@ fn snapshot(prior: PriorState) -> NewSnapshot {
             bytes: vec![0x11; 1024],
         }],
         stamp: [0; 32],
+        resume_segments: None,
         signature_sites: Vec::new(),
         disk_guid: Guid([0; 16]),
     }
 }
 
 fn digest() -> [u8; 32] {
-    request_digest(Some(identity()), TableFormat::Gpt, false, 512, TOTAL)
+    [0x42; 32]
+}
+
+#[test]
+fn a_matching_request_continues_the_pending_table_record() {
+    use diskedit::app::decide::plan::step::TableSegment;
+    use diskedit::app::decide::{Step, StepKind};
+
+    let request = request();
+    let region = Region::sized(512, 1024).expect("区间");
+    let segments = vec![TableSegment {
+        region,
+        bytes: vec![0x22; 1024],
+    }];
+    let recorded: Vec<CapturedRegion> = segments
+        .iter()
+        .map(|segment| CapturedRegion {
+            label: "recorded table segment",
+            region: segment.region,
+            bytes: segment.bytes.clone(),
+        })
+        .collect();
+    // 续跑摘要与记录体里的摘要必须由同一函数算出；这里用同一个步骤重算。
+    let step = Step::new(
+        StepKind::WriteTable {
+            format: TableFormat::Gpt,
+            intent: diskedit::app::decide::TableWriteIntent::Create,
+            segment_size: 512,
+            stamp: [0; 32],
+            segments,
+        },
+        vec![region],
+    );
+    let digest = diskedit::app::decide::plan::digest::request_digest(Some(identity()), &[step]);
+    let mut snapshot = snapshot(PriorState::Present(PriorRecord {
+        plan_digest: digest,
+        pending: true,
+        create_intent: true,
+        relocation_chunk: None,
+    }));
+    snapshot.resume_segments = Some(recorded);
+    assert!(
+        matches!(decide(&snapshot, &request), Decision::Execute { .. }),
+        "同一请求的待续跑记录应被继续"
+    );
 }
 #[test]
-fn the_same_request_continues_a_provisional_record() {
+fn an_unreadable_postimage_collection_is_not_an_empty_resume_plan() {
     let request = request();
     let prior = PriorState::Present(PriorRecord {
         plan_digest: digest(),
         pending: true,
+        create_intent: true,
+        relocation_chunk: None,
     });
-    assert!(
-        matches!(decide(&snapshot(prior), &request), Decision::Execute { .. }),
-        "同一请求应续跑，而不是被非空表当成占用"
-    );
+    assert!(matches!(
+        decide(&snapshot(prior), &request),
+        Decision::Refuse(diskedit::app::decide::Refusal::RecordUnreadable { .. })
+    ));
 }
 
 #[test]
@@ -95,10 +142,18 @@ fn a_different_request_does_not_continue_the_record() {
     let prior = PriorState::Present(PriorRecord {
         plan_digest: [0x99; 32],
         pending: true,
+        create_intent: true,
+        relocation_chunk: None,
     });
+    let mut snapshot = snapshot(prior);
+    snapshot.resume_segments = Some(vec![CapturedRegion {
+        label: "recorded table segment",
+        region: Region::sized(512, 1024).expect("区间"),
+        bytes: vec![0x22; 1024],
+    }]);
     assert!(
         matches!(
-            decide(&snapshot(prior), &request),
+            decide(&snapshot, &request),
             Decision::Refuse(diskedit::app::decide::Refusal::RecordConflict { .. })
         ),
         "异请求必须要求先处理记录"
@@ -106,17 +161,19 @@ fn a_different_request_does_not_continue_the_record() {
 }
 
 #[test]
-fn a_settled_record_does_not_grant_the_resume_path() {
+fn a_settled_record_must_be_cleared_before_another_table_is_written() {
     let request = request();
     let prior = PriorState::Present(PriorRecord {
         plan_digest: digest(),
         pending: false,
+        create_intent: true,
+        relocation_chunk: None,
     });
     assert!(
         matches!(
             decide(&snapshot(prior), &request),
-            Decision::Refuse(diskedit::app::decide::Refusal::TableOccupied { .. })
+            Decision::Refuse(diskedit::app::decide::Refusal::RecordConflict { .. })
         ),
-        "非 pending 记录不能让占用闸失效"
+        "终态记录即使尚未删除也不能被新事务覆盖"
     );
 }

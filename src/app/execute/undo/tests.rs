@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use diskedit_core::record::{Frame, FrameKind, Preimage as RecordPreimage, RecordBody, encode};
 
 use super::*;
-use crate::app::decide::{Plan, Step, confirm};
+use crate::app::decide::{Plan, Step, StepKind, confirm};
 use crate::app::execute::digest::Hasher;
 use crate::app::execute::{ExecutionState, Outcome};
 use crate::platform::testing::{FakePlatform, IDENTITY, SECTOR};
@@ -291,9 +291,9 @@ fn a_data_move_without_a_table_postimage_asks_the_user_to_finish_or_release() {
 }
 
 #[test]
-fn a_torn_record_prefix_is_decided_without_consulting_the_target() {
-    // 记录停在原像帧中间：那一帧对应的写入尚未发生。目标里这段即使已被别的程序
-    // 改过，也不能被当成"本工具写了一半"而回写；结论只由记录前缀给出。
+fn a_torn_record_prefix_is_kept_and_the_target_is_not_consulted() {
+    // 记录停在原像帧中间：残片可能掩盖已经发生的目标写，恢复器一律交人工。
+    // 执行层既不回写也不清理，目标里这段即使已被别的程序改过也不会被覆盖。
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0xBBu8; SECTOR];
     let foreign = vec![0x5Au8; SECTOR];
@@ -304,8 +304,8 @@ fn a_torn_record_prefix_is_decided_without_consulting_the_target() {
     memory.put(&record_path(), bytes);
     let outcome = run_mode(&memory, RecoverMode::Undo);
     assert!(
-        recovered(&outcome),
-        "不完整的原像帧不构成回写依据，清理记录即可：{:?}",
+        !recovered(&outcome),
+        "截断记录不得自动回滚或清理：{:?}",
         outcome.reason()
     );
     assert_eq!(
@@ -313,7 +313,10 @@ fn a_torn_record_prefix_is_decided_without_consulting_the_target() {
         foreign.as_slice(),
         "外部改动不得被当成写了一半的字节覆盖"
     );
-    assert!(memory.get(&record_path()).is_none(), "记录应被清理");
+    assert!(
+        memory.get(&record_path()).is_some(),
+        "记录必须保留供人工检查"
+    );
 }
 
 #[test]

@@ -155,7 +155,7 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
     }
     let record = match (&snapshot.record.bytes, &snapshot.record.unavailable) {
         (Some(bytes), _) => {
-            let decoded = match diskedit_core::record::decode(bytes) {
+            let (prefix, resumable) = match decode_for_display(bytes) {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     return Decision::Refuse(Refusal::RecordDamaged {
@@ -167,7 +167,7 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
             // 别的工作留下的证据，不能被当作本目标的现状。身份认定走 `matches`：
             // 任一方不可用等级、或来源域不同，都不成立。
             if let Some(identity) = snapshot.target.identity
-                && !decoded.body.target.matches(identity)
+                && !prefix.body.target.matches(identity)
             {
                 return Decision::Refuse(Refusal::RecordForeign {
                     why: "identity: the record belongs to a different target — it must not be \
@@ -177,7 +177,8 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
             }
             RecordVerdict::Present {
                 bytes: bytes.len() as u64,
-                decoded: decode_summary(&decoded),
+                decoded: decode_summary(&prefix.body, resumable),
+                resumable,
             }
         }
         (None, Some(_)) => {
@@ -203,16 +204,54 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
     )
 }
 
-fn decode_summary(decoded: &diskedit_core::record::DecodedRecord) -> String {
-    format!("plan digest {}", hex(&decoded.body.plan_digest))
+fn decode_summary(body: &diskedit_core::record::RecordBody, resumable: bool) -> String {
+    let digest = format!("request digest {}", hex(&body.plan_digest));
+    if resumable {
+        format!(
+            "{digest}; the appended tail is torn, and this record resumes from its last \
+             complete frame"
+        )
+    } else {
+        digest
+    }
 }
 
-/// 把解码失败归类成三种结构结论：截断、校验不符、格式不认。
+/// 展示层的解码：完整记录、可续跑的残尾，或损坏。
+///
+/// 残尾能否续跑不由展示层另立判据：恢复器（`record::recover`）与判定层
+/// （`observe::new::prior_from_decoded`）都用 `record::tail_is_resumable`
+/// 判同一件事，这里沿用同一判据，避免同一份残尾在两个层里得出相反结论。
+fn decode_for_display(
+    bytes: &[u8],
+) -> Result<(diskedit_core::record::DecodedPrefix, bool), diskedit_core::record::RecordError> {
+    use diskedit_core::record::{RecordError, decode_prefix, tail_is_resumable};
+    let decoded = decode_prefix(bytes)?;
+    if decoded.trailing == 0 {
+        return Ok((decoded, false));
+    }
+    if tail_is_resumable(&decoded.frames) {
+        return Ok((decoded, true));
+    }
+    Err(RecordError::IncompleteTail)
+}
+
+/// 把解码失败归类成四组结构结论：载荷截断、帧尾截断、校验不符、格式不认。
 fn damage(error: &diskedit_core::record::RecordError) -> String {
     use diskedit_core::record::RecordError;
     match error {
-        RecordError::TooShort { .. } | RecordError::FrameIncomplete => {
+        RecordError::TooShort { .. } => {
             "structure: the record is shorter than its declared length — keep the file for manual \
+             inspection"
+                .to_owned()
+        }
+        RecordError::IncompletePrefix => {
+            "structure: the record is shorter than its declared payload prefix — keep the file \
+             for manual inspection"
+        }
+        .to_owned(),
+        RecordError::IncompleteTail => {
+            "structure: the record has trailing bytes that are not covered by the payload CRC, and \
+             this record cannot resume from its last complete frame — keep the file for manual \
              inspection"
                 .to_owned()
         }
@@ -257,8 +296,8 @@ pub fn record_id(bytes: &[u8]) -> String {
 }
 
 fn entry(path: &Path, bytes: &[u8]) -> RecordEntry {
-    let decoded = match diskedit_core::record::decode(bytes) {
-        Ok(decoded) => format!("plan digest {}", hex(&decoded.body.plan_digest)),
+    let decoded = match decode_for_display(bytes) {
+        Ok((prefix, resumable)) => decode_summary(&prefix.body, resumable),
         Err(error) => format!("record is unreadable: {error:?}"),
     };
     RecordEntry {
@@ -279,7 +318,130 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::record_id;
+    use diskedit_core::fingerprint::Fingerprint;
+    use diskedit_core::record::{
+        Disposition, Frame, FrameKind, RecordBody, RecordError, RecoveryExpectation,
+        RelocationSpec, encode, encode_frame, length_generation, recover,
+    };
+
+    use super::{decode_for_display, record_id};
+
+    /// 目标总字节数：记录里的长度代次与恢复期期望用同一个值。
+    const TOTAL_BYTES: u64 = 1 << 20;
+    /// 记录载荷里的目标身份。
+    const TARGET: Fingerprint = Fingerprint::strong([0x42; 32]);
+
+    fn intent(intent: Vec<u8>) -> Frame {
+        Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent,
+            regions: Vec::new(),
+        }
+    }
+
+    /// 可续跑搬移记录的首帧意图。
+    fn relocation_intent() -> Frame {
+        intent(
+            RelocationSpec {
+                resumable: true,
+                source_lba: 2048,
+                sectors: 4096,
+                dest_lba: 8192,
+                chunk: 64,
+                sector_size: 512,
+                disk_len: TOTAL_BYTES,
+            }
+            .encode(),
+        )
+    }
+
+    fn progress(seq: u32) -> Frame {
+        Frame {
+            seq,
+            kind: FrameKind::Progress,
+            completed: true,
+            irreversible: true,
+            intent: vec![0xAB; 24],
+            regions: Vec::new(),
+        }
+    }
+
+    fn committed(seq: u32) -> Frame {
+        Frame {
+            seq,
+            kind: FrameKind::Committed,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: Vec::new(),
+        }
+    }
+
+    /// 一份记录前缀；残尾由调用方追加。
+    fn prefix(frames: &[Frame]) -> Vec<u8> {
+        let body = RecordBody {
+            target: TARGET,
+            length_generation: length_generation(TOTAL_BYTES),
+            plan_digest: [0x11; 32],
+        };
+        encode(&body, frames).expect("编码应成立")
+    }
+
+    /// 写到一半的追加帧：与残尾在字节上不可区分。
+    fn torn_tail() -> Vec<u8> {
+        let mut bytes = encode_frame(&progress(9)).expect("编码应成立");
+        bytes.truncate(bytes.len() - 1);
+        bytes
+    }
+
+    fn recover_of(bytes: &[u8]) -> Disposition {
+        recover(bytes, RecoveryExpectation::new(TARGET, TOTAL_BYTES))
+    }
+
+    #[test]
+    fn a_resumable_relocation_tail_is_rerun_not_manual() {
+        // `records show` 的展示分支：可续跑搬移残尾提示"重跑原命令"，恢复层同样
+        // 从最后一个完整帧续跑。
+        let mut bytes = prefix(&[relocation_intent(), progress(1)]);
+        bytes.extend_from_slice(&torn_tail());
+        let (decoded, resumable) = decode_for_display(&bytes).expect("可续跑残尾应可展示");
+        assert!(resumable, "可续跑搬移残尾必须提示重跑");
+        assert_eq!(decoded.frames.len(), 2, "只看到最后一个完整帧");
+        assert!(
+            matches!(recover_of(&bytes), Disposition::Resume { .. }),
+            "展示层与恢复层必须同判"
+        );
+    }
+
+    #[test]
+    fn a_tail_after_a_terminal_frame_is_manual_in_both_layers() {
+        // 终态帧 + 残尾：残尾可能掩盖一个已提交事务，展示层不得提示"重跑原命令"。
+        let mut bytes = prefix(&[relocation_intent(), committed(1)]);
+        bytes.extend_from_slice(&torn_tail());
+        assert!(
+            matches!(decode_for_display(&bytes), Err(RecordError::IncompleteTail)),
+            "终态帧之后的残尾必须交人工"
+        );
+        assert!(
+            matches!(recover_of(&bytes), Disposition::Manual { .. }),
+            "恢复层同样交人工"
+        );
+    }
+
+    #[test]
+    fn a_tail_on_a_record_that_is_not_a_resumable_relocation_is_manual() {
+        // 非搬移记录的重做不幂等：残尾在两层都必须转人工。
+        let mut bytes = prefix(&[intent(b"step".to_vec()), progress(1)]);
+        bytes.extend_from_slice(&torn_tail());
+        assert!(matches!(
+            decode_for_display(&bytes),
+            Err(RecordError::IncompleteTail)
+        ));
+        assert!(matches!(recover_of(&bytes), Disposition::Manual { .. }));
+    }
 
     #[test]
     fn record_id_is_the_sha256_prefix_of_the_record_bytes() {

@@ -48,6 +48,8 @@ pub struct ResizeSnapshot {
     pub online: Option<OnlineFacts>,
     /// 所选分区的使用事实；`Device` 带挂载与活动 swap，`ImageContent` 只带内容占用。
     pub partition_usage: Option<PartitionUsageFacts>,
+    /// 计划搬迁的右侧分区占用。
+    pub relocation_usage: Vec<PartitionUsageFacts>,
     /// 收缩时的最小字节估算（ext 为最小块数 × 超级块块大小；ntfs 为 info 探针报的
     /// 可收缩字节数；btrfs 为超级块记录的本设备已分配字节数）。其余族、非收缩与
     /// `--no-fs`、在线形态为 `None`；需要下限却没取到时是 `Some(Err(..))`，由判定层
@@ -155,6 +157,22 @@ pub fn capture_resize<
     let partition_usage = selected.as_ref().and_then(|partition| {
         capture_affected_partition(platform, &target, partition.number, partition.base_bytes)
     });
+    let relocation_usage = match (&selected, resize.allow_move) {
+        (Some(selected), true) => view
+            .partitions()
+            .iter()
+            .filter(|partition| partition.first_lba > selected.last_lba)
+            .filter_map(|partition| {
+                capture_affected_partition(
+                    platform,
+                    &target,
+                    partition.number,
+                    partition.base_bytes,
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let online = match (&partition_usage, &selected) {
         (Some(usage), Some(partition)) if !is_pv => match usage.mount() {
             Some(Probe::Known(PartitionMount::Here { mount_point })) => {
@@ -234,6 +252,7 @@ pub fn capture_resize<
         lvm,
         online,
         partition_usage,
+        relocation_usage,
         min_bytes,
     })
 }
@@ -348,6 +367,7 @@ fn capture_mounted<
         lvm: None,
         online,
         partition_usage,
+        relocation_usage: Vec::new(),
         min_bytes: None,
     })
 }

@@ -75,6 +75,12 @@ impl Mint {
     }
 }
 
+/// 一条不可逆意图及其完成状态；`completed` 对应记录里是否已出现完成帧。
+struct IrreversibleIntent {
+    intent: Vec<u8>,
+    completed: bool,
+}
+
 /// 一次写目标字节的事务现场。
 pub struct RecordSession<'a> {
     platform: &'a dyn Platform,
@@ -91,12 +97,20 @@ pub struct RecordSession<'a> {
     generation: u64,
     /// 已有的未终结记录所绑定的摘要。
     pending: Option<[u8; 32]>,
+    /// 复用记录里最后一条意图帧的意图；没有意图帧时为 `None`。
+    pending_intent: Option<Vec<u8>>,
+    /// 复用记录里是否已经有表写原像。
+    pending_has_preimage: bool,
+    /// 接手记录与本会话累积的不可逆意图及其完成状态。
+    pending_irreversible: Vec<IrreversibleIntent>,
+    /// 本会话最近声明的不可逆步骤意图。
+    current_intent: Option<Vec<u8>>,
     /// 复用的记录已有这么多帧。
     sequence: u32,
     registered: bool,
     /// 记录由本会话新建；续跑读到的记录为假，不能被当成"本次尚未开始"的证据。
     fresh: bool,
-    /// 已经落过不可逆完成帧；重复调用不再追加第二帧。
+    /// 不可逆动作已有完成帧，续跑不得再次执行。
     completed_irreversible: bool,
 }
 
@@ -121,6 +135,9 @@ impl<'a> RecordSession<'a> {
 
         let expected_generation = length_generation(total_bytes);
         let mut pending = None;
+        let mut pending_intent = None;
+        let mut pending_has_preimage = false;
+        let mut pending_irreversible = Vec::new();
         let mut sequence = 0;
         let mut fresh = true;
         let mut completed_irreversible = false;
@@ -149,20 +166,42 @@ impl<'a> RecordSession<'a> {
             let last_pending = decoded
                 .frames
                 .last()
-                .map(|frame| !matches!(frame.kind, FrameKind::Committed | FrameKind::Aborted))
+                .map(|frame| !frame.kind.is_terminal())
                 .unwrap_or(true);
-            if last_pending {
-                pending = Some(decoded.body.plan_digest);
-                sequence = u32::try_from(decoded.frames.len())
-                    .map_err(|_| ExecError::Record("record has too many frames".to_owned()))?;
-                fresh = false;
-                // 续跑的记录可能已经带着上一次外部动作成功后的完成帧；再调
-                // `complete_irreversible` 时不能追加第二个。
-                completed_irreversible = decoded
-                    .frames
-                    .iter()
-                    .any(|frame| frame.irreversible && frame.completed);
+            if !last_pending {
+                return Err(ExecError::Record(
+                    "the existing record has a terminal frame; run undo, replay, or release to clear it before starting another operation"
+                        .to_owned(),
+                ));
             }
+            pending = Some(decoded.body.plan_digest);
+            // 阶段身份写在意图帧里；接管时以最后一条意图帧为准，同一条记录里
+            // 先有不可逆阶段、后补表写意图时也能认对原像归属。
+            pending_intent = decoded
+                .frames
+                .iter()
+                .rev()
+                .find(|frame| frame.kind == FrameKind::Intent)
+                .map(|frame| frame.intent.clone());
+            pending_has_preimage = decoded
+                .frames
+                .iter()
+                .any(|frame| frame.kind == FrameKind::Preimage);
+            for frame in decoded.frames.iter().filter(|frame| frame.irreversible) {
+                pending_irreversible.push(IrreversibleIntent {
+                    intent: frame.intent.clone(),
+                    completed: frame.completed,
+                });
+            }
+            sequence = u32::try_from(decoded.frames.len())
+                .map_err(|_| ExecError::Record("record has too many frames".to_owned()))?;
+            fresh = false;
+            // 续跑的记录可能已经带着上一次外部动作成功后的完成帧；再调
+            // `complete_irreversible` 时不能追加第二个。
+            completed_irreversible = decoded
+                .frames
+                .iter()
+                .any(|frame| frame.irreversible && frame.completed);
         }
         Ok(Self {
             platform,
@@ -174,6 +213,10 @@ impl<'a> RecordSession<'a> {
             bound: identity,
             generation: expected_generation,
             pending,
+            pending_intent,
+            pending_has_preimage,
+            pending_irreversible,
+            current_intent: None,
             sequence,
             registered: false,
             fresh,
@@ -186,10 +229,19 @@ impl<'a> RecordSession<'a> {
         self.pending.is_some()
     }
 
-    /// 登记原像与写后字节；已有同计划记录时复用它，不重写原像。
-    pub fn register(
+    /// 已有不可逆动作完成，但事务尚未提交；调用方不能再次执行该动作。
+    pub fn irreversible_completed(&self) -> bool {
+        self.completed_irreversible
+    }
+
+    /// 登记原像与写后字节；已有同计划记录时复用它。
+    ///
+    /// `intent` 写进意图帧，标明这条记录来自建表还是表编辑。同一条记录可能先被
+    /// 本计划的不可逆阶段建立；那种情况下补写本步原像，而不是当作已登记跳过。
+    pub fn register_tagged(
         &mut self,
         plan_digest: [u8; 32],
+        intent: &[u8],
         segments: &[(Region, Vec<u8>, Vec<u8>)],
     ) -> Result<(), ExecError> {
         if let Some(pending) = self.pending {
@@ -198,6 +250,23 @@ impl<'a> RecordSession<'a> {
                     "the existing record belongs to a different plan".to_owned(),
                 ));
             }
+            if self.pending_has_preimage {
+                if self.pending_intent.as_deref() != Some(intent) {
+                    return Err(ExecError::Record(
+                        "the existing record holds a preimage for a different step; run undo, \
+                         replay, or release to clear it before retrying"
+                            .to_owned(),
+                    ));
+                }
+                self.registered = true;
+                return Ok(());
+            }
+            // 本步的阶段身份先落进记录：接管"有记录但还没有原像"的情形时追加一条
+            // 非不可逆意图帧，下一次 prepare 按最后一条意图帧认出本步原像的归属。
+            self.append_frame(FrameKind::Intent, false, false, intent.to_vec())?;
+            self.append_preimage(segments)?;
+            self.pending_intent = Some(intent.to_vec());
+            self.pending_has_preimage = true;
             self.registered = true;
             return Ok(());
         }
@@ -212,7 +281,7 @@ impl<'a> RecordSession<'a> {
                 kind: FrameKind::Intent,
                 completed: false,
                 irreversible: false,
-                intent: b"write-table".to_vec(),
+                intent: intent.to_vec(),
                 regions: Vec::new(),
             },
             Frame {
@@ -236,7 +305,37 @@ impl<'a> RecordSession<'a> {
         // 记录此刻已经落盘：后续步骤再登记原像时，当前字节已是本事务写过的样子，
         // 必须复用这条记录，不能拿它覆盖掉更早的原像。
         self.pending = Some(plan_digest);
+        self.pending_intent = Some(intent.to_vec());
+        self.pending_has_preimage = true;
         self.registered = true;
+        Ok(())
+    }
+
+    /// 向已有记录追加本步原像；不动记录头，也不覆盖更早的帧。
+    fn append_preimage(
+        &mut self,
+        segments: &[(Region, Vec<u8>, Vec<u8>)],
+    ) -> Result<(), ExecError> {
+        let frame = Frame {
+            seq: self.sequence,
+            kind: FrameKind::Preimage,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: segments
+                .iter()
+                .map(|(region, before, after)| preimage(*region, before, after))
+                .collect(),
+        };
+        let encoded =
+            record::encode_frame(&frame).map_err(|error| ExecError::Record(error.to_string()))?;
+        self.platform
+            .append_record(&self.file, &encoded)
+            .map_err(ExecError::from)?;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| ExecError::Record("the record has too many frames".to_owned()))?;
         Ok(())
     }
 
@@ -255,6 +354,41 @@ impl<'a> RecordSession<'a> {
                     "the existing record belongs to a different plan".to_owned(),
                 ));
             }
+            // 带原像的待续记录不可接管：接管后一次提交会删掉唯一原像。同一进程内
+            // 各阶段的 prepare/commit 各自独立，正常扩容/收缩路径不会在登记原像之后
+            // 走到这里，因此这里只拦跨运行接管。
+            if self.pending_has_preimage {
+                return Err(ExecError::Record(
+                    "an unfinished table write holds the preimage for this plan; run undo or replay before retrying"
+                        .to_owned(),
+                ));
+            }
+            if self
+                .pending_irreversible
+                .iter()
+                .any(|existing| existing.intent.as_slice() == intent)
+            {
+                self.current_intent = Some(intent.to_vec());
+                self.registered = true;
+                return Ok(());
+            }
+            if self
+                .pending_irreversible
+                .iter()
+                .any(|existing| !existing.completed && existing.intent.as_slice() != intent)
+            {
+                return Err(ExecError::Record(
+                    "the existing record holds an unfinished irreversible step of a different \
+                     kind; run undo, replay, or release to clear it before retrying"
+                        .to_owned(),
+                ));
+            }
+            self.append_frame(FrameKind::Intent, false, true, intent.to_vec())?;
+            self.pending_irreversible.push(IrreversibleIntent {
+                intent: intent.to_vec(),
+                completed: false,
+            });
+            self.current_intent = Some(intent.to_vec());
             self.registered = true;
             return Ok(());
         }
@@ -278,6 +412,12 @@ impl<'a> RecordSession<'a> {
             .map_err(ExecError::from)?;
         self.sequence = 1;
         self.pending = Some(plan_digest);
+        self.pending_intent = Some(intent.to_vec());
+        self.pending_irreversible = vec![IrreversibleIntent {
+            intent: intent.to_vec(),
+            completed: false,
+        }];
+        self.current_intent = Some(intent.to_vec());
         self.registered = true;
         Ok(())
     }
@@ -300,6 +440,10 @@ impl<'a> RecordSession<'a> {
             return Ok(());
         }
         self.append_frame(FrameKind::Progress, true, true, Vec::new())?;
+        if let Some(intent) = self.current_intent.take() {
+            self.pending_irreversible
+                .retain(|existing| !(existing.intent == intent && !existing.completed));
+        }
         self.completed_irreversible = true;
         Ok(())
     }
@@ -318,6 +462,10 @@ impl<'a> RecordSession<'a> {
             .map_err(ExecError::from)?;
         self.registered = false;
         self.pending = None;
+        self.pending_intent = None;
+        self.pending_has_preimage = false;
+        self.pending_irreversible.clear();
+        self.current_intent = None;
         Ok(())
     }
 
@@ -415,13 +563,27 @@ fn preimage(region: Region, before: &[u8], after: &[u8]) -> Preimage {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use diskedit_core::record::{Disposition, PrefixEnd, RecoveryExpectation, recover};
+    use diskedit_core::record::{Disposition, RecoveryExpectation, recover};
 
     use super::*;
     use crate::platform::testing::{FakePlatform, IDENTITY};
 
     /// 测试里记录会话看到的目标总字节数。
     const TOTAL_BYTES: u64 = 1 << 20;
+
+    /// 搬移会话写入意图帧的几何规格；目标大小与 `TOTAL_BYTES` 一致。
+    fn relocation_spec() -> Vec<u8> {
+        diskedit_core::record::RelocationSpec {
+            resumable: true,
+            source_lba: 2048,
+            sectors: 4096,
+            dest_lba: 8192,
+            chunk: 64,
+            sector_size: 512,
+            disk_len: TOTAL_BYTES,
+        }
+        .encode()
+    }
 
     /// 记录目录里的记录文件位置，与 [`RecordSession::prepare`] 拼出的路径一致。
     fn record_path() -> PathBuf {
@@ -480,12 +642,20 @@ mod tests {
         let mut session =
             RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
         session
-            .register(plan, &segments(region, original.clone(), written.clone()))
+            .register_tagged(
+                plan,
+                record::WRITE_TABLE_INTENT,
+                &segments(region, original.clone(), written.clone()),
+            )
             .expect("首次登记应成立");
         let first = memory.bytes();
 
         session
-            .register(plan, &segments(region, written, vec![0xCCu8; 512]))
+            .register_tagged(
+                plan,
+                record::WRITE_TABLE_INTENT,
+                &segments(region, written, vec![0xCCu8; 512]),
+            )
             .expect("同计划续跑登记应成立");
         assert_eq!(
             memory.bytes(),
@@ -510,14 +680,16 @@ mod tests {
         let mut session =
             RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
         session
-            .register(
+            .register_tagged(
                 [0x11u8; 32],
+                record::WRITE_TABLE_INTENT,
                 &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
             )
             .expect("首次登记应成立");
         let error = session
-            .register(
+            .register_tagged(
                 [0x22u8; 32],
+                record::WRITE_TABLE_INTENT,
                 &segments(region, vec![0xBB; 512], vec![0xCC; 512]),
             )
             .expect_err("另一份计划不得接管这条记录");
@@ -547,7 +719,6 @@ mod tests {
             recover(&bytes, RecoveryExpectation::new(IDENTITY, TOTAL_BYTES)),
             Disposition::Restore {
                 frames: decoded.frames.clone(),
-                end: PrefixEnd::Complete,
             },
             "未完成的不可逆记录不是已提交"
         );
@@ -677,7 +848,7 @@ mod tests {
         // 每次 checkpoint 只写一帧；若退回"整条重写"，累计字节会随帧数平方增长。
         let memory = Memory::default();
         let (mut session, _) =
-            RelocateSession::prepare(&memory, IDENTITY, [0x66u8; 32], b"diskedit-relocate-v1")
+            RelocateSession::prepare(&memory, IDENTITY, [0x66u8; 32], &relocation_spec())
                 .expect("准备应成立");
         let baseline = memory.state_bytes();
         let checkpoints = 64u64;
@@ -697,7 +868,7 @@ mod tests {
     fn a_commit_whose_terminal_frame_is_lost_is_unfinished_not_clean() {
         let memory = Memory::default();
         let (mut session, _) =
-            RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], b"diskedit-relocate-v1")
+            RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], &relocation_spec())
                 .expect("准备应成立");
         memory.fail_next_append.store(true, Ordering::SeqCst);
         assert!(
@@ -718,14 +889,14 @@ mod tests {
     fn a_commit_that_cannot_clear_the_record_is_record_left() {
         let memory = Memory::default();
         let (mut session, _) =
-            RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], b"diskedit-relocate-v1")
+            RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], &relocation_spec())
                 .expect("准备应成立");
         memory.fail_next_remove.store(true, Ordering::SeqCst);
         assert!(
             matches!(session.commit(), Commit::RecordLeft(_)),
             "终态帧已落盘、记录未清理是第三种结果"
         );
-        let total = super::relocate_session::spec_total_bytes(b"diskedit-relocate-v1")
+        let total = super::relocate_session::spec_total_bytes(&relocation_spec())
             .expect("规格携带目标大小");
         assert!(
             matches!(
@@ -740,7 +911,7 @@ mod tests {
     fn a_commit_that_clears_the_record_is_clean() {
         let memory = Memory::default();
         let (mut session, _) =
-            RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], b"diskedit-relocate-v1")
+            RelocateSession::prepare(&memory, IDENTITY, [0x44u8; 32], &relocation_spec())
                 .expect("准备应成立");
         assert!(matches!(session.commit(), Commit::Clean));
         assert!(!memory.has_record(), "提交成功后记录应被清理");
@@ -750,7 +921,7 @@ mod tests {
     fn a_checkpointed_cursor_survives_a_new_session() {
         let memory = Memory::default();
         let plan = [0x55u8; 32];
-        let spec = b"diskedit-relocate-v1";
+        let spec = &relocation_spec();
         let (mut first, resume) =
             RelocateSession::prepare(&memory, IDENTITY, plan, spec).expect("准备应成立");
         assert_eq!(resume, None, "没有进度时从头开始");
@@ -797,8 +968,9 @@ mod tests {
         let mut session =
             RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
         session
-            .register(
+            .register_tagged(
                 [0x11u8; 32],
+                record::WRITE_TABLE_INTENT,
                 &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
             )
             .expect("登记应成立");
@@ -826,8 +998,9 @@ mod tests {
         let mut session =
             RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
         session
-            .register(
+            .register_tagged(
                 [0x11u8; 32],
+                record::WRITE_TABLE_INTENT,
                 &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
             )
             .expect("登记应成立");
@@ -853,8 +1026,9 @@ mod tests {
         let mut session =
             RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
         session
-            .register(
+            .register_tagged(
                 [0x11u8; 32],
+                record::WRITE_TABLE_INTENT,
                 &segments(region, vec![0xAA; 512], vec![0xBB; 512]),
             )
             .expect("登记应成立");
@@ -891,7 +1065,7 @@ mod tests {
     fn a_relocate_record_from_another_length_carrier_is_refused() {
         let memory = Memory::default();
         let plan = [0x66u8; 32];
-        let spec = b"diskedit-relocate-v1";
+        let spec = &relocation_spec();
         let stale = RecordBody {
             target: IDENTITY,
             length_generation: length_generation(TOTAL_BYTES + 1),

@@ -129,6 +129,8 @@ pub enum RecordVerdict {
     Present {
         bytes: u64,
         decoded: String,
+        /// 残尾不可认证但可续跑（可续跑搬移记录）：下一步是重跑原命令，不是回滚。
+        resumable: bool,
     },
 }
 

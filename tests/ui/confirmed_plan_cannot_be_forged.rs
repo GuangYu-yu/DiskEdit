@@ -6,8 +6,7 @@ use diskedit_core::fingerprint::Fingerprint;
 fn main() {
     let _plan = ConfirmedPlan {
         steps: Vec::new(),
-        digest: [0; 32],
-        request_digest: [0; 32],
+        request: [0; 32],
         identity: Fingerprint::strong([0; 32]),
         identity_source: Source::new("ui"),
         identity_generation: Generation::FIRST,

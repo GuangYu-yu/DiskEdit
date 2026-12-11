@@ -23,14 +23,16 @@ impl ReleaseBlock {
     /// 带记录路径的完整拒绝原因。
     pub(crate) fn describe(&self, path: &str) -> String {
         match self {
-            Self::Empty => {
-                format!("the record at {path} is empty — its layout and target cannot be read")
-            }
+            Self::Empty => format!(
+                "the record at {path} is empty — its layout and target cannot be read; if it is \
+                 a leftover, remove that empty record file by hand after inspection"
+            ),
             Self::DifferentTarget(reason) => {
                 format!("the record at {path} belongs to a different target: {reason}")
             }
             Self::Damaged(reason) => format!(
-                "the record at {path} cannot be read as this implementation's layout: {reason}"
+                "the record at {path} cannot be read as this implementation's layout: {reason}. \
+                 If the structure is damaged, remove that record file by hand after inspection"
             ),
             Self::ReplayableRanges(count) => format!(
                 "the record still holds {count} replayable range(s); pass \
@@ -64,10 +66,13 @@ pub(crate) fn admit_release(
             ManualReason::DifferentTarget => Err(ReleaseBlock::DifferentTarget(why)),
             ManualReason::HeaderCrc
             | ManualReason::ShortHeader { .. }
+            | ManualReason::ShortBody { .. }
+            | ManualReason::MalformedLength { .. }
             | ManualReason::PayloadTooLarge(_)
             | ManualReason::BodyCrc => Err(ReleaseBlock::Damaged(why)),
             // 载荷前缀可读、目标身份已核对；能回放的区间数无从枚举。
             ManualReason::PayloadCrc
+            | ManualReason::ShortPayload { .. }
             | ManualReason::Frames(_)
             | ManualReason::GenerationMismatch => {
                 if discard_replay {
@@ -81,9 +86,13 @@ pub(crate) fn admit_release(
 }
 
 /// 记录里携带原像的区间数；只统计放弃会真丢掉的可回放区间。
+///
+/// 与判定层、执行层共用 core 的同一条"可回滚原像"判据：不可逆帧的区间不参与
+/// 回滚，也就不算放弃会丢掉的区间。
 fn replayable_ranges(frames: &[Frame]) -> usize {
     frames
         .iter()
+        .filter(|frame| frame.is_restorable_preimage())
         .flat_map(|frame| &frame.regions)
         .filter(|preimage| !preimage.data.is_empty())
         .count()

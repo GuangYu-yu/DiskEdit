@@ -58,7 +58,9 @@ pub fn show(report: &RecordSiteReport) -> String {
     let record = match &report.record {
         RecordVerdict::Unresolved { why } => format!("unresolved: {why}"),
         RecordVerdict::Absent => "absent".to_owned(),
-        RecordVerdict::Present { bytes, decoded } => format!("present ({bytes} bytes; {decoded})"),
+        RecordVerdict::Present { bytes, decoded, .. } => {
+            format!("present ({bytes} bytes; {decoded})")
+        }
     };
     let occupancy = match &report.occupancy {
         Occupancy::Idle => "idle".to_owned(),
@@ -122,6 +124,14 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
         (_, Occupancy::MultiDeviceBtrfsMember { .. }) => {
             "this member cannot be written alone; read-only commands remain available"
         }
+        (
+            RecordVerdict::Present {
+                resumable: true, ..
+            },
+            _,
+        ) => {
+            "record present and resumable; rerun the original command to continue from the last complete frame"
+        }
         (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
         (_, Occupancy::Used { .. }) => "target is in use; read-only commands remain available",
         (_, Occupancy::Unknown { .. }) => {
@@ -145,5 +155,27 @@ mod tests {
         assert!(text.contains("evidence:"), "{text}");
         assert!(text.contains("next:"), "{text}");
         assert!(text.contains("cause: the write barrier failed"), "{text}");
+    }
+
+    #[test]
+    fn a_resumable_record_points_at_rerunning_and_any_other_record_at_undo() {
+        // `records show` 的下一步文案由判定层给出的 `resumable` 决定：可续跑才提示
+        // 重跑原命令，其余（含终态帧 + 残尾、非搬移残尾）一律转人工。
+        let resumable = RecordVerdict::Present {
+            bytes: 128,
+            decoded: "request digest".to_owned(),
+            resumable: true,
+        };
+        let text = verdict(&resumable, &Occupancy::Idle);
+        assert!(text.contains("rerun the original command"), "{text}");
+
+        let manual = RecordVerdict::Present {
+            bytes: 128,
+            decoded: "request digest".to_owned(),
+            resumable: false,
+        };
+        let text = verdict(&manual, &Occupancy::Idle);
+        assert!(text.contains("run undo"), "{text}");
+        assert!(!text.contains("rerun the original command"), "{text}");
     }
 }

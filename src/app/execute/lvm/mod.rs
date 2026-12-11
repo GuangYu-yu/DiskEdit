@@ -85,9 +85,6 @@ fn action(steps: &[Step]) -> Result<(Action, Region), ExecError> {
         | StepKind::VerifyRecord { .. }
         | StepKind::ScanRecords
         | StepKind::WriteTable { .. }
-        | StepKind::AddPartition { .. }
-        | StepKind::DeletePartition { .. }
-        | StepKind::ResizePartition { .. }
         | StepKind::SetProperty { .. }
         | StepKind::MakeFilesystem { .. }
         | StepKind::GrowFilesystem { .. }
@@ -155,7 +152,13 @@ pub(super) fn execute_plan(
     let total_bytes = probe.len();
     let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
         .map_err(|error| (error, false))?;
-    super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
+    // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
+    // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
+    let continued = session.resumed();
+    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
+    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
+    let fail = |error: ExecError| (error, continued);
+    super::filesystem::check_identity(platform, target, plan).map_err(fail)?;
     // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
     // 后续的 LVM 步看到的不再是计划前的表。
     let step_index = plan
@@ -163,14 +166,12 @@ pub(super) fn execute_plan(
         .iter()
         .position(|step| step.kind.is_lvm())
         .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the plan has no LVM step".to_owned()),
-                false,
-            )
+            fail(ExecError::InvalidPlan(
+                "the plan has no LVM step".to_owned(),
+            ))
         })?;
     if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
-        super::preflight::gate(platform, target, plan, probe.as_ref(), None)
-            .map_err(|error| (error, false))?;
+        super::preflight::gate(platform, target, plan, probe.as_ref(), None).map_err(fail)?;
     }
 
     let partition = match &action {
@@ -183,25 +184,32 @@ pub(super) fn execute_plan(
         region.start(),
         region.len(),
     )
-    .map_err(|error| (error, false))?;
+    .map_err(fail)?;
 
     // 缩 PV 前在边界重核已分配 extent 的末端：计划与执行之间的窗口里分配区可能
     // 长过新的 PV 尺寸，此前的计划结论不能替代这一次现场核对。
     if let Action::Shrink { bytes, .. } = &action {
         let dev = device.device().to_str().ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the partition device path is not valid UTF-8".to_owned()),
-                false,
-            )
+            fail(ExecError::InvalidPlan(
+                "the partition device path is not valid UTF-8".to_owned(),
+            ))
         })?;
         let allocated = lvm::pv_allocated_end_bytes(platform, dev)
-            .map_err(|error| (lvm_exec_error(error), false))?;
-        shrink_allocated_check(allocated, *bytes).map_err(|error| (error, false))?;
+            .map_err(|error| fail(lvm_exec_error(error)))?;
+        shrink_allocated_check(allocated, *bytes).map_err(fail)?;
     }
 
     session
         .begin_irreversible(plan.request_digest(), LVM_INTENT)
-        .map_err(|error| (error, false))?;
+        .map_err(fail)?;
+    // 不可逆意图帧已经落盘：此后任何失败都有一条待恢复记录留在盘上，不能报"未写"。
+    let written = |error: ExecError| (error, true);
+    if session.irreversible_completed() {
+        return Err(written(ExecError::Record(
+            "the recorded LVM action already completed; inspect the target and release the record"
+                .to_owned(),
+        )));
+    }
 
     let result = match &action {
         Action::Shrink { bytes, .. } => shrink_pv(platform, device.device(), *bytes),
@@ -222,11 +230,9 @@ pub(super) fn execute_plan(
         ),
     };
     if let Err(error) = result {
-        return Err((lvm_exec_error(error), true));
+        return Err(written(lvm_exec_error(error)));
     }
-    session
-        .complete_irreversible()
-        .map_err(|error| (error, true))?;
+    session.complete_irreversible().map_err(written)?;
     session.commit().into_exec(true)?;
     Ok(())
 }

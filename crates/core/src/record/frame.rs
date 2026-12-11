@@ -131,6 +131,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// 本帧是否携带可回滚的表区原像。
+    ///
+    /// 只有原像帧、且该步不是不可逆步骤时，区间里的字节才是可写回的表区原像；
+    /// 不可逆帧（格式化、数据搬移）即使带区间也不参与回滚。判定层、执行层与
+    /// `release` 的区间计数共用这一条判据，不再各写一份帧类型与标记清单。
+    pub const fn is_restorable_preimage(&self) -> bool {
+        matches!(self.kind, FrameKind::Preimage) && !self.irreversible
+    }
+
     /// 把本帧追加到 `out`。
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         let region_count =

@@ -400,6 +400,7 @@ fn move_plan(
     let table = Step::new(
         StepKind::WriteTable {
             format: TableFormat::Mbr,
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             segment_size: SECTOR,
             stamp,
             segments: vec![TableSegment {

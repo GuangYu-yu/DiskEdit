@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
 use diskedit_core::geometry::{SectorSize, units};
 use diskedit_core::region::Region;
-use diskedit_core::table::Guid;
 
 use crate::app::observe::{ContentProperty, RecoverMode, TableFormat};
 
@@ -40,6 +39,28 @@ pub struct TableSegment {
     pub bytes: Vec<u8>,
 }
 
+/// 整表写入的来源。
+///
+/// 建表与表编辑共用同一条写路径与同一种写段，但记录必须能区分二者：只有 `new`
+/// 自己的未收尾记录允许被下一次 `new` 续跑，其他命令的表记录不能被接管。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableWriteIntent {
+    /// 在一张空表上建立新表。
+    Create,
+    /// 在已有表上增删改分区。
+    Edit,
+}
+
+impl TableWriteIntent {
+    /// 记录意图帧里的标签；续跑按它区分记录来源。
+    pub const fn record_tag(self) -> &'static [u8] {
+        match self {
+            Self::Create => diskedit_core::record::CREATE_TABLE_INTENT,
+            Self::Edit => diskedit_core::record::WRITE_TABLE_INTENT,
+        }
+    }
+}
+
 /// 内容属性要写的值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropertyValue {
@@ -65,33 +86,14 @@ pub enum StepKind {
     /// 写出完整分区表。
     WriteTable {
         format: TableFormat,
+        /// 这次写表是建表还是表编辑；一并进入计划摘要与记录意图。
+        intent: TableWriteIntent,
         segment_size: u64,
         /// 写前表区摘要：执行前重读同一组取样窗口必须得到同一个值；取样点是
         /// [`diskedit_core::table::stamp::stamp_regions`]。
         stamp: [u8; 32],
         /// 按落盘顺序排列的写段；`regions` 是本步声明的全部区间。
         segments: Vec<TableSegment>,
-    },
-    /// 新增一个分区。
-    AddPartition {
-        format: TableFormat,
-        start_lba: u64,
-        sectors: u64,
-        type_guid: Guid,
-        name: String,
-        /// 指定的条目槽位；`None` 表示第一个空槽。
-        part_number: Option<u32>,
-        /// 指定的分区唯一 GUID；`None` 由计划摘要派生。
-        unique: Option<Guid>,
-    },
-    /// 删除一个分区。
-    DeletePartition { format: TableFormat, partition: u32 },
-    /// 改变一个分区的起止。
-    ResizePartition {
-        format: TableFormat,
-        partition: u32,
-        start_lba: u64,
-        sectors: u64,
     },
     /// 修改分区内部的文件系统属性（卷标或 UUID）。
     ///
@@ -217,9 +219,6 @@ impl StepKind {
             Self::VerifyRecord { .. } => 4,
             Self::ScanRecords => 5,
             Self::WriteTable { .. } => 6,
-            Self::AddPartition { .. } => 7,
-            Self::DeletePartition { .. } => 8,
-            Self::ResizePartition { .. } => 9,
             Self::SetProperty { .. } => 10,
             Self::MakeFilesystem { .. } => 11,
             Self::GrowFilesystem { .. } => 12,
@@ -241,6 +240,84 @@ impl StepKind {
         matches!(self, Self::LvmPvShrink { .. } | Self::LvmGrowChain { .. })
     }
 
+    /// 数据搬移或复制步骤读取的源分区。
+    pub const fn relocation_source(&self) -> Option<u32> {
+        match self {
+            Self::CopyPartition { source, .. }
+            | Self::MovePartition {
+                partition: source, ..
+            } => Some(*source),
+            Self::Inspect
+            | Self::Check { .. }
+            | Self::ListRecords
+            | Self::VerifyRecord { .. }
+            | Self::ScanRecords
+            | Self::WriteTable { .. }
+            | Self::SetProperty { .. }
+            | Self::MakeFilesystem { .. }
+            | Self::GrowFilesystem { .. }
+            | Self::ShrinkFilesystem { .. }
+            | Self::RebuildSwap { .. }
+            | Self::GrowFilesystemOnline { .. }
+            | Self::ShrinkFilesystemOnline { .. }
+            | Self::LvmPvShrink { .. }
+            | Self::LvmGrowChain { .. }
+            | Self::RefreshKernelView { .. }
+            | Self::RecoverRecords { .. } => None,
+        }
+    }
+
+    /// 恢复步骤携带的恢复模式；其它步骤不参与恢复分派。
+    pub const fn recovery_mode(&self) -> Option<RecoverMode> {
+        match self {
+            Self::RecoverRecords { mode } => Some(*mode),
+            Self::Inspect
+            | Self::Check { .. }
+            | Self::ListRecords
+            | Self::VerifyRecord { .. }
+            | Self::ScanRecords
+            | Self::WriteTable { .. }
+            | Self::SetProperty { .. }
+            | Self::MakeFilesystem { .. }
+            | Self::GrowFilesystem { .. }
+            | Self::ShrinkFilesystem { .. }
+            | Self::RebuildSwap { .. }
+            | Self::GrowFilesystemOnline { .. }
+            | Self::ShrinkFilesystemOnline { .. }
+            | Self::LvmPvShrink { .. }
+            | Self::LvmGrowChain { .. }
+            | Self::CopyPartition { .. }
+            | Self::MovePartition { .. }
+            | Self::RefreshKernelView { .. } => None,
+        }
+    }
+
+    /// 在线文件系统步骤承载的整盘路径；其它步骤没有。
+    pub fn online_disk(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::GrowFilesystemOnline { disk, .. } | Self::ShrinkFilesystemOnline { disk, .. } => {
+                Some(disk.as_path())
+            }
+            Self::Inspect
+            | Self::Check { .. }
+            | Self::ListRecords
+            | Self::VerifyRecord { .. }
+            | Self::ScanRecords
+            | Self::WriteTable { .. }
+            | Self::SetProperty { .. }
+            | Self::MakeFilesystem { .. }
+            | Self::GrowFilesystem { .. }
+            | Self::ShrinkFilesystem { .. }
+            | Self::RebuildSwap { .. }
+            | Self::LvmPvShrink { .. }
+            | Self::LvmGrowChain { .. }
+            | Self::CopyPartition { .. }
+            | Self::MovePartition { .. }
+            | Self::RefreshKernelView { .. }
+            | Self::RecoverRecords { .. } => None,
+        }
+    }
+
     /// 该步骤的影响方式。
     pub const fn access(&self) -> Access {
         match self {
@@ -258,9 +335,6 @@ impl StepKind {
             Self::GrowFilesystemOnline { .. }
             | Self::ShrinkFilesystemOnline { .. }
             | Self::WriteTable { .. }
-            | Self::AddPartition { .. }
-            | Self::DeletePartition { .. }
-            | Self::ResizePartition { .. }
             | Self::SetProperty { .. }
             | Self::MakeFilesystem { .. }
             | Self::GrowFilesystem { .. }

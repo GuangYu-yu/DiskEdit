@@ -1,52 +1,43 @@
-//! 计划摘要：把目标身份、身份来源、步骤序列与容量折叠成 32 字节。
+//! 计划摘要：把目标身份、身份来源、步骤序列与声明区间折叠成 32 字节。
 //!
 //! 摘要统一走 [`diskedit_core::record::seal`] 的规范编码与 SHA-256：每个字段先写
-//! 8 字节小端长度再写内容，身份来源等级与目标容量都是独立字段，变长字段不再直接
-//! 拼接。摘要用于确认与记录比对，不是密码学签名。
+//! 8 字节小端长度再写内容，身份来源等级与步骤字段都独立编码。摘要用于确认与记录
+//! 比对，不是密码学签名。
 
 use diskedit_core::fingerprint::{Fingerprint, Strength};
 use diskedit_core::record::seal;
 
-use super::step::{Access, PropertyValue, Step, StepKind};
+use super::step::{Access, PropertyValue, Step, StepKind, TableWriteIntent};
 use crate::app::observe::{ContentProperty, RecoverMode, TableFormat};
 
-/// 计算摘要。
+/// 计算完整计划摘要，包含执行前的表区取样。
 pub fn plan_digest(identity: Option<Fingerprint>, steps: &[Step]) -> [u8; 32] {
+    digest_steps(identity, steps, true)
+}
+
+/// 计算续跑摘要。
+///
+/// 表区取样描述计划生成时的盘面，数据搬移会改变其中的窗口；它不属于操作身份，
+/// 两次尝试之间盘首/盘尾的外部改动因此不会拦下续跑。
+/// 表段字节、步骤参数、表写意图与声明区间全部参与摘要；同一命令重算出的写入计划
+/// 只有在这些字段完全相同时才与记录相符。
+pub fn request_digest(identity: Option<Fingerprint>, steps: &[Step]) -> [u8; 32] {
+    digest_steps(identity, steps, false)
+}
+
+fn digest_steps(identity: Option<Fingerprint>, steps: &[Step], include_stamp: bool) -> [u8; 32] {
     seal::digest(seal::PLAN_DOMAIN, |encoder| {
         encode_identity(encoder, identity);
         encoder.u64(steps.len() as u64);
         for step in steps {
             encoder.u8(access_tag(step.access()));
-            encode_kind(encoder, &step.kind);
+            encode_kind(encoder, &step.kind, include_stamp);
             encoder.u64(step.regions.len() as u64);
             for region in &step.regions {
                 encoder.u64(region.start());
                 encoder.u64(region.end());
             }
         }
-    })
-}
-
-/// 请求摘要：绑定"新建哪张表、是否覆盖、块大小、目标身份与目标容量"，不含随机
-/// GUID。
-///
-/// 记录的续跑判定用它：同一请求重跑得到同一摘要，因此可以从中断处继续；容量
-/// 进入摘要，同一请求落在大不相同的目标上不会得到同一个续跑键。完整计划摘要
-/// 仍绑定实际写出的每个字节。
-pub fn request_digest(
-    identity: Option<Fingerprint>,
-    format: TableFormat,
-    overwrite: bool,
-    sector_size: u64,
-    capacity_bytes: u64,
-) -> [u8; 32] {
-    seal::digest(seal::REQUEST_DOMAIN, |encoder| {
-        encode_identity(encoder, identity);
-        encoder.field(b"new-table");
-        encoder.u8(format_tag(format));
-        encoder.u8(u8::from(overwrite));
-        encoder.u64(sector_size);
-        encoder.u64(capacity_bytes);
     })
 }
 
@@ -63,7 +54,7 @@ fn encode_identity(encoder: &mut seal::Encoder, identity: Option<Fingerprint>) {
     }
 }
 
-fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind) {
+fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind, include_stamp: bool) {
     encoder.u8(kind.tag());
     match kind {
         StepKind::Inspect | StepKind::ListRecords | StepKind::ScanRecords => {}
@@ -71,13 +62,17 @@ fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind) {
         StepKind::VerifyRecord { token } => encoder.field(token.as_bytes()),
         StepKind::WriteTable {
             format,
+            intent,
             segment_size,
             stamp,
             segments,
         } => {
             encoder.u8(format_tag(*format));
+            encoder.u8(intent_tag(*intent));
             encoder.u64(*segment_size);
-            encoder.field(stamp);
+            if include_stamp {
+                encoder.field(stamp);
+            }
             encoder.u64(segments.len() as u64);
             for segment in segments {
                 encoder.u64(segment.region.start());
@@ -85,50 +80,6 @@ fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind) {
                 encoder.u64(segment.bytes.len() as u64);
                 encoder.field(&segment.bytes);
             }
-        }
-        StepKind::AddPartition {
-            format,
-            start_lba,
-            sectors,
-            type_guid,
-            name,
-            part_number,
-            unique,
-        } => {
-            encoder.u8(format_tag(*format));
-            encoder.u64(*start_lba);
-            encoder.u64(*sectors);
-            encoder.field(&type_guid.0);
-            encoder.field(name.as_bytes());
-            match part_number {
-                Some(number) => {
-                    encoder.u8(1);
-                    encoder.u32(*number);
-                }
-                None => encoder.u8(0),
-            }
-            match unique {
-                Some(guid) => {
-                    encoder.u8(1);
-                    encoder.field(&guid.0);
-                }
-                None => encoder.u8(0),
-            }
-        }
-        StepKind::DeletePartition { format, partition } => {
-            encoder.u8(format_tag(*format));
-            encoder.u32(*partition);
-        }
-        StepKind::ResizePartition {
-            format,
-            partition,
-            start_lba,
-            sectors,
-        } => {
-            encoder.u8(format_tag(*format));
-            encoder.u32(*partition);
-            encoder.u64(*start_lba);
-            encoder.u64(*sectors);
         }
         StepKind::SetProperty {
             partition,
@@ -310,6 +261,13 @@ const fn format_tag(format: TableFormat) -> u8 {
     }
 }
 
+const fn intent_tag(intent: TableWriteIntent) -> u8 {
+    match intent {
+        TableWriteIntent::Create => 1,
+        TableWriteIntent::Edit => 2,
+    }
+}
+
 const fn strength_tag(identity: Fingerprint) -> u8 {
     match identity.strength() {
         Strength::Strong => 1,
@@ -322,8 +280,9 @@ mod tests {
     use std::path::PathBuf;
 
     use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
-    use diskedit_core::table::Guid;
+    use diskedit_core::region::Region;
 
+    use super::super::step::TableSegment;
     use super::*;
 
     /// 每个变体一份代表；类型码必须两两不同，否则两份不同的计划会得到同一摘要。
@@ -340,28 +299,10 @@ mod tests {
             StepKind::ScanRecords,
             StepKind::WriteTable {
                 format: TableFormat::Gpt,
+                intent: TableWriteIntent::Edit,
                 segment_size: 512,
                 stamp: [0; 32],
                 segments: Vec::new(),
-            },
-            StepKind::AddPartition {
-                format: TableFormat::Mbr,
-                start_lba: 0,
-                sectors: 1,
-                type_guid: Guid([0; 16]),
-                name: "p".to_owned(),
-                part_number: None,
-                unique: None,
-            },
-            StepKind::DeletePartition {
-                format: TableFormat::Gpt,
-                partition: 1,
-            },
-            StepKind::ResizePartition {
-                format: TableFormat::Gpt,
-                partition: 1,
-                start_lba: 0,
-                sectors: 1,
             },
             StepKind::SetProperty {
                 partition: 1,
@@ -450,23 +391,39 @@ mod tests {
     }
 
     #[test]
-    fn the_request_digest_binds_the_target_capacity_and_identity_source() {
+    fn the_request_digest_binds_steps_and_identity_source() {
         let identity = Fingerprint::strong([0x21; 32]);
-        let same = request_digest(Some(identity), TableFormat::Gpt, false, 512, 1 << 20);
-        assert_eq!(
-            same,
-            request_digest(Some(identity), TableFormat::Gpt, false, 512, 1 << 20)
-        );
-        assert_ne!(
-            same,
-            request_digest(Some(identity), TableFormat::Gpt, false, 512, 2 << 20),
-            "同一请求落在大不相同的容量上不能共用续跑键"
-        );
+        let steps = vec![Step::new(StepKind::Inspect, Vec::new())];
+        let same = request_digest(Some(identity), &steps);
+        assert_eq!(same, request_digest(Some(identity), &steps));
+        let changed = vec![Step::new(StepKind::ScanRecords, Vec::new())];
+        assert_ne!(same, request_digest(Some(identity), &changed));
         let declared = Fingerprint::from_persisted(identity.bytes(), 0b10);
+        assert_ne!(same, request_digest(Some(declared), &steps));
+    }
+
+    #[test]
+    fn the_request_digest_binds_table_segments_and_capacity() {
+        let identity = Fingerprint::strong([0x31; 32]);
+        let step = |bytes: &[u8]| {
+            Step::new(
+                StepKind::WriteTable {
+                    format: TableFormat::Gpt,
+                    intent: TableWriteIntent::Create,
+                    segment_size: 512,
+                    stamp: [0; 32],
+                    segments: vec![TableSegment {
+                        region: Region::sized(0, bytes.len() as u64).expect("区间合法"),
+                        bytes: bytes.to_vec(),
+                    }],
+                },
+                vec![Region::sized(0, bytes.len() as u64).expect("区间合法")],
+            )
+        };
         assert_ne!(
-            same,
-            request_digest(Some(declared), TableFormat::Gpt, false, 512, 1 << 20),
-            "身份来源等级必须进入请求摘要"
+            request_digest(Some(identity), &[step(b"small")]),
+            request_digest(Some(identity), &[step(b"larger")]),
+            "表段字节不同（例如容量不同）不能共用续跑摘要"
         );
     }
 

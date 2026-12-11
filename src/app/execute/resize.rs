@@ -1,12 +1,18 @@
-//! `resize` 的执行：把一次扩缩拆成两个相邻事务 —— 文件系统阶段与分区表阶段。
+//! `resize` 的执行：把一次扩缩拆成相邻的写阶段 —— 搬迁、分区表、文件系统与 PV。
 //!
-//! 扩容先写表、后扩文件系统；收缩先缩文件系统、后写表。每个阶段各自
-//! 走既有的写事务：表阶段登记原像、可回滚；文件系统阶段落一条不可回滚意图。
-//! 两阶段之间中断时，盘面仍是自洽的（文件系统不大于分区），重跑即可完成剩余阶段。
+//! 阶段顺序由本模块排定：离线扩容走「搬迁（含表提交）→ 文件系统 → PV」，没有搬迁
+//! 时先写表；离线收缩先让 PV 与文件系统让出尾部，最后写表；在线路径见
+//! [`run_online`] 与 [`run_pv_online`]。每个阶段各自准备自己的记录会话（分区表、
+//! 文件系统与 PV 用 `RecordSession`，搬迁用 `RelocateSession`），并在自己成功时
+//! 提交、删除该阶段的记录：阶段之间没有共享事务，前一阶段提交后盘上的改动已不可
+//! 逆，后一阶段失败只能按"已写"报告。
+//!
+//! 表阶段中断留下的未收尾记录仍持有表写原像。收缩重跑时，先执行的 PV 或文件系统
+//! 阶段会拒绝接管这条记录，需先 `undo` 或 `replay` 结清表阶段。
 
 use std::path::Path;
 
-use super::{ExecError, FailureKind, Outcome};
+use super::{ExecError, Outcome, failure};
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::platform::Platform;
 
@@ -21,8 +27,10 @@ pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outc
 
 /// 执行一份已挂载分区的在线 `resize` 计划：写表 → 内核视图 → 扩文件系统。
 ///
-/// 写表之前复核挂载与整盘身份；表提交后用 `BLKPG_RESIZE_PARTITION` 按分区同步内核
-/// 视图（整盘重读在分区被占用时返回 `EBUSY`）；最后在用户已有的挂载上扩文件系统。
+/// 挂载与整盘身份在首个阶段的记录会话与续跑判定之后复核（扩容随表阶段的会话、
+/// 收缩随在线文件系统步的会话），已接手续跑记录时复核失败按续跑口径归档。表提交
+/// 后用 `BLKPG_RESIZE_PARTITION` 按分区同步内核视图（整盘重读在分区被占用时返回
+/// `EBUSY`）；最后在用户已有的挂载上扩文件系统。
 pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
     match execute_online(platform, plan) {
         Ok(None) => Outcome::completed(),
@@ -61,23 +69,20 @@ fn execute_online(
         unreachable!("按 RefreshKernelView 选出");
     };
     let (disk, partition, start_bytes, bytes) = (disk.clone(), *partition, *start_bytes, *bytes);
-    let probe = platform
-        .open_target_read_only(&disk)
-        .map_err(|error| (ExecError::from(error), false))?;
-    // 收缩路径会先动文件系统字节；首个写步骤之前先过同一道写前重验闸。
-    let _pass = super::preflight::gate(platform, &disk, plan, probe.as_ref(), sector_size_of(plan))
-        .map_err(|error| (error, false))?;
     let shrink = plan
         .steps()
         .iter()
         .any(|step| matches!(step.kind, StepKind::ShrinkFilesystemOnline { .. }));
-    // 写表之前复核：挂载点仍指向同一分区，整盘身份未变。
-    super::filesystem::verify_online(platform, plan).map_err(|error| (error, false))?;
+    // 挂载/身份复核不在任何记录会话之前：盘上有续跑记录时，复核失败必须按续跑
+    // 口径归档，不能报"未写"。收缩的首个会话在在线文件系统步里（`execute_online_step`
+    // 内部在 prepare 之后复核挂载与身份），扩容的首个会话在表阶段里，复核以回调
+    // 注入到它的会话与续跑判定之后。
     if shrink {
-        // 收缩：先让文件系统让出尾部，再写表并同步内核视图。
+        // 收缩：先让文件系统让出尾部（写前重验闸在 `execute_online_step` 内、记录
+        // 会话之后才过），再写表并同步内核视图。
         let step = online_step(plan)?;
         super::filesystem::execute_online_step(platform, plan, step)?;
-        super::table::execute_plan(platform, &disk, plan, false)
+        super::table::execute_plan(platform, &disk, plan, false, None)
             .map_err(|(error, _)| (error, true))?;
         if let Err(error) =
             platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
@@ -88,8 +93,15 @@ fn execute_online(
         }
         return Ok(None);
     }
-    // 表阶段：提交记录，但不重读整盘（在线路径随后按分区增量同步）。
-    super::table::execute_plan(platform, &disk, plan, false)?;
+    // 表阶段：提交记录，但不重读整盘（在线路径随后按分区增量同步）；挂载点仍指向
+    // 同一分区、整盘身份未变的复核排在会话之后。
+    super::table::execute_plan(
+        platform,
+        &disk,
+        plan,
+        false,
+        Some(&|| super::filesystem::verify_online(platform, plan)),
+    )?;
     if let Err(error) =
         platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
     {
@@ -143,7 +155,7 @@ fn execute_pv_online(
     };
     let (disk, partition, start_bytes, bytes) = (disk.clone(), *partition, *start_bytes, *bytes);
     // 表阶段：提交记录，但不整盘重读（PV 被占用，整盘 `BLKRRPART` 只会 `EBUSY`）。
-    if let Some(note) = super::table::execute_plan(platform, &disk, plan, false)? {
+    if let Some(note) = super::table::execute_plan(platform, &disk, plan, false, None)? {
         return Ok(Some(note));
     }
     if let Err(error) =
@@ -156,34 +168,6 @@ fn execute_pv_online(
     // 表与内核视图都就位后再扩 PV；失败即"表与视图已达成、PV 未跟上"。
     super::lvm::execute_plan(platform, &disk, plan)?;
     Ok(None)
-}
-
-/// 计划换算表区摘要所用的逻辑块大小；没有写表步骤时交给句柄解析。
-fn sector_size_of(plan: &ConfirmedPlan) -> Option<u64> {
-    plan.steps().iter().find_map(|step| match &step.kind {
-        StepKind::WriteTable { segment_size, .. } => Some(*segment_size),
-        StepKind::Inspect
-        | StepKind::Check { .. }
-        | StepKind::ListRecords
-        | StepKind::VerifyRecord { .. }
-        | StepKind::ScanRecords
-        | StepKind::AddPartition { .. }
-        | StepKind::DeletePartition { .. }
-        | StepKind::ResizePartition { .. }
-        | StepKind::SetProperty { .. }
-        | StepKind::MakeFilesystem { .. }
-        | StepKind::GrowFilesystem { .. }
-        | StepKind::ShrinkFilesystem { .. }
-        | StepKind::RebuildSwap { .. }
-        | StepKind::GrowFilesystemOnline { .. }
-        | StepKind::ShrinkFilesystemOnline { .. }
-        | StepKind::LvmPvShrink { .. }
-        | StepKind::LvmGrowChain { .. }
-        | StepKind::CopyPartition { .. }
-        | StepKind::MovePartition { .. }
-        | StepKind::RefreshKernelView { .. }
-        | StepKind::RecoverRecords { .. } => None,
-    })
 }
 
 /// 计划里的在线文件系统步骤；必须恰好一个。
@@ -223,6 +207,7 @@ fn execute(
                 | StepKind::GrowFilesystem { .. }
                 | StepKind::ShrinkFilesystem { .. }
                 | StepKind::RebuildSwap { .. }
+                | StepKind::SetProperty { .. }
         )
     });
     let has_lvm = plan.steps().iter().any(|step| {
@@ -237,14 +222,38 @@ fn execute(
             StepKind::ShrinkFilesystem { .. } | StepKind::LvmPvShrink { .. }
         )
     });
-    // 收缩路径的 LVM/PV 步骤先于表写；在第一个写目标字节的阶段之前过闸。
-    let probe = platform
-        .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), false))?;
-    let _pass =
-        super::preflight::gate(platform, target, plan, probe.as_ref(), sector_size_of(plan))
+    let relocated = plan.steps().iter().any(|step| {
+        matches!(
+            step.kind,
+            StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
+        )
+    });
+    // 搬迁只在扩容里成立：它先搬数据再提交表，而收缩必须先把文件系统缩到新边界。
+    // 两种动作同现的计划自相矛盾，拒绝而不是按任一种顺序执行。
+    if relocated && shrink {
+        return Err((
+            ExecError::InvalidPlan(
+                "the plan both relocates data and shrinks the filesystem; relocation is only \
+                 valid together with a grow"
+                    .to_owned(),
+            ),
+            false,
+        ));
+    }
+    // swap 重建依赖旧首部身份；读取失败必须发生在任何搬迁或表提交之前。
+    if has_fs {
+        super::filesystem::preflight_swap(platform, target, plan)
             .map_err(|error| (error, false))?;
+    }
     let mut touched = false;
+    let relocation_sync = if relocated {
+        Some(stage(
+            super::relocate::run_plan(platform, target, plan),
+            &mut touched,
+        )?)
+    } else {
+        None
+    };
     if shrink {
         // 收缩：PV / 文件系统先缩，成功后才改表。前一段成功即已在盘上留下不可逆
         // 改动，后一段的失败必须按"已写"报告，不能把手势退回"未写"。
@@ -261,21 +270,18 @@ fn execute(
             )?;
         }
         stage(
-            super::table::execute_plan(platform, target, plan, true),
+            super::table::execute_plan(platform, target, plan, true, None),
             &mut touched,
         )
     } else {
-        // swap 重建的身份取自旧首部：读不出来时在写表之前停下，不留下"表已扩、
-        // 重建身份丢了"的待恢复状态。
-        if has_fs {
-            super::filesystem::preflight_swap(platform, target, plan)
-                .map_err(|error| (error, false))?;
-        }
         // 扩容：先提交分区表，再扩 PV / 文件系统。
-        let unsynced = stage(
-            super::table::execute_plan(platform, target, plan, true),
-            &mut touched,
-        )?;
+        let unsynced = match relocation_sync {
+            Some(note) => note,
+            None => stage(
+                super::table::execute_plan(platform, target, plan, true, None),
+                &mut touched,
+            )?,
+        };
         if has_fs {
             stage(
                 super::filesystem::execute_plan(platform, target, plan),
@@ -307,22 +313,4 @@ fn stage<T>(
         }
         Err((error, wrote)) => Err((error, *touched || wrote)),
     }
-}
-
-/// 把执行错误归档为可报告的终态。
-fn failure(error: ExecError, touched: bool) -> Outcome {
-    if touched {
-        return Outcome::needs_recovery(error.to_string());
-    }
-    let kind = match &error {
-        ExecError::Unsupported(_) => FailureKind::Unsupported,
-        ExecError::Record(_)
-        | ExecError::IdentityChanged(_)
-        | ExecError::InvalidPlan(_)
-        | ExecError::Occupied(_)
-        | ExecError::UsageUnknown(_) => FailureKind::Refused,
-        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
-        ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
-    };
-    Outcome::unwritten(kind, error.to_string())
 }

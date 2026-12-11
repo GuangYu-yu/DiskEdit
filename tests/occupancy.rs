@@ -363,6 +363,7 @@ fn table_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::deci
     let region = Region::sized(0, SECTOR).expect("表区间");
     let step = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
             stamp: stamp_of(bytes),
@@ -389,6 +390,7 @@ fn target_occupancy() -> OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: Occupancy::Idle,
         partition: None,
+        extra_partitions: Vec::new(),
     }
 }
 
@@ -402,6 +404,7 @@ fn partition_occupancy(number: u32) -> OccupancySnapshot {
             swap_active: Probe::Known(false),
             occupancy: Probe::Known(Occupancy::Idle),
         }),
+        extra_partitions: Vec::new(),
     }
 }
 
@@ -415,6 +418,7 @@ fn partition_content_occupancy(number: u32, occupancy: Occupancy) -> OccupancySn
             offset: 0x20_0000,
             occupancy: Probe::Known(occupancy),
         }),
+        extra_partitions: Vec::new(),
     }
 }
 
@@ -439,6 +443,7 @@ fn move_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::decid
     let table_region = Region::sized(12 * SECTOR, SECTOR).expect("表区间");
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
             stamp: stamp_of(bytes),

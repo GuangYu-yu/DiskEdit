@@ -33,21 +33,14 @@ pub(super) fn execute_online(
     plan: &ConfirmedPlan,
 ) -> Result<(), (ExecError, bool)> {
     let step = single_online_step(plan.steps()).map_err(|error| (error, false))?;
-    let online = online_facts(step).map_err(|error| (error, false))?;
-    // 在线步骤直接改写挂载分区上的字节：工具启动之前过同一道写前重验闸。
-    let probe = platform
-        .open_target_read_only(online.disk)
-        .map_err(|error| (ExecError::from(error), false))?;
-    let _pass =
-        crate::app::execute::preflight::gate(platform, online.disk, plan, probe.as_ref(), None)
-            .map_err(|error| (error, false))?;
     execute_online_step(platform, plan, step)
 }
 
 /// 在任何写盘之前复核在线步骤的挂载与整盘身份。
 ///
-/// 在线几何调整先写表、后扩文件系统，两步都要落在同一个已挂载分区上，因此在写表
-/// 之前先调用它一次；执行文件系统步前 `execute_online_step` 会再复核一次。
+/// 复合在线计划（先写表再动文件系统）把它作为表阶段的在线检查注入：表阶段的记录
+/// 会话与续跑判定建好之后、写前重验闸之前执行一次；执行文件系统步前
+/// `execute_online_step` 会再复核一次。
 pub(crate) fn verify_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
@@ -60,24 +53,62 @@ pub(crate) fn verify_online(
 
 /// 执行一个已确认计划里的在线步骤；调用方负责保证表阶段已成功。
 ///
-/// 外部工具启动即可能改写挂载分区上的字节，因此先把一条不可逆意图帧落盘：
-/// 意图里写明目标身份、目标字节数与即将运行的步骤/工具。工具返回且回读确认
-/// 之后才追加完成帧并提交记录；工具没能启动时撤回这条刚写下的意图，工具已经
-/// 启动后的任何失败都把意图留在原处交给恢复流程。
+/// 顺序固定为：现场事实 → 只读探针取目标长度 → 记录会话 → 取一次的 `continued`
+/// → 在线能力表与挂载/身份复核 → 写前重验闸 → 落不可逆意图帧 → 启动外部工具。
+///
+/// `continued` 必须在一切写前闸之前取值：已接手的记录说明上一次运行可能已经动过
+/// 目标字节，此后任何"本次没启动工具"的失败都只能报"需恢复/写不确定"，不能报
+/// "未写"。能力表拒绝与写前闸失败都不启动工具，但它们同样排在 `continued` 之后，
+/// 因此已接手记录时按续跑归档。
+///
+/// 写前闸与离线文件系统步同一口径：只有在线步是计划里首个写目标字节的步骤时才过闸。
+/// 复合计划（例如先写表再扩文件系统）里表已被本计划改写，在线步看到的表不再等于
+/// 计划前的快照，那种顺序由先写表的表阶段在它自己的 `prepare` 之后过闸。
+///
+/// 工具返回且回读确认之后才追加完成帧并提交记录；工具没能启动时撤回本次刚写下的
+/// 意图，本次之前已在盘上的记录原样留给恢复流程。
 pub(crate) fn execute_online_step(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
     step: &Step,
 ) -> Result<(), (ExecError, bool)> {
     let online = online_facts(step).map_err(|error| (error, false))?;
-    confirm_mount(platform, &online).map_err(|error| (error, false))?;
-    check_identity(platform, online.disk, plan).map_err(|error| (error, false))?;
-
+    // 只读探针与它回报的目标长度都不改目标字节；探针留到写前闸之后再关，闸按同一
+    // 句柄复核身份、表摘要与几何。
+    let probe = platform
+        .open_target_read_only(online.disk)
+        .map_err(|error| (ExecError::from(error), false))?;
+    let total_bytes = probe.len();
+    let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
+        .map_err(|error| (error, false))?;
+    // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
+    // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
+    let continued = session.resumed();
+    // `prepare` 之后、工具启动之前的失败出口全部走这里：本次没启动工具，但盘上的
+    // 续跑记录说明上一次运行可能已经动过目标字节，这时不能再报"目标未改"。
+    let fail = |error: ExecError| (error, continued);
     let Some((program, args)) = online_invocation(&online) else {
-        // 在线能力表说这个内容没有在线方式：直接按表给出的理由拒绝，不去试探载体，
-        // 也不会启动任何工具，因此不需要写下意图帧。
-        return Err((ExecError::Unsupported(online_refusal(&online)), false));
+        // 在线能力表说这个内容没有在线方式：按表给出的理由拒绝，不去试探载体，
+        // 也不会启动任何工具。
+        return Err(fail(ExecError::Unsupported(online_refusal(&online))));
     };
+    confirm_mount(platform, &online).map_err(fail)?;
+    check_identity(platform, online.disk, plan).map_err(fail)?;
+    // 在线步骤直接改写挂载分区上的字节：工具启动之前过同一道写前重验闸。
+    let step_index = plan
+        .steps()
+        .iter()
+        .position(|candidate| candidate.kind.online_disk().is_some())
+        .ok_or_else(|| {
+            fail(ExecError::InvalidPlan(
+                "the plan has no online step".to_owned(),
+            ))
+        })?;
+    if crate::app::execute::preflight::first_target_write(plan.steps()) == Some(step_index) {
+        crate::app::execute::preflight::gate(platform, online.disk, plan, probe.as_ref(), None)
+            .map_err(fail)?;
+    }
+    drop(probe);
     let (native, tool) = if platform.tool_available(program) {
         (
             true,
@@ -87,16 +118,17 @@ pub(crate) fn execute_online_step(
         (false, "vm-carrier".to_owned())
     };
     let intent = online_intent(plan.identity(), &online, &tool);
-    let probe = platform
-        .open_target_read_only(online.disk)
-        .map_err(|error| (ExecError::from(error), false))?;
-    let total_bytes = probe.len();
-    drop(probe);
-    let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
-        .map_err(|error| (error, false))?;
     session
         .begin_irreversible(plan.request_digest(), &intent)
-        .map_err(|error| (error, false))?;
+        .map_err(fail)?;
+    // 不可逆意图帧已经落盘：此后任何失败都有一条待恢复记录留在盘上，不能报"未写"。
+    let written = |error: ExecError| (error, true);
+    if session.irreversible_completed() {
+        return Err(written(ExecError::Record(
+            "the recorded online filesystem action already completed; inspect the target and release the record"
+                .to_owned(),
+        )));
+    }
 
     let result = if native {
         run_online_native(platform, &online, program, &args)
@@ -105,26 +137,24 @@ pub(crate) fn execute_online_step(
     };
     match result {
         Ok(()) => {
-            session
-                .complete_irreversible()
-                .map_err(|error| (error, true))?;
+            session.complete_irreversible().map_err(written)?;
             session.commit().into_exec(true)?;
             Ok(())
         }
         Err((error, started)) => {
             if !started {
-                // 工具没能启动：证明目标字节未变，撤回本次刚写下的意图帧。
+                // 工具没能启动：本次没有写目标字节，撤回本次刚写下的意图帧；续跑
+                // 读到的记录不属于本次，`discard_unstarted` 会原样留给恢复流程。
                 session.discard_unstarted().map_err(|cleanup| {
-                    (
-                        ExecError::Record(format!(
-                            "{error}; the intent record could not be removed after the online \
-                             tool did not start: {cleanup}"
-                        )),
-                        false,
-                    )
+                    fail(ExecError::Record(format!(
+                        "{error}; the intent record could not be removed after the online \
+                         tool did not start: {cleanup}"
+                    )))
                 })?;
             }
-            Err((error, started))
+            // 工具没启动不等于目标字节未变：本次新建的意图帧已经撤回，但续跑读到的
+            // 记录仍留在盘上，说明上一次运行可能已经动过它。
+            Err((error, started || continued))
         }
     }
 }
@@ -210,9 +240,6 @@ pub(super) fn online_facts(step: &Step) -> Result<Online<'_>, ExecError> {
         | StepKind::VerifyRecord { .. }
         | StepKind::ScanRecords
         | StepKind::WriteTable { .. }
-        | StepKind::AddPartition { .. }
-        | StepKind::DeletePartition { .. }
-        | StepKind::ResizePartition { .. }
         | StepKind::SetProperty { .. }
         | StepKind::MakeFilesystem { .. }
         | StepKind::GrowFilesystem { .. }

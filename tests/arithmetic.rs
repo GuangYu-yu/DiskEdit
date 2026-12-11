@@ -18,7 +18,6 @@ use diskedit::app::observe::{ContentProperty, RecoverMode, TableFormat};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
 use diskedit_core::geometry::{SectorSize, units};
-use diskedit_core::table::Guid;
 
 mod support;
 
@@ -166,29 +165,11 @@ fn every_step_kind() -> Vec<StepKind> {
         },
         StepKind::ScanRecords,
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Gpt,
             segment_size: 512,
             stamp: [0; 32],
             segments: Vec::new(),
-        },
-        StepKind::AddPartition {
-            format: TableFormat::Mbr,
-            start_lba: 0,
-            sectors: 1,
-            type_guid: Guid([0; 16]),
-            name: "p".to_owned(),
-            part_number: None,
-            unique: None,
-        },
-        StepKind::DeletePartition {
-            format: TableFormat::Gpt,
-            partition: 1,
-        },
-        StepKind::ResizePartition {
-            format: TableFormat::Gpt,
-            partition: 1,
-            start_lba: 0,
-            sectors: 1,
         },
         StepKind::SetProperty {
             partition: 1,

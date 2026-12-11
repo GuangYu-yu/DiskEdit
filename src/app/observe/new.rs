@@ -11,10 +11,15 @@ use diskedit_core::table::Guid;
 use diskedit_core::table::create;
 use diskedit_core::table::stamp::{self, table_stamp};
 
-use crate::platform::{Occupancy, OccupancyProbe, RecordStore, TargetHandle, TargetIo, ToolRunner};
+use crate::platform::{
+    MountControl, Occupancy, OccupancyProbe, RecordStore, TargetHandle, TargetIo, ToolRunner,
+};
 
 use super::records::RecordState;
-use super::snapshot::{CaptureError, TargetFacts, open_target, record_state};
+use super::snapshot::{
+    CaptureError, PartitionUsageFacts, TargetFacts, capture_affected_partition, open_target,
+    record_state,
+};
 use super::table::{self, TableView};
 use super::{Command, Request, TableFormat};
 
@@ -34,6 +39,10 @@ pub struct PriorRecord {
     pub plan_digest: [u8; 32],
     /// 最后一帧是否已终结。
     pub pending: bool,
+    /// 首帧是否为建表意图；其他命令的表记录不能被 `new` 接管。
+    pub create_intent: bool,
+    /// 可续跑搬移意图中保存的块大小。
+    pub relocation_chunk: Option<u64>,
 }
 
 /// 记录的存在形态。
@@ -45,11 +54,25 @@ pub enum PriorState {
     Unreadable,
 }
 
+impl PriorState {
+    /// 续跑同一条搬移记录时要沿用的块大小。
+    ///
+    /// 搬移摘要包含块大小；重算计划时不继承上次的值，摘要就对不上，记录只能被
+    /// 放弃。没有可续跑的搬移记录时用调用方给的默认值。
+    pub fn resume_chunk(&self, default: u64) -> u64 {
+        match self {
+            Self::Present(record) if record.pending => record.relocation_chunk.unwrap_or(default),
+            Self::Present(_) | Self::Absent | Self::Unreadable => default,
+        }
+    }
+}
+
 /// `new` 消费的现场。
 #[derive(Clone, Debug)]
 pub struct NewSnapshot {
     pub target: TargetFacts,
     pub occupancy: Occupancy,
+    pub partition_usage: Vec<PartitionUsageFacts>,
     pub record: RecordState,
     pub prior: PriorState,
     pub table: TableView,
@@ -59,6 +82,8 @@ pub struct NewSnapshot {
     pub captured: Vec<CapturedRegion>,
     /// 写前表区摘要；取样窗口见 [`stamp::stamp_regions`]，与执行层同源。
     pub stamp: [u8; 32],
+    /// 未收尾建表记录里的写后表段；续跑必须沿用这些字节。
+    pub resume_segments: Option<Vec<CapturedRegion>>,
     /// 当 `new` 的目标格式为 MBR 时，额外需要清掉的 GPT 签名绝对偏移。
     pub signature_sites: Vec<u64>,
     /// 新 GPT 的磁盘 GUID；由宿主随机源生成，判定层只使用。
@@ -66,7 +91,9 @@ pub struct NewSnapshot {
 }
 
 /// 采集 `new` 的现场。
-pub fn capture_new<P: TargetIo + RecordStore + OccupancyProbe + ToolRunner + ?Sized>(
+pub fn capture_new<
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+>(
     platform: &P,
     request: &Request,
 ) -> Result<NewSnapshot, CaptureError> {
@@ -85,6 +112,13 @@ pub fn capture_new<P: TargetIo + RecordStore + OccupancyProbe + ToolRunner + ?Si
     })?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
+    let partition_usage = table_view
+        .partitions()
+        .iter()
+        .filter_map(|partition| {
+            capture_affected_partition(platform, &target, partition.number, partition.base_bytes)
+        })
+        .collect();
     let is_partition_node = platform.is_partition_node(&target.path);
     let (captured, signature_sites) = match format {
         TableFormat::Gpt => (
@@ -94,20 +128,69 @@ pub fn capture_new<P: TargetIo + RecordStore + OccupancyProbe + ToolRunner + ?Si
         TableFormat::Mbr => capture_mbr(handle.as_ref(), target.bytes, sector_size)?,
     };
     let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size)?;
-    let prior = prior_state(&record);
-    let disk_guid = random_guid(platform)?;
+    // 同一条记录只解码一次：这一份结果同时用来判形态与取续跑段。
+    let decoded = record
+        .bytes
+        .as_ref()
+        .map(|bytes| record::decode_prefix(bytes));
+    let prior = match &decoded {
+        // 没有字节时不再解码，形态只按读取失败与缺失区分。
+        None => prior_state(&record),
+        Some(Ok(decoded)) => prior_from_decoded(decoded),
+        Some(Err(_)) => PriorState::Unreadable,
+    };
+    let resume_segments = match (&prior, decoded) {
+        (PriorState::Present(prior), Some(Ok(decoded))) if prior.pending && prior.create_intent => {
+            Some(decoded)
+        }
+        _ => None,
+    }
+    .map(|decoded| {
+        decoded
+            .frames
+            .iter()
+            .filter(|frame| frame.kind == record::FrameKind::Preimage)
+            .flat_map(|frame| frame.regions.iter())
+            .map(|region| {
+                let start = region.offset;
+                let len = region.len;
+                let bytes = region.after.clone();
+                if bytes.len() as u64 != len {
+                    return Err(CaptureError::Unreadable {
+                        why: "the pending create-table record has no complete postimage".to_owned(),
+                    });
+                }
+                Ok(CapturedRegion {
+                    label: "recorded table segment",
+                    region: Region::sized(start, len).expect("recorded region was validated"),
+                    bytes,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .transpose()?;
+    let resuming_create = resume_segments
+        .as_ref()
+        .is_some_and(|segments| !segments.is_empty());
+    let disk_guid = if resuming_create {
+        Guid::ZERO
+    } else {
+        random_guid(platform)?
+    };
     Ok(NewSnapshot {
         target: TargetFacts {
             sector_size,
             ..target
         },
         occupancy,
+        partition_usage,
         record,
         prior,
         table: table_view,
         is_partition_node,
         captured,
         stamp,
+        resume_segments,
         signature_sites,
         disk_guid,
     })
@@ -246,6 +329,29 @@ pub(super) fn read_region(
     Ok(bytes)
 }
 
+/// 记录形态的判定：残尾只对可续跑的搬移记录成立，其余记录的追加区无法认证，
+/// 按不可读处理；否则按最后一帧是否终结与首帧意图归档。
+fn prior_from_decoded(decoded: &record::DecodedPrefix) -> PriorState {
+    if decoded.trailing > 0 && !record::tail_is_resumable(&decoded.frames) {
+        return PriorState::Unreadable;
+    }
+    let pending = decoded
+        .frames
+        .last()
+        .map(|frame| !frame.kind.is_terminal())
+        .unwrap_or(true);
+    PriorState::Present(PriorRecord {
+        plan_digest: decoded.body.plan_digest,
+        pending,
+        create_intent: decoded.frames.first().is_some_and(|frame| {
+            frame.kind == record::FrameKind::Intent
+                && !frame.irreversible
+                && frame.intent == record::CREATE_TABLE_INTENT
+        }),
+        relocation_chunk: record::resumable_relocation_chunk(&decoded.frames),
+    })
+}
+
 pub(super) fn prior_state(record: &RecordState) -> PriorState {
     let Some(bytes) = record.bytes.as_ref() else {
         // 记录位置已知而读取失败时，不能当成"没有记录"：写路径会据此继续。
@@ -254,18 +360,8 @@ pub(super) fn prior_state(record: &RecordState) -> PriorState {
             _ => PriorState::Absent,
         };
     };
-    match record::decode(bytes) {
-        Ok(decoded) => {
-            let pending = decoded
-                .frames
-                .last()
-                .map(|frame| !frame.kind.is_terminal())
-                .unwrap_or(true);
-            PriorState::Present(PriorRecord {
-                plan_digest: decoded.body.plan_digest,
-                pending,
-            })
-        }
+    match record::decode_prefix(bytes) {
+        Ok(decoded) => prior_from_decoded(&decoded),
         Err(_) => PriorState::Unreadable,
     }
 }
@@ -305,5 +401,88 @@ mod tests {
     fn a_target_with_no_record_file_is_absent() {
         let state = record(None, None);
         assert_eq!(prior_state(&state), PriorState::Absent);
+    }
+
+    /// 一份记录的前缀字节：固定载荷前缀加给定帧序列。
+    ///
+    /// `prior_state` 只解码，不核对目标与长度代次，这里的取值只需自洽。
+    fn bytes_of(frames: &[record::Frame]) -> Vec<u8> {
+        let body = record::RecordBody {
+            target: diskedit_core::fingerprint::Fingerprint::strong([0x42; 32]),
+            length_generation: record::length_generation(1 << 20),
+            plan_digest: [0x11; 32],
+        };
+        record::encode(&body, frames).expect("编码应成立")
+    }
+
+    /// 首帧意图加一帧未终结的进度帧，末尾再追加一个完整帧的前 N-1 字节。
+    fn record_with_a_torn_tail(intent: Vec<u8>) -> Vec<u8> {
+        let mut bytes = bytes_of(&[
+            record::Frame {
+                seq: 0,
+                kind: record::FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent,
+                regions: Vec::new(),
+            },
+            record::Frame {
+                seq: 1,
+                kind: record::FrameKind::Progress,
+                completed: true,
+                irreversible: true,
+                intent: vec![0xAB; 24],
+                regions: Vec::new(),
+            },
+        ]);
+        let mut tail = record::encode_frame(&record::Frame {
+            seq: 2,
+            kind: record::FrameKind::Progress,
+            completed: true,
+            irreversible: true,
+            intent: vec![0xAB; 24],
+            regions: Vec::new(),
+        })
+        .expect("编码应成立");
+        tail.truncate(tail.len() - 1);
+        bytes.extend_from_slice(&tail);
+        bytes
+    }
+
+    #[test]
+    fn a_torn_tail_on_a_resumable_relocation_record_is_present_and_resumable() {
+        // 判定层与恢复层用同一条判据：可续跑搬移记录的残尾不算损坏，仍按存在且
+        // 可续跑归档，块大小随判定结果交给调用方。
+        let spec = record::RelocationSpec {
+            resumable: true,
+            source_lba: 2048,
+            sectors: 4096,
+            dest_lba: 8192,
+            chunk: 64,
+            sector_size: 512,
+            disk_len: 1 << 20,
+        };
+        let bytes = record_with_a_torn_tail(spec.encode());
+        let state = prior_state(&record(Some(bytes), None));
+        let PriorState::Present(prior) = state else {
+            panic!("可续跑搬移记录的残尾必须判为已存在，实际：{state:?}");
+        };
+        assert!(prior.pending, "最后一帧未终结，记录仍在进行中");
+        assert!(
+            prior.relocation_chunk.is_some(),
+            "可续跑搬移记录的块大小必须从判定结果里带出"
+        );
+    }
+
+    #[test]
+    fn a_torn_tail_on_another_record_is_unreadable() {
+        // 非搬移记录的追加区无法认证：残片可能掩盖已发生的写入，判定层按不可读处理，
+        // 不按完整前缀续跑。
+        let bytes = record_with_a_torn_tail(b"step".to_vec());
+        assert_eq!(
+            prior_state(&record(Some(bytes), None)),
+            PriorState::Unreadable,
+            "残尾在非搬移记录上不可认证，必须按不可读处理"
+        );
     }
 }

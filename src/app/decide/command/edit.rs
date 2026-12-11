@@ -109,7 +109,9 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     let Some(displacement) = Displacement::between(old_start, new_start) else {
         return refuse_edit("the move displacement exceeds the addressable range");
     };
-    let chunk = moved.chunk.unwrap_or(DEFAULT_CHUNK);
+    let chunk = moved
+        .chunk
+        .unwrap_or_else(|| snapshot.prior.resume_chunk(DEFAULT_CHUNK));
     let mut updated = table.entries.clone();
     updated[index].starting_lba = new_start;
     updated[index].ending_lba = new_end;
@@ -465,6 +467,7 @@ fn table_step(
     Step::new(
         StepKind::WriteTable {
             format,
+            intent: crate::app::decide::TableWriteIntent::Edit,
             segment_size,
             stamp,
             segments,
@@ -479,15 +482,15 @@ fn finish_copy(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: Strin
         Ok(plan) => plan.with_occupancy(occupancy_snapshot(snapshot)),
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let path = record_path(snapshot);
-    match &snapshot.prior {
-        crate::app::observe::PriorState::Absent => {}
-        crate::app::observe::PriorState::Unreadable => {
-            return Decision::Refuse(Refusal::RecordUnreadable { path });
+    match super::super::prior_admission(&snapshot.prior, || record_path(snapshot)) {
+        super::super::PriorAdmission::Fresh => {}
+        // `copy` 不接受续跑：即便是摘要相同的未收尾记录也拒绝。
+        super::super::PriorAdmission::Resume(_) => {
+            return Decision::Refuse(Refusal::RecordConflict {
+                path: record_path(snapshot),
+            });
         }
-        crate::app::observe::PriorState::Present(_) => {
-            return Decision::Refuse(Refusal::RecordConflict { path });
-        }
+        super::super::PriorAdmission::Refused(refusal) => return Decision::Refuse(refusal),
     }
     Decision::Execute { plan, note }
 }
@@ -1346,6 +1349,7 @@ fn precheck(snapshot: &EditSnapshot, command: &str) -> Option<Refusal> {
         &snapshot.occupancy,
         snapshot.partition_usage.as_ref(),
     )
+    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
 }
 
 fn unusable(view: &TableView) -> Refusal {
@@ -1423,18 +1427,12 @@ fn finish(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: String) ->
         Ok(plan) => plan.with_occupancy(occupancy_snapshot(snapshot)),
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let path = record_path(snapshot);
-    match &snapshot.prior {
-        crate::app::observe::PriorState::Absent => {}
-        crate::app::observe::PriorState::Unreadable => {
-            return Decision::Refuse(Refusal::RecordUnreadable { path });
-        }
-        crate::app::observe::PriorState::Present(prior) if prior.pending => {
-            if prior.plan_digest != plan.digest() {
-                return Decision::Refuse(Refusal::RecordConflict { path });
-            }
-        }
-        crate::app::observe::PriorState::Present(_) => {}
+    if let Err(refusal) =
+        super::super::admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
+            record_path(snapshot)
+        })
+    {
+        return Decision::Refuse(refusal);
     }
     Decision::Execute { plan, note }
 }
@@ -1455,6 +1453,7 @@ fn occupancy_snapshot(snapshot: &EditSnapshot) -> OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: snapshot.occupancy.clone(),
         partition,
+        extra_partitions: Vec::new(),
     }
 }
 
@@ -1476,6 +1475,7 @@ fn table_plan(
     let step = Step::new(
         StepKind::WriteTable {
             format,
+            intent: crate::app::decide::TableWriteIntent::Edit,
             segment_size,
             stamp,
             segments,

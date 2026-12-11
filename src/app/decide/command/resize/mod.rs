@@ -6,7 +6,6 @@
 
 use diskedit_core::fs::ContentKind;
 
-use crate::app::observe::PriorState;
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 
@@ -40,31 +39,51 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         &snapshot.occupancy,
         snapshot.partition_usage.as_ref(),
     )
+    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
-    let geometry = match geometry_snapshot(snapshot, &plan) {
-        Ok(geometry) => geometry,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    match admit_plan(snapshot, plan) {
+        Ok(plan) => Decision::Execute { plan, note },
+        Err(refusal) => Decision::Refuse(refusal),
+    }
+}
+
+/// 计划的最终准入：搬迁分区占用、几何与待续跑记录。
+///
+/// 正式路径与 dry-run 共用这一份判据；dry-run 只是不返回执行决策，不会因为
+/// 预览而少检查一项。
+pub(super) fn admit_plan(snapshot: &ResizeSnapshot, plan: Plan) -> Result<Plan, Refusal> {
+    for number in plan
+        .steps()
+        .iter()
+        .filter_map(|step| step.kind.relocation_source())
+    {
+        // 每个搬迁步骤都必须查到对应分区的使用事实；查不到说明采集与计划形态
+        // 不一致，按占用读不出拒绝，而不是跳过这项检查。
+        let Some(usage) = snapshot
+            .relocation_usage
+            .iter()
+            .find(|usage| usage.number() == number)
+        else {
+            return Err(Refusal::OccupancyUnknown {
+                why: format!("partition {number} is relocated but its usage was not observed"),
+            });
+        };
+        if let Some(refusal) = crate::app::decide::admission::usage::admit_partition_usage(usage)
+            .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
+        {
+            return Err(refusal);
+        }
+    }
+    let geometry = geometry_snapshot(snapshot, &plan)?;
     let plan = plan
         .with_occupancy(occupancy_snapshot(snapshot))
         .with_geometry(geometry);
-    match &snapshot.prior {
-        PriorState::Absent => {}
-        PriorState::Unreadable => {
-            return Decision::Refuse(Refusal::RecordUnreadable {
-                path: record_path(snapshot),
-            });
-        }
-        PriorState::Present(prior) if prior.pending && prior.plan_digest != plan.digest() => {
-            return Decision::Refuse(Refusal::RecordConflict {
-                path: record_path(snapshot),
-            });
-        }
-        PriorState::Present(_) => {}
-    }
-    Decision::Execute { plan, note }
+    crate::app::decide::admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
+        record_path(snapshot)
+    })?;
+    Ok(plan)
 }
 
 fn record_path(snapshot: &ResizeSnapshot) -> String {
@@ -93,6 +112,7 @@ fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
         scope,
         occupancy: snapshot.occupancy.clone(),
         partition,
+        extra_partitions: snapshot.relocation_usage.clone(),
     }
 }
 
@@ -148,9 +168,6 @@ fn geometry_snapshot(
             | StepKind::VerifyRecord { .. }
             | StepKind::ScanRecords
             | StepKind::WriteTable { .. }
-            | StepKind::AddPartition { .. }
-            | StepKind::DeletePartition { .. }
-            | StepKind::ResizePartition { .. }
             | StepKind::SetProperty { .. }
             | StepKind::MakeFilesystem { .. }
             | StepKind::GrowFilesystem { .. }

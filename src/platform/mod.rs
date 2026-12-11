@@ -518,7 +518,9 @@ impl PlatformError {
 impl fmt::Display for PlatformError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, message } => write!(f, "{path}: {message}"),
+            Self::Io { path, message } => {
+                write!(f, "{path}: {message}")
+            }
             Self::NotSupported(why) | Self::Parse(why) | Self::NotApplicable(why) => {
                 f.write_str(why)
             }

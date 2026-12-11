@@ -1,8 +1,14 @@
 //! `release` 的判定：放弃回滚，只产出外部状态计划，不写目标字节。
 //!
 //! 闸门与 `undo` 共用。放弃之前还要过四道准入：目标身份与记录声明的
-//! 身份一致、布局归属可确认、记录状态允许放弃、记录可完整解码。能确认是外来
-//! 布局的记录仍可显式释放；头部或载荷前缀读不出来时归属无从证明，拒绝动它。
+//! 身份一致、布局归属可确认、记录状态允许放弃、记录可完整解码。被拒绝的是记录体
+//! 固定前缀（body）读不出来的情形——`ShortBody`、`MalformedLength`、`BodyCrc`——以及
+//! 连头部都读不出的情形——`HeaderCrc`、`ShortHeader`；两者都映射为
+//! [`ReleaseBlock::Damaged`]，归属无从证明。`PayloadTooLarge` 同样被拒：载荷长度
+//! 超出可接受范围，记录的完整性无从证明。载荷前缀（payload）可读、但载荷 CRC 或完整帧
+//! 序列/长度代次无法认证时——`PayloadCrc`、`ShortPayload`、`Frames`、
+//! `GenerationMismatch`——归属已核对，只是可回放的区间无法枚举，属于显式传
+//! `--discard-replay` 即可释放的一组；能确认是外来布局的记录同样可以显式释放。
 
 use diskedit_core::record::{Disposition, RecoveryExpectation};
 
@@ -119,6 +125,7 @@ mod tests {
                 unavailable: None,
             },
             occupancy,
+            partition_usage: crate::app::observe::Probe::Known(Vec::new()),
             is_partition_node: false,
         }
     }

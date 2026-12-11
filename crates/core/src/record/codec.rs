@@ -2,9 +2,10 @@
 //!
 //! 头部声明的长度与 CRC 只认证载荷前缀；前缀之后可以继续追加帧，每帧自带 CRC
 //! 与连续序号。边界因此是明确的：载荷 CRC 不覆盖追加帧，任何追加帧都由
-//! [`Frame::parse`] 逐帧校验自己的 CRC，损坏帧不会被当成完整帧接受。解码按前缀
-//! 校验、按帧线性解析到文件末尾：末尾的残片视为一次被打断的追加，而不是错误。
-//! 前缀恢复见 [`mod@super::recover`]。
+//! [`Frame::parse`] 逐帧校验自己的 CRC，损坏帧不会被当成完整帧接受。`decode` 要求记录
+//! 完整，末尾不足一帧的残片报 [`RecordError::IncompleteTail`]；`decode_prefix` 解码到
+//! 最后一个完整帧并报告其后的残尾字节数。残尾是否可续由恢复层按记录类型判定，见
+//! [`mod@super::recover`]。
 
 use super::frame::{Frame, FrameError};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
@@ -17,6 +18,15 @@ use crate::table::crc32;
 pub struct DecodedRecord {
     pub body: RecordBody,
     pub frames: Vec<Frame>,
+}
+
+/// 严格前缀的解码结果：完整帧之后还可以有未成帧的残尾。
+#[derive(Clone, Debug)]
+pub struct DecodedPrefix {
+    pub body: RecordBody,
+    pub frames: Vec<Frame>,
+    /// 最后一个完整帧之后的字节数；为零表示记录完整。
+    pub trailing: usize,
 }
 
 /// 记录编解码失败的原因。
@@ -34,8 +44,10 @@ pub enum RecordError {
     PayloadTooLarge(u32),
     /// 载荷前缀自身的 CRC 不符。
     BodyCrcMismatch,
-    /// 帧字节不足。
-    FrameIncomplete,
+    /// 头部声明的载荷前缀没有完整落盘。
+    IncompletePrefix,
+    /// 最后一个完整帧之后还有不足一帧的残片。
+    IncompleteTail,
     /// 帧 CRC 不符。
     FrameCrcMismatch { seq: u32 },
     /// 帧序号不连续。
@@ -75,7 +87,10 @@ impl std::fmt::Display for RecordError {
                 write!(f, "record payload length {len} exceeds the limit")
             }
             Self::BodyCrcMismatch => f.write_str("record body CRC does not match"),
-            Self::FrameIncomplete => f.write_str("record frame is incomplete"),
+            Self::IncompletePrefix => {
+                f.write_str("record is shorter than its declared payload prefix")
+            }
+            Self::IncompleteTail => f.write_str("record has an incomplete tail"),
             Self::FrameCrcMismatch { seq } => write!(f, "record frame {seq} CRC does not match"),
             Self::FrameSequence { expected, actual } => {
                 write!(
@@ -122,7 +137,7 @@ impl From<HeaderError> for RecordError {
 impl From<FrameError> for RecordError {
     fn from(error: FrameError) -> Self {
         match error {
-            FrameError::Incomplete => Self::FrameIncomplete,
+            FrameError::Incomplete => Self::IncompleteTail,
             FrameError::CrcMismatch { seq, .. } => Self::FrameCrcMismatch { seq },
             FrameError::UnknownKind(byte) => Self::UnknownFrameKind(byte),
             FrameError::ReservedFlags(flags) => Self::ReservedFrameFlags(flags),
@@ -163,17 +178,30 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, RecordError> {
 
 /// 解码一份记录：前缀 CRC 成立后，按帧线性解析到文件末尾。
 ///
-/// 末尾不足一帧的残片是一次被中断的追加，解码在最后一个完整帧处停止；
-/// 完整帧的 CRC、序号或终态之后的帧有问题仍然报错。
+/// 任何不完整的输入都报错，包括声明前缀不足、末尾不足一帧的残片，以及完整帧的
+/// CRC、序号或终态之后的帧有问题；解码不会停在最后一个完整帧处给出"前缀可用"
+/// 的结论。
 pub fn decode(bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
+    let decoded = decode_prefix(bytes)?;
+    if decoded.trailing > 0 {
+        return Err(RecordError::IncompleteTail);
+    }
+    Ok(DecodedRecord {
+        body: decoded.body,
+        frames: decoded.frames,
+    })
+}
+
+/// 解码到最后一个完整帧，并报告其后的残尾字节数。
+///
+/// 供需要续跑追加式检查点的调用方使用：载荷前缀、每个完整帧的 CRC 与序号仍要
+/// 成立；末尾不足一帧的残片只计为 `trailing`，不当作错误。
+pub fn decode_prefix(bytes: &[u8]) -> Result<DecodedPrefix, RecordError> {
     let header = RecordHeader::parse(bytes)?;
     let available = &bytes[HEADER_LEN..];
     let declared = header.payload_len as usize;
     if available.len() < declared {
-        return Err(RecordError::TooShort {
-            needed: HEADER_LEN + declared,
-            actual: bytes.len(),
-        });
+        return Err(RecordError::IncompletePrefix);
     }
     if available.len() > MAX_PAYLOAD_BYTES as usize {
         return Err(RecordError::PayloadTooLarge(
@@ -200,7 +228,11 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(DecodedRecord { body, frames })
+    Ok(DecodedPrefix {
+        body,
+        frames,
+        trailing: available.len() - offset,
+    })
 }
 
 // accepted-residual: D-CRC — 记录三段校验用 CRC32，只检偶然位翻转、不抗刻意改写后重算；撤回条件是威胁模型扩大或需要跨机搬运记录。
@@ -394,13 +426,23 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_appended_frame_stops_at_the_last_complete_one() {
+    fn a_partial_appended_frame_is_an_incomplete_tail() {
         let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
         bytes.extend_from_slice(&encode_frame(&frame(1)).expect("编码应成立"));
         let tail = encode_frame(&frame(2)).expect("编码应成立");
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
-        let decoded = decode(&bytes).expect("残片不是错误");
-        assert_eq!(decoded.frames, vec![frame(0), frame(1)]);
+        assert!(matches!(decode(&bytes), Err(RecordError::IncompleteTail)));
+    }
+
+    #[test]
+    fn decode_prefix_keeps_complete_frames_and_reports_the_torn_tail() {
+        let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
+        bytes.extend_from_slice(&encode_frame(&frame(1)).expect("编码应成立"));
+        let tail = encode_frame(&frame(2)).expect("编码应成立");
+        bytes.extend_from_slice(&tail[..tail.len() - 1]);
+        let prefix = decode_prefix(&bytes).expect("完整前缀应可解码");
+        assert_eq!(prefix.frames, vec![frame(0), frame(1)]);
+        assert_eq!(prefix.trailing, tail.len() - 1);
     }
 
     #[test]

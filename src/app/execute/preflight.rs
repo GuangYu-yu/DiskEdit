@@ -1,8 +1,9 @@
 //! 执行层唯一的写前重验闸。
 //!
 //! 判定几何、占用与表摘要都取自锁前快照；从判定到真正写目标字节之间目标可能被
-//! 外部改动。所有执行器（文件系统、表、resize、relocate、mkfs 路径）都在首个写
-//! 目标字节的步骤之前调用 `gate`，按同一份判据重新核对一遍：
+//! 外部改动。表与搬迁阶段无条件调用 `gate`；文件系统、LVM 与在线扩缩阶段仅在它
+//! 是计划的首个写目标步骤时调用，由这份计划决定其写入顺序。各执行入口都没有阶段
+//! 之前的那一次闸，各阶段在自己的路径上、记录会话建好之后过闸：
 //!
 //! `gate` 是 `pub(super)` 私有项，按纯代码记号引用。
 //!
@@ -212,7 +213,7 @@ fn verify_geometry(
 ///
 /// 与判定层同一套三态语义：`Unknown` 不能当作空闲；只有重探结论与快照逐项相等
 /// 才继续。分区挂载、swap 与分区设备占用一并复核。
-fn verify_occupancy(
+pub(super) fn verify_occupancy(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
@@ -245,9 +246,20 @@ fn verify_occupancy(
             usage_summary(&observed)
         )));
     }
-    let Some(partition) = &snapshot.partition else {
-        return Ok(());
-    };
+    if let Some(partition) = &snapshot.partition {
+        verify_partition_occupancy(platform, target, partition)?;
+    }
+    for partition in &snapshot.extra_partitions {
+        verify_partition_occupancy(platform, target, partition)?;
+    }
+    Ok(())
+}
+
+fn verify_partition_occupancy(
+    platform: &dyn Platform,
+    target: &Path,
+    partition: &PartitionUsageFacts,
+) -> Result<(), ExecError> {
     match partition {
         // 镜像分区没有设备节点：按计划记录的偏移重读内容，口径与观测期一致。
         PartitionUsageFacts::ImageContent {

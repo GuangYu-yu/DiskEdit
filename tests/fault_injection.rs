@@ -12,9 +12,11 @@ use std::sync::{Arc, Mutex};
 use diskedit::app::decide::plan::model::PartitionGeometry;
 use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
+use diskedit::app::execute::filesystem;
 use diskedit::app::execute::relocate;
+use diskedit::app::execute::resize;
 use diskedit::app::execute::table;
-use diskedit::app::execute::{ExecutionState, Outcome};
+use diskedit::app::execute::{ExecutionState, FailureKind, Outcome};
 use diskedit::app::observe::TableFormat;
 use diskedit::app::observe::records::{RECORD_FILE, hex16};
 use diskedit::app::report::exit::{ENVIRONMENT, PARTIAL, REFUSED, SUCCESS, UNSUPPORTED, exit_of};
@@ -24,6 +26,7 @@ use diskedit::platform::{
 };
 use diskedit_core::evidence::{Generation, Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
+use diskedit_core::fs::FsKind;
 use diskedit_core::record::{Disposition, FrameKind, RecoveryExpectation, decode, recover};
 use diskedit_core::region::Region;
 use diskedit_core::table::stamp::{stamp_regions, table_stamp};
@@ -147,6 +150,8 @@ struct Memory {
     identity: Mutex<Fingerprint>,
     /// 计划与执行之间可改写的整目标占用。
     occupancy: Mutex<Occupancy>,
+    /// 挂载点反查的回报；`None` 表示这台宿主不解析挂载点。
+    mount: Mutex<Option<diskedit::platform::MountFacts>>,
 }
 
 impl Memory {
@@ -164,7 +169,13 @@ impl Memory {
             identity_failure: false,
             identity: Mutex::new(IDENTITY),
             occupancy: Mutex::new(Occupancy::Idle),
+            mount: Mutex::new(None),
         }
+    }
+
+    /// 让挂载点反查回报指定的挂载事实；默认回报"本机不解析挂载点"。
+    fn set_mount(&self, facts: diskedit::platform::MountFacts) {
+        *self.mount.lock().unwrap() = Some(facts);
     }
 
     fn set_identity(&self, identity: Fingerprint) {
@@ -403,9 +414,12 @@ impl diskedit::platform::MountControl for Memory {
         &self,
         _path: &std::path::Path,
     ) -> diskedit::platform::PlatformResult<diskedit::platform::MountFacts> {
-        Err(diskedit::platform::PlatformError::not_supported(
-            "this host does not resolve mount points",
-        ))
+        match self.mount.lock().unwrap().clone() {
+            Some(facts) => Ok(facts),
+            None => Err(diskedit::platform::PlatformError::not_supported(
+                "this host does not resolve mount points",
+            )),
+        }
     }
 
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
@@ -508,6 +522,7 @@ fn move_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
     let table_region = Region::sized(8 * SECTOR, SECTOR).expect("表区间");
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
             stamp,
@@ -698,9 +713,45 @@ fn a_relocation_interruption_leaves_only_table_preimages_and_keeps_old_source() 
 
 /// 把一次中断后的目标字节与记录原样搬到一台没有故障的宿主上，模拟重新运行。
 fn resumed_memory(memory: &Memory) -> Memory {
-    let resumed = Memory::new(memory.target.lock().unwrap().clone(), Faults::default());
+    resumed_memory_with(memory, Faults::default())
+}
+
+/// 与 [`resumed_memory`] 相同，但允许在重跑的宿主上继续注入失败。
+fn resumed_memory_with(memory: &Memory, faults: Faults) -> Memory {
+    let resumed = Memory::new(memory.target.lock().unwrap().clone(), faults);
     *resumed.files.lock().unwrap() = memory.files.lock().unwrap().clone();
     resumed
+}
+
+/// "已接手盘上续跑记录，但重跑在写下任何目标字节之前停下"的通用断言。
+///
+/// 本次确实一个字节都没写，但盘上的未终结记录说明上一次运行可能已经动过目标；
+/// 归档成"未写/目标字节未变"（退出码 4）与盘面相反，只能是待恢复。
+fn assert_adopted_record_is_not_unwritten(outcome: &Outcome, what: &str) {
+    assert_ne!(
+        outcome.state(),
+        ExecutionState::Unwritten,
+        "{what}: 已接手续跑记录时不得报未写：{:?}",
+        outcome.reason()
+    );
+    assert_ne!(
+        outcome.failure(),
+        Some(FailureKind::FailedBeforeWrite),
+        "{what}: 已接手续跑记录时不得按「目标字节未变」归档：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{what}: {:?}",
+        outcome.reason()
+    );
+    assert_eq!(
+        outcome.failure(),
+        Some(FailureKind::NeedsRecovery),
+        "{what}"
+    );
+    assert_eq!(exit_of(outcome), PARTIAL, "{what}");
 }
 
 /// 搬移区间必须落在摘要取样窗口（首尾各 1 MiB）之外，否则数据步本身就会改掉
@@ -752,6 +803,7 @@ fn resume_plan_with_offset(
     let table_region = Region::sized(8 * SECTOR, SECTOR).expect("表区间");
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
             stamp,
@@ -853,6 +905,119 @@ fn a_self_overlap_larger_than_the_chunk_resumes_byte_exact() {
         *resumed.target.lock().unwrap(),
         *clean_memory.target.lock().unwrap(),
         "续跑结果必须与未中断运行逐字节相同"
+    );
+}
+
+#[test]
+fn an_adopted_move_record_is_not_reported_as_unwritten_when_the_rerun_stops_before_writing() {
+    // 第一轮在表写时中断：记录里已有块游标与表区原像。把目标与记录搬到没有故障
+    // 的宿主上重跑，写前重验的读失败——本次一个字节都没写，但记录说明上一次运行
+    // 已经拷过块，不能再报"目标字节未变"。
+    let bytes = resume_bytes();
+    let plan = resume_plan(resume_stamp(&bytes));
+    let memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            fail_write: Some(3),
+            ..Faults::default()
+        },
+    );
+    let first = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&first, "表写中断");
+
+    let resumed = resumed_memory_with(
+        &memory,
+        Faults {
+            fail_read: Some(1),
+            ..Faults::default()
+        },
+    );
+    let before_rerun = resumed.target.lock().unwrap().clone();
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "搬移续跑在写前停下");
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        before_rerun,
+        "续跑在写前停下时不得改动目标字节"
+    );
+}
+
+#[test]
+fn an_adopted_table_record_is_not_reported_as_unwritten_when_the_rerun_stops_before_writing() {
+    // 第一轮表写在首笔写入失败：目标字节未变，但盘上留下带原像的未终结记录。
+    // 重跑在写前重验的读上失败——本次仍没写目标字节，记录却说明上一次运行已经
+    // 开始写表，不能再按"目标字节未变"归档。
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            fail_write: Some(1),
+            ..Faults::default()
+        },
+    );
+    let first = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        first.state(),
+        ExecutionState::Unwritten,
+        "首笔写入失败前目标字节未变：{:?}",
+        first.reason()
+    );
+    assert!(
+        memory.files.lock().unwrap().contains_key(&record_path()),
+        "首笔写入之前必须已落原像记录"
+    );
+
+    let resumed = resumed_memory_with(
+        &memory,
+        Faults {
+            fail_read: Some(1),
+            ..Faults::default()
+        },
+    );
+    let outcome = table::run(&resumed, Path::new("memory"), &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "表写续跑在写前停下");
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        bytes,
+        "续跑在写前停下时不得改动目标字节"
+    );
+}
+
+#[test]
+fn an_adopted_filesystem_record_is_not_reported_as_unwritten_when_the_rerun_stops_before_the_tool()
+{
+    // 第一轮重建 swap：不可逆意图帧落盘后工具没启动，记录留在原处，目标字节未变。
+    // 重跑在写前重验的读上失败——工具同样没启动，本次没写目标字节，但盘上的意图帧
+    // 说明上一次运行可能已经动过它，只能报待恢复。
+    let bytes = initial_bytes();
+    let plan = swap_only_plan(&bytes);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    let first = filesystem::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        first.state(),
+        ExecutionState::NeedsRecovery,
+        "工具没启动也必须把不可逆意图留在盘上：{:?}",
+        first.reason()
+    );
+    assert!(
+        memory.files.lock().unwrap().contains_key(&record_path()),
+        "工具没启动时记录不得被清理"
+    );
+
+    let resumed = resumed_memory_with(
+        &memory,
+        Faults {
+            fail_read: Some(1),
+            ..Faults::default()
+        },
+    );
+    let outcome = filesystem::run(&resumed, Path::new("memory"), &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "文件系统续跑在工具启动前停下");
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        bytes,
+        "续跑在工具启动前停下时不得改动目标字节"
     );
 }
 
@@ -1018,6 +1183,7 @@ fn table_plan(bytes: &[u8]) -> Plan {
     let region = Region::sized(0, SECTOR).expect("表区区间可构造");
     let step = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
             stamp: stamp_of(bytes),
@@ -1040,6 +1206,27 @@ fn table_plan(bytes: &[u8]) -> Plan {
 fn table_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
     confirm(table_plan(bytes), true, &current).expect("计划可确认")
+}
+
+/// 只含一次 swap 重建的已确认计划；superfloppy（分区 0、起点 0）不经 loop 绑定。
+fn swap_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+    let region = Region::sized(0, TOTAL).expect("swap 区间可构造");
+    let step = Step::new(
+        StepKind::RebuildSwap {
+            partition: 0,
+            start_bytes: 0,
+            bytes: TOTAL,
+        },
+        vec![region],
+    );
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp_of(bytes),
+    )
+    .expect("swap 计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    confirm(plan, true, &current).expect("计划可确认")
 }
 
 /// 带一条 MBR 分区（起点 LBA 8，共 8 扇区）的盘面。
@@ -1071,6 +1258,7 @@ fn idle_occupancy() -> OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: Occupancy::Idle,
         partition: None,
+        extra_partitions: Vec::new(),
     }
 }
 
@@ -1352,19 +1540,24 @@ fn a_pending_record_for_another_target_is_not_adopted() {
     );
 }
 
-/// 与 `relocate::spec_bytes` 相同的几何快照（测试侧独立构造，用来喂记录）。
+/// 与生产路径同形的几何快照，用来喂记录。
 fn resume_spec() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"diskedit-relocate-v1");
-    out.push(1);
-    for value in [2u64, 4, 0, 2 * SECTOR, SECTOR, TOTAL] {
-        out.extend_from_slice(&value.to_le_bytes());
+    diskedit_core::record::RelocationSpec {
+        resumable: true,
+        source_lba: 2,
+        sectors: 4,
+        dest_lba: 0,
+        chunk: 2 * SECTOR,
+        sector_size: SECTOR,
+        disk_len: TOTAL,
     }
-    out
+    .encode()
 }
 
 #[test]
-fn a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing() {
+fn a_resumed_move_with_a_mismatched_prefix_is_refused_and_reports_recovery() {
+    // 记录声称已拷过一块，但目标前缀与记录摘要不符：拒绝重跑、不写目标字节。
+    // 记录本身仍说明上一次运行可能动过目标，归档只能是待恢复，不能报"未写"。
     let bytes = initial_bytes();
     let stamp = stamp_of(&bytes);
     let memory = Memory::new(bytes.clone(), Faults::default());
@@ -1374,8 +1567,8 @@ fn a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing() {
     let record = diskedit_core::record::encode(
         &diskedit_core::record::RecordBody {
             target: IDENTITY,
-            length_generation: 0,
-            plan_digest: plan.digest(),
+            length_generation: diskedit_core::record::length_generation(TOTAL),
+            plan_digest: plan.request_digest(),
         },
         &[
             diskedit_core::record::Frame {
@@ -1403,16 +1596,283 @@ fn a_resumed_move_with_a_mismatched_prefix_is_refused_without_writing() {
         .join(RECORD_FILE);
     memory.files.lock().unwrap().insert(path, record);
     let outcome = relocate::run(&memory, Path::new("memory"), &plan);
-    assert_eq!(
-        outcome.state(),
-        ExecutionState::Unwritten,
-        "{:?}",
+    assert_adopted_record_is_not_unwritten(&outcome, "续跑前缀不符");
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|why| why.contains("does not match the record")),
+        "拒绝理由必须指向记录里的已写前缀：{:?}",
         outcome.reason()
     );
-    assert_eq!(exit_of(&outcome), REFUSED);
     assert_eq!(
         memory.target.lock().unwrap().as_slice(),
         bytes.as_slice(),
         "前缀不符时不得写目标"
+    );
+}
+
+#[test]
+fn an_adopted_move_record_with_only_an_intent_frame_is_not_reported_as_unwritten() {
+    // 第一轮在写前闸上失败：`prepare` 已落下意图帧，首块写入之后才会追加进度帧，
+    // 因此盘上只剩意图帧。把目标与记录搬到没有故障的宿主上重跑，写前闸的读再次
+    // 失败——本次一个字节都没写，但"只有意图帧"不能证明上一次停在动字节之前，
+    // 已接手记录时只能报待恢复。
+    let bytes = initial_bytes();
+    let plan = move_plan(stamp_of(&bytes));
+    let memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            fail_read: Some(1),
+            ..Faults::default()
+        },
+    );
+    let first = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        first.state(),
+        ExecutionState::Unwritten,
+        "首跑没有既有记录可接手，仍如实报未写：{:?}",
+        first.reason()
+    );
+    let decoded = decode(&read_record(&memory)).expect("记录应可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind == FrameKind::Intent),
+        "写前闸之前只应有意图帧：{:?}",
+        decoded.frames
+    );
+
+    let resumed = resumed_memory_with(
+        &memory,
+        Faults {
+            fail_read: Some(1),
+            ..Faults::default()
+        },
+    );
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "只有意图帧的搬移记录在写前闸停下");
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        bytes,
+        "写前闸停下时不得改动目标字节"
+    );
+}
+
+/// 在线扩容计划：挂载点与设备只用于对照，不落到真实挂载命名空间。
+fn online_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+    let step = Step::new(
+        StepKind::GrowFilesystemOnline {
+            mount_point: PathBuf::from("/mnt"),
+            device: PathBuf::from("/dev/sda1"),
+            disk: PathBuf::from("/dev/sda"),
+            partition: 1,
+            filesystem: FsKind::Ext,
+            bytes: TOTAL,
+        },
+        vec![Region::sized(0, TOTAL).expect("在线区间")],
+    );
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        stamp_of(bytes),
+    )
+    .expect("在线写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    confirm(plan, true, &current).expect("确认应成立")
+}
+
+#[test]
+fn an_adopted_online_record_is_not_reported_as_unwritten_when_the_mount_changed() {
+    // 上一次在线扩缩把不可逆意图帧留在盘上：工具可能已经动过挂载分区。重跑时挂载点
+    // 已指向别的分区，本次不会启动工具，但已接手的记录说明上一次可能已写，只能报
+    // 待恢复，不能按"未写"或按能力/身份拒绝归档。
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    memory.set_mount(diskedit::platform::MountFacts::Mounted {
+        mount_point: PathBuf::from("/mnt"),
+        device: PathBuf::from("/dev/sdb1"),
+        disk: PathBuf::from("/dev/sdb"),
+        partition: 1,
+    });
+    adopt_online_record(&memory, &plan);
+
+    let outcome = filesystem::run_online(&memory, &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "在线续跑在写前复核挂载时停下");
+    assert_eq!(
+        *memory.target.lock().unwrap(),
+        bytes,
+        "写前停下时不得改动目标字节"
+    );
+}
+
+/// 在记录仓里放一条"上一次在线扩缩停下"的未终结记录：只有不可逆意图帧。
+fn adopt_online_record(memory: &Memory, plan: &diskedit::app::decide::ConfirmedPlan) {
+    let record = diskedit_core::record::encode(
+        &diskedit_core::record::RecordBody {
+            target: IDENTITY,
+            length_generation: diskedit_core::record::length_generation(TOTAL),
+            plan_digest: plan.request_digest(),
+        },
+        &[diskedit_core::record::Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: true,
+            intent: b"online-filesystem-resize\n".to_vec(),
+            regions: Vec::new(),
+        }],
+    )
+    .expect("记录可编码");
+    memory.files.lock().unwrap().insert(record_path(), record);
+}
+
+#[test]
+fn an_adopted_online_record_is_not_reported_as_unwritten_when_the_pre_write_gate_fails() {
+    // 已接手的在线记录 + 写前闸失败：挂载与整盘身份都还相符，只有表区字节在计划之后
+    // 被改过，闸在记录会话建好之后拦下。本次没启动工具，但盘上的记录说明上一次可能
+    // 已经写过目标，归档只能是待恢复（退出码 5），不能是"未写/目标字节未变"（4）。
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    memory.set_mount(diskedit::platform::MountFacts::Mounted {
+        mount_point: PathBuf::from("/mnt"),
+        device: PathBuf::from("/dev/sda1"),
+        disk: PathBuf::from("/dev/sda"),
+        partition: 1,
+    });
+    adopt_online_record(&memory, &plan);
+    // 计划之后表区被外部改动：身份与挂载都对得上，只有闸里的表摘要核对拦得住。
+    let mut changed = bytes.clone();
+    changed[0] ^= 0xff;
+    *memory.target.lock().unwrap() = changed.clone();
+
+    let outcome = filesystem::run_online(&memory, &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "已接手的在线记录在写前闸停下");
+    let reason = outcome.reason().unwrap_or_default();
+    assert!(
+        reason.contains("changed after the plan was made"),
+        "应停在写前闸的表摘要核对上，而不是更早或更晚的出口：{reason}"
+    );
+    assert_eq!(
+        *memory.target.lock().unwrap(),
+        changed,
+        "写前闸停下时不得改动目标字节"
+    );
+}
+
+/// 复合在线计划：写表、内核视图与在线文件系统三步，次序与判定层一致。
+///
+/// 扩容先写表再扩文件系统；收缩先缩文件系统再写表（收缩只有 btrfs 有在线形态）。
+fn online_table_plan(bytes: &[u8], shrink: bool) -> diskedit::app::decide::ConfirmedPlan {
+    let stamp = stamp_of(bytes);
+    let disk = PathBuf::from("/dev/sda");
+    let device = PathBuf::from("/dev/sda1");
+    let mount_point = PathBuf::from("/mnt");
+    let table_region = Region::sized(8 * SECTOR, SECTOR).expect("表区间");
+    let table = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            format: TableFormat::Mbr,
+            segment_size: SECTOR,
+            stamp,
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: vec![0x33; SECTOR as usize],
+            }],
+        },
+        vec![table_region],
+    );
+    let refresh = Step::new(
+        StepKind::RefreshKernelView {
+            disk: disk.clone(),
+            partition: 1,
+            start_bytes: 0,
+            bytes: TOTAL,
+        },
+        Vec::new(),
+    );
+    let filesystem_step = Step::new(
+        if shrink {
+            StepKind::ShrinkFilesystemOnline {
+                mount_point: mount_point.clone(),
+                device: device.clone(),
+                disk: disk.clone(),
+                partition: 1,
+                filesystem: FsKind::Btrfs,
+                bytes: TOTAL,
+            }
+        } else {
+            StepKind::GrowFilesystemOnline {
+                mount_point: mount_point.clone(),
+                device: device.clone(),
+                disk: disk.clone(),
+                partition: 1,
+                filesystem: FsKind::Ext,
+                bytes: TOTAL,
+            }
+        },
+        vec![Region::sized(0, TOTAL).expect("在线区间")],
+    );
+    let steps = if shrink {
+        vec![filesystem_step, table, refresh]
+    } else {
+        vec![table, refresh, filesystem_step]
+    };
+    let plan = Plan::write(steps, IDENTITY.try_strong().expect("强身份"), stamp)
+        .expect("在线写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    confirm(plan, true, &current).expect("确认应成立")
+}
+
+#[test]
+fn an_adopted_record_on_a_compound_online_grow_is_not_refused_when_the_mount_changed() {
+    // 复合在线扩容（写表 → 内核视图 → 扩文件系统）的未收尾记录留在盘上时重跑，
+    // 挂载点已指向别的分区：挂载/身份复核随表阶段的记录会话与续跑判定之后执行，
+    // 失败按续跑归档为待恢复（退出码 5）。挪闸之前的早检会在任何会话之前拦下，
+    // 同一事实被归档成"请求被拒"（3），与单步在线路径的钉住口径相反。
+    let bytes = initial_bytes();
+    let plan = online_table_plan(&bytes, false);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    memory.set_mount(diskedit::platform::MountFacts::Mounted {
+        mount_point: PathBuf::from("/mnt"),
+        device: PathBuf::from("/dev/sdb1"),
+        disk: PathBuf::from("/dev/sdb"),
+        partition: 1,
+    });
+    adopt_online_record(&memory, &plan);
+
+    let outcome = resize::run_online(&memory, &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "复合在线扩容在表阶段复核挂载时停下");
+    assert_eq!(
+        *memory.target.lock().unwrap(),
+        bytes,
+        "写前停下时不得改动目标字节"
+    );
+}
+
+#[test]
+fn an_adopted_record_on_a_compound_online_shrink_is_not_refused_when_the_mount_changed() {
+    // 复合在线收缩（缩文件系统 → 写表 → 内核视图）同理：首个阶段的会话在在线
+    // 文件系统步里，挂载变化在会话与续跑判定之后被复核拦下，按续跑归档为待恢复，
+    // 不得退回"未写/请求被拒"。
+    let bytes = initial_bytes();
+    let plan = online_table_plan(&bytes, true);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    memory.set_mount(diskedit::platform::MountFacts::Mounted {
+        mount_point: PathBuf::from("/mnt"),
+        device: PathBuf::from("/dev/sdb1"),
+        disk: PathBuf::from("/dev/sdb"),
+        partition: 1,
+    });
+    adopt_online_record(&memory, &plan);
+
+    let outcome = resize::run_online(&memory, &plan);
+    assert_adopted_record_is_not_unwritten(&outcome, "复合在线收缩在文件系统步复核挂载时停下");
+    assert_eq!(
+        *memory.target.lock().unwrap(),
+        bytes,
+        "写前停下时不得改动目标字节"
     );
 }

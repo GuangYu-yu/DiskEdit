@@ -12,7 +12,6 @@ pub mod postcondition;
 pub mod preflight;
 pub mod release;
 pub mod relocate;
-pub mod replay;
 pub mod resize;
 pub mod state;
 pub mod table;
@@ -25,7 +24,111 @@ pub use state::{ExecutionState, StateMachine, TransitionError};
 pub use token::Recorded;
 pub use write::WriteChannel;
 
-use crate::platform::PlatformError;
+use std::path::Path;
+
+use crate::app::decide::{ConfirmedPlan, StepKind};
+use crate::app::observe::RecoverMode;
+use crate::platform::{Platform, PlatformError};
+
+/// 执行一份已确认的计划：按计划形态挑选唯一执行器。
+///
+/// 形态判定集中在 [`shape`]，优先级就是那里的判定次序；调用方只交出计划。
+pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
+    match shape(plan) {
+        Shape::Recover(RecoverMode::Release { .. }) => release::run(platform, target, plan),
+        Shape::Recover(RecoverMode::Undo | RecoverMode::ReplayTableOnly) => {
+            undo::run(platform, target, plan)
+        }
+        Shape::PvOnline => resize::run_pv_online(platform, plan),
+        Shape::OnlineTable => resize::run_online(platform, plan),
+        Shape::Online => filesystem::run_online(platform, plan),
+        Shape::FilesystemOrLvmTable => resize::run(platform, target, plan),
+        Shape::Filesystem => filesystem::run(platform, target, plan),
+        Shape::Lvm => lvm::run(platform, target, plan),
+        Shape::Relocation => relocate::run(platform, target, plan),
+        Shape::Table => table::run(platform, target, plan),
+    }
+}
+
+/// 计划形态：一份计划只会落到其中一种，由 [`shape`] 按优先级判出。
+enum Shape {
+    /// 恢复记录；回滚与表区回放共用一条回放通路，放弃不写目标字节。
+    Recover(RecoverMode),
+    /// 在线 PV 几何。
+    PvOnline,
+    /// 已挂载分区的几何调整。
+    OnlineTable,
+    /// 已挂载分区上的文件系统调整。
+    Online,
+    /// 文件系统链或 PV 链带表写。
+    FilesystemOrLvmTable,
+    /// 只动文件系统。
+    Filesystem,
+    /// 只动 PV 链。
+    Lvm,
+    /// 分区搬迁。
+    Relocation,
+    /// 只写表。
+    Table,
+}
+
+fn shape(plan: &ConfirmedPlan) -> Shape {
+    let steps = plan.steps();
+    let has = |matched: fn(&StepKind) -> bool| steps.iter().any(|step| matched(&step.kind));
+    if let Some(mode) = steps.iter().find_map(|step| step.kind.recovery_mode()) {
+        return Shape::Recover(mode);
+    }
+    let filesystem = has(|kind| {
+        matches!(
+            kind,
+            StepKind::MakeFilesystem { .. }
+                | StepKind::GrowFilesystem { .. }
+                | StepKind::ShrinkFilesystem { .. }
+                | StepKind::RebuildSwap { .. }
+                | StepKind::SetProperty { .. }
+        )
+    });
+    let table = has(|kind| matches!(kind, StepKind::WriteTable { .. }));
+    let online = has(|kind| {
+        matches!(
+            kind,
+            StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
+        )
+    });
+    let lvm = has(|kind| {
+        matches!(
+            kind,
+            StepKind::LvmPvShrink { .. } | StepKind::LvmGrowChain { .. }
+        )
+    });
+    // 在线 PV 几何：表写 + 按分区同步内核视图 + PV 链，内核视图步是它区别于离线链的标志。
+    let pv_online = lvm && has(|kind| matches!(kind, StepKind::RefreshKernelView { .. }));
+    let relocation = has(|kind| {
+        matches!(
+            kind,
+            StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
+        )
+    });
+    if pv_online {
+        // PV 被占用但未挂载：写表、同步内核视图、再让 PV 吸收新空间。
+        Shape::PvOnline
+    } else if online && table {
+        // 已挂载分区的几何调整：表、内核视图与文件系统三步按固定次序执行。
+        Shape::OnlineTable
+    } else if online {
+        Shape::Online
+    } else if (filesystem || lvm) && table {
+        Shape::FilesystemOrLvmTable
+    } else if filesystem {
+        Shape::Filesystem
+    } else if lvm {
+        Shape::Lvm
+    } else if relocation {
+        Shape::Relocation
+    } else {
+        Shape::Table
+    }
+}
 
 /// 持锁后重探身份，判断计划指向的是否仍是当前目标。
 ///
@@ -58,10 +161,18 @@ pub enum ExecError {
     InvalidPlan(String),
     /// 目标读写失败。
     Io(String),
+    /// 底层写调用已经发出，无法确认部分字节是否落盘。
+    WriteUncertain(String),
     /// 回读结果与写入不一致。
     Postcondition(String),
     /// 故障注入：模拟写入中途被打断。
     Injected(String),
+}
+
+impl ExecError {
+    pub fn may_have_written(&self) -> bool {
+        matches!(self, Self::WriteUncertain(_))
+    }
 }
 
 impl From<PlatformError> for ExecError {
@@ -81,6 +192,7 @@ impl std::fmt::Display for ExecError {
             | Self::UsageUnknown(why)
             | Self::InvalidPlan(why)
             | Self::Io(why)
+            | Self::WriteUncertain(why)
             | Self::Postcondition(why)
             | Self::Injected(why) => f.write_str(why),
         }
@@ -100,6 +212,33 @@ pub enum FailureKind {
     NeedsRecovery,
     /// 内部错误。
     Internal,
+}
+
+/// 把执行错误归档为可报告的终态。
+///
+/// 碰过目标字节、或错误本身无法确认写是否已经发出，都按待恢复报告；其余按
+/// [`classify`] 的类别报告未写。所有步骤执行器共用这一份归档，避免同一底层错误
+/// 在不同命令下给出不同结论。
+pub(super) fn failure(error: ExecError, touched: bool) -> Outcome {
+    let kind = classify(&error);
+    if touched || kind == FailureKind::NeedsRecovery {
+        return Outcome::needs_recovery(error.to_string());
+    }
+    Outcome::unwritten(kind, error.to_string())
+}
+
+fn classify(error: &ExecError) -> FailureKind {
+    match error {
+        ExecError::Unsupported(_) => FailureKind::Unsupported,
+        ExecError::Record(_)
+        | ExecError::IdentityChanged(_)
+        | ExecError::InvalidPlan(_)
+        | ExecError::Occupied(_)
+        | ExecError::UsageUnknown(_) => FailureKind::Refused,
+        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
+        ExecError::WriteUncertain(_) => FailureKind::NeedsRecovery,
+        ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
+    }
 }
 
 /// 一次执行的结果。

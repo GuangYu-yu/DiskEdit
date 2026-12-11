@@ -965,13 +965,13 @@ fn records_show_refuses_a_damaged_or_foreign_record() {
     let body = record_body(image_fingerprint(&image));
     let valid = diskedit_core::record::encode(&body, &[]).expect("记录可编码");
 
-    // 截断：头部声明长度大于实际字节。
+    // 截断：零帧记录的载荷前缀被截掉尾部。
     std::fs::write(&record, &valid[..valid.len() - 4]).expect("记录可写");
     let (code, _stdout, stderr) =
         run_argv_env(&["records", "show", &image], &[("XDG_STATE_HOME", &state)]);
     assert_eq!(code, 3, "截断记录必须拒绝：{stderr}");
     assert!(
-        stderr.contains("shorter than its declared length"),
+        stderr.contains("shorter than its declared payload prefix"),
         "{stderr}"
     );
 

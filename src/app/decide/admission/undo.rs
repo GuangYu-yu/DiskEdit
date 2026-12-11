@@ -1,21 +1,24 @@
 //! `undo` 的判定：把纯恢复器的结论落到一条回滚命令决策上。
 //!
-//! 判定只读快照，不碰目标字节，也不取锁。它负责三件事：按占用闸与
-//! 身份等级拒绝不合格的目标；产出一条外部状态或写目标计划；
-//! 把记录分成"可回滚""只能回放表区""只能放弃"
-//! 三类，其余一律拒绝并保留原记录。真正的锁内复核与写入由执行层完成。
+//! 判定只读快照，不碰目标字节，也不取锁。它负责三件事：按身份等级拒绝不合格的
+//! 目标；产出一条外部状态或写目标计划；把记录分成"可回滚""只能回放表区"
+//! "只能放弃"三类，其余一律拒绝并保留原记录。只有确认记录需要回写时，占用才
+//! 作为回写的附加条件参与判定。真正的锁内复核与写入由执行层完成。
 //! `replay` 复用这里的回滚通路（形态只放宽数据区步骤的拒绝），`release`
 //! 复用这里的闸门。
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{DiscardReason, Disposition, Frame, RecoveryExpectation, recover};
+use diskedit_core::record::{Disposition, Frame, RecoveryExpectation, recover};
 use diskedit_core::region::Region;
 
-use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
+use crate::app::observe::{
+    Command, PartitionUsageFacts, Probe, RecoverMode, RecoverSnapshot, Request,
+};
+use crate::platform::Occupancy;
 
 use super::super::plan::step::{Step, StepKind};
-use super::super::{Decision, Plan, Refusal};
-use super::usage::admit_whole_occupancy;
+use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::usage::{UsageBlock, admit_partition_usage, admit_whole_occupancy};
 
 /// 判定 `undo` 的一次调用。
 pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
@@ -27,8 +30,11 @@ pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
     rollback_entry(snapshot, RecoverMode::Undo, "undo")
 }
 
-/// 三个恢复入口共用的闸门：分区节点、身份等级与占用。
+/// 三个恢复入口共用的闸门：分区节点与身份等级。
 /// 成功时返回可用于计划绑定的 Strong 身份。
+///
+/// 占用不在锁前判：`release` 只归档记录、`undo` 对已提交记录也只删文件，两者
+/// 都不写目标字节。写回滚的占用复核发生在 [`rollback`] 确认记录需要回写之后。
 pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerprint, Refusal> {
     if snapshot.is_partition_node {
         return Err(Refusal::PartitionNodeTarget {
@@ -41,12 +47,7 @@ pub(crate) fn gates(snapshot: &RecoverSnapshot, command: &str) -> Result<Fingerp
             why: "the target gives no comparable identity".to_owned(),
         });
     };
-    let identity = super::super::write_identity(identity)?.inner();
-    // 回滚、表区回放与放弃都不豁免占用闸。
-    if let Some(refusal) = admit_whole_occupancy("recovering this target", &snapshot.occupancy) {
-        return Err(refusal);
-    }
-    Ok(identity)
+    super::super::write_identity(identity).map(|strong| strong.inner())
 }
 
 /// 读记录字节并走回滚分类；缺记录按拒绝报告。
@@ -77,7 +78,24 @@ pub(crate) fn rollback_entry(
         bytes,
         RecoveryExpectation::new(identity, snapshot.target.bytes),
     );
-    rollback(plan, mode, identity, &path, snapshot.target.bytes, command)
+    rollback(
+        plan,
+        mode,
+        identity,
+        &path,
+        snapshot.target.bytes,
+        command,
+        RecoveryUsage {
+            occupancy: &snapshot.occupancy,
+            partitions: &snapshot.partition_usage,
+        },
+    )
+}
+
+/// 恢复回写前的占用现场：整目标与逐分区事实。
+struct RecoveryUsage<'a> {
+    occupancy: &'a Occupancy,
+    partitions: &'a Probe<Vec<PartitionUsageFacts>>,
 }
 
 /// 记录文件路径的展示值；缺文件时退回目标名。
@@ -90,7 +108,7 @@ pub(crate) fn record_path(snapshot: &RecoverSnapshot) -> String {
         .unwrap_or_else(|| snapshot.target.display.clone())
 }
 
-/// 已经提交或没有可回写区间的记录只清理；有原像的按记录回写。
+/// 已经提交的记录只清理；有原像的按记录回写。
 fn rollback(
     disposition: Disposition,
     mode: RecoverMode,
@@ -98,23 +116,20 @@ fn rollback(
     path: &str,
     target_bytes: u64,
     command: &str,
+    usage: RecoveryUsage<'_>,
 ) -> Decision {
+    let RecoveryUsage {
+        occupancy,
+        partitions: partition_usage,
+    } = usage;
     match disposition {
         Disposition::Absent => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("no recovery record at {path} — nothing to {command}"),
         }),
-        Disposition::Discard { reason, .. } => external_cleanup(
+        Disposition::Discard { .. } => external_cleanup(
             mode,
             identity,
-            match reason {
-                DiscardReason::Committed => {
-                    "the recorded operation had already committed — the recovery record was removed"
-                }
-                DiscardReason::Unwritten => {
-                    "the record stopped before any restorable write was registered — \
-                     the recovery record was removed"
-                }
-            },
+            "the recorded operation had already committed — the recovery record was removed",
         ),
         Disposition::Foreign { magic } => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!(
@@ -125,6 +140,8 @@ fn rollback(
         Disposition::Manual { why } => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("the record at {path} is not replayable: {why}"),
         }),
+        // `Resume` 与 `Restore` 的回写路径相同，都只消费记录里的完整前缀；
+        // 分类保留给 `records show` 表达"可续跑"与"只能回滚"的差别。
         Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
             if mode == RecoverMode::Undo && data_may_have_moved(&frames) {
                 return Decision::Refuse(Refusal::RecoveryRefused {
@@ -138,8 +155,8 @@ fn rollback(
                 Err(why) => return Decision::Refuse(why),
             };
             if regions.is_empty() {
-                // 恢复器只把"证明未写"的空原像记录判成可清理；走到这里说明记录
-                // 无法证明目标未被写过。清记录会删掉唯一线索。
+                // 恢复器只把末帧已提交的记录判成可清理；走到这里说明记录无法
+                // 证明目标未被写过。清记录会删掉唯一线索。
                 return Decision::Refuse(Refusal::RecoveryRefused {
                     why: "the record holds no restorable preimage; it may describe writes \
                           without an original image — inspect the target, then use `diskedit release` \
@@ -162,13 +179,43 @@ fn rollback(
                     });
                 }
             }
+            // 回写会替换内核可见的表项：目标整体或任一分区在用、状态未知时保守
+            // 拒绝，避免回滚后的表与内核缓存不一致。
+            if let Some(refusal) = admit_whole_occupancy("recovering this target", occupancy)
+                .map(UsageBlock::into_refusal)
+            {
+                return Decision::Refuse(refusal);
+            }
+            let partitions = match partition_usage {
+                Probe::Known(partitions) => partitions.clone(),
+                Probe::Unknown { why } => {
+                    return Decision::Refuse(Refusal::OccupancyUnknown {
+                        why: format!("the target's partitions could not be enumerated: {why}"),
+                    });
+                }
+            };
+            if let Some(refusal) = partitions
+                .iter()
+                .filter_map(admit_partition_usage)
+                .next()
+                .map(UsageBlock::into_refusal)
+            {
+                return Decision::Refuse(refusal);
+            }
             let step = Step::new(StepKind::RecoverRecords { mode }, regions);
             let strong = match super::super::write_identity(identity) {
                 Ok(strong) => strong,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
             // 回滚写入的凭据是记录链（帧摘要与前像核对已在写入路径）。
-            match Plan::recover_write(vec![step], strong) {
+            match Plan::recover_write(vec![step], strong).map(|plan| {
+                plan.with_occupancy(OccupancySnapshot {
+                    scope: OccupancyScope::Target,
+                    occupancy: occupancy.clone(),
+                    partition: None,
+                    extra_partitions: partitions,
+                })
+            }) {
                 Ok(plan) => Decision::Execute {
                     plan,
                     note: "rolled back the recorded write and removed the recovery record"
@@ -203,11 +250,12 @@ fn data_may_have_moved(frames: &[Frame]) -> bool {
 
 /// 从记录帧里取出可回写的表区区间。
 ///
-/// 每段原像的合法性由 core 的 [`diskedit_core::record::Preimage::verify`] 判定；
-/// 判定层只消费结论，不另写长度与摘要比较。
+/// 哪些帧带可回滚原像由 core 的 [`diskedit_core::record::Frame::is_restorable_preimage`]
+/// 判定；每段原像的合法性由 [`diskedit_core::record::Preimage::verify`] 判定。
+/// 判定层只消费结论，不另写帧类型、标记、长度与摘要比较。
 fn collect_regions(frames: &[Frame]) -> Result<Vec<Region>, Refusal> {
     let mut regions = Vec::new();
-    for frame in frames {
+    for frame in frames.iter().filter(|frame| frame.is_restorable_preimage()) {
         for preimage in &frame.regions {
             if preimage.data.is_empty() {
                 continue;
@@ -259,6 +307,7 @@ mod tests {
                 unavailable: None,
             },
             occupancy,
+            partition_usage: Probe::Known(Vec::new()),
             is_partition_node: false,
         }
     }
@@ -302,9 +351,14 @@ mod tests {
 
     #[test]
     fn a_used_target_is_refused_before_any_recovery() {
+        let frames = [
+            frame(0, FrameKind::Intent, false, false, &[]),
+            frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]),
+        ];
+        let bytes = encode(&body(MIB), &frames).unwrap();
         let plan = decide(
             &snapshot(
-                Some(vec![1]),
+                Some(bytes),
                 Occupancy::Used {
                     evidence: "mounted at /mnt".to_owned(),
                 },
@@ -316,9 +370,14 @@ mod tests {
 
     #[test]
     fn an_undecidable_occupancy_is_not_treated_as_idle() {
+        let frames = [
+            frame(0, FrameKind::Intent, false, false, &[]),
+            frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]),
+        ];
+        let bytes = encode(&body(MIB), &frames).unwrap();
         let plan = decide(
             &snapshot(
-                Some(Vec::new()),
+                Some(bytes),
                 Occupancy::Unknown {
                     why: "holders unreadable".to_owned(),
                 },
@@ -368,7 +427,8 @@ mod tests {
     }
 
     #[test]
-    fn an_initial_registration_cut_before_its_preimage_can_be_cleaned() {
+    fn a_record_cut_inside_a_frame_is_refused_for_manual_inspection() {
+        // 截断可能掩盖已经发生的目标写：不能自动清理，交给人工判断。
         let frames = [
             frame(0, FrameKind::Intent, false, false, &[]),
             frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]),
@@ -380,8 +440,8 @@ mod tests {
             &request(Command::Undo),
         );
         assert!(
-            matches!(decision, Decision::Execute { .. }),
-            "未完成的初始登记应允许清理：{decision:?}"
+            matches!(decision, Decision::Refuse(Refusal::RecoveryRefused { .. })),
+            "截断记录必须交人工：{decision:?}"
         );
     }
 

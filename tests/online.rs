@@ -711,6 +711,7 @@ fn online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
             partition: 1,
         }),
         partition_usage: None,
+        relocation_usage: Vec::new(),
         min_bytes: None,
     }
 }
@@ -1609,6 +1610,7 @@ fn online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let region = Region::sized(0, 512).expect("表区区间可构造");
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: 512,
             stamp: image_stamp(bytes),
@@ -1706,6 +1708,7 @@ fn online_shrink_execution_plan(bytes: &[u8]) -> diskedit::app::decide::Confirme
     );
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: 512,
             stamp: image_stamp(bytes),
@@ -1819,6 +1822,7 @@ fn offline_ext_shrink_execution_plan(bytes: &[u8]) -> diskedit::app::decide::Con
     );
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: 512,
             stamp: image_stamp(bytes),
@@ -2055,6 +2059,7 @@ fn swap_resize_plan(bytes: &[u8], start_bytes: u64) -> diskedit::app::decide::Co
     let table_region = Region::sized(0, 512).expect("表区区间可构造");
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: 512,
             stamp: image_stamp(bytes),
@@ -2101,6 +2106,45 @@ fn an_unreadable_old_swap_header_stops_before_the_table_is_written() {
     assert!(
         platform.files.lock().unwrap().is_empty(),
         "预检失败发生在写表之前，不得留下记录"
+    );
+}
+
+#[test]
+fn a_swap_partition_resize_plan_routes_through_the_resize_executor() {
+    // 形态分派钉住：[WriteTable, RebuildSwap] 经 `execute::run` 必须落进 resize
+    // 执行器。mkswap 带旧首部身份被调用证明 swap 步骤真的执行了（表执行器不调
+    // 工具），表区字节真的写下证明表步骤也执行了（文件系统执行器跳过表写），
+    // 两条证据合起来只有 resize 这一分支能同时给出。
+    let mut image = vec![0u8; DISK_BYTES as usize];
+    image[4096 + 1036..4096 + 1052].copy_from_slice(&[0x33; 16]);
+    image[4096 + 1052..4096 + 1056].copy_from_slice(b"SWAP");
+    let platform = LivePlatform::new_block(image.clone(), Vec::new());
+    let plan = swap_resize_plan(&image, 4096);
+    let outcome = diskedit::app::execute::run(&platform, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Committed);
+    assert_eq!(exit::exit_of(&outcome), exit::SUCCESS);
+    assert_eq!(
+        platform.arg_calls(),
+        vec![(
+            Program::from_kind(ProgramKind::Mkswap),
+            vec![
+                "-U".to_owned(),
+                "33333333-3333-3333-3333-333333333333".to_owned(),
+                "-L".to_owned(),
+                "SWAP".to_owned(),
+                "/dev/sda1".to_owned(),
+            ]
+        )],
+        "swap 步骤必须经 resize 执行器带旧首部身份重建：{:?}",
+        platform.arg_calls()
+    );
+    assert!(
+        platform
+            .target_writes()
+            .iter()
+            .any(|(offset, len)| *offset == 0 && *len == 512),
+        "表写步骤也必须已执行：{:?}",
+        platform.target_writes()
     );
 }
 
@@ -2220,6 +2264,7 @@ fn pv_online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPla
     let table_region = Region::sized(0, 512).expect("表区区间可构造");
     let table = Step::new(
         StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: 512,
             stamp: image_stamp(bytes),

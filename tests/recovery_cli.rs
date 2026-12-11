@@ -168,7 +168,7 @@ fn records_show_reports_a_present_record() {
     let (code, stdout, stderr) = run(&["records", "show", &scene.image], &scene.state);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("record: present"), "{stdout}");
-    assert!(stdout.contains("plan digest"), "{stdout}");
+    assert!(stdout.contains("request digest"), "{stdout}");
 }
 
 #[test]

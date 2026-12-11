@@ -23,8 +23,8 @@ pub use new::{CapturedRegion, NewSnapshot, PriorRecord, PriorState, capture_new}
 pub use resize::{MinimumSizeError, ResizeSnapshot, capture_resize};
 pub use snapshot::{
     CaptureError, PartitionUsageFacts, Probe, RecordSiteSnapshot, RecordSnapshot, RecoverSnapshot,
-    Snapshot, TargetFacts, capture, capture_partition_usage, capture_record_site, capture_records,
-    capture_recover,
+    Snapshot, TargetFacts, capture, capture_partition_content, capture_partition_usage,
+    capture_record_site, capture_records, capture_recover,
 };
 
 /// 分区表格式。

@@ -7,6 +7,12 @@ pub mod codec;
 pub mod frame;
 pub mod header;
 pub mod recover;
+pub mod relocation;
+
+/// 建表记录意图帧的标签：只有 `new` 自己留下的未收尾记录带它，续跑按此识别来源。
+pub const CREATE_TABLE_INTENT: &[u8] = b"create-table";
+/// 表编辑记录意图帧的标签：在已有表上增删改分区的写表记录带它。
+pub const WRITE_TABLE_INTENT: &[u8] = b"write-table";
 
 /// 规范编码与摘要：全仓库只有这一份实现。
 ///
@@ -26,10 +32,8 @@ pub mod seal {
     pub const LENGTH_DOMAIN: &[u8] = b"diskedit/length-generation/v1";
     /// 用户声明名的域标签。
     pub const DECLARED_DOMAIN: &[u8] = b"diskedit/declared-name/v1";
-    /// 计划摘要的域标签。
+    /// 计划摘要的域标签；续跑摘要与完整计划摘要共用它，只由是否包含表区取样区分。
     pub const PLAN_DOMAIN: &[u8] = b"diskedit/plan/v1";
-    /// 请求摘要的域标签。
-    pub const REQUEST_DOMAIN: &[u8] = b"diskedit/request/v1";
 
     /// 带长度前缀的规范编码器。
     #[derive(Default)]
@@ -129,13 +133,13 @@ pub mod seal {
     }
 }
 
-pub use codec::{DecodedRecord, RecordError, decode, encode, encode_frame};
+pub use codec::{
+    DecodedPrefix, DecodedRecord, RecordError, decode, decode_prefix, encode, encode_frame,
+};
 pub use frame::{Frame, FrameKind, Preimage};
 pub use header::{HEADER_LEN, MAGIC, RecordHeader};
-pub use recover::{
-    CleanupPermit, DiscardReason, Disposition, ManualReason, PrefixEnd, RecoveryExpectation,
-    recover,
-};
+pub use recover::{CleanupPermit, Disposition, ManualReason, RecoveryExpectation, recover};
+pub use relocation::{RelocationSpec, resumable_relocation_chunk, tail_is_resumable};
 
 use crate::fingerprint::Fingerprint;
 

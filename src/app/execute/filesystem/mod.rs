@@ -10,7 +10,7 @@ use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, mkfs_invocation};
 use diskedit_core::region::Region;
 
 use super::transaction::RecordSession;
-use super::{ExecError, FailureKind, Outcome, WriteChannel};
+use super::{ExecError, Outcome, WriteChannel, failure};
 use crate::app::decide::{ConfirmedPlan, PropertyValue, Step, StepKind};
 use crate::app::observe::ContentProperty;
 use crate::platform::{LoopBinding, MountControl, Platform, TargetIo, TargetKind};
@@ -131,13 +131,16 @@ pub(super) fn execute_plan(
     let total_bytes = probe.len();
     let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
         .map_err(|error| (error, false))?;
+    // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
+    // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
+    let continued = session.resumed();
+    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
+    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
+    let fail = |error: ExecError| (error, continued);
     // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
     // 后续步骤看到的不再是计划前的表。
     let pass = if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
-        Some(
-            super::preflight::gate(platform, target, plan, probe.as_ref(), None)
-                .map_err(|error| (error, false))?,
-        )
+        Some(super::preflight::gate(platform, target, plan, probe.as_ref(), None).map_err(fail)?)
     } else {
         None
     };
@@ -149,10 +152,10 @@ pub(super) fn execute_plan(
         region.start(),
         region.len(),
     )
-    .map_err(|error| (error, false))?;
+    .map_err(fail)?;
 
-    // UUID 生成需要写前值；只读回读发生在任何写入与不可逆记录之前，读失败即
-    // "尚未动过目标"。
+    // UUID 生成需要写前值；只读回读发生在任何写入与不可逆记录之前，读失败即本次
+    // 没有动过目标字节（盘上若有续跑记录仍按记录报告）。
     let before = match &action {
         FsAction::Set {
             property: ContentProperty::Uuid,
@@ -160,7 +163,7 @@ pub(super) fn execute_plan(
             content,
             ..
         } if uuid_read_invocation(*content, device.device()).is_some() => {
-            Some(read_uuid(platform, *content, device.device()).map_err(|error| (error, false))?)
+            Some(read_uuid(platform, *content, device.device()).map_err(fail)?)
         }
         FsAction::Make { .. }
         | FsAction::Grow { .. }
@@ -176,45 +179,64 @@ pub(super) fn execute_plan(
     } = &action
         && !readback_available(*property, *content, device.device())
     {
-        return Err((no_readback_error(*property, *content), false));
+        return Err(fail(no_readback_error(*property, *content)));
     }
 
-    session
-        .begin_irreversible(plan.request_digest(), FS_INTENT)
-        .map_err(|error| (error, false))?;
-
-    match &action {
+    let mkfs = match &action {
         FsAction::Make {
             filesystem, label, ..
         } => {
-            let sector_size =
-                target_sector_size(platform, target).map_err(|error| (error, false))?;
+            let invocation = mkfs_invocation(*filesystem, label.as_deref()).ok_or_else(|| {
+                fail(ExecError::InvalidPlan(
+                    "this content kind has no volume to create".to_owned(),
+                ))
+            })?;
+            let sector_size = target_sector_size(platform, target).map_err(fail)?;
             let ranges = erase_ranges(region.len(), sector_size)
-                .map_err(|why| (ExecError::InvalidPlan(why), false))?;
+                .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
+            Some((invocation, ranges))
+        }
+        FsAction::Grow { .. }
+        | FsAction::Shrink { .. }
+        | FsAction::RebuildSwap { .. }
+        | FsAction::Set { .. } => None,
+    };
+
+    session
+        .begin_irreversible(plan.request_digest(), FS_INTENT)
+        .map_err(fail)?;
+    // 不可逆意图帧已经落盘：此后任何失败都有一条待恢复记录留在盘上，不能报"未写"。
+    let written = |error: ExecError| (error, true);
+    if session.irreversible_completed() {
+        return Err(written(ExecError::Record(
+            "the recorded filesystem action already completed; inspect the target and release the record"
+                .to_owned(),
+        )));
+    }
+
+    match &action {
+        FsAction::Make { .. } => {
+            let ((program, mut args), ranges) = mkfs.ok_or_else(|| {
+                written(ExecError::InvalidPlan(
+                    "the mkfs action has no invocation".to_owned(),
+                ))
+            })?;
             {
                 let mut handle = platform
                     .open_target(device.device())
-                    .map_err(|error| (ExecError::from(error), false))?;
+                    .map_err(|error| written(ExecError::from(error)))?;
                 let declared = [Region::sized(0, region.len()).map_err(|_| {
-                    (
-                        ExecError::InvalidPlan(
-                            "the partition region is not constructible".to_owned(),
-                        ),
-                        false,
-                    )
+                    written(ExecError::InvalidPlan(
+                        "the partition region is not constructible".to_owned(),
+                    ))
                 })?];
                 let step_number = u64::try_from(step_index).expect("步骤号可表示");
-                let token = session
-                    .token(step_number, &declared)
-                    .map_err(|error| (error, true))?;
+                let token = session.token(step_number, &declared).map_err(written)?;
                 let pass = pass.as_ref().ok_or_else(|| {
-                    (
-                        ExecError::InvalidPlan(
-                            "the gate pass has not been minted for the first target-write step"
-                                .to_owned(),
-                        ),
-                        false,
-                    )
+                    written(ExecError::InvalidPlan(
+                        "the gate pass has not been minted for the first target-write step"
+                            .to_owned(),
+                    ))
                 })?;
                 let mut channel = WriteChannel::new(
                     handle.as_mut(),
@@ -225,36 +247,32 @@ pub(super) fn execute_plan(
                     step_number,
                     &declared,
                 )
-                .map_err(|error| (error, true))?;
-                wipe_bytes(&mut channel, &ranges).map_err(|error| (error, true))?;
-                channel.barrier().map_err(|error| (error, true))?;
+                .map_err(written)?;
+                wipe_bytes(&mut channel, &ranges).map_err(written)?;
+                channel.barrier().map_err(written)?;
             }
-            let (program, mut args) =
-                mkfs_invocation(*filesystem, label.as_deref()).ok_or_else(|| {
-                    (
-                        ExecError::InvalidPlan(
-                            "this content kind has no volume to create".to_owned(),
-                        ),
-                        true,
-                    )
-                })?;
             args.push(device.device().display().to_string());
             run_checked(platform, program, &args)
                 .map(|_| ())
-                .map_err(|(error, _)| (error, true))?;
+                .map_err(|(error, _)| written(error))?;
         }
+        // 工具没启动只说明本次没动目标字节；不可逆意图帧已经落盘，续跑记录说明上一次
+        // 运行也可能已经动过它，两种情形都不能再报"目标字节未改变"。
         FsAction::Grow {
             filesystem, bytes, ..
         } => {
-            grow(platform, *filesystem, device.device(), *bytes)?;
+            grow(platform, *filesystem, device.device(), *bytes)
+                .map_err(|(error, _)| written(error))?;
         }
         FsAction::Shrink {
             filesystem, bytes, ..
         } => {
-            shrink(platform, *filesystem, device.device(), *bytes)?;
+            shrink(platform, *filesystem, device.device(), *bytes)
+                .map_err(|(error, _)| written(error))?;
         }
         FsAction::RebuildSwap { start_bytes, .. } => {
-            rebuild_swap(platform, target, *start_bytes, device.device())?;
+            rebuild_swap(platform, target, *start_bytes, device.device())
+                .map_err(|(error, _)| written(error))?;
         }
         FsAction::Set {
             property,
@@ -269,13 +287,12 @@ pub(super) fn execute_plan(
                 value,
                 *content,
                 before.as_deref(),
-            )?;
+            )
+            .map_err(|(error, _)| written(error))?;
         }
     }
 
-    session
-        .complete_irreversible()
-        .map_err(|error| (error, true))?;
+    session.complete_irreversible().map_err(written)?;
     session.commit().into_exec(true)?;
     Ok(())
 }
@@ -380,9 +397,6 @@ fn fs_action(steps: &[Step]) -> Result<(usize, FsAction, Region), ExecError> {
             | StepKind::VerifyRecord { .. }
             | StepKind::ScanRecords
             | StepKind::WriteTable { .. }
-            | StepKind::AddPartition { .. }
-            | StepKind::DeletePartition { .. }
-            | StepKind::ResizePartition { .. }
             | StepKind::GrowFilesystemOnline { .. }
             | StepKind::ShrinkFilesystemOnline { .. }
             | StepKind::CopyPartition { .. }
@@ -468,29 +482,6 @@ pub(super) fn target_sector_size<P: TargetIo + ?Sized>(
             "the target's logical sector size is not reported; refusing to assume one".to_owned(),
         )
     })
-}
-
-/// 把执行错误归入终态：已碰过目标就报告待恢复，否则按错误类别报告未写。
-pub(super) fn failure(error: ExecError, touched: bool) -> Outcome {
-    if touched {
-        return Outcome::needs_recovery(error.to_string());
-    }
-    match &error {
-        ExecError::Unsupported(_) => {
-            Outcome::unwritten(FailureKind::Unsupported, error.to_string())
-        }
-        ExecError::Record(_)
-        | ExecError::IdentityChanged(_)
-        | ExecError::InvalidPlan(_)
-        | ExecError::Occupied(_)
-        | ExecError::UsageUnknown(_) => Outcome::unwritten(FailureKind::Refused, error.to_string()),
-        ExecError::Platform(_) | ExecError::Io(_) => {
-            Outcome::unwritten(FailureKind::FailedBeforeWrite, error.to_string())
-        }
-        ExecError::Postcondition(_) | ExecError::Injected(_) => {
-            Outcome::unwritten(FailureKind::Internal, error.to_string())
-        }
-    }
 }
 
 #[cfg(test)]

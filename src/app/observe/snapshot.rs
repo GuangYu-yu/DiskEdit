@@ -287,6 +287,11 @@ pub struct RecoverSnapshot {
     pub target: TargetFacts,
     pub record: RecordState,
     pub occupancy: Occupancy,
+    /// 目标上各分区的使用事实；表读不出时为 [`Probe::Unknown`]。
+    ///
+    /// 回写整表会经过每个表项，判定层据此拒绝任一在用分区；`release` 只归档记录，
+    /// 不消费这份事实。
+    pub partition_usage: Probe<Vec<PartitionUsageFacts>>,
     /// 目标是块设备上的分区节点：回放整盘记录会写错位置。
     pub is_partition_node: bool,
 }
@@ -349,8 +354,8 @@ pub fn capture_records<P: TargetIo + RecordStore + ?Sized>(
     Ok(RecordSnapshot { target, record })
 }
 
-/// 采集恢复命令的现场：先定位记录，再探测占用。
-pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
+/// 采集恢复命令的现场：先定位记录，再探测占用与分区事实。
+pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ?Sized>(
     platform: &P,
     request: &Request,
 ) -> Result<RecoverSnapshot, CaptureError> {
@@ -358,12 +363,41 @@ pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
     let is_partition_node = platform.is_partition_node(&target.path);
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
+    let partition_usage = partition_facts(platform, &target);
     Ok(RecoverSnapshot {
         target,
         record,
         occupancy,
+        partition_usage,
         is_partition_node,
     })
+}
+
+/// 目标上每个分区的使用事实；表读不出时如实报 `Unknown`，不折成"没有分区"。
+fn partition_facts<P: TargetIo + OccupancyProbe + MountControl + ?Sized>(
+    platform: &P,
+    target: &TargetFacts,
+) -> Probe<Vec<PartitionUsageFacts>> {
+    let handle = match platform.open_target_read_only(&target.path) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return Probe::unknown(format!("the partition table could not be opened: {error}"));
+        }
+    };
+    let view = match table::observe(handle.as_ref(), None, handle.sector_size()) {
+        Ok(view) => view,
+        Err(error) => {
+            return Probe::unknown(format!("the partition table could not be read: {error}"));
+        }
+    };
+    Probe::Known(
+        view.partitions()
+            .iter()
+            .filter_map(|partition| {
+                capture_affected_partition(platform, target, partition.number, partition.base_bytes)
+            })
+            .collect(),
+    )
 }
 
 /// 打开目标并解析身份；`--alias` 的适用性在这里判定一次。

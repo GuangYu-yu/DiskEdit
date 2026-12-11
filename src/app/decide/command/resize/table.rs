@@ -114,6 +114,11 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     let start = partition.first_lba;
     let old_end = partition.last_lba;
     let current = partition.bytes;
+    let chunk = resize.chunk.unwrap_or_else(|| {
+        snapshot
+            .prior
+            .resume_chunk(super::super::super::DEFAULT_CHUNK)
+    });
     let last_usable = match table.last_usable() {
         Ok(last_usable) => last_usable,
         Err(refusal) => return Decision::Refuse(refusal),
@@ -196,6 +201,16 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         };
         let delta = (new_end - old_end) - free;
         match plan_relocations(gpt, old_end, delta, last_usable) {
+            // 每条搬移记录只携带一个数据源与进度游标；多个被挡分区不能塞进一次
+            // 执行，交给用户逐次处理。
+            Ok(planned) if planned.len() > 1 => {
+                return Decision::Refuse(Refusal::TableEdit {
+                    why: "the space after the partition is blocked by more than one partition; \
+                          move the blocking partitions one at a time with `diskedit move`, \
+                          then rerun resize"
+                        .to_owned(),
+                });
+            }
             Ok(planned) => moves = planned,
             Err(refusal) => return Decision::Refuse(refusal),
         }
@@ -292,7 +307,54 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         }
     };
 
+    if !grow && !shrink && !resize.dry_run {
+        return Decision::Unchanged {
+            note: format!("partition #{number} already ends at LBA {old_end} — nothing to resize"),
+        };
+    }
+    let mut segments = match table.resized(number, start, new_end, &moves) {
+        Ok(segments) => segments,
+        Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
+    };
+    super::super::repair::append_protective(&mut segments, protective_mbr);
+    let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
+
+    let mut steps = Vec::new();
+    if shrink {
+        // 收缩：先缩 PV/文件系统，再写表。
+        if let Some(step) = &lvm_step {
+            steps.push(step.clone());
+        }
+        if let Some(step) = &filesystem_step {
+            steps.push(step.clone());
+        }
+        steps.push(table_step);
+    } else {
+        // 扩容：先把挡路分区搬到新位置，再写表，最后扩 PV/文件系统。
+        for relocation in &moves {
+            match relocation.step(sector, chunk) {
+                Ok(step) => steps.push(step),
+                Err(refusal) => return Decision::Refuse(refusal),
+            }
+        }
+        steps.push(table_step);
+        if let Some(step) = &filesystem_step {
+            steps.push(step.clone());
+        }
+        if let Some(step) = &lvm_step {
+            steps.push(step.clone());
+        }
+    }
+    let plan = match Plan::write(steps, identity, snapshot.stamp) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     if resize.dry_run {
+        // 预览与正式路径共用最终准入：待续跑记录不匹配或要搬的分区被占，预览
+        // 同样拒绝，而不是给出一个照做会被拒的计划。
+        if let Err(refusal) = super::admit_plan(snapshot, plan) {
+            return Decision::Refuse(refusal);
+        }
         return super::super::super::report_value::decision(
             Report::Resize(ResizePreview {
                 partition: number,
@@ -309,49 +371,6 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             vec![Step::new(StepKind::Inspect, Vec::new())],
         );
     }
-    if !grow && !shrink {
-        return Decision::Unchanged {
-            note: format!("partition #{number} already ends at LBA {old_end} — nothing to resize"),
-        };
-    }
-
-    let mut segments = match table.resized(number, start, new_end, &moves) {
-        Ok(segments) => segments,
-        Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
-    };
-    super::super::repair::append_protective(&mut segments, protective_mbr);
-    let table_step = table_step(table.format(), sector, segments, snapshot.stamp);
-
-    let mut steps = Vec::new();
-    if shrink {
-        // 收缩：先缩 PV/文件系统，再写表。
-        if let Some(step) = lvm_step {
-            steps.push(step);
-        }
-        if let Some(step) = filesystem_step {
-            steps.push(step);
-        }
-        steps.push(table_step);
-    } else {
-        // 扩容：先把挡路分区搬到新位置，再写表，最后扩 PV/文件系统。
-        for relocation in &moves {
-            match relocation.step(sector) {
-                Ok(step) => steps.push(step),
-                Err(refusal) => return Decision::Refuse(refusal),
-            }
-        }
-        steps.push(table_step);
-        if let Some(step) = filesystem_step {
-            steps.push(step);
-        }
-        if let Some(step) = lvm_step {
-            steps.push(step);
-        }
-    }
-    let plan = match Plan::write(steps, identity, snapshot.stamp) {
-        Ok(plan) => plan,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
     let relocated = if moves.is_empty() {
         String::new()
     } else {
@@ -656,6 +675,7 @@ pub(super) fn table_step(
     Step::new(
         StepKind::WriteTable {
             format,
+            intent: crate::app::decide::TableWriteIntent::Edit,
             segment_size,
             stamp,
             segments,
@@ -671,7 +691,9 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
     if let Some(refusal) = crate::app::decide::admission::usage::admit_whole_occupancy(
         "writing this target",
         &snapshot.occupancy,
-    ) {
+    )
+    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
+    {
         return Decision::Refuse(refusal);
     }
     if let Some(selector) = resize.partition {
@@ -893,16 +915,19 @@ pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> 
     crate::app::decide::admission::usage::admit_whole_occupancy(
         "writing this target",
         &snapshot.occupancy,
-    )?;
+    )
+    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)?;
     match usage {
         Some(usage) => {
             // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
             // swap 与未知都拒绝。
             if let Some(mount) = usage.mount() {
-                crate::app::decide::admission::usage::admit_partition_mount(number, mount, true)?;
+                crate::app::decide::admission::usage::admit_partition_mount(number, mount, true)
+                    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)?;
             }
             if let Some(swap_active) = usage.swap_active() {
-                crate::app::decide::admission::usage::admit_partition_swap(number, swap_active)?;
+                crate::app::decide::admission::usage::admit_partition_swap(number, swap_active)
+                    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)?;
             }
         }
         // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。

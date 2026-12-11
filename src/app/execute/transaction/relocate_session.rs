@@ -36,6 +36,8 @@ pub(crate) struct Session<'a> {
     session: SessionId,
     minted: Vec<u64>,
     table_registered: bool,
+    /// 本次接手了盘上既有记录（意图/进度/原像任一帧）；新记录为假。
+    adopted: bool,
     /// 记录文件里头部之后的字节数；追加帧据此判断是否需要压实。
     payload_len: usize,
 }
@@ -72,7 +74,12 @@ impl<'a> Session<'a> {
         let existing = crate::app::observe::records::read_bytes(platform, &file)
             .map_err(|error| (ExecError::from(error), false))?;
         if let Some(bytes) = existing.filter(|bytes| !bytes.is_empty()) {
-            let decoded = record::decode(&bytes).map_err(|error| {
+            // 残尾与长度字段损坏在字节上不可区分（见 D-TAIL）；这里按追加中断
+            // 处理。本会话只接收已由判定层确认可续跑的搬移记录——能否续跑由
+            // `observe::new::prior_from_decoded` / `record::recover` 用
+            // `record::tail_is_resumable` 拦截；搬移块重写幂等，故此处直接从
+            // 最后完整帧续跑。
+            let decoded = record::decode_prefix(&bytes).map_err(|error| {
                 (
                     ExecError::Record(format!("the existing record is unreadable: {error}")),
                     false,
@@ -98,6 +105,19 @@ impl<'a> Session<'a> {
                 return Err((
                     ExecError::Record(
                         "the record's length generation does not match the current target"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
+            if decoded
+                .frames
+                .last()
+                .is_some_and(|frame| frame.kind.is_terminal())
+            {
+                return Err((
+                    ExecError::Record(
+                        "the existing record has a terminal frame; clear it with undo, replay, or release first"
                             .to_owned(),
                     ),
                     false,
@@ -136,7 +156,21 @@ impl<'a> Session<'a> {
             // 续跑保留盘上记录的载荷前缀：长度代次以记录写下时为准。
             let body = decoded.body;
             let frames = decoded.frames;
-            let payload_len = bytes.len() - HEADER_LEN;
+            let payload_len = if decoded.trailing > 0 {
+                // 丢掉残尾后再追加，避免新帧接在半帧之后。
+                let encoded = record::encode(&body, &frames).map_err(|error| {
+                    (
+                        ExecError::Record(format!("the record cannot be rewritten: {error}")),
+                        false,
+                    )
+                })?;
+                platform
+                    .write_record(&file, &encoded)
+                    .map_err(|error| (ExecError::from(error), false))?;
+                encoded.len() - HEADER_LEN
+            } else {
+                bytes.len() - HEADER_LEN
+            };
             return Ok((
                 Self {
                     platform,
@@ -148,6 +182,7 @@ impl<'a> Session<'a> {
                     session: SessionId::next(),
                     minted: Vec::new(),
                     table_registered,
+                    adopted: true,
                     payload_len,
                 },
                 resume,
@@ -188,6 +223,7 @@ impl<'a> Session<'a> {
                 session: SessionId::next(),
                 minted: Vec::new(),
                 table_registered: false,
+                adopted: false,
                 payload_len: encoded.len() - HEADER_LEN,
             },
             None,
@@ -220,6 +256,14 @@ impl<'a> Session<'a> {
 
     pub(crate) fn table_registered(&self) -> bool {
         self.table_registered
+    }
+
+    /// 本次是否接手了盘上既有记录。
+    ///
+    /// 判据只看"记录是否存在"，不看帧种类：`prepare` 在写前闸之前就落下意图帧，
+    /// 首块写入之后才追加进度帧，因此只有意图帧的记录同样不能证明目标未被写。
+    pub(crate) fn adopted(&self) -> bool {
+        self.adopted
     }
 
     /// 追加一条进度帧：块游标与已写前缀摘要。
@@ -381,11 +425,9 @@ fn progress_of(intent: &[u8]) -> (u64, [u8; 16]) {
     (u64::from_le_bytes(cursor), digest)
 }
 
-/// 搬移意图帧几何快照末尾的目标总字节数。
+/// 搬移意图帧几何快照中的目标总字节数。
 pub(super) fn spec_total_bytes(spec: &[u8]) -> Option<u64> {
-    let at = spec.len().checked_sub(8)?;
-    let tail: [u8; 8] = spec.get(at..)?.try_into().ok()?;
-    Some(u64::from_le_bytes(tail))
+    diskedit_core::record::RelocationSpec::decode(spec).map(|spec| spec.disk_len)
 }
 
 #[cfg(test)]

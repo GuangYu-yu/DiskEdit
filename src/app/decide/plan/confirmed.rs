@@ -16,8 +16,7 @@ use super::step::Step;
 #[derive(Debug)]
 pub struct ConfirmedPlan {
     steps: Vec<Step>,
-    digest: [u8; 32],
-    request_digest: [u8; 32],
+    request: [u8; 32],
     identity: Fingerprint,
     /// 确认时身份观测的来源与代次；执行层据此判断重验观测是否落在同一序列上。
     identity_source: Source,
@@ -32,13 +31,9 @@ impl ConfirmedPlan {
         &self.steps
     }
 
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
-    }
-
     /// 记录的比对值：跨次重跑稳定的请求摘要。
     pub fn request_digest(&self) -> [u8; 32] {
-        self.request_digest
+        self.request
     }
 
     pub fn identity(&self) -> Fingerprint {
@@ -104,8 +99,7 @@ pub fn confirm(
     }
     Ok(ConfirmedPlan {
         steps: plan.steps().to_vec(),
-        digest: plan.digest(),
-        request_digest: plan.request_digest(),
+        request: plan.request_digest(),
         identity: planned,
         identity_source: source,
         identity_generation: generation,

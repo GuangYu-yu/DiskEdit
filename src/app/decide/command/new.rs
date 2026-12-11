@@ -5,13 +5,15 @@
 
 use diskedit_core::table::create::{self, PmbrSize, TableProbe};
 
-use crate::app::observe::new::{NewSnapshot, PriorState};
+use crate::app::observe::new::NewSnapshot;
 use crate::app::observe::table::TableView;
 use crate::app::observe::{Command, Request, TableFormat};
 
-use super::super::plan::digest::request_digest;
 use super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor};
-use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::super::{
+    Decision, OccupancyScope, OccupancySnapshot, Plan, PriorAdmission, Refusal, admit_prior_plan,
+    prior_admission,
+};
 
 /// 判定 `new`。
 pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
@@ -37,31 +39,17 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         });
     };
 
-    // 未收尾的记录：同一请求可以续跑，别的请求必须先把记录处理掉。摘要绑定
-    // 目标容量：同一请求落在大不相同的目标上不能共用一条续跑记录。
-    let request_digest = request_digest(
-        Some(identity),
-        format,
-        overwrite,
-        snapshot.target.sector_size,
-        snapshot.target.bytes,
-    );
-    let resume = match &snapshot.prior {
-        PriorState::Absent => false,
-        PriorState::Unreadable => {
-            return Decision::Refuse(Refusal::RecordUnreadable {
+    // 只有本命令自己的未收尾建表记录可以续跑；其他记录先收尾，不能被新表覆盖。
+    // 续跑沿用记录里的写段与摘要，`overwrite` 只影响首次执行的覆盖门，不参与绑定。
+    let resume = match prior_admission(&snapshot.prior, || record_path(snapshot)) {
+        PriorAdmission::Fresh => false,
+        PriorAdmission::Resume(prior) if prior.create_intent => true,
+        PriorAdmission::Resume(_) => {
+            return Decision::Refuse(Refusal::RecordConflict {
                 path: record_path(snapshot),
             });
         }
-        PriorState::Present(prior) if prior.pending => {
-            if prior.plan_digest != request_digest {
-                return Decision::Refuse(Refusal::RecordConflict {
-                    path: record_path(snapshot),
-                });
-            }
-            true
-        }
-        PriorState::Present(_) => false,
+        PriorAdmission::Refused(refusal) => return Decision::Refuse(refusal),
     };
 
     let capacity = match format {
@@ -95,11 +83,23 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         });
     }
 
-    // 占用闸：目标上任一分区在用（镜像：任一绑定到它的 loop 在用）即拒绝。
+    // 占用闸：目标本身在用（镜像：绑定了它的 loop 在用）即拒绝。
     if let Some(refusal) = crate::app::decide::admission::usage::admit_whole_occupancy(
         "creating a table",
         &snapshot.occupancy,
-    ) {
+    )
+    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
+    {
+        return Decision::Refuse(refusal);
+    }
+    // 目标是整块盘时，盘上任一分区在用同样拒绝：新表会覆盖这些表项。
+    if let Some(refusal) = snapshot
+        .partition_usage
+        .iter()
+        .filter_map(crate::app::decide::admission::usage::admit_partition_usage)
+        .next()
+        .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
+    {
         return Decision::Refuse(refusal);
     }
 
@@ -111,14 +111,30 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
             });
         }
     };
-    let segments = match build_segments(snapshot, format, total_lba) {
-        Ok(segments) => segments,
-        Err(refusal) => return Decision::Refuse(refusal),
+    let segments = if resume {
+        let Some(recorded) = snapshot.resume_segments.as_ref() else {
+            return Decision::Refuse(Refusal::RecordUnreadable {
+                path: record_path(snapshot),
+            });
+        };
+        recorded
+            .iter()
+            .map(|region| TableSegment {
+                region: region.region,
+                bytes: region.bytes.clone(),
+            })
+            .collect()
+    } else {
+        match build_segments(snapshot, format, total_lba) {
+            Ok(segments) => segments,
+            Err(refusal) => return Decision::Refuse(refusal),
+        }
     };
     let regions = segments.iter().map(|segment| segment.region).collect();
     let step = Step::new(
         StepKind::WriteTable {
             format,
+            intent: crate::app::decide::TableWriteIntent::Create,
             segment_size: snapshot.target.sector_size,
             stamp: snapshot.stamp,
             segments,
@@ -130,23 +146,32 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         Err(refusal) => return Decision::Refuse(refusal),
     };
     match Plan::write(vec![step], strong, snapshot.stamp) {
-        Ok(plan) => Decision::Execute {
-            plan: plan
-                .with_request_digest(request_digest)
-                .with_occupancy(OccupancySnapshot {
+        Ok(plan) => {
+            if resume
+                && let Err(refusal) =
+                    admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
+                        record_path(snapshot)
+                    })
+            {
+                return Decision::Refuse(refusal);
+            }
+            Decision::Execute {
+                plan: plan.with_occupancy(OccupancySnapshot {
                     scope: OccupancyScope::Target,
                     occupancy: snapshot.occupancy.clone(),
                     partition: None,
+                    extra_partitions: snapshot.partition_usage.clone(),
                 }),
-            note: format!(
-                "created {} table (verify with: diskedit layout {})",
-                match format {
-                    TableFormat::Gpt => "gpt",
-                    TableFormat::Mbr => "mbr",
-                },
-                snapshot.target.display
-            ),
-        },
+                note: format!(
+                    "created {} table (verify with: diskedit layout {})",
+                    match format {
+                        TableFormat::Gpt => "gpt",
+                        TableFormat::Mbr => "mbr",
+                    },
+                    snapshot.target.display
+                ),
+            }
+        }
         Err(refusal) => Decision::Refuse(refusal),
     }
 }

@@ -375,108 +375,14 @@ fn write(
     let identity_path = plan
         .steps()
         .iter()
-        .find_map(|step| match &step.kind {
-            decide::StepKind::GrowFilesystemOnline { disk, .. }
-            | decide::StepKind::ShrinkFilesystemOnline { disk, .. } => Some(disk.as_path()),
-            decide::StepKind::Inspect
-            | decide::StepKind::Check { .. }
-            | decide::StepKind::ListRecords
-            | decide::StepKind::VerifyRecord { .. }
-            | decide::StepKind::ScanRecords
-            | decide::StepKind::WriteTable { .. }
-            | decide::StepKind::AddPartition { .. }
-            | decide::StepKind::DeletePartition { .. }
-            | decide::StepKind::ResizePartition { .. }
-            | decide::StepKind::SetProperty { .. }
-            | decide::StepKind::MakeFilesystem { .. }
-            | decide::StepKind::GrowFilesystem { .. }
-            | decide::StepKind::ShrinkFilesystem { .. }
-            | decide::StepKind::RebuildSwap { .. }
-            | decide::StepKind::CopyPartition { .. }
-            | decide::StepKind::LvmPvShrink { .. }
-            | decide::StepKind::LvmGrowChain { .. }
-            | decide::StepKind::MovePartition { .. }
-            | decide::StepKind::RefreshKernelView { .. }
-            | decide::StepKind::RecoverRecords { .. } => None,
-        })
+        .find_map(|step| step.kind.online_disk())
         .unwrap_or(path);
     let current = observe_identity(platform, identity_path, request.alias());
     let plan = match decide::confirm(plan, request.confirmed(), &current) {
         Ok(plan) => plan,
         Err(refusal) => return refuse(&refusal),
     };
-    let relocation = plan.steps().iter().any(|step| {
-        matches!(
-            step.kind,
-            decide::StepKind::MovePartition { .. } | decide::StepKind::CopyPartition { .. }
-        )
-    });
-    let filesystem = plan.steps().iter().any(|step| {
-        matches!(
-            step.kind,
-            decide::StepKind::MakeFilesystem { .. }
-                | decide::StepKind::GrowFilesystem { .. }
-                | decide::StepKind::ShrinkFilesystem { .. }
-                | decide::StepKind::SetProperty { .. }
-        )
-    });
-    let table = plan
-        .steps()
-        .iter()
-        .any(|step| matches!(step.kind, decide::StepKind::WriteTable { .. }));
-    let online = plan.steps().iter().any(|step| {
-        matches!(
-            step.kind,
-            decide::StepKind::GrowFilesystemOnline { .. }
-                | decide::StepKind::ShrinkFilesystemOnline { .. }
-        )
-    });
-    let lvm = plan.steps().iter().any(|step| {
-        matches!(
-            step.kind,
-            decide::StepKind::LvmPvShrink { .. } | decide::StepKind::LvmGrowChain { .. }
-        )
-    });
-    // 在线 PV 几何：表写 + 按分区同步内核视图 + PV 链，内核视图步是它区别于离线链的标志。
-    let pv_online = lvm
-        && plan
-            .steps()
-            .iter()
-            .any(|step| matches!(step.kind, decide::StepKind::RefreshKernelView { .. }));
-    // 恢复计划按形态分派：回滚与表区回放共用一条回放通路，放弃不写目标字节。
-    let recovery_mode = plan.steps().iter().find_map(|step| {
-        if let decide::StepKind::RecoverRecords { mode } = &step.kind {
-            Some(*mode)
-        } else {
-            None
-        }
-    });
-    let outcome = if let Some(mode) = recovery_mode {
-        match mode {
-            observe::RecoverMode::Release { .. } => execute::release::run(platform, path, &plan),
-            observe::RecoverMode::Undo | observe::RecoverMode::ReplayTableOnly => {
-                execute::undo::run(platform, path, &plan)
-            }
-        }
-    } else if pv_online {
-        // PV 被占用但未挂载：写表、同步内核视图、再让 PV 吸收新空间。
-        execute::resize::run_pv_online(platform, &plan)
-    } else if online && table {
-        // 已挂载分区的几何调整：表、内核视图与文件系统三步按固定次序执行。
-        execute::resize::run_online(platform, &plan)
-    } else if online {
-        execute::filesystem::run_online(platform, &plan)
-    } else if (filesystem || lvm) && table {
-        execute::resize::run(platform, path, &plan)
-    } else if filesystem {
-        execute::filesystem::run(platform, path, &plan)
-    } else if lvm {
-        execute::lvm::run(platform, path, &plan)
-    } else if relocation {
-        execute::relocate::run(platform, path, &plan)
-    } else {
-        execute::table::run(platform, path, &plan)
-    };
+    let outcome = execute::run(platform, path, &plan);
     let code = exit::exit_of(&outcome);
     if outcome.succeeded() {
         println!("{note}");

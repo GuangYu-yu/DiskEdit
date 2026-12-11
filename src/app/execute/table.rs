@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::digest::{Digest, digest, read_region};
 use super::transaction::RecordSession;
-use super::{ExecError, FailureKind, Outcome, WriteChannel};
+use super::{ExecError, Outcome, WriteChannel, failure};
 use crate::app::decide::plan::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::Platform;
@@ -18,7 +18,7 @@ const CHUNK: usize = 1 << 20;
 
 /// 执行一份已确认的整表写入计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    match execute_plan(platform, target, plan, true) {
+    match execute_plan(platform, target, plan, true, None) {
         Ok(Some(why)) => Outcome::committed_unsynced(why),
         Ok(None) => Outcome::completed(),
         Err((error, wrote)) => failure(error, wrote),
@@ -29,11 +29,14 @@ pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outc
 ///
 /// `refresh` 为假时不在表提交后重读整盘：已挂载分区的在线路径随后用
 /// `BLKPG_RESIZE_PARTITION` 按分区增量同步，整盘重读只会得到 `EBUSY`。
+/// `online_check` 供在线复合路径注入挂载/整盘身份复核：它在记录会话与续跑判定
+/// 之后、写前重验闸之前执行，失败与闸同走一个出口，已接手记录时按续跑归档。
 pub(super) fn execute_plan(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
     refresh: bool,
+    online_check: Option<&dyn Fn() -> Result<(), ExecError>>,
 ) -> Result<Option<String>, (ExecError, bool)> {
     let (step_index, step) = plan
         .steps()
@@ -46,11 +49,19 @@ pub(super) fn execute_plan(
                 false,
             )
         })?;
-    let (segment_size, segments) = table_parts(step)?;
+    let (segment_size, intent, segments) = table_parts(step)?;
     match super::filesystem::ensure_block_capability(platform, target) {
         Ok(()) => {}
         Err(error @ ExecError::Unsupported(_)) if refresh => {
-            return execute_via_carrier(platform, target, plan, segment_size, segments, error);
+            return execute_via_carrier(
+                platform,
+                target,
+                plan,
+                segment_size,
+                intent,
+                segments,
+                error,
+            );
         }
         Err(error) => return Err((error, false)),
     }
@@ -65,24 +76,32 @@ pub(super) fn execute_plan(
     }
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
+    // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
+    // 本会话随后会写下自己的意图帧与原像，而这只说明本次要写什么。
+    let continued = session.resumed();
+    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
+    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
+    let fail = |error: ExecError| (error, continued);
+    // 在线复合路径注入的挂载/身份复核：排在会话与续跑判定之后，盘上有续跑记录时
+    // 复核失败按续跑归档，不得报"目标未改"；离线表计划没有这一步。
+    if let Some(check) = online_check {
+        check().map_err(fail)?;
+    }
     // 持锁后的唯一重验：身份取自句柄，摘要与占用取自已打开的目标。
     let pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
-        .map_err(|error| (error, false))?;
+        .map_err(fail)?;
 
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
-        let bytes =
-            read_region(handle.as_mut(), segment.region, CHUNK).map_err(|error| (error, false))?;
+        let bytes = read_region(handle.as_mut(), segment.region, CHUNK).map_err(fail)?;
         registered.push((segment.region, bytes, segment.bytes.clone()));
     }
     session
-        .register(plan.request_digest(), &registered)
-        .map_err(|error| (error, false))?;
+        .register_tagged(plan.request_digest(), intent, &registered)
+        .map_err(fail)?;
 
     let step_number = u64::try_from(step_index).expect("步骤号可表示");
-    let token = session
-        .token(step_number, &step.regions)
-        .map_err(|error| (error, false))?;
+    let token = session.token(step_number, &step.regions).map_err(fail)?;
     let mut channel = WriteChannel::new(
         handle.as_mut(),
         &pass,
@@ -92,12 +111,17 @@ pub(super) fn execute_plan(
         step_number,
         &step.regions,
     )
-    .map_err(|error| (error, false))?;
-    let mut wrote = false;
+    .map_err(fail)?;
+    // 写阶段：续跑记录说明目标上可能已有上一次运行写下的半张表，`wrote` 的初值
+    // 因此取 `continued`，此后本会话每写成一笔再置真。
+    let mut wrote = continued;
     for segment in segments {
         channel
             .write(segment.region, &segment.bytes)
-            .map_err(|error| (error, wrote))?;
+            .map_err(|error| {
+                let uncertain = error.may_have_written();
+                (error, wrote || uncertain)
+            })?;
         wrote = true;
     }
     channel.barrier().map_err(|error| (error, wrote))?;
@@ -123,6 +147,7 @@ fn execute_via_carrier(
     target: &Path,
     plan: &ConfirmedPlan,
     segment_size: u64,
+    intent: &[u8],
     segments: &[TableSegment],
     unsupported: ExecError,
 ) -> Result<Option<String>, (ExecError, bool)> {
@@ -142,18 +167,20 @@ fn execute_via_carrier(
     }
     let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
         .map_err(|error| (error, false))?;
+    // 与离线路径同一口径：续跑记录说明上一次运行可能已经动过目标字节。
+    let continued = session.resumed();
+    let fail = |error: ExecError| (error, continued);
     // 载体写的是同一块盘的字节：交出去之前同样过写前重验闸。
     let _pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
-        .map_err(|error| (error, false))?;
+        .map_err(fail)?;
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
-        let bytes =
-            read_region(handle.as_mut(), segment.region, CHUNK).map_err(|error| (error, false))?;
+        let bytes = read_region(handle.as_mut(), segment.region, CHUNK).map_err(fail)?;
         registered.push((segment.region, bytes, segment.bytes.clone()));
     }
     session
-        .register(plan.request_digest(), &registered)
-        .map_err(|error| (error, false))?;
+        .register_tagged(plan.request_digest(), intent, &registered)
+        .map_err(fail)?;
 
     let writes: Vec<crate::platform::CarrierWrite> = segments
         .iter()
@@ -188,24 +215,22 @@ fn execute_via_carrier(
     }
 }
 
-/// 表写步骤的二元组：扇区大小与分段；写前摘要由统一闸自行取用。
-type TableWrite<'a> = (u64, &'a [TableSegment]);
+/// 表写步骤的三元组：扇区大小、意图标签与分段；写前摘要由统一闸自行取用。
+type TableWrite<'a> = (u64, &'static [u8], &'a [TableSegment]);
 
 fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
     match &step.kind {
         StepKind::WriteTable {
+            intent,
             segment_size,
             segments,
             ..
-        } => Ok((*segment_size, segments)),
+        } => Ok((*segment_size, intent.record_tag(), segments)),
         StepKind::Inspect
         | StepKind::Check { .. }
         | StepKind::ListRecords
         | StepKind::VerifyRecord { .. }
         | StepKind::ScanRecords
-        | StepKind::AddPartition { .. }
-        | StepKind::DeletePartition { .. }
-        | StepKind::ResizePartition { .. }
         | StepKind::SetProperty { .. }
         | StepKind::MakeFilesystem { .. }
         | StepKind::GrowFilesystem { .. }
@@ -223,22 +248,4 @@ fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
             false,
         )),
     }
-}
-
-/// 把执行错误归档为可报告的终态。
-fn failure(error: ExecError, wrote: bool) -> Outcome {
-    if wrote {
-        return Outcome::needs_recovery(error.to_string());
-    }
-    let kind = match &error {
-        ExecError::Unsupported(_) => FailureKind::Unsupported,
-        ExecError::Record(_)
-        | ExecError::IdentityChanged(_)
-        | ExecError::InvalidPlan(_)
-        | ExecError::Occupied(_)
-        | ExecError::UsageUnknown(_) => FailureKind::Refused,
-        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
-        ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
-    };
-    Outcome::unwritten(kind, error.to_string())
 }

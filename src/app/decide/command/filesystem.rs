@@ -7,7 +7,7 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::Region;
 
 use crate::app::observe::table::TableView;
-use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector, PriorState};
+use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector};
 
 use super::super::plan::model::PartitionGeometry;
 use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
@@ -31,6 +31,7 @@ pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal
         &snapshot.occupancy,
         snapshot.partition_usage.as_ref(),
     )
+    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
 }
 
 /// 选择器在表里的落点。
@@ -80,19 +81,12 @@ pub fn finish(
             .with_geometry(geometry),
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    match &snapshot.prior {
-        PriorState::Absent => {}
-        PriorState::Unreadable => {
-            return Decision::Refuse(Refusal::RecordUnreadable {
-                path: record_path(snapshot),
-            });
-        }
-        PriorState::Present(prior) if prior.pending && prior.plan_digest != plan.digest() => {
-            return Decision::Refuse(Refusal::RecordConflict {
-                path: record_path(snapshot),
-            });
-        }
-        PriorState::Present(_) => {}
+    if let Err(refusal) =
+        super::super::admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
+            record_path(snapshot)
+        })
+    {
+        return Decision::Refuse(refusal);
     }
     Decision::Execute { plan, note }
 }
@@ -113,6 +107,7 @@ fn occupancy_snapshot(snapshot: &FilesystemSnapshot) -> OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: snapshot.occupancy.clone(),
         partition,
+        extra_partitions: Vec::new(),
     }
 }
 

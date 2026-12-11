@@ -4,10 +4,10 @@ use super::beyond_table;
 
 use diskedit_core::table::edit::GptTable;
 
+use super::super::super::Refusal;
 use super::super::super::plan::step::{
     Displacement, Step, StepKind, lba_bytes, span_bytes, span_sectors,
 };
-use super::super::super::{DEFAULT_CHUNK, Refusal};
 
 /// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
 /// 时余量即 last usable。
@@ -40,7 +40,7 @@ impl Relocation {
         self.new_start.checked_add(self.sectors.checked_sub(1)?)
     }
 
-    pub(super) fn step(&self, sector: u64) -> Result<Step, Refusal> {
+    pub(super) fn step(&self, sector: u64, chunk: u64) -> Result<Step, Refusal> {
         // 位移必须能表示为带符号的扇区数；表示不了说明计划本身超出这条路径的
         // 能力，按拒绝处理，不把位移截断成边界值。方向由同一个带符号位移导出。
         let displacement =
@@ -73,7 +73,7 @@ impl Relocation {
                 partition: self.number,
                 source_lba: self.old_start,
                 offset_sectors: displacement.sectors(),
-                chunk: DEFAULT_CHUNK,
+                chunk,
                 ntfs_hidden: self.ntfs_hidden,
             },
             vec![super::super::super::region_of_span(start_bytes, len_bytes)?],
@@ -156,7 +156,7 @@ mod tests {
             sectors: 50,
             ntfs_hidden: false,
         };
-        let step = right.step(512).expect("可搬");
+        let step = right.step(512, 4 << 20).expect("可搬");
         let StepKind::MovePartition {
             offset_sectors,
             source_lba,
@@ -182,6 +182,6 @@ mod tests {
                 .expect("可表示")
                 .overlaps(overlap.sectors)
         );
-        assert!(overlap.step(512).is_ok());
+        assert!(overlap.step(512, 4 << 20).is_ok());
     }
 }

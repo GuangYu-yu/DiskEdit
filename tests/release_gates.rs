@@ -35,6 +35,7 @@ fn snapshot(bytes: Option<Vec<u8>>, unavailable: Option<&str>) -> RecoverSnapsho
             unavailable: unavailable.map(str::to_owned),
         },
         occupancy: Occupancy::Idle,
+        partition_usage: diskedit::app::observe::Probe::Known(Vec::new()),
         is_partition_node: false,
     }
 }

@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-use super::undo::{failure, prepare};
-use super::{ExecError, Outcome};
+use super::undo::prepare;
+use super::{ExecError, Outcome, failure};
 use crate::app::decide::ConfirmedPlan;
 use crate::app::observe::RecoverMode;
 use crate::platform::Platform;
@@ -27,7 +27,16 @@ fn execute(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<Outcome, (ExecError, bool)> {
-    let mode = super::undo::mode_of(plan)?;
+    let mode = plan
+        .steps()
+        .iter()
+        .find_map(|step| step.kind.recovery_mode())
+        .ok_or_else(|| {
+            (
+                ExecError::InvalidPlan("the plan has no recovery step".to_owned()),
+                false,
+            )
+        })?;
     let discard_replay = match mode {
         RecoverMode::Release { discard_replay } => discard_replay,
         RecoverMode::Undo | RecoverMode::ReplayTableOnly => {

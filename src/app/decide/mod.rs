@@ -12,11 +12,62 @@ pub mod command;
 pub mod plan;
 pub mod report_value;
 
+use crate::app::observe::{PriorRecord, PriorState};
+
+/// 已有记录对写命令的准入结论。
+pub(crate) enum PriorAdmission {
+    /// 没有记录，可以开始新事务。
+    Fresh,
+    /// 未收尾记录；只有与产它的原计划一致才能续跑。
+    Resume(PriorRecord),
+    /// 不可续跑，附拒绝原因。
+    Refused(Refusal),
+}
+
+/// 普通写命令对已有记录的唯一分类。
+///
+/// 终态记录即使尚未删除，也必须先经恢复入口清理，不能被新事务覆盖；未收尾记录
+/// 交调用方核对是否就是同一条计划。
+pub(crate) fn prior_admission(prior: &PriorState, path: impl Fn() -> String) -> PriorAdmission {
+    match prior {
+        PriorState::Absent => PriorAdmission::Fresh,
+        PriorState::Unreadable => {
+            PriorAdmission::Refused(Refusal::RecordUnreadable { path: path() })
+        }
+        PriorState::Present(record) if !record.pending => {
+            PriorAdmission::Refused(Refusal::RecordConflict { path: path() })
+        }
+        PriorState::Present(record) => PriorAdmission::Resume(record.clone()),
+    }
+}
+
+/// 普通写命令对已有计划的准入规则。
+///
+/// `pending` 记录只允许摘要相同的原计划续跑；其余记录先收尾。分类与期限由
+/// [`prior_admission`] 统一给出。
+pub(crate) fn admit_prior_plan(
+    prior: &PriorState,
+    request_digest: [u8; 32],
+    path: impl Fn() -> String,
+) -> Result<(), Refusal> {
+    match prior_admission(prior, &path) {
+        PriorAdmission::Fresh => Ok(()),
+        PriorAdmission::Resume(record) => {
+            if record.plan_digest == request_digest {
+                Ok(())
+            } else {
+                Err(Refusal::RecordConflict { path: path() })
+            }
+        }
+        PriorAdmission::Refused(refusal) => Err(refusal),
+    }
+}
+
 pub use plan::Plan;
 pub use plan::confirmed::{ConfirmedPlan, confirm};
 pub use plan::identity::{DeclaredIdentity, WriteIdentity};
 pub use plan::refusal::Refusal;
-pub use plan::step::{Access, PropertyValue, Step, StepKind};
+pub use plan::step::{Access, PropertyValue, Step, StepKind, TableWriteIntent};
 pub use report_value::Report;
 
 use diskedit_core::fingerprint::Fingerprint;
@@ -73,6 +124,7 @@ pub struct OccupancySnapshot {
     pub scope: OccupancyScope,
     pub occupancy: Occupancy,
     pub partition: Option<PartitionUsageFacts>,
+    pub extra_partitions: Vec<PartitionUsageFacts>,
 }
 
 /// 计划期占用结论的探测对象。

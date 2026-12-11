@@ -28,8 +28,6 @@ pub struct Plan {
     steps: Vec<Step>,
     digest: [u8; 32],
     identity: Option<Fingerprint>,
-    /// 跨次重跑稳定的请求摘要；没有时为 `None`，记录退回使用完整摘要。
-    request: Option<[u8; 32]>,
     /// 计划期的占用现场；`None` 表示这份计划没有采集占用（不适用），
     /// 与探测读不出的 [`crate::platform::Occupancy::Unknown`] 不同。
     occupancy: Option<OccupancySnapshot>,
@@ -77,7 +75,6 @@ impl Plan {
             steps,
             digest,
             identity: Some(identity),
-            request: None,
             occupancy: None,
             stamp,
             geometry: Vec::new(),
@@ -91,7 +88,6 @@ impl Plan {
             steps,
             digest,
             identity: None,
-            request: None,
             occupancy: None,
             stamp: None,
             geometry: Vec::new(),
@@ -113,17 +109,10 @@ impl Plan {
             steps,
             digest,
             identity: Some(identity),
-            request: None,
             occupancy: None,
             stamp: None,
             geometry: Vec::new(),
         })
-    }
-
-    /// 绑定跨次稳定的请求摘要；记录用它判断能否续跑。
-    pub fn with_request_digest(mut self, request: [u8; 32]) -> Self {
-        self.request = Some(request);
-        self
     }
 
     /// 绑定计划期的占用现场；执行层在写表前据此比对。
@@ -142,13 +131,9 @@ impl Plan {
         &self.steps
     }
 
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
-    }
-
-    /// 记录的比对值：优先请求摘要，否则完整计划摘要。
+    /// 记录的续跑摘要，不包含会被数据步骤改变的写前取样。
     pub fn request_digest(&self) -> [u8; 32] {
-        self.request.unwrap_or(self.digest)
+        super::digest::request_digest(self.identity, &self.steps)
     }
 
     pub fn identity(&self) -> Option<Fingerprint> {
@@ -192,7 +177,7 @@ impl Plan {
 /// 区间；会改写目标字节的步骤不声明区间，计划就说不清这一步要写到哪里。三者都
 /// 在计划成形处拒绝。是否“改写目标字节”只由 `Access::writes_target_bytes` 判定，
 /// 这里不再维护第二份变体清单。
-fn validate_steps(steps: &[Step]) -> Result<(), super::super::Refusal> {
+pub(crate) fn validate_steps(steps: &[Step]) -> Result<(), super::super::Refusal> {
     if steps.is_empty() {
         return Err(super::super::Refusal::PlanEmpty);
     }

@@ -11,15 +11,14 @@ use diskedit_core::table::relocate::{self, ChunkSpan};
 
 use super::digest::{Hasher, read_region};
 use super::transaction::{Commit, RelocateSession};
-use super::{ExecError, FailureKind, Outcome, WriteChannel};
+use super::{ExecError, Outcome, WriteChannel, failure};
 use crate::app::decide::plan::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::{Platform, TargetHandle};
+use diskedit_core::record::RelocationSpec;
 
 /// 读原像与摘要时分段大小。
 const CHUNK: usize = 1 << 20;
-/// 意图帧的格式标记。
-const SPEC_MAGIC: &[u8] = b"diskedit-relocate-v1";
 /// NTFS 引导扇区里 `HiddenSectors` 的偏移。
 const NTFS_HIDDEN_SECTORS_OFFSET: usize = 0x1c;
 /// NTFS 引导扇区里卷总扇区数的偏移（64 位）。
@@ -30,6 +29,14 @@ const NTFS_OEM_ID: &[u8; 8] = b"NTFS    ";
 const BOOT_SIGNATURE_OFFSET: usize = 510;
 /// 能容纳 NTFS 引导扇区的最小扇区字节数。
 const BOOT_SECTOR_MIN: u64 = 512;
+
+pub(super) fn run_plan(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+) -> Result<Option<String>, (ExecError, bool)> {
+    execute(platform, target, plan)
+}
 
 /// 执行一份搬移/复制计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
@@ -60,6 +67,29 @@ fn execute(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<Option<String>, (ExecError, bool)> {
+    // 本函数只取首条表步与首条数据步，其余步骤会被静默忽略；决定层已保证搬移计划
+    // 至多一条数据步与一条表步，这里再用仅 debug/test 生效的断言自证这条不变量。
+    debug_assert!(
+        plan.steps()
+            .iter()
+            .filter(|step| matches!(step.kind, StepKind::WriteTable { .. }))
+            .count()
+            <= 1,
+        "a relocation plan must contain at most one table write step; the first would be \
+         executed and the rest silently ignored"
+    );
+    debug_assert!(
+        plan.steps()
+            .iter()
+            .filter(|step| matches!(
+                step.kind,
+                StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
+            ))
+            .count()
+            <= 1,
+        "a relocation plan must contain at most one data step; the first would be executed and \
+         the rest silently ignored"
+    );
     let (table_index, table) = plan
         .steps()
         .iter()
@@ -123,19 +153,34 @@ fn execute(
             false,
         ));
     }
-    let spec = spec_bytes(&data, sector_size, handle.len());
+    let spec = RelocationSpec {
+        resumable: data.resumable,
+        source_lba: data.source_lba,
+        sectors: data.sectors,
+        dest_lba: data.dest_lba,
+        chunk: data.chunk,
+        sector_size,
+        disk_len: handle.len(),
+    }
+    .encode();
     let (mut session, recorded) =
-        RelocateSession::prepare(platform, plan.identity(), plan.digest(), &spec)?;
+        RelocateSession::prepare(platform, plan.identity(), plan.request_digest(), &spec)?;
+    // 接手了盘上既有记录（意图/进度/原像任一帧）只说明上一次运行可能已经写过目标：
+    // 意图帧在写前闸之前就落盘，因此记录存在本身不能证明目标未被写；进度帧/原像帧
+    // 则对应此前的实际写入。故接手即按"可能已写"算。
+    let continued = session.adopted();
+    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
+    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
+    let fail = |error: ExecError| (error, continued);
     // 数据步与表步都会写目标字节：搬第一块之前过同一道写前重验闸。
     let pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(sector_size))
-        .map_err(|error| (error, false))?;
+        .map_err(fail)?;
 
     let layout =
         relocate::layout(data.sectors, sector_size, data.shift, data.chunk).ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the chunk layout is degenerate".to_owned()),
-                false,
-            )
+            fail(ExecError::InvalidPlan(
+                "the chunk layout is degenerate".to_owned(),
+            ))
         })?;
     let spans = layout.spans(data.source_lba);
     let total = u64::try_from(spans.len()).expect("块数可表示");
@@ -143,10 +188,9 @@ fn execute(
     let mut cursor = 0u64;
     if let Some((recorded_cursor, recorded_digest)) = recorded {
         if recorded_cursor > total {
-            return Err((
-                ExecError::Record("the record's chunk cursor is past the job's end".to_owned()),
-                false,
-            ));
+            return Err(fail(ExecError::Record(
+                "the record's chunk cursor is past the job's end".to_owned(),
+            )));
         }
         let mut prefix = Hasher::new();
         hash_prefix(
@@ -156,7 +200,8 @@ fn execute(
             sector_size,
             data.shift,
             &mut prefix,
-        )?;
+        )
+        .map_err(|(error, _)| fail(error))?;
         match relocate::resume(Some((recorded_cursor, recorded_digest)), prefix.finish()) {
             relocate::Resume::Start => cursor = 0,
             relocate::Resume::Continue { cursor: at } => cursor = at,
@@ -164,44 +209,37 @@ fn execute(
                 let overlaps =
                     relocate::relocation_overlaps(data.shift.unsigned_abs(), data.sectors);
                 if overlaps {
-                    return Err((
-                        ExecError::Record(
-                            "the target prefix does not match the record's written prefix; a \
-                             self-overlapping move cannot restart without rereading overwritten \
-                             source bytes — inspect and release the record"
-                                .to_owned(),
-                        ),
-                        false,
-                    ));
+                    return Err(fail(ExecError::Record(
+                        "the target prefix does not match the record's written prefix; a \
+                         self-overlapping move cannot restart without rereading overwritten \
+                         source bytes — inspect and release the record"
+                            .to_owned(),
+                    )));
                 }
                 cursor = 0;
             }
         }
     }
     if session.table_registered() && cursor < total {
-        return Err((
-            ExecError::Record(
-                "the record already holds table preimages but the copy is not finished".to_owned(),
-            ),
-            false,
-        ));
+        return Err(fail(ExecError::Record(
+            "the record already holds table preimages but the copy is not finished".to_owned(),
+        )));
     }
 
     // 两处引导扇区在任何目标写入之前核对：签名不符就按计划不自洽拒绝，
     // 新起点也无法放进 `HiddenSectors` 字段时同样拒绝。
     let hidden = if data.ntfs_hidden && cursor < total {
-        Some(hidden_sectors_plan(
-            &data,
-            sector_size,
-            cursor,
-            &spans,
-            handle.as_mut(),
-        )?)
+        Some(
+            hidden_sectors_plan(&data, sector_size, cursor, &spans, handle.as_mut())
+                .map_err(|(error, _)| fail(error))?,
+        )
     } else {
         None
     };
 
-    let mut wrote = false;
+    // 写阶段：续跑记录说明目标上可能已有上一次运行写下的块，`wrote` 的初值因此
+    // 取 `continued`，此后本会话每写成一笔再置真。
+    let mut wrote = continued;
     if cursor < total {
         let data_number = u64::try_from(data_index).expect("步骤号可表示");
         let token = session
@@ -225,19 +263,23 @@ fn execute(
             sector_size,
             data.shift,
             &mut rolling,
-        )?;
+        )
+        .map_err(|(error, _)| (error, wrote))?;
         for (index, span) in spans.iter().enumerate().skip(usize_from(cursor)) {
-            let source = lba_region(span.first_lba, span.len_lba, sector_size)?;
-            let destination = shifted(span, data.shift, sector_size)?;
+            let source = lba_region(span.first_lba, span.len_lba, sector_size)
+                .map_err(|(error, _)| (error, wrote))?;
+            let destination =
+                shifted(span, data.shift, sector_size).map_err(|(error, _)| (error, wrote))?;
             let mut bytes = channel
                 .read_exact(source.start(), usize_from(source.len()))
                 .map_err(|error| (error, wrote))?;
             if let Some(hidden) = &hidden {
                 patch_hidden_sectors(&mut bytes, span, sector_size, hidden);
             }
-            channel
-                .write(destination, &bytes)
-                .map_err(|error| (error, wrote))?;
+            channel.write(destination, &bytes).map_err(|error| {
+                let uncertain = error.may_have_written();
+                (error, wrote || uncertain)
+            })?;
             wrote = true;
             rolling.update(&bytes);
             if data.resumable {
@@ -278,7 +320,10 @@ fn execute(
     for segment in segments {
         channel
             .write(segment.region, &segment.bytes)
-            .map_err(|error| (error, wrote))?;
+            .map_err(|error| {
+                let uncertain = error.may_have_written();
+                (error, wrote || uncertain)
+            })?;
         wrote = true;
     }
     channel.barrier().map_err(|error| (error, wrote))?;
@@ -366,9 +411,6 @@ fn data_step(plan: &ConfirmedPlan, sector_size: u64) -> Result<DataStep, (ExecEr
             | StepKind::VerifyRecord { .. }
             | StepKind::ScanRecords
             | StepKind::WriteTable { .. }
-            | StepKind::AddPartition { .. }
-            | StepKind::DeletePartition { .. }
-            | StepKind::ResizePartition { .. }
             | StepKind::SetProperty { .. }
             | StepKind::MakeFilesystem { .. }
             | StepKind::GrowFilesystem { .. }
@@ -403,9 +445,6 @@ fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
         | StepKind::ListRecords
         | StepKind::VerifyRecord { .. }
         | StepKind::ScanRecords
-        | StepKind::AddPartition { .. }
-        | StepKind::DeletePartition { .. }
-        | StepKind::ResizePartition { .. }
         | StepKind::SetProperty { .. }
         | StepKind::MakeFilesystem { .. }
         | StepKind::GrowFilesystem { .. }
@@ -615,40 +654,4 @@ fn hash_prefix_in_channel(
 
 fn usize_from(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-/// 序列化本次搬移的几何快照，写进意图帧；续跑要求逐字节相符。
-fn spec_bytes(data: &DataStep, sector_size: u64, disk_len: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SPEC_MAGIC.len() + 1 + 6 * 8);
-    out.extend_from_slice(SPEC_MAGIC);
-    out.push(u8::from(data.resumable));
-    for value in [
-        data.source_lba,
-        data.sectors,
-        data.dest_lba,
-        data.chunk,
-        sector_size,
-        disk_len,
-    ] {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out
-}
-
-/// 把执行错误归档为可报告的终态。
-fn failure(error: ExecError, wrote: bool) -> Outcome {
-    if wrote {
-        return Outcome::needs_recovery(error.to_string());
-    }
-    let kind = match &error {
-        ExecError::Unsupported(_) => FailureKind::Unsupported,
-        ExecError::Record(_)
-        | ExecError::IdentityChanged(_)
-        | ExecError::InvalidPlan(_)
-        | ExecError::Occupied(_)
-        | ExecError::UsageUnknown(_) => FailureKind::Refused,
-        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
-        ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
-    };
-    Outcome::unwritten(kind, error.to_string())
 }

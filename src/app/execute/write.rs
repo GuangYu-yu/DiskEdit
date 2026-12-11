@@ -143,12 +143,19 @@ impl<'a> WriteChannel<'a> {
         let mut offset = region.start();
         let mut written_bytes = 0;
         while written_bytes < bytes.len() {
-            let written = self
-                .target
-                .write_at(offset, &bytes[written_bytes..])
-                .map_err(ExecError::from)?;
+            let written = match self.target.write_at(offset, &bytes[written_bytes..]) {
+                Ok(written) => written,
+                // 本区段尚未写出字节才能说"没写"；已有进度时任何失败都意味着
+                // 盘面已被部分改写，包括这次调用自身没有写出字节的错误。
+                Err(error) if written_bytes == 0 => {
+                    return Err(ExecError::Io(error.to_string()));
+                }
+                Err(error) => return Err(ExecError::WriteUncertain(error.to_string())),
+            };
+            // 零进展本身就是异常；即使本区段尚未写出字节，也无法确认磁盘状态，
+            // 按不可确认处理。
             if written == 0 {
-                return Err(ExecError::Io(format!(
+                return Err(ExecError::WriteUncertain(format!(
                     "zero progress writing at {}",
                     offset
                 )));

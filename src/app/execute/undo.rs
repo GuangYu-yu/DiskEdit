@@ -10,14 +10,12 @@
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{
-    CleanupPermit, Disposition, Frame, FrameKind, RecoveryExpectation, recover,
-};
+use diskedit_core::record::{CleanupPermit, Disposition, Frame, RecoveryExpectation, recover};
 use diskedit_core::region::Region;
 
 use super::transaction::LOCK_FILE;
-use super::{ExecError, FailureKind, Outcome};
-use crate::app::decide::{ConfirmedPlan, StepKind};
+use super::{ExecError, Outcome, failure};
+use crate::app::decide::ConfirmedPlan;
 use crate::app::observe::RecoverMode;
 use crate::app::observe::records::{RECORD_FILE, hex16};
 use crate::platform::{Platform, TargetHandle, TargetIo};
@@ -35,7 +33,16 @@ fn execute(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<Outcome, (ExecError, bool)> {
-    let mode = mode_of(plan)?;
+    let mode = plan
+        .steps()
+        .iter()
+        .find_map(|step| step.kind.recovery_mode())
+        .ok_or_else(|| {
+            (
+                ExecError::InvalidPlan("the plan has no recovery step".to_owned()),
+                false,
+            )
+        })?;
     match mode {
         RecoverMode::Undo | RecoverMode::ReplayTableOnly => {}
         RecoverMode::Release { .. } => {
@@ -58,12 +65,23 @@ fn execute(
     rollback(
         platform,
         target,
-        &site.file,
-        bytes,
-        identity,
+        plan,
+        Recorded {
+            file: &site.file,
+            bytes,
+            identity,
+            total_bytes,
+        },
         mode,
-        total_bytes,
     )
+}
+
+/// 锁内读到的记录与其绑定事实。
+struct Recorded<'a> {
+    file: &'a Path,
+    bytes: Vec<u8>,
+    identity: Fingerprint,
+    total_bytes: u64,
 }
 
 /// 锁内现场：记录目录、记录文件与记录字节。回放与放弃共用这一段准入。
@@ -117,50 +135,19 @@ pub(super) fn prepare(
     })
 }
 
-pub(super) fn mode_of(plan: &ConfirmedPlan) -> Result<RecoverMode, (ExecError, bool)> {
-    plan.steps()
-        .iter()
-        .find_map(|step| match &step.kind {
-            StepKind::RecoverRecords { mode } => Some(*mode),
-            StepKind::Inspect
-            | StepKind::Check { .. }
-            | StepKind::ListRecords
-            | StepKind::VerifyRecord { .. }
-            | StepKind::ScanRecords
-            | StepKind::WriteTable { .. }
-            | StepKind::AddPartition { .. }
-            | StepKind::DeletePartition { .. }
-            | StepKind::ResizePartition { .. }
-            | StepKind::SetProperty { .. }
-            | StepKind::MakeFilesystem { .. }
-            | StepKind::GrowFilesystem { .. }
-            | StepKind::ShrinkFilesystem { .. }
-            | StepKind::RebuildSwap { .. }
-            | StepKind::GrowFilesystemOnline { .. }
-            | StepKind::ShrinkFilesystemOnline { .. }
-            | StepKind::CopyPartition { .. }
-            | StepKind::LvmPvShrink { .. }
-            | StepKind::LvmGrowChain { .. }
-            | StepKind::MovePartition { .. }
-            | StepKind::RefreshKernelView { .. } => None,
-        })
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the plan has no recovery step".to_owned()),
-                false,
-            )
-        })
-}
-
 fn rollback(
     platform: &dyn Platform,
     target: &Path,
-    file: &Path,
-    bytes: Vec<u8>,
-    identity: Fingerprint,
+    plan: &ConfirmedPlan,
+    recorded: Recorded<'_>,
     mode: RecoverMode,
-    total_bytes: u64,
 ) -> Result<Outcome, (ExecError, bool)> {
+    let Recorded {
+        file,
+        bytes,
+        identity,
+        total_bytes,
+    } = recorded;
     match recover(&bytes, RecoveryExpectation::new(identity, total_bytes)) {
         // 文件存在而字节为空：不是"没有记录"，其布局与目标身份都读不出来。
         Disposition::Absent => Err((
@@ -170,7 +157,8 @@ fn rollback(
             )),
             false,
         )),
-        // `permit` 由恢复器在证明目标未被写后签发；这里只能凭它跳过回写。
+        // `permit` 只在记录末帧已是已提交终态时由恢复器签发：事务已写完，只差
+        // 清理记录文件；这里凭它跳过回写。
         Disposition::Discard { permit, .. } => {
             discard(platform, file, &bytes, permit).map_err(|error| (error, false))?;
             Ok(Outcome::completed())
@@ -184,6 +172,9 @@ fn rollback(
         )),
         Disposition::Manual { why } => Err((ExecError::Record(why.to_string()), false)),
         Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
+            // 判定层已按同一份事实判过准入；持锁后只核对事实未变，不重新分类。
+            super::preflight::verify_occupancy(platform, target, plan)
+                .map_err(|error| (error, false))?;
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
@@ -215,8 +206,8 @@ fn rollback(
                     false,
                 ));
             }
-            // 能证明目标未写的空原像记录，恢复器已判成 `Discard`；走到这里的空
-            // 原像记录无法证明目标未被写，不能静默清掉。
+            // 恢复器只把末帧已提交的记录判成 `Discard`；走到这里的空原像记录
+            // 无法证明目标未被写，不能静默清掉。
             if items.is_empty() {
                 return Err((
                     ExecError::Record(
@@ -274,13 +265,11 @@ struct Preimage {
 /// 从记录帧里取出表写步骤登记的原像。
 ///
 /// 不可逆帧来自文件系统或数据搬移步骤：它们的区间即使携带写后字节，也不是表区
-/// 原像，回放时必须跳过。合法性由 core 的同一条谓词判定。
+/// 原像，回放时必须跳过。哪些帧算可回滚原像、每段原像是否合法，都由 core 的
+/// 同一条判据给出。
 fn preimages(frames: &[Frame]) -> Result<Vec<Preimage>, ExecError> {
     let mut out = Vec::new();
-    for frame in frames
-        .iter()
-        .filter(|frame| frame.kind == FrameKind::Preimage && !frame.irreversible)
-    {
+    for frame in frames.iter().filter(|frame| frame.is_restorable_preimage()) {
         for region in &frame.regions {
             if region.data.is_empty() {
                 continue;
@@ -554,9 +543,10 @@ fn restore<P: TargetIo + ?Sized>(
                 wrote,
             ));
         }
-        channel
-            .write(item.region, wanted)
-            .map_err(|error| (error, wrote))?;
+        channel.write(item.region, wanted).map_err(|error| {
+            let uncertain = error.may_have_written();
+            (error, wrote || uncertain)
+        })?;
         wrote = true;
         patches.push((offset, wanted.to_vec()));
     }
@@ -613,24 +603,6 @@ fn clear(platform: &dyn Platform, file: &Path, expected: &[u8]) -> Result<(), Ex
     }
     platform.remove_record(file)?;
     Ok(())
-}
-
-/// 把执行错误归档为可报告的终态。
-pub(super) fn failure(error: ExecError, wrote: bool) -> Outcome {
-    if wrote {
-        return Outcome::needs_recovery(error.to_string());
-    }
-    let kind = match &error {
-        ExecError::Unsupported(_) => FailureKind::Unsupported,
-        ExecError::Record(_)
-        | ExecError::IdentityChanged(_)
-        | ExecError::InvalidPlan(_)
-        | ExecError::Occupied(_)
-        | ExecError::UsageUnknown(_) => FailureKind::Refused,
-        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
-        ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
-    };
-    Outcome::unwritten(kind, error.to_string())
 }
 
 #[cfg(test)]

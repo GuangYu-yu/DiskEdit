@@ -174,9 +174,9 @@ fn every_refusal_variant_is_registered_and_maps_to_a_non_success_code() {
     assert!(errors.is_empty(), "退出码映射回潮：{errors:?}");
 }
 
-/// 四种计划成形期的自洽拒绝必须各说各的，不能共用一条"计划不一致"的文案。
+/// 计划成形期的自洽拒绝必须各说各的，不能共用一条"计划不一致"的文案。
 #[test]
-fn the_four_plan_shape_refusals_are_distinguishable() {
+fn the_plan_shape_refusals_are_distinguishable() {
     let cases = [
         (Refusal::PlanEmpty, "empty"),
         (Refusal::PlanMultipleLvmSteps, "more than one LVM step"),
@@ -187,7 +187,7 @@ fn the_four_plan_shape_refusals_are_distinguishable() {
     for (refusal, marker) in cases {
         let text = refusal.describe();
         assert!(text.contains(marker), "文案应点名成因 {marker:?}：{text}");
-        assert!(texts.insert(text), "四种计划成因的文案不得重复");
+        assert!(texts.insert(text), "计划成因的文案不得重复");
         assert_eq!(
             exit::exit_of_refusal(&refusal),
             exit::INTERNAL,
