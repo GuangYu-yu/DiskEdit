@@ -352,7 +352,7 @@ impl crate::platform::MountControl for FakePlatform {
     }
 }
 
-impl crate::platform::CarrierHost for FakePlatform {
+impl crate::platform::HostEnvironment for FakePlatform {
     fn carrier(&self) -> PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
         Ok(None)
     }
@@ -375,11 +375,6 @@ impl crate::platform::CarrierHost for FakePlatform {
         self.temp
             .clone()
             .ok_or_else(|| PlatformError::not_supported("no temp"))
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
     }
 }
 

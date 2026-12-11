@@ -258,7 +258,7 @@ impl crate::platform::MountControl for WindowsPlatform {
     }
 }
 
-impl crate::platform::CarrierHost for WindowsPlatform {
+impl crate::platform::HostEnvironment for WindowsPlatform {
     fn carrier(
         &self,
     ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
@@ -292,13 +292,10 @@ impl crate::platform::CarrierHost for WindowsPlatform {
             name.push_str(&format!("{byte:02x}"));
         }
         let path = std::env::temp_dir().join(name);
+        // 本平台没有属主/组/其他位语义，`create_dir_all` 给出的默认 ACL 就是终态：
+        // 这里不为对齐 posix 位权而强行收紧，调用方也不应再追加收敛。
         std::fs::create_dir_all(&path).map_err(|error| PlatformError::io(&path, error))?;
         Ok(path)
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // Windows 没有同一套属主/组/其他位语义；默认 ACL 即当前行为，不做位收敛。
-        Ok(())
     }
 }
 

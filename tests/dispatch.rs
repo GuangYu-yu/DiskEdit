@@ -238,7 +238,7 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
     }
 }
 
-impl diskedit::platform::CarrierHost for ReadOnlyHost {
+impl diskedit::platform::HostEnvironment for ReadOnlyHost {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -259,11 +259,6 @@ impl diskedit::platform::CarrierHost for ReadOnlyHost {
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Err(unwired())
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 测试替身不落盘，没有目录位可收敛。
-        Ok(())
     }
 }
 

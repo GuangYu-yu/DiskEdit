@@ -329,7 +329,7 @@ impl diskedit::platform::MountControl for Memory {
     }
 }
 
-impl diskedit::platform::CarrierHost for Memory {
+impl diskedit::platform::HostEnvironment for Memory {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -350,11 +350,6 @@ impl diskedit::platform::CarrierHost for Memory {
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/tmp"))
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
     }
 }
 

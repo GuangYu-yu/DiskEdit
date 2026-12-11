@@ -17,7 +17,7 @@ const ROLE_FILES: &[(&str, &str)] = &[
     ("MountControl", "mount.rs"),
     ("ToolRunner", "tools.rs"),
     ("RecordStore", "record.rs"),
-    ("CarrierHost", "carrier/mod.rs"),
+    ("HostEnvironment", "host.rs"),
 ];
 
 fn manifest_dir() -> PathBuf {
@@ -133,11 +133,11 @@ fn the_linux_role_guard_rejects_synthetic_duplicates_and_wrong_owners() {
     let mut duplicate = valid.clone();
     duplicate.push((
         "target.rs".to_owned(),
-        "impl CarrierHost for LinuxPlatform {}".to_owned(),
+        "impl HostEnvironment for LinuxPlatform {}".to_owned(),
     ));
     let errors = linux_role_violations(&duplicate);
     assert_eq!(errors.len(), 1, "{errors:#?}");
-    assert!(errors[0].contains("CarrierHost"), "{}", errors[0]);
+    assert!(errors[0].contains("HostEnvironment"), "{}", errors[0]);
     assert!(errors[0].contains("target.rs"), "{}", errors[0]);
 
     let mut wrong_owner = valid;
@@ -145,11 +145,11 @@ fn the_linux_role_guard_rejects_synthetic_duplicates_and_wrong_owners() {
         .iter_mut()
         .find(|(path, _)| path == "target.rs")
         .expect("TargetIo 登记项");
-    target.1 = "impl CarrierHost for LinuxPlatform {}".to_owned();
+    target.1 = "impl HostEnvironment for LinuxPlatform {}".to_owned();
     let errors = linux_role_violations(&wrong_owner);
     assert!(
         errors.len() >= 2,
-        "TargetIo 丢失与 CarrierHost 错主都应报：{errors:#?}"
+        "TargetIo 丢失与 HostEnvironment 错主都应报：{errors:#?}"
     );
 }
 

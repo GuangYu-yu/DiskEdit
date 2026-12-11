@@ -357,7 +357,7 @@ macro_rules! unsupported_platform {
             }
         }
 
-        impl $crate::platform::CarrierHost for $ty {
+        impl $crate::platform::HostEnvironment for $ty {
             fn carrier(
                 &self,
             ) -> $crate::platform::PlatformResult<Option<Box<dyn $crate::platform::Carrier>>> {
@@ -401,16 +401,6 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no temporary-directory backend in this build"
-                )))
-            }
-
-            fn restrict_directory(
-                &self,
-                _path: &std::path::Path,
-            ) -> $crate::platform::PlatformResult<()> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no directory-permission backend in this build"
                 )))
             }
         }
@@ -1018,9 +1008,18 @@ pub trait MountControl: PlatformRole {
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf>;
 }
 
-/// CarrierHost 角色端口。
-pub trait CarrierHost: PlatformRole {
+/// 宿主环境能力端口。
+///
+/// 这个角色描述的是**宿主环境**：一组目录生命周期操作（建立、删除空目录、递归删除、
+/// 建立带唯一后缀的临时目录），外加一个载体入口。`carrier()` 是其中唯一与载体相关的
+/// 能力——本机就能完成操作的宿主返回 `None`，其余方法照常实现。角色名取"宿主环境"
+/// 而不是"载体"，正因为不提供载体的宿主（如 Windows）也必须实现这些目录操作：把
+/// 整组能力叫成载体，会让"没有载体"看起来像"没有宿主目录能力"。
+pub trait HostEnvironment: PlatformRole {
     /// 当前配置的虚拟机载体；未配置或本平台不提供时为 `None`。
+    ///
+    /// 不提供载体的宿主必须返回 `None`，而不是报不支持：`None` 就是"走本机路径"，
+    /// 调用方据此正常继续。目录相关方法不随这里的结果增减。
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>>;
 
     /// 递归建立目录。
@@ -1034,19 +1033,16 @@ pub trait CarrierHost: PlatformRole {
     fn remove_directory_tree(&self, path: &Path) -> PlatformResult<()>;
 
     /// 建立一个宿主临时目录，名字带 `tag` 且不与其他调用冲突。
-    fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf>;
-
-    /// 把目录收敛到只对属主可访问。
     ///
-    /// 能力口，不提供默认实现：每个宿主必须显式表态——有属主/组/其他位语义的
-    /// 平台收敛到位权；没有同一套语义的平台写明保持平台默认 ACL。静默默认成功会
-    /// 让临时目录的属主隔离承诺在新平台上无声退化。
-    fn restrict_directory(&self, path: &Path) -> PlatformResult<()>;
+    /// 无条件后置条件：返回的目录在平台有属主/组/其他位语义时**已经**是仅属主可访问，
+    /// 否则保持平台默认 ACL。实现必须在建立时就带上这个模式，而不是先建再收敛；
+    /// 因此调用方拿到路径后无需、也不应再做权限收敛。
+    fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf>;
 }
 
 /// 完整宿主端口；需要同时驱动多种平台能力的入口使用它，其他调用方按角色收窄。
 pub trait Platform:
-    RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl + CarrierHost
+    RecordStore + ToolRunner + TargetIo + OccupancyProbe + MountControl + HostEnvironment
 {
 }
 
@@ -1058,14 +1054,14 @@ pub trait Platform:
 // ③ 清理失败不上报；"清理失败可以忽略"这个决定只在这两个入口做一次。需要知道删除
 //    结果的调用点仍直接走端口方法。
 
-/// 尽力删除一个空临时目录；经端口 [`CarrierHost::remove_directory`] 删除。
-pub fn remove_empty_directory_best_effort(platform: &dyn CarrierHost, path: &Path) {
+/// 尽力删除一个空临时目录；经端口 [`HostEnvironment::remove_directory`] 删除。
+pub fn remove_empty_directory_best_effort(platform: &dyn HostEnvironment, path: &Path) {
     drop(platform.remove_directory(path));
 }
 
-/// 尽力删除一棵临时目录树；经端口 [`CarrierHost::remove_directory_tree`] 删除，用于整棵
+/// 尽力删除一棵临时目录树；经端口 [`HostEnvironment::remove_directory_tree`] 删除，用于整棵
 /// 自有临时根的清理。
-pub fn remove_tree_best_effort(platform: &dyn CarrierHost, path: &Path) {
+pub fn remove_tree_best_effort(platform: &dyn HostEnvironment, path: &Path) {
     drop(platform.remove_directory_tree(path));
 }
 

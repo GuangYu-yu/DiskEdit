@@ -26,7 +26,7 @@ fn every_port_default_body_is_a_registered_convenience() {
     assert_eq!(
         roles,
         [
-            "CarrierHost",
+            "HostEnvironment",
             "MountControl",
             "OccupancyProbe",
             "RecordStore",

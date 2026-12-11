@@ -336,7 +336,7 @@ impl diskedit::platform::MountControl for Fake {
     }
 }
 
-impl diskedit::platform::CarrierHost for Fake {
+impl diskedit::platform::HostEnvironment for Fake {
     fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
         let Some(report) = self.carrier.lock().unwrap().clone() else {
             return Ok(None);
@@ -359,11 +359,6 @@ impl diskedit::platform::CarrierHost for Fake {
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/tmp"))
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
     }
 }
 
@@ -1563,7 +1558,7 @@ impl diskedit::platform::MountControl for LivePlatform {
     }
 }
 
-impl diskedit::platform::CarrierHost for LivePlatform {
+impl diskedit::platform::HostEnvironment for LivePlatform {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
@@ -1584,11 +1579,6 @@ impl diskedit::platform::CarrierHost for LivePlatform {
 
     fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
         Ok(PathBuf::from("/tmp"))
-    }
-
-    fn restrict_directory(&self, _path: &Path) -> PlatformResult<()> {
-        // 内存替身不落盘，没有目录位可收敛。
-        Ok(())
     }
 }
 
