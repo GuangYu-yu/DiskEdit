@@ -40,7 +40,7 @@ The exclusive lock on a target is *advisory*: it constrains only processes that 
 
 ## GPT partition-table read boundary
 
-A table whose header declares more than 128 entries (`MAX_ENTRIES`) is refused outright: the observation layer treats such an entry array as out-of-range damage, and the core parser rejects each copy with `TooManyEntries`, so the read and edit command surfaces agree and a backup header claiming more is reported as well. The refusal exists so that an untrusted on-disk count never sizes a read or an allocation. Common tools create 128 entries (a 16 KiB array of 128-byte entries), but the specification only requires the array to be at least 16 KiB, so the count is not inherently 128; lifting the cap needs a separate read path and is out of scope here.
+The entry array is capped at 128 entries (`MAX_ENTRIES`). A table whose primary header declares more is refused as an out-of-range entry array, and the core parser validates against the same cap and reports `TooManyEntries`; `new` always creates 128 entries, so the tool never writes a larger table. The cap exists so that an untrusted on-disk count never sizes a read or an allocation. Common tools create 128 entries (a 16 KiB array of 128-byte entries), but the specification only requires the array to be at least 16 KiB, so the count is not inherently 128; this release does not raise the cap.
 
 ## Device identity boundary
 
