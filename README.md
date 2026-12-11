@@ -83,7 +83,7 @@ The target is edited in place; no new whole-disk copy is made. A relayout is a s
 - **Preview.** `--dry-run` prints the ranges, the filesystem step and any relocation plan, writes nothing and does not require `--yes`.
 - **Start alignment and the NTFS boot sector.** Whenever `move` — or a resize that relocates the partition — shifts an NTFS partition to a new start LBA, the hidden-sectors field at offset 0x1c of its VBR is rewritten to the new LBA, with a warning when the start no longer fits the 32-bit field. `resize` keeps the start where it is; `move :1 --start align` places the partition on the next 1 MiB boundary. A neighbour in the way is refused as a range overlap rather than relocated; MBR partitions cannot be moved at all.
 - **No force switch.** A shrink is refused before any table write when the filesystem cannot report a size below the request (the ext pre-check asks `resize2fs -P` for the minimum).
-- **128-entry GPT limit.** The GPT entry array is capped at 128 entries: a table whose header declares more is refused — both on read and on edit — instead of allocating from the count on disk. A standard GPT table has exactly 128 entries. See [the read boundary](docs/en/internals.md#gpt-partition-table-read-boundary).
+- **128-entry GPT limit.** A GPT whose entry array exceeds 128 entries is refused on both the read and edit paths rather than sized from the on-disk count; see [the read boundary](docs/en/internals.md#gpt-partition-table-read-boundary).
 
 ## Supported filesystems
 
