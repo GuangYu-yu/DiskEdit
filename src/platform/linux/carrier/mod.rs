@@ -21,7 +21,7 @@ pub const BUNDLE_ENV: &str = "DISKEDIT_VM_BUNDLE";
 ///
 /// 载体由本平台的 [`crate::platform::HostEnvironment::carrier`] 返回，因此
 /// `VmCarrier` 不必持有平台句柄：需要宿主能力时（如 `session::Disk::open` 里的
-/// [`crate::platform::host`]）取到的仍是同一个 `LinuxPlatform`，与调用方手里的
+/// [`crate::platform::host()`]）取到的仍是同一个 `LinuxPlatform`，与调用方手里的
 /// 句柄语义等价。
 pub fn from_environment() -> PlatformResult<Option<Box<dyn Carrier>>> {
     match manifest::Bundle::resolve()? {
@@ -75,7 +75,7 @@ pub(super) fn direct_io_matches(flags: i32) -> bool {
 ///
 /// 令牌随内核命令行进入来宾、双方只做一次相等比较，猜中它得不到额外权限，所以
 /// 不必走 `ToolRunner::entropy`：`VmCarrier` 只实现 `Carrier`，手上没有取熵端口，
-/// 为此去 [`crate::platform::host`] 绕一层并不换来更强的保证。
+/// 为此去 [`crate::platform::host()`] 绕一层并不换来更强的保证。
 fn carrier_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     use std::time::{SystemTime, UNIX_EPOCH};

@@ -18,6 +18,12 @@ pub const VERSION: u64 = 1;
 /// 一行帧的上限。
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// 宿主与 QEMU 之间的协议管道（子进程的 stdin/stdout），不是来宾磁盘。
+///
+/// 这条通道上的读写失败与目标设备无关，归因时用它当路径，避免把管道故障写成
+/// 某个磁盘的 I/O 错误。
+pub(super) const CHANNEL: &str = "<qemu protocol channel>";
+
 /// 写出一帧并立即刷新。
 pub fn emit(out: &mut impl Write, frame: &Value) -> std::io::Result<()> {
     serde_json::to_writer(&mut *out, frame)
@@ -212,14 +218,14 @@ fn wait_for(fd: RawFd, events: libc::c_short, deadline: Instant) -> std::io::Res
 fn wait_error(error: std::io::Error, timeout: Duration) -> PlatformError {
     if error.kind() == ErrorKind::TimedOut {
         PlatformError::io(
-            Path::new("carrier"),
+            Path::new(CHANNEL),
             std::io::Error::new(
                 ErrorKind::TimedOut,
                 format!("no carrier frame within {} ms", timeout.as_millis()),
             ),
         )
     } else {
-        PlatformError::io(Path::new("carrier"), error)
+        PlatformError::io(Path::new(CHANNEL), error)
     }
 }
 
