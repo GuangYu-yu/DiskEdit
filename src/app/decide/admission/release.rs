@@ -9,6 +9,9 @@
 //! 序列/长度代次无法认证时——`PayloadCrc`、`ShortPayload`、`Frames`、
 //! `GenerationMismatch`——归属已核对，只是可回放的区间无法枚举，属于显式传
 //! `--discard-replay` 即可释放的一组；能确认是外来布局的记录同样可以显式释放。
+//! 唯一的免 waiver 例外是一个帧都没有的记录（`NoIntentFrame`）：布局、身份与
+//! 长度代次全部可核对，但里面没有意图帧也没有原像，放弃不丢任何操作证据；
+//! undo/replay 仍拒绝它——无可回放内容。
 
 use diskedit_core::record::{Disposition, RecoveryExpectation};
 
@@ -196,6 +199,26 @@ mod tests {
             other
             @ (Decision::Report { .. } | Decision::Unchanged { .. } | Decision::Refuse(_)) => {
                 panic!("expected a release plan, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn releasing_a_frameless_record_needs_no_discard() {
+        // 0 帧记录不含任何操作证据（无意图帧、无原像）：放弃不丢东西，
+        // 无 --discard-replay 也放行——这是 4 条 CLI 测试钉住的基线契约。
+        let bytes = encode(&body(MIB), &[]).unwrap();
+        let decision = decide(
+            &snapshot(Some(bytes), Occupancy::Idle),
+            &request(Command::Release {
+                discard_replay: false,
+            }),
+        );
+        match decision {
+            Decision::Execute { .. } => {}
+            other
+            @ (Decision::Report { .. } | Decision::Unchanged { .. } | Decision::Refuse(_)) => {
+                panic!("expected a release plan for a frameless record, got {other:?}")
             }
         }
     }

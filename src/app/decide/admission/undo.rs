@@ -427,6 +427,21 @@ mod tests {
     }
 
     #[test]
+    fn a_frameless_record_is_refused_instead_of_cleaned_up() {
+        // 有 body、无帧的记录没有任何可回放内容：undo/replay 拒绝并保留记录，
+        // 不清理；`release` 对同一形态直接放行，见 release 的准入。
+        let bytes = encode(&body(MIB), &[]).unwrap();
+        let decision = decide(
+            &snapshot(Some(bytes), Occupancy::Idle),
+            &request(Command::Undo),
+        );
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = decision else {
+            panic!("expected a recovery refusal, got {decision:?}");
+        };
+        assert!(why.contains("no intent frame"), "{why}");
+    }
+
+    #[test]
     fn a_record_cut_inside_a_frame_is_refused_for_manual_inspection() {
         // 截断可能掩盖已经发生的目标写：不能自动清理，交给人工判断。
         let frames = [

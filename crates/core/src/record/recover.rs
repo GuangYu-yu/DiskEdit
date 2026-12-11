@@ -61,6 +61,11 @@ pub enum ManualReason {
     DifferentTarget,
     /// 记录声明的长度代次与当前目标不符，或为零。
     GenerationMismatch,
+    /// 记录可完整解码，却没有携带任何帧：只有登记头与记录体。
+    ///
+    /// 与 [`Self::Frames`] 分开列出：这条形态证明记录里没有任何操作证据，
+    /// 调用方要按命令分流（`release` 可直接放弃，undo/replay 仍拒绝）。
+    NoIntentFrame,
     /// 帧前缀自身不自洽。
     Frames(String),
 }
@@ -92,6 +97,7 @@ impl std::fmt::Display for ManualReason {
             Self::GenerationMismatch => {
                 f.write_str("record's length generation does not match the target")
             }
+            Self::NoIntentFrame => f.write_str("the record contains no intent frame"),
             Self::Frames(why) => f.write_str(why),
         }
     }
@@ -195,8 +201,10 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> Disposition {
         Some(frame) if frame.kind == FrameKind::Aborted => Disposition::Restore { frames },
         Some(frame) if frame.completed => Disposition::Resume { frames },
         Some(_) => Disposition::Restore { frames },
+        // 有 body、无帧：记录可完整解码但不含任何操作证据。用专条原因与坏帧
+        // 区分——release 据此直接放行，undo/replay 仍按 Manual 拒绝。
         None => Disposition::Manual {
-            why: ManualReason::Frames("the record contains no intent frame".to_owned()),
+            why: ManualReason::NoIntentFrame,
         },
     }
 }
@@ -570,7 +578,7 @@ mod tests {
             (
                 Vec::new(),
                 Disposition::Manual {
-                    why: ManualReason::Frames("the record contains no intent frame".to_owned()),
+                    why: ManualReason::NoIntentFrame,
                 },
             ),
             (

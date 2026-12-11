@@ -70,6 +70,10 @@ pub(crate) fn admit_release(
             | ManualReason::MalformedLength { .. }
             | ManualReason::PayloadTooLarge(_)
             | ManualReason::BodyCrc => Err(ReleaseBlock::Damaged(why)),
+            // 0 帧记录：布局、身份与代次都已核对，但记录里没有意图帧也没有
+            // 原像，放弃它不会丢任何操作证据，无需显式 waiver。undo/replay
+            // 仍按同一 Manual 结论拒绝——无可回放内容，见 undo 的回滚通路。
+            ManualReason::NoIntentFrame => Ok(()),
             // 载荷前缀可读、目标身份已核对；能回放的区间数无从枚举。
             ManualReason::PayloadCrc
             | ManualReason::ShortPayload { .. }
@@ -96,4 +100,32 @@ fn replayable_ranges(frames: &[Frame]) -> usize {
         .flat_map(|frame| &frame.regions)
         .filter(|preimage| !preimage.data.is_empty())
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frameless_record_needs_no_waiver_to_release() {
+        // 0 帧记录不含操作证据：无 --discard-replay 也放行（基线契约）。
+        let disposition = Disposition::Manual {
+            why: ManualReason::NoIntentFrame,
+        };
+        assert_eq!(admit_release(disposition, false), Ok(()));
+    }
+
+    #[test]
+    fn unreadable_frames_still_need_a_waiver_to_release() {
+        // 帧前缀不自洽仍是"可回放区间未知"：不给 waiver 不放行，别的 Manual
+        // 形态不得借 0 帧的通道漏过。
+        let disposition = Disposition::Manual {
+            why: ManualReason::Frames("frame at offset 64 has a bad CRC".to_owned()),
+        };
+        assert_eq!(
+            admit_release(disposition.clone(), false),
+            Err(ReleaseBlock::UnknownReplayableRanges)
+        );
+        assert_eq!(admit_release(disposition, true), Ok(()));
+    }
 }
