@@ -636,11 +636,22 @@ struct Drift {
 /// 缺失目标：旧版把读不到降级为成功 + 空列表，现行契约是拒绝（见 `contract.rs`
 /// 的缺失目标用例）。这不是回归，而是有意收紧；因此不能要求两侧相等，也不能
 /// 把断言放宽成"0 或 3 都行"。
-const DRIFTS: &[Drift] = &[Drift {
-    scenario: "records list on a missing target",
-    baseline: 0,
-    candidate: 3,
-}];
+///
+/// 不带 target 的 `records list`：扫描根取状态目录（`state_root`，无 `--root`
+/// 时的默认根）。旧版在状态目录缺失时同样降级为成功 + 空列表，现行契约要求
+/// 状态目录存在才列出，缺失即拒绝。
+const DRIFTS: &[Drift] = &[
+    Drift {
+        scenario: "records list on a missing target",
+        baseline: 0,
+        candidate: 3,
+    },
+    Drift {
+        scenario: "records list without a target",
+        baseline: 0,
+        candidate: 3,
+    },
+];
 
 /// 偏差上限：超过就说明对照正在失去约束力，必须重新审视而不是继续登记。
 const DRIFT_LIMIT: usize = 4;
