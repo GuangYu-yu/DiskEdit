@@ -99,6 +99,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             e2fsprogs xfsprogs btrfs-progs dosfstools exfatprogs ntfs-3g \
             f2fs-tools lvm2 util-linux kmod
+      # 仓库不带 Cargo.lock：先在线解析并取齐全部依赖（含索引），使测试内的
+      # 离线嵌套解析（tests/ui.rs 复用根 lock）与本次生成的 lock 完全一致。
+      - run: cargo fetch
       - name: 以 root 运行全部 target 并保留输出
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
