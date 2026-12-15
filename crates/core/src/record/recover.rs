@@ -3,11 +3,11 @@
 //! 目标身份、长度代次、载荷 CRC 与帧序列全部核对后才允许自动动作。恢复器不看
 //! 时钟、不读目标，结果只由记录字节与当前指纹决定。
 
-use super::codec::decode_body;
+use super::codec::{decode_body, push_frame};
 use super::frame::{Frame, FrameError, FrameKind};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
 use super::length_generation;
-use super::relocation::tail_is_resumable;
+use super::relocation::torn_tail_is_resumable;
 use super::{BODY_LEN, MAX_PAYLOAD_BYTES};
 use crate::fingerprint::Fingerprint;
 
@@ -142,9 +142,8 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> Disposition {
     let available = &bytes[HEADER_LEN..];
     let declared = header.payload_len as usize;
     if available.len() > MAX_PAYLOAD_BYTES as usize {
-        return needs_manual(ManualReason::PayloadTooLarge(
-            u32::try_from(available.len()).unwrap_or(u32::MAX),
-        ));
+        let len = u32::try_from(available.len()).unwrap_or(MAX_PAYLOAD_BYTES);
+        return needs_manual(ManualReason::PayloadTooLarge(len));
     }
     if available.len() < BODY_LEN {
         return needs_manual(ManualReason::ShortBody {
@@ -183,11 +182,12 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> Disposition {
         Err(why) => return needs_manual(ManualReason::Frames(why)),
     };
     if trailing > 0 {
-        // accepted-residual: D-TAIL — 头部声明的前缀整体受载荷 CRC 保护，前缀之后的
-        // 追加区不受它覆盖：一帧的长度字段损坏与写到一半的残尾在字节上不可区分。
-        // 只有可续跑的搬移记录从最后一个完整帧续跑（拷贝重做是幂等的），其后已落盘
-        // 的追加帧（包括提交帧）不会被看到；其他记录遇到不可认证的残尾整条转人工。
-        if tail_is_resumable(&frames) {
+        // accepted-residual: D-TAIL — 头部声明的前缀整体受载荷 CRC 保护；头长度
+        // 只覆盖初始前缀的记录还解析声明长度之后的字节，这部分不在载荷 CRC 范围内：
+        // 一帧的长度字段损坏与写到一半的残尾在字节上不可区分。只有可续跑的搬移记录从
+        // 最后一个完整帧续跑（拷贝重做是幂等的），残尾之后的完整帧（包括提交帧）
+        // 不会被看到；其他记录遇到残尾整条转人工。
+        if torn_tail_is_resumable(&frames) {
             return Disposition::Resume { frames };
         }
         return needs_manual(ManualReason::Frames(
@@ -243,17 +243,7 @@ fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, usize), String> {
                 });
             }
         };
-        let expected = u32::try_from(frames.len()).unwrap_or(u32::MAX);
-        if frame.seq != expected {
-            return Err(format!(
-                "frame sequence gap: expected {expected}, found {}",
-                frame.seq
-            ));
-        }
-        if frames.last().is_some_and(|prev| prev.kind.is_terminal()) {
-            return Err("frames follow a terminal frame".to_owned());
-        }
-        frames.push(frame);
+        push_frame(&mut frames, frame).map_err(|error| error.to_string())?;
         offset += used;
     }
     Ok((frames, 0))
@@ -534,8 +524,8 @@ mod tests {
 
     #[test]
     fn a_corrupt_appended_frame_with_complete_frames_after_it_needs_manual() {
-        // 前缀之后的追加帧中段损坏，其后仍有完整帧：不能当前缀回放/回滚，否则
-        // 后续步骤的写入会失去依据。恢复必须交人工处理并保留记录。
+        // 旧追加格式中，声明前缀之后的帧中段损坏，其后仍有完整帧：不能只按
+        // 声明前缀回放/回滚，否则后续步骤的写入会失去依据。恢复必须交人工处理并保留记录。
         let all = all_frames();
         let mut bytes = bytes_with(&all[..1]);
         let mut first = Vec::new();
@@ -649,22 +639,27 @@ mod tests {
 
     #[test]
     fn a_sequence_gap_is_needs_manual() {
-        let gap = vec![frame(1, FrameKind::Preimage, false)];
-        let bytes = bytes_with(&gap);
+        let gap = frame(1, FrameKind::Preimage, false);
+        let mut bytes = bytes_with(&[]);
+        bytes.extend_from_slice(&appended(&gap));
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            Disposition::Manual { .. }
+            Disposition::Manual {
+                why: ManualReason::Frames(_)
+            }
         ));
     }
 
     #[test]
     fn frames_after_terminal_are_needs_manual() {
-        let mut all = all_frames();
-        all.push(frame(3, FrameKind::Progress, true));
-        let bytes = bytes_with(&all);
+        let all = all_frames();
+        let mut bytes = bytes_with(&all);
+        bytes.extend_from_slice(&appended(&frame(3, FrameKind::Progress, true)));
         assert!(matches!(
             recover(&bytes, expectation(TARGET)),
-            Disposition::Manual { .. }
+            Disposition::Manual {
+                why: ManualReason::Frames(_)
+            }
         ));
     }
 
@@ -750,8 +745,8 @@ mod tests {
         assert!(matches!(plan, Disposition::Manual { .. }), "{plan:?}");
     }
 
-    // 追加区帧长度字段损坏与尾部撕裂在字节上不可区分；两者都不能跳过残片后
-    // 把后续字节当成已认证的完整事务。
+    // 旧追加格式中，声明长度外的帧长度字段损坏与尾部撕裂在字节上不可区分；
+    // 两者都不能跳过残片后把后续字节当成已认证的完整事务。
     #[test]
     fn a_corrupt_appended_frame_length_needs_manual_recovery() {
         let all = all_frames();
@@ -770,9 +765,9 @@ mod tests {
         crate::record::RelocationSpec {
             resumable: true,
             source_lba: 2048,
-            sectors: 4096,
+            sectors: 1024,
             dest_lba: 8192,
-            chunk: 64,
+            chunk: 64 * 512,
             sector_size: 512,
             disk_len: TOTAL,
         }
@@ -805,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_torn_tail_on_a_resumable_relocation_record_replays_from_the_last_complete_frame() {
-        // 搬移记录可续跑：残尾之后已落盘的追加帧看不到，但拷贝重做是幂等的，
+        // 搬移记录可续跑：旧格式残尾之后的完整帧看不到，但拷贝重做是幂等的，
         // 从最后一个完整帧续跑不会丢结果。
         let intent = intent_frame(resumable_spec());
         let progress = progress_frame(1);

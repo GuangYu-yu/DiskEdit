@@ -16,7 +16,6 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(target_os = "linux")]
@@ -26,6 +25,7 @@ use diskedit::platform::{HostEnvironment, OnlineRequest, host};
 #[cfg(target_os = "linux")]
 use diskedit::platform::TargetIo;
 use diskedit_core::fs::FsKind;
+use diskedit_core::write::WriteRequest;
 
 mod support;
 
@@ -107,10 +107,14 @@ fn the_carrier_grows_a_mounted_filesystem_without_the_host_capability() {
         skip_carrier!(GROWTH_ANCHOR, "DISKEDIT_VM_BUNDLE is not set");
     };
     let _ = bundle;
-    if Command::new("mke2fs").arg("-V").output().is_err() {
+    if support::process::external("mke2fs", "carrier-probe")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
         skip_carrier!(GROWTH_ANCHOR, "mke2fs is not installed");
     }
-    if Command::new("qemu-system-x86_64")
+    if support::process::external("qemu-system-x86_64", "carrier-qemu-probe")
         .arg("--version")
         .output()
         .is_err()
@@ -170,7 +174,7 @@ fn the_carrier_writes_whole_disk_segments_without_the_host_capability() {
         skip_carrier!(WRITE_ANCHOR, "DISKEDIT_VM_BUNDLE is not set");
     };
     let _ = bundle;
-    if Command::new("qemu-system-x86_64")
+    if support::process::external("qemu-system-x86_64", "carrier-qemu-probe")
         .arg("--version")
         .output()
         .is_err()
@@ -191,14 +195,17 @@ fn the_carrier_writes_whole_disk_segments_without_the_host_capability() {
     let image = image();
     let offset = 64 * SECTOR;
     let payload: Vec<u8> = (0..SECTOR).map(|index| (index % 251) as u8).collect();
-    let request = diskedit::platform::DiskWriteRequest {
-        disk: image.clone(),
-        sector_size: SECTOR,
-        writes: vec![diskedit::platform::CarrierWrite {
-            offset,
-            bytes: payload.clone(),
-        }],
-    };
+    let disk_len = std::fs::metadata(&image).expect("镜像元数据可读").len();
+    let planned_identity = diskedit::platform::TargetIo::identity(&platform, &image)
+        .expect("测试镜像应给出与写计划一致的身份");
+    let request = diskedit::platform::DiskWriteRequest::new(
+        image.clone(),
+        SECTOR,
+        vec![WriteRequest::new(offset, payload.clone()).expect("载体写请求非空")],
+        disk_len,
+        planned_identity,
+    )
+    .expect("载体写请求合法");
     carrier
         .write_disk(&request)
         .unwrap_or_else(|error| panic!("the carrier failed: {error}"));
@@ -395,7 +402,7 @@ fn image() -> PathBuf {
         std::process::id()
     ));
     std::fs::write(&path, vec![0u8; 64 << 20]).expect("镜像可写");
-    let binary = env!("CARGO_BIN_EXE_DiskEdit");
+    let binary = support::process::Scenario::binary();
     run(&[binary, "new", path.to_str().unwrap(), "--yes"]);
     run(&[
         binary,
@@ -405,8 +412,10 @@ fn image() -> PathBuf {
         "--start",
         &PARTITION_START.to_string(),
         "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
     ]);
-    let status = Command::new("mke2fs")
+    let status = support::process::external("mke2fs", "carrier-mke2fs")
         .args([
             "-F",
             "-q",
@@ -426,7 +435,7 @@ fn image() -> PathBuf {
 }
 
 fn run(argv: &[&str]) {
-    let output = Command::new(argv[0])
+    let output = support::process::product(argv[0], "carrier")
         .args(&argv[1..])
         .output()
         .unwrap_or_else(|error| panic!("运行 {argv:?} 失败: {error}"));
@@ -447,7 +456,7 @@ fn the_carrier_keeps_the_opened_handle_instead_of_reopening_by_path() {
     use diskedit::platform::PlatformError;
     use diskedit::platform::linux::carrier::session::Disk;
 
-    let root = carrier_dir().join(format!("x05-{}", std::process::id()));
+    let root = carrier_dir().join(format!("opened-handle-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&root));
     std::fs::create_dir_all(&root).expect("临时根可建");
     let image = root.join("image.img");
@@ -503,7 +512,7 @@ fn a_target_either_opens_with_direct_io_or_reports_the_gap() {
     use diskedit::platform::PlatformError;
 
     let directory = std::path::Path::new("/dev/shm");
-    let probe = Command::new("stat")
+    let probe = support::process::external("stat", "carrier-stat")
         .args(["-f", "-c", "%T"])
         .arg(directory)
         .output();
@@ -542,6 +551,7 @@ mod bounded {
     use std::time::{Duration, Instant};
 
     use diskedit::platform::linux::carrier::protocol;
+    use diskedit_core::write::WriteRequest;
 
     const WAIT: Duration = Duration::from_millis(100);
 
@@ -618,7 +628,8 @@ mod bounded {
         let fd = ours.as_raw_fd();
         let mut ours = ours;
         let payload = vec![0u8; 1 << 20];
-        let frame = protocol::write_disk(0, "sid", &[(0, payload.as_slice())]);
+        let request = WriteRequest::new(0, payload).expect("非空写请求");
+        let frame = protocol::write_disk(0, "sid", &[request]);
 
         let started = Instant::now();
         let error = protocol::emit_within(&mut ours, fd, &frame, WAIT)

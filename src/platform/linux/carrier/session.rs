@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use diskedit_core::fingerprint::Fingerprint;
+
 use crate::platform::{
     DiskWriteRequest, OnlineReport, OnlineRequest, PlatformError, PlatformResult, TargetHandle,
     TargetIo,
@@ -18,25 +20,64 @@ use super::qemu::Guest;
 
 /// 宿主上的整盘：来宾将通过 virtio-blk 看到它的当前内容。
 ///
-/// 句柄在打开时取得并一直持有；载体转交的是这个已打开、已加锁的对象，不再按路径
-/// 重新打开一份——路径在打开之后被换成别的文件，来宾看到的仍是原对象。
+/// 句柄在载体打开时取得并一直持有；会话把这个已打开对象的描述符交给来宾。
 pub struct Disk {
     handle: Box<dyn TargetHandle>,
     pub len: u64,
 }
 
 impl Disk {
-    /// 以载体要求的直接 I/O 打开整盘；会话复用这个描述符，不再打开第二份。
+    /// 以载体要求的直接 I/O 打开整盘；会话全程复用这个描述符。
     pub fn open(path: &Path) -> PlatformResult<Self> {
         let handle = crate::platform::host().open_target_direct(path)?;
         let len = handle.len();
         Ok(Self { handle, len })
     }
 
+    /// 按路径重开写目标，并在启动来宾前核对它就是计划绑定的对象。
+    pub fn open_verified(
+        path: &Path,
+        planned_identity: Fingerprint,
+        known_len: u64,
+    ) -> PlatformResult<Self> {
+        let disk = Self::open(path)?;
+        verify_reopened(disk.handle.as_ref(), planned_identity, known_len)?;
+        Ok(disk)
+    }
+
     /// 已打开句柄的描述符；载体经继承把同一对象交给来宾。
     pub fn raw_fd(&self) -> Option<i32> {
         self.handle.raw_fd()
     }
+}
+
+/// 重开路径后的句柄必须重新满足计划身份，并保持已知目标长度。
+fn verify_reopened(
+    handle: &dyn TargetHandle,
+    planned_identity: Fingerprint,
+    known_len: u64,
+) -> PlatformResult<()> {
+    let observed = match handle.identity() {
+        Ok(observed) => Some(observed),
+        Err(PlatformError::NotSupported(_)) => None,
+        Err(error) => {
+            return Err(PlatformError::not_applicable(format!(
+                "the reopened target cannot attest its identity: {error}"
+            )));
+        }
+    };
+    if !planned_identity.accepts(observed) {
+        return Err(PlatformError::not_applicable(
+            "the reopened target is not the object the plan was made for; no guest write was started",
+        ));
+    }
+    if handle.len() != known_len {
+        return Err(PlatformError::not_applicable(format!(
+            "the reopened target length {} differs from the planned length {known_len}; no guest write was started",
+            handle.len()
+        )));
+    }
+    Ok(())
 }
 
 /// 冷启动（boot/ready）的等待上限：没有硬件加速时 QEMU 启动更慢，留足余量。
@@ -118,13 +159,8 @@ impl Session {
 
     /// 下发整盘离线写入并等待结果。
     pub fn write_disk(&mut self, request: &DiskWriteRequest) -> PlatformResult<()> {
-        let writes: Vec<(u64, &[u8])> = request
-            .writes
-            .iter()
-            .map(|write| (write.offset, write.bytes.as_slice()))
-            .collect();
         self.guest
-            .write(&protocol::write_disk(0, &self.sid, &writes))?;
+            .write(&protocol::write_disk(0, &self.sid, request.writes()))?;
         let reply = until(&mut self.guest, "result", RESULT_TIMEOUT)?;
         match protocol::decode_result(&reply, 0, &self.sid)? {
             Reply::Applied(_) => Ok(()),
@@ -161,7 +197,109 @@ fn expect(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::platform::TargetKind;
+
+    struct ReopenedHandle {
+        identity: Option<Fingerprint>,
+        len: u64,
+        writes: AtomicUsize,
+    }
+
+    impl TargetHandle for ReopenedHandle {
+        fn path(&self) -> &Path {
+            Path::new("reopened")
+        }
+
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn kind(&self) -> TargetKind {
+            TargetKind::File
+        }
+
+        fn identity(&self) -> PlatformResult<Fingerprint> {
+            self.identity
+                .ok_or_else(|| PlatformError::not_supported("the test handle gives no identity"))
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            None
+        }
+
+        fn sector_size(&self) -> Option<u64> {
+            Some(512)
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {
+            Ok(0)
+        }
+
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reopened_different_identity_is_refused_before_any_write() {
+        let planned = Fingerprint::strong([0x42; 32]);
+        let handle = ReopenedHandle {
+            identity: Some(Fingerprint::strong([0x43; 32])),
+            len: 8192,
+            writes: AtomicUsize::new(0),
+        };
+        let error = verify_reopened(&handle, planned, 8192)
+            .expect_err("路径换成另一份强身份对象后必须拒绝");
+        assert!(error.to_string().contains("not the object"), "{error}");
+        assert_eq!(handle.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_declared_identity_uses_the_same_limited_acceptance_after_reopen() {
+        let planned = Fingerprint::declared("lab-disk");
+        for observed in [None, Some(Fingerprint::unusable([0x42; 32]))] {
+            let handle = ReopenedHandle {
+                identity: observed,
+                len: 8192,
+                writes: AtomicUsize::new(0),
+            };
+            verify_reopened(&handle, planned, 8192).expect("声明身份在重开后仍只接受不可比观测");
+            assert_eq!(handle.writes.load(Ordering::SeqCst), 0);
+        }
+
+        let handle = ReopenedHandle {
+            identity: Some(Fingerprint::strong([0x42; 32])),
+            len: 8192,
+            writes: AtomicUsize::new(0),
+        };
+        assert!(verify_reopened(&handle, planned, 8192).is_err());
+    }
+
+    #[test]
+    fn a_reopened_disk_with_a_different_length_is_refused() {
+        let planned = Fingerprint::strong([0x42; 32]);
+        let handle = ReopenedHandle {
+            identity: Some(planned),
+            len: 4096,
+            writes: AtomicUsize::new(0),
+        };
+        let error =
+            verify_reopened(&handle, planned, 8192).expect_err("容量变化后不能把写段交给来宾");
+        assert!(error.to_string().contains("length"), "{error}");
+        assert_eq!(handle.writes.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn an_einval_open_is_reported_as_unsupported() {

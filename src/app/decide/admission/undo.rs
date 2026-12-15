@@ -62,10 +62,23 @@ pub(crate) fn rollback_entry(
         Err(refusal) => return Decision::Refuse(refusal),
     };
     let path = record_path(snapshot);
+    if snapshot
+        .record
+        .bytes
+        .as_deref()
+        .is_some_and(<[u8]>::is_empty)
+    {
+        return Decision::Refuse(Refusal::RecordDamaged {
+            why: crate::app::recovery::ReleaseBlock::Empty.describe(&path),
+        });
+    }
     let Some(bytes) = snapshot.record.bytes.as_deref() else {
         // 记录位置已知而读取失败时不能当成"没有记录"：只有确认不存在才继续。
         return match snapshot.record.unavailable.as_deref() {
-            Some(_) => Decision::Refuse(Refusal::RecordUnreadable { path }),
+            Some(why) => Decision::Refuse(Refusal::RecordUnreadable {
+                path,
+                why: why.to_owned(),
+            }),
             None => Decision::Refuse(Refusal::RecoveryRefused {
                 why: format!(
                     "no recovery record on {} — nothing to {command}",
@@ -190,7 +203,14 @@ fn rollback(
                 Probe::Known(partitions) => partitions.clone(),
                 Probe::Unknown { why } => {
                     return Decision::Refuse(Refusal::OccupancyUnknown {
-                        why: format!("the target's partitions could not be enumerated: {why}"),
+                        why: format!(
+                            "the target's partitions could not be enumerated: {why}; the current \
+                             partition table cannot be read, so no absence of in-use partitions can \
+                             be proven; repair or inspect the target read-only first, or, after \
+                             confirming that no partition is in use, use `diskedit release \
+                             --discard-replay` to abandon the record without restoring the table \
+                             (manual recovery remains necessary for the table)"
+                        ),
                     });
                 }
             };
@@ -207,15 +227,18 @@ fn rollback(
                 Ok(strong) => strong,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
-            // 回滚写入的凭据是记录链（帧摘要与前像核对已在写入路径）。
-            match Plan::recover_write(vec![step], strong).map(|plan| {
-                plan.with_occupancy(OccupancySnapshot {
+            // 回滚写入的凭据是记录链（帧摘要与前像核对已在写入路径）；占用现场
+            // 随恢复计划携带，表摘要与旧几何不由判定层另造。
+            match Plan::recover_write_with_occupancy(
+                vec![step],
+                strong,
+                OccupancySnapshot {
                     scope: OccupancyScope::Target,
                     occupancy: occupancy.clone(),
                     partition: None,
                     extra_partitions: partitions,
-                })
-            }) {
+                },
+            ) {
                 Ok(plan) => Decision::Execute {
                     plan,
                     note: "rolled back the recorded write and removed the recovery record"
@@ -285,7 +308,7 @@ mod tests {
     use crate::app::decide::MIB;
     use crate::app::observe::TargetFacts;
     use crate::app::observe::records::RecordState;
-    use crate::platform::{Occupancy, TargetKind};
+    use crate::platform::{Occupancy, PartitionMount, TargetKind};
 
     const TARGET: Fingerprint = Fingerprint::strong([0x42; 32]);
 
@@ -298,6 +321,7 @@ mod tests {
                 kind: TargetKind::File,
                 sector_size: 512,
                 identity: Some(TARGET),
+                is_partition_node: Some(false),
             },
             record: RecordState {
                 directory: Some("state/images/x".into()),
@@ -388,6 +412,90 @@ mod tests {
             plan,
             Decision::Refuse(Refusal::OccupancyUnknown { .. })
         ));
+    }
+
+    fn restorable_bytes() -> Vec<u8> {
+        let frames = [
+            frame(0, FrameKind::Intent, false, false, &[]),
+            frame(1, FrameKind::Preimage, true, false, &[0xAA; 4]),
+        ];
+        encode(&body(MIB), &frames).unwrap()
+    }
+
+    fn absent_node(mount: Probe<PartitionMount>) -> PartitionUsageFacts {
+        PartitionUsageFacts::DeviceNodeAbsent {
+            number: 1,
+            mount,
+            swap_active: Probe::Known(false),
+        }
+    }
+
+    #[test]
+    fn an_absent_partition_node_with_known_idle_mount_and_swap_allows_recovery() {
+        let mut snapshot = snapshot(Some(restorable_bytes()), Occupancy::Idle);
+        snapshot.partition_usage =
+            Probe::Known(vec![absent_node(Probe::Known(PartitionMount::NotMounted))]);
+        let decision = decide(&snapshot, &request(Command::Undo));
+        assert!(
+            matches!(decision, Decision::Execute { .. }),
+            "节点缺失但 mount/swap 明确空闲时应允许恢复：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn an_absent_partition_node_with_unknown_mount_refuses_recovery() {
+        let mut snapshot = snapshot(Some(restorable_bytes()), Occupancy::Idle);
+        snapshot.partition_usage = Probe::Known(vec![absent_node(Probe::unknown(
+            "mount namespace unreadable",
+        ))]);
+        let decision = decide(&snapshot, &request(Command::Undo));
+        assert!(matches!(
+            decision,
+            Decision::Refuse(Refusal::OccupancyUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_partition_table_names_manual_repair_and_release() {
+        let mut snapshot = snapshot(Some(restorable_bytes()), Occupancy::Idle);
+        snapshot.partition_usage = Probe::Unknown {
+            why: "the partition table could not be read: bad CRC".to_owned(),
+        };
+        let decision = decide(&snapshot, &request(Command::Undo));
+        let Decision::Refuse(Refusal::OccupancyUnknown { why }) = decision else {
+            panic!("损坏表必须按占用未知拒绝，实际：{decision:?}");
+        };
+        assert!(why.contains("release --discard-replay"), "{why}");
+        assert!(why.contains("manual recovery"), "{why}");
+        assert!(why.contains("without restoring the table"), "{why}");
+    }
+
+    #[test]
+    fn an_existing_empty_record_is_damaged_not_absent_for_undo_and_replay() {
+        for command in [Command::Undo, Command::Replay] {
+            let snapshot = snapshot(Some(Vec::new()), Occupancy::Idle);
+            let request = request(command.clone());
+            let decision = if matches!(command, Command::Undo) {
+                decide(&snapshot, &request)
+            } else {
+                assert!(matches!(command, Command::Replay), "只覆盖 undo/replay");
+                super::super::replay::decide(&snapshot, &request)
+            };
+            let Decision::Refuse(Refusal::RecordDamaged { why }) = decision else {
+                panic!("{command:?}: 空文件必须按损坏拒绝，实际 {decision:?}");
+            };
+            assert!(why.contains("is empty"), "{why}");
+            assert!(
+                why.contains("remove that empty record file by hand"),
+                "{why}"
+            );
+            assert!(
+                !why.contains("only `diskedit release` may abandon"),
+                "{why}"
+            );
+            assert!(!why.contains("nothing to undo"), "{why}");
+            assert!(!why.contains("nothing to replay"), "{why}");
+        }
     }
 
     #[test]

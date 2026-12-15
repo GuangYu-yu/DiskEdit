@@ -1,34 +1,38 @@
-//! 表区摘要：把两端元数据窗口折叠成 32 字节，用于写前"字节未变"核对。
+//! 表区摘要：按实际表结构覆盖元数据，用于写前“字节未变”核对。
 //!
-//! 摘要不承诺密码学强度，只承诺同输入同输出、任一字节不同即不同。四条独立
+//! 摘要不承诺密码学强度，只承诺同输入同输出、任一所覆盖字节变化即不同。四条独立
 //! FNV-1a 通道拼成 32 字节，避免单通道在短输入上的碰撞面。
 
 use crate::region::Region;
 
-/// 两端各取样的元数据窗口。
-///
-/// 主/备 GPT 头与条目数组都在介质两端：首窗口覆盖保护 MBR、主头、主条目数组
-/// 与常见的起始对齐空隙，尾窗口覆盖备份条目数组与备份头。窗口完整读取，而不是
-/// 只挑首/次/末三个扇区——条目数组中段漂移同样必须被看见。
-const STAMP_ZONE_BYTES: u64 = 1 << 20;
+/// 一次观察确定的表区取样范围及其摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSnapshot {
+    digest: [u8; 32],
+    regions: Vec<Region>,
+}
 
-/// 写前摘要取样的区间：介质首尾两个元数据窗口，去重后按起点升序。
-///
-/// 观察层与执行层都必须用同一组取样点，否则"写前摘要"无法复核。
-pub fn stamp_regions(total_bytes: u64, sector_size: u64) -> Vec<Region> {
-    if total_bytes == 0 || sector_size == 0 {
-        return Vec::new();
+impl TableSnapshot {
+    /// 从按 `regions` 顺序读出的字节计算摘要。区间不得重叠，也不得在调用方
+    /// 合并相邻区间后仍保留不同边界；执行端会按同一顺序重读并参与摘要。
+    pub fn from_parts(regions: Vec<Region>, parts: &[&[u8]]) -> Self {
+        assert_eq!(regions.len(), parts.len());
+        Self::from_digest(table_stamp(parts), regions)
     }
-    let head_end = STAMP_ZONE_BYTES.min(total_bytes);
-    let tail_start = total_bytes.saturating_sub(STAMP_ZONE_BYTES);
-    let mut bounds = vec![(0, head_end)];
-    if tail_start > head_end {
-        bounds.push((tail_start, total_bytes));
+
+    /// 观察层已算出摘要时，保留该摘要及其区间供执行端复核。
+    pub fn from_digest(digest: [u8; 32], regions: Vec<Region>) -> Self {
+        Self { digest, regions }
     }
-    bounds
-        .into_iter()
-        .filter_map(|(start, end)| Region::sized(start, end - start).ok())
-        .collect()
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// 按摘要计算顺序排列的实际取样区间。
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
 }
 
 /// 计算多段字节的摘要；段与段的边界参与折叠（不同切分得到不同结果）。
@@ -67,29 +71,5 @@ mod tests {
     #[test]
     fn empty_input_is_stable() {
         assert_eq!(table_stamp(&[]), table_stamp(&[]));
-    }
-
-    #[test]
-    fn the_metadata_windows_cover_both_ends_and_the_whole_entry_array() {
-        const SECTOR: u64 = 512;
-        let total = 64 << 20;
-        let regions = stamp_regions(total, SECTOR);
-        let covered = |offset: u64| {
-            regions
-                .iter()
-                .any(|region| offset >= region.start() && offset < region.end())
-        };
-        // 主 GPT 条目数组中段（远在第 3 个扇区之后）与备份数组中段都必须被覆盖。
-        assert!(covered(8 * SECTOR), "主条目数组中段必须参与摘要");
-        assert!(covered(64 * SECTOR), "主条目数组末端必须参与摘要");
-        assert!(covered(total - 8 * SECTOR), "备份条目数组中段必须参与摘要");
-        assert!(!covered(32 << 20), "两端窗口之外的数据区不进入摘要");
-    }
-
-    #[test]
-    fn a_target_shorter_than_two_windows_is_read_once() {
-        let regions = stamp_regions(4096, 512);
-        assert_eq!(regions.len(), 1);
-        assert_eq!((regions[0].start(), regions[0].end()), (0, 4096));
     }
 }

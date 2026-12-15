@@ -25,6 +25,15 @@ pub fn request_digest(identity: Option<Fingerprint>, steps: &[Step]) -> [u8; 32]
     digest_steps(identity, steps, false)
 }
 
+/// 单个执行阶段的请求摘要。
+///
+/// 完整计划首次进入 FS/LVM/在线内容阶段时，执行器从完整步骤序列中取出该步并
+/// 调用本函数；表提交后的剩余计划只有同一个步骤，判定层也调用本函数。两处因此
+/// 使用完全相同的身份、参数、regions 与编码，不会把整份计划的步骤数混进附件。
+pub fn stage_request_digest(identity: Fingerprint, steps: &[Step]) -> [u8; 32] {
+    request_digest(Some(identity), steps)
+}
+
 fn digest_steps(identity: Option<Fingerprint>, steps: &[Step], include_stamp: bool) -> [u8; 32] {
     seal::digest(seal::PLAN_DOMAIN, |encoder| {
         encode_identity(encoder, identity);

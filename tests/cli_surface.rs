@@ -4,17 +4,16 @@
 //! 文案点名与目标字节未变。
 
 mod fixtures;
+mod support;
 
 use std::path::Path;
-use std::process::Command;
 
 use diskedit::app::cli::declare::COMMANDS;
 
 /// 以隔离的记录根运行一次命令行。
 fn run(argv: &[&str]) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let output = support::process::diskedit("cli-surface")
         .args(argv)
-        .env("XDG_STATE_HOME", "target/fixtures/surface/state")
         .output()
         .unwrap_or_else(|error| panic!("运行 {argv:?} 失败: {error}"));
     (
@@ -202,7 +201,17 @@ fn missing_option_values_are_named() {
     let cases: &[(&[&str], &str)] = &[
         (&["layout", image, "--sector-size"], "--sector-size"),
         (&["new", image, "--table"], "--table"),
-        (&["add", image, "1M", "--start"], "--start"),
+        (
+            &[
+                "add",
+                image,
+                "1M",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                "--start",
+            ],
+            "--start",
+        ),
         (
             &["move", "disk.img:1", "--start", "2048", "--chunk"],
             "--chunk",
@@ -252,7 +261,16 @@ fn partition_zero_is_refused_with_a_one_based_message() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("partition numbers start at 1"), "{stderr}");
 
-    let (code, _stdout, _stderr) = run(&["add", "disk.img", "1M", "--part-number", "0", "--yes"]);
+    let (code, _stdout, _stderr) = run(&[
+        "add",
+        "disk.img",
+        "1M",
+        "--part-number",
+        "0",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 2);
 }
 
@@ -304,7 +322,14 @@ fn new_does_not_accept_align() {
 fn add_alignment_defaults_to_the_first_mib_boundary() {
     let image = blank("align-default");
     run(&["new", &image, "--yes"]);
-    let (code, _stdout, stderr) = run(&["add", &image, "1M", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "add",
+        &image,
+        "1M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 0, "{stderr}");
     let (code, stdout, _) = run(&["layout", &image, "--json"]);
     assert_eq!(code, 0);
@@ -315,7 +340,16 @@ fn add_alignment_defaults_to_the_first_mib_boundary() {
 fn add_align_none_places_at_the_first_usable_lba() {
     let image = blank("align-none");
     run(&["new", &image, "--yes"]);
-    let (code, _stdout, stderr) = run(&["add", &image, "1M", "--align", "none", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "add",
+        &image,
+        "1M",
+        "--align",
+        "none",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 0, "{stderr}");
     let (code, stdout, _) = run(&["layout", &image, "--json"]);
     assert_eq!(code, 0);

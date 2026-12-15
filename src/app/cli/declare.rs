@@ -444,8 +444,8 @@ pub const COMMANDS: &[CommandDef] = &[
                 false,
             ),
             variant(
-                "<TARGET>:N flag F on|off --yes",
-                &[],
+                "<TARGET>:N flag F on|off --yes [--type-guid G]",
+                &["--type-guid"],
                 &[Selector::Positional {
                     index: 1,
                     literal: "flag",
@@ -474,8 +474,8 @@ pub const COMMANDS: &[CommandDef] = &[
         group: Group::Everyday,
         summary: "check the filesystem in a partition",
         variants: &[variant(
-            "<TARGET>:N",
-            &[],
+            "<TARGET>:N [--json]",
+            &["--json"],
             &[],
             TargetSuffix::Partition,
             true,
@@ -520,9 +520,9 @@ pub const COMMANDS: &[CommandDef] = &[
         name: "add",
         parse: parse_add,
         group: Group::LowLevel,
-        summary: "add a partition",
+        summary: "add a partition; --type-guid is required",
         variants: &[variant(
-            "<TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S] [--type-guid G] [--dry-run] --yes",
+            "<TARGET> SIZE --type-guid G [--start LBA] [--align A] [--part-number N] [--name S] [--dry-run] --yes",
             &[
                 "--align",
                 "--dry-run",
@@ -750,6 +750,15 @@ mod tests {
                 "选项 {option} 声明了形状，却没有任何命令使用"
             );
         }
+    }
+
+    #[test]
+    fn add_declares_its_type_as_required() {
+        let add = find("add").expect("add 已声明");
+        assert!(add.summary.contains("--type-guid is required"));
+        let syntax = add.variants[0].syntax;
+        assert!(syntax.contains("SIZE --type-guid G "), "{syntax}");
+        assert!(!syntax.contains("[--type-guid G]"), "{syntax}");
     }
 
     #[test]

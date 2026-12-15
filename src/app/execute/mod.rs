@@ -22,118 +22,91 @@ pub mod write;
 
 pub use state::{ExecutionState, StateMachine, TransitionError};
 pub use token::Recorded;
+pub(crate) use write::TargetDurable;
 pub use write::WriteChannel;
 
 use std::path::Path;
 
-use crate::app::decide::{ConfirmedPlan, StepKind};
+use crate::app::decide::{ConfirmedPlan, ExecutionShape, StepKind};
 use crate::app::observe::RecoverMode;
 use crate::platform::{Platform, PlatformError};
 
-/// 执行一份已确认的计划：按计划形态挑选唯一执行器。
-///
-/// 形态判定集中在 `shape`，优先级就是那里的判定次序；调用方只交出计划。
+/// 执行一份已确认的计划：直接分派判定层在计划构造时选定的唯一形态。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    match shape(plan) {
-        Shape::Recover(RecoverMode::Release { .. }) => release::run(platform, target, plan),
-        Shape::Recover(RecoverMode::Undo | RecoverMode::ReplayTableOnly) => {
+    let mut outcome = match plan.shape() {
+        ExecutionShape::Recovery(RecoverMode::Release { .. }) => {
+            release::run(platform, target, plan)
+        }
+        ExecutionShape::Recovery(RecoverMode::Undo | RecoverMode::ReplayTableOnly) => {
             undo::run(platform, target, plan)
         }
-        Shape::PvOnline => resize::run_pv_online(platform, plan),
-        Shape::OnlineTable => resize::run_online(platform, plan),
-        Shape::Online => filesystem::run_online(platform, plan),
-        Shape::FilesystemOrLvmTable => resize::run(platform, target, plan),
-        Shape::Filesystem => filesystem::run(platform, target, plan),
-        Shape::Lvm => lvm::run(platform, target, plan),
-        Shape::Relocation => relocate::run(platform, target, plan),
-        Shape::Table => table::run(platform, target, plan),
+        ExecutionShape::PvOnline => resize::run_pv_online(platform, plan),
+        ExecutionShape::OnlineTable => resize::run_online(platform, plan),
+        ExecutionShape::Online => filesystem::run_online(platform, plan),
+        ExecutionShape::OfflineGrow | ExecutionShape::OfflineShrink => {
+            resize::run(platform, target, plan)
+        }
+        ExecutionShape::Filesystem => filesystem::run(platform, target, plan),
+        ExecutionShape::LvmShrink | ExecutionShape::LvmGrow => lvm::run(platform, target, plan),
+        ExecutionShape::Relocation => relocate::run(platform, target, plan),
+        ExecutionShape::Table => table::run(platform, target, plan),
+        ExecutionShape::ReadOnly => failure(
+            ExecError::InvalidPlan(
+                "a read-only plan cannot be dispatched to a write executor".to_owned(),
+            ),
+            false,
+        ),
+    };
+    if plan.resumed_scene() && outcome.state() == ExecutionState::Unwritten {
+        // 只改变“是否可能已写”的终态；原始失败类别与原因仍用于诊断。
+        outcome.state = ExecutionState::NeedsRecovery;
     }
+    outcome
 }
 
-/// 计划形态：一份计划只会落到其中一种，由 [`shape`] 按优先级判出。
-enum Shape {
-    /// 恢复记录；回滚与表区回放共用一条回放通路，放弃不写目标字节。
-    Recover(RecoverMode),
-    /// 在线 PV 几何。
-    PvOnline,
-    /// 已挂载分区的几何调整。
-    OnlineTable,
-    /// 已挂载分区上的文件系统调整。
-    Online,
-    /// 文件系统链或 PV 链带表写。
-    FilesystemOrLvmTable,
-    /// 只动文件系统。
-    Filesystem,
-    /// 只动 PV 链。
-    Lvm,
-    /// 分区搬迁。
-    Relocation,
-    /// 只写表。
-    Table,
-}
-
-fn shape(plan: &ConfirmedPlan) -> Shape {
-    let steps = plan.steps();
-    let has = |matched: fn(&StepKind) -> bool| steps.iter().any(|step| matched(&step.kind));
-    if let Some(mode) = steps.iter().find_map(|step| step.kind.recovery_mode()) {
-        return Shape::Recover(mode);
-    }
-    let filesystem = has(|kind| {
-        matches!(
-            kind,
-            StepKind::MakeFilesystem { .. }
-                | StepKind::GrowFilesystem { .. }
-                | StepKind::ShrinkFilesystem { .. }
-                | StepKind::RebuildSwap { .. }
-                | StepKind::SetProperty { .. }
-        )
-    });
-    let table = has(|kind| matches!(kind, StepKind::WriteTable { .. }));
-    let online = has(|kind| {
-        matches!(
-            kind,
-            StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
-        )
-    });
-    let lvm = has(|kind| {
-        matches!(
-            kind,
-            StepKind::LvmPvShrink { .. } | StepKind::LvmGrowChain { .. }
-        )
-    });
-    // 在线 PV 几何：表写 + 按分区同步内核视图 + PV 链，内核视图步是它区别于离线链的标志。
-    let pv_online = lvm && has(|kind| matches!(kind, StepKind::RefreshKernelView { .. }));
-    let relocation = has(|kind| {
-        matches!(
-            kind,
-            StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
-        )
-    });
-    if pv_online {
-        // PV 被占用但未挂载：写表、同步内核视图、再让 PV 吸收新空间。
-        Shape::PvOnline
-    } else if online && table {
-        // 已挂载分区的几何调整：表、内核视图与文件系统三步按固定次序执行。
-        Shape::OnlineTable
-    } else if online {
-        Shape::Online
-    } else if (filesystem || lvm) && table {
-        Shape::FilesystemOrLvmTable
-    } else if filesystem {
-        Shape::Filesystem
-    } else if lvm {
-        Shape::Lvm
-    } else if relocation {
-        Shape::Relocation
-    } else {
-        Shape::Table
-    }
-}
-
-/// 持锁后重探身份，判断计划指向的是否仍是当前目标。
+/// 执行器从确认计划中取唯一一类步骤前的计数检查。
 ///
-/// 观测能自证设备事实时按事实比对；观测自证不了（或压根给不出）时，只有受控声明
-/// 身份接受，其余按已变拒绝。
+/// 计划构造处已经拒绝同类多步；确认值不可变，因此这里是第二道边界。返回的下标
+/// 供记录令牌使用，调用方必须在打开目标、准备记录或运行工具之前调用。
+pub(crate) fn single_step_index(
+    plan: &ConfirmedPlan,
+    what: &str,
+    matches: impl Fn(&StepKind) -> bool,
+) -> Result<usize, (ExecError, bool)> {
+    at_most_one_step(plan, what, matches)?.ok_or_else(|| {
+        (
+            ExecError::InvalidPlan(format!("the plan has no {what} step")),
+            false,
+        )
+    })
+}
+
+/// 同一执行器类别至多一步；没有该类步骤时返回 `None`。
+pub(crate) fn at_most_one_step(
+    plan: &ConfirmedPlan,
+    what: &str,
+    matches: impl Fn(&StepKind) -> bool,
+) -> Result<Option<usize>, (ExecError, bool)> {
+    let mut found = plan
+        .steps()
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| matches(&step.kind));
+    let Some((index, _)) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err((
+            ExecError::InvalidPlan(format!(
+                "the plan carries more than one {what} step; only the first would be executed, so none was run"
+            )),
+            false,
+        ));
+    }
+    Ok(Some(index))
+}
+
+/// 不写目标字节的记录清理：声明身份仍可按受控记录目录核对。
 pub(crate) fn identity_still_matches<P: crate::platform::TargetIo + ?Sized>(
     platform: &P,
     target: &std::path::Path,
@@ -149,6 +122,8 @@ pub enum ExecError {
     Platform(PlatformError),
     /// 记录不可用或不匹配。
     Record(String),
+    /// 表已到达授权几何，但内核分区视图尚未同步；内容工具不得启动。
+    KernelUnsynced(String),
     /// 目标身份在持锁后发生变化。
     IdentityChanged(String),
     /// 本平台不提供所需能力。
@@ -165,13 +140,32 @@ pub enum ExecError {
     WriteUncertain(String),
     /// 回读结果与写入不一致。
     Postcondition(String),
+    /// 主错误之外还有需要保留的后续错误；分类以主错误为准。
+    WithContext {
+        primary: Box<ExecError>,
+        context: String,
+    },
     /// 故障注入：模拟写入中途被打断。
     Injected(String),
 }
 
 impl ExecError {
     pub fn may_have_written(&self) -> bool {
-        matches!(self, Self::WriteUncertain(_))
+        match self {
+            Self::WriteUncertain(_) => true,
+            Self::WithContext { primary, .. } => primary.may_have_written(),
+            Self::Platform(_)
+            | Self::Record(_)
+            | Self::KernelUnsynced(_)
+            | Self::IdentityChanged(_)
+            | Self::Unsupported(_)
+            | Self::Occupied(_)
+            | Self::UsageUnknown(_)
+            | Self::InvalidPlan(_)
+            | Self::Io(_)
+            | Self::Postcondition(_)
+            | Self::Injected(_) => false,
+        }
     }
 }
 
@@ -186,6 +180,7 @@ impl std::fmt::Display for ExecError {
         match self {
             Self::Platform(error) => write!(f, "{error}"),
             Self::Record(why)
+            | Self::KernelUnsynced(why)
             | Self::IdentityChanged(why)
             | Self::Unsupported(why)
             | Self::Occupied(why)
@@ -195,6 +190,7 @@ impl std::fmt::Display for ExecError {
             | Self::WriteUncertain(why)
             | Self::Postcondition(why)
             | Self::Injected(why) => f.write_str(why),
+            Self::WithContext { primary, context } => write!(f, "{primary}; {context}"),
         }
     }
 }
@@ -220,7 +216,33 @@ pub enum FailureKind {
 /// [`classify`] 的类别报告未写。所有步骤执行器共用这一份归档，避免同一底层错误
 /// 在不同命令下给出不同结论。
 pub(super) fn failure(error: ExecError, touched: bool) -> Outcome {
+    failure_with_committed_table(error, touched, false)
+}
+
+/// 仅在本次执行的表阶段真实提交成功后置位。记录摘要、续跑授权和
+/// `TableAlreadySatisfied` 都不能证明此前曾提交过含 WriteTable 的操作。
+pub(super) fn failure_with_committed_table(
+    error: ExecError,
+    touched: bool,
+    table_committed: bool,
+) -> Outcome {
     let kind = classify(&error);
+    if matches!(error, ExecError::KernelUnsynced(_)) {
+        let message = error.to_string();
+        if table_committed {
+            return Outcome::committed_unsynced(format!(
+                "the partition table was committed by this execution; {message}"
+            ));
+        }
+        if touched {
+            // continued=true 的接手记录或任何已写不确定性都只允许按现有记录
+            // 恢复；不能猜测此前是否有表提交，更不能声称已证明。
+            return Outcome::needs_recovery(format!(
+                "{message}; follow the existing recovery record"
+            ));
+        }
+        return Outcome::unwritten(kind, message);
+    }
     if touched || kind == FailureKind::NeedsRecovery {
         return Outcome::needs_recovery(error.to_string());
     }
@@ -231,12 +253,17 @@ fn classify(error: &ExecError) -> FailureKind {
     match error {
         ExecError::Unsupported(_) => FailureKind::Unsupported,
         ExecError::Record(_)
+        | ExecError::KernelUnsynced(_)
         | ExecError::IdentityChanged(_)
         | ExecError::InvalidPlan(_)
         | ExecError::Occupied(_)
         | ExecError::UsageUnknown(_) => FailureKind::Refused,
+        ExecError::Platform(PlatformError::RecordStateUncertain { .. }) => {
+            FailureKind::NeedsRecovery
+        }
         ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
         ExecError::WriteUncertain(_) => FailureKind::NeedsRecovery,
+        ExecError::WithContext { primary, .. } => classify(primary),
         ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
     }
 }
@@ -327,6 +354,7 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::decide::Step;
 
     #[test]
     fn unwritten_outcomes_carry_their_failure() {
@@ -348,5 +376,92 @@ mod tests {
     fn completed_is_the_only_success() {
         assert!(Outcome::completed().succeeded());
         assert!(!Outcome::committed_unsynced("unsynced").succeeded());
+    }
+
+    #[test]
+    fn a_read_only_shape_is_refused_instead_of_reporting_success() {
+        let plan = ConfirmedPlan::for_test(ExecutionShape::ReadOnly, Vec::new());
+        let platform = crate::platform::testing::FakePlatform::with_target(Vec::new());
+        let outcome = run(&platform, Path::new("memory"), &plan);
+        assert_eq!(outcome.state(), ExecutionState::Unwritten);
+        assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+        assert!(
+            outcome
+                .reason()
+                .is_some_and(|why| why.contains("read-only"))
+        );
+    }
+
+    fn table_step(region: diskedit_core::region::Region) -> Step {
+        Step::new(
+            StepKind::WriteTable {
+                format: crate::app::observe::TableFormat::Mbr,
+                intent: crate::app::decide::TableWriteIntent::Edit,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: vec![crate::app::decide::plan::step::TableSegment {
+                    region,
+                    bytes: vec![0; 512],
+                }],
+            },
+            vec![region],
+        )
+    }
+
+    fn copy_step(start_lba: u64) -> Step {
+        Step::new(
+            StepKind::CopyPartition {
+                source: 1,
+                source_lba: 100,
+                start_lba,
+                sectors: 1,
+                chunk: 512,
+            },
+            vec![diskedit_core::region::Region::sized(start_lba * 512, 512).expect("复制区间")],
+        )
+    }
+
+    #[test]
+    fn duplicate_table_and_data_steps_are_refused_before_any_open_or_write() {
+        let region = diskedit_core::region::Region::sized(0, 512).expect("表区间");
+        let table = table_step(region);
+        let cases = [
+            (
+                ExecutionShape::Table,
+                vec![table.clone(), table_step(region)],
+            ),
+            (
+                ExecutionShape::Relocation,
+                vec![copy_step(200), copy_step(300), table],
+            ),
+        ];
+        for (shape, steps) in cases {
+            let plan = ConfirmedPlan::for_test(shape, steps);
+            let initial = vec![0xa5; 4096];
+            let platform = crate::platform::testing::FakePlatform::with_target(initial.clone());
+            let outcome = run(&platform, Path::new("memory"), &plan);
+            assert_eq!(outcome.state(), ExecutionState::Unwritten);
+            assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+            assert!(
+                outcome
+                    .reason()
+                    .is_some_and(|why| why.contains("more than one"))
+            );
+            assert_eq!(
+                platform
+                    .target
+                    .as_ref()
+                    .expect("内存目标")
+                    .lock()
+                    .unwrap()
+                    .as_slice(),
+                initial,
+                "计数拒绝不得改动目标字节"
+            );
+            assert!(
+                platform.files.lock().unwrap().is_empty(),
+                "计数拒绝不得创建恢复记录"
+            );
+        }
     }
 }

@@ -1,16 +1,16 @@
 //! 在线 LVM2 PV/LV 的判定与工具前提。
 
-use super::{finish, refuse};
+use super::{finish, refuse, write_plan};
 
 use diskedit_core::fs::{ContentKind, catalog};
 
-use crate::app::decide::admission::usage::held_by_someone;
+use crate::app::decide::admission::usage::held_by_device_mapper;
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::{Probe, ResizeRequest, SizeSpec};
 
 use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
 use super::super::super::report_value::{Report, ResizePreview};
-use super::super::super::{Decision, PartitionUsageFacts, Plan, Refusal};
+use super::super::super::{Decision, PartitionUsageFacts, Refusal};
 
 use super::filesystem::FsGeometry;
 use super::table::{EndContext, editable, free_right, resolve_end, table_step};
@@ -21,6 +21,20 @@ pub(super) fn pv_chain_step(
     grow: bool,
     shrink: bool,
     geometry: &FsGeometry,
+) -> Result<Option<Step>, Refusal> {
+    pv_chain_step_with_old_bytes(snapshot, resize, grow, shrink, geometry, None)
+}
+
+/// `recorded_old_bytes` 只用于表已提交后的同阶段续跑：当前 `geometry.old_bytes`
+/// 已是新表容量，而原 `LvmGrowChain.old_bytes` 是表前 PV/分区字节数。该值必须
+/// 来自已核对的阶段附件，并参与请求摘要比较；其它调用传 `None` 保持现场值。
+pub(super) fn pv_chain_step_with_old_bytes(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    grow: bool,
+    shrink: bool,
+    geometry: &FsGeometry,
+    recorded_old_bytes: Option<u64>,
 ) -> Result<Option<Step>, Refusal> {
     if !grow && !shrink {
         return Ok(None);
@@ -105,11 +119,12 @@ pub(super) fn pv_chain_step(
         None
     };
     let region = super::super::super::region_of_span(start_bytes, geometry.new_bytes)?;
+    let old_bytes = recorded_old_bytes.unwrap_or(geometry.old_bytes);
     Ok(Some(Step::new(
         StepKind::LvmGrowChain {
             partition: geometry.number,
             start_bytes,
-            old_bytes: geometry.old_bytes,
+            old_bytes,
             new_bytes: geometry.new_bytes,
             grow_lv: resize.grow_lv,
             lv,
@@ -213,8 +228,9 @@ pub(super) fn pv_online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Op
     if matches!(swap_active, Probe::Known(true) | Probe::Unknown { .. }) {
         return None;
     }
-    // 只有分区设备被 dm 持有才是在线；空闲走离线 PV 链，读不出交给占用闸。
-    if !matches!(occupancy, Probe::Known(occupied) if held_by_someone(occupied)) {
+    // 只有分区设备被明确的 DM-only holder 链持有才是在线；md、mount、swap、
+    // 普通 Used 与空闲都走各自的离线/拒绝路径，读不出交给占用闸。
+    if !matches!(occupancy, Probe::Known(occupied) if held_by_device_mapper(occupied)) {
         return None;
     }
     Some(pv_online_decide(snapshot, resize, partition))
@@ -300,6 +316,19 @@ pub(super) fn pv_online_decide(
                 .to_owned(),
         });
     }
+    if let Some(refusal) = super::resume::filesystem_exceeds_current(snapshot, current) {
+        return Decision::Refuse(refusal);
+    }
+    if new_end == old_end && super::resume::enter_content_resume(snapshot, resize, free == 0) {
+        let geometry = FsGeometry {
+            number,
+            start_lba: start,
+            old_bytes: current,
+            new_bytes: current,
+            sector,
+        };
+        return super::resume::grow_remaining(snapshot, resize, identity, geometry, "online PV: ");
+    }
     if new_end == old_end {
         if resize.size.as_ref() == Some(&SizeSpec::Grow) {
             return Decision::Refuse(Refusal::TableEdit {
@@ -307,6 +336,9 @@ pub(super) fn pv_online_decide(
                       the online PV path cannot relocate blocking partitions"
                     .to_owned(),
             });
+        }
+        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+            return decision;
         }
         return Decision::Unchanged {
             note: format!("partition #{number} is already {current} bytes — nothing to do"),
@@ -377,7 +409,8 @@ pub(super) fn pv_online_decide(
         Vec::new(),
     );
     // 扩容：先写表、再同步内核视图、最后让 PV 吸收新空间。
-    let plan = match Plan::write(
+    let plan = match write_plan(
+        snapshot,
         vec![table_step, refresh, lvm_step],
         identity,
         snapshot.stamp,
@@ -405,6 +438,7 @@ mod tests {
         LvmFacts {
             selection: None,
             allocated_end,
+            current: None,
         }
     }
 

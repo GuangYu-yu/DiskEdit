@@ -24,34 +24,67 @@ pub fn read(path: &Path) -> PlatformResult<RecordEntry> {
     entry(path).map_err(|error| PlatformError::io(path, error))
 }
 
-/// 以覆盖方式写记录位置；同目录临时名落盘后原子改名。
-pub fn write(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-    write_at(path, bytes).map_err(|error| PlatformError::io(path, error))
+/// 记录操作失败时，正式目录项是否已经发生变更。
+enum RecordError {
+    /// 失败发生在正式目录项变更之前，不能据此推断它已经出现或消失。
+    Io(io::Error),
+    /// rename/unlink 已成功，随后的父目录同步失败。
+    StateUncertain(io::Error),
 }
 
-/// 以追加方式写记录位置；记录必须已由 [`fn@write`] 建立。
-pub fn append(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-    append_at(path, bytes).map_err(|error| PlatformError::io(path, error))
+impl From<io::Error> for RecordError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl RecordError {
+    fn into_platform(self, path: &Path) -> PlatformError {
+        match self {
+            Self::Io(error) => PlatformError::io(path, error),
+            Self::StateUncertain(error) => PlatformError::record_state_uncertain(path, error),
+        }
+    }
+}
+
+/// 以覆盖方式写记录位置；同目录临时名落盘后原子改名。
+pub fn write(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+    write_at(path, bytes).map_err(|error| error.into_platform(path))
 }
 
 /// 删除记录位置；不存在视为成功。
 pub fn remove(path: &Path) -> PlatformResult<()> {
-    remove_at(path).map_err(|error| PlatformError::io(path, error))
+    remove_at(path).map_err(|error| error.into_platform(path))
 }
 
 /// 在同一目录内改名；目标已存在时原子替换。
 pub fn rename(from: &Path, to: &Path) -> PlatformResult<()> {
-    rename_at(from, to).map_err(|error| PlatformError::io(from, error))
+    rename_at(from, to).map_err(|error| match error {
+        RecordError::StateUncertain(_) => error.into_platform(to),
+        RecordError::Io(_) => error.into_platform(from),
+    })
 }
 
 /// 递归列出记录目录里指定文件名的条目，含符号链接与目录本身。
 ///
 /// 不进入符号链接指向的目录：链接不是记录，也不会把链接目标的内容读进来。
-pub fn list(root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+pub fn list(root: &Path, name: &str) -> PlatformResult<crate::platform::RecordListing> {
+    use crate::platform::RecordListing;
+
     let mut found = Vec::new();
-    walk(root, name, &mut found).map_err(|error| PlatformError::io(root, error))?;
+    let error = match walk(root, name, &mut found, true) {
+        Ok(()) => None,
+        Err(WalkFailure::Root(error)) => {
+            return Err(PlatformError::io(root, error));
+        }
+        Err(WalkFailure::Incomplete(error)) => Some(error.to_string()),
+    };
     found.sort();
-    Ok(found)
+    Ok(RecordListing {
+        entries: found,
+        complete: error.is_none(),
+        error,
+    })
 }
 
 impl RecordStore for LinuxPlatform {
@@ -66,7 +99,11 @@ impl RecordStore for LinuxPlatform {
         path.is_dir()
     }
 
-    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+    fn list_record_entries(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> PlatformResult<crate::platform::RecordListing> {
         list(root, name)
     }
 
@@ -78,10 +115,6 @@ impl RecordStore for LinuxPlatform {
         write(path, bytes)
     }
 
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        append(path, bytes)
-    }
-
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
         remove(path)
     }
@@ -91,13 +124,23 @@ impl RecordStore for LinuxPlatform {
     }
 
     fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
+        let (directory, name) =
+            open_parent(path).map_err(|error| PlatformError::io(path, error))?;
+        // 与记录文件相同：父目录已逐级锚定，末段用 openat + O_NOFOLLOW，
+        // 不让状态锁路径上的符号链接把 flock 带到另一对象。O_CREAT 不含 O_EXCL，
+        // 已存在的普通锁文件继续复用；不截断内容。
+        let raw = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666,
+            )
+        };
+        if raw < 0 {
+            return Err(PlatformError::io(path, io::Error::last_os_error()));
+        }
+        let file = unsafe { File::from_raw_fd(raw) };
         let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if result != 0 {
             return Err(PlatformError::io(path, io::Error::last_os_error()));
@@ -113,17 +156,37 @@ struct ExclusiveLock {
 
 impl StateLock for ExclusiveLock {}
 
-fn walk(directory: &Path, name: &str, found: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
+#[derive(Debug)]
+enum WalkFailure {
+    /// 扫描根自身打不开：没有可报告的扫描结果。
+    Root(io::Error),
+    /// 根以下任一目录或目录项读取失败：保留已发现条目。
+    Incomplete(io::Error),
+}
+
+fn walk(
+    directory: &Path,
+    name: &str,
+    found: &mut Vec<PathBuf>,
+    root: bool,
+) -> Result<(), WalkFailure> {
+    let entries = std::fs::read_dir(directory).map_err(|error| {
+        if root {
+            WalkFailure::Root(error)
+        } else {
+            WalkFailure::Incomplete(error)
+        }
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(WalkFailure::Incomplete)?;
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        let file_type = entry.file_type().map_err(WalkFailure::Incomplete)?;
         if path.file_name().is_some_and(|entry| entry == name) {
             found.push(path.clone());
         }
         // `DirEntry::file_type` 不跟随符号链接：链接目录不会被递归进入。
         if file_type.is_dir() {
-            walk(&path, name, found)?;
+            walk(&path, name, found, false)?;
         }
     }
     Ok(())
@@ -161,51 +224,33 @@ fn entry(path: &Path) -> io::Result<RecordEntry> {
     Ok(RecordEntry::Contents(bytes))
 }
 
-fn write_at(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
     let (directory, name) = open_parent(path)?;
     let (temporary, mut file) = create_temporary(&directory)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(RecordError::Io);
     drop(file);
-    let result = result.and_then(|()| rename_in(&directory, &temporary, &name));
+    let result =
+        result.and_then(|()| rename_in(&directory, &temporary, &name).map_err(RecordError::Io));
     if result.is_err() {
         drop(unlink_in(&directory, &temporary));
     }
-    result.and_then(|()| sync(&directory))
+    result?;
+    sync(&directory).map_err(RecordError::StateUncertain)
 }
 
-fn append_at(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (directory, name) = open_parent(path)?;
-    let raw = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut file = unsafe { File::from_raw_fd(raw) };
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a record path is not a regular file",
-        ));
-    }
-    file.write_all(bytes)?;
-    file.sync_data()
-}
-
-fn remove_at(path: &Path) -> io::Result<()> {
+fn remove_at(path: &Path) -> Result<(), RecordError> {
     let (directory, name) = open_parent(path)?;
     match unlink_in(&directory, &name) {
-        Ok(()) => sync(&directory),
+        Ok(()) => sync(&directory).map_err(RecordError::StateUncertain),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(error) => Err(RecordError::Io(error)),
     }
 }
 
-fn rename_at(from: &Path, to: &Path) -> io::Result<()> {
+fn rename_at(from: &Path, to: &Path) -> Result<(), RecordError> {
     let (from_directory, from_name) = open_parent(from)?;
     let (to_directory, to_name) = open_parent(to)?;
     // `renameat` 的两个叶子名都不跟随链接；父目录 fd 已在打开时锚定。
@@ -218,14 +263,14 @@ fn rename_at(from: &Path, to: &Path) -> io::Result<()> {
         )
     };
     if raw < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(RecordError::Io(io::Error::last_os_error()));
     }
     // 同一个目录时只需同步一次。
     if from_directory.as_raw_fd() == to_directory.as_raw_fd() {
-        return sync(&from_directory);
+        return sync(&from_directory).map_err(RecordError::StateUncertain);
     }
-    sync(&from_directory)?;
-    sync(&to_directory)
+    sync(&from_directory).map_err(RecordError::StateUncertain)?;
+    sync(&to_directory).map_err(RecordError::StateUncertain)
 }
 
 /// 打开父目录并取出叶子名；父目录的每一级都不跟随符号链接。
@@ -297,6 +342,12 @@ fn sync(directory: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
+/// 同步一个目录在其父目录中的目录项。
+pub(super) fn sync_parent(path: &Path) -> io::Result<()> {
+    let (directory, _) = open_parent(path)?;
+    sync(&directory)
+}
+
 /// 逐级打开目录：锚点之后每一级都带 `O_NOFOLLOW|O_DIRECTORY`。
 fn open_directory(path: &Path) -> io::Result<OwnedFd> {
     let anchor = if path.is_absolute() { "/" } else { "." };
@@ -361,4 +412,26 @@ fn c_name(name: &OsStr) -> io::Result<CString> {
             "a path component contains a NUL byte",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::RecordStore;
+    use crate::platform::linux::testutil::temporary_root;
+
+    #[test]
+    fn lock_state_refuses_a_final_symlink_without_following_it() {
+        let root = temporary_root("state-lock-nofollow");
+        let link = root.join("lock");
+        let target = root.join("must-not-be-created");
+        std::os::unix::fs::symlink(&target, &link).expect("符号链接可建立");
+        let error = match LinuxPlatform.lock_state(&link) {
+            Ok(_) => panic!("锁文件末段符号链接必须拒绝"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("symbolic links"), "{error}");
+        assert!(!target.exists(), "不得跟随链接创建或打开链接目标");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
 }

@@ -1,15 +1,249 @@
 //! 已判定的计划：有序步骤、摘要与目标身份。
 //!
 //! 写目标的计划必须携带可写身份（设备事实或受控声明名）；只读计划不带身份。构造时
-//! 计算摘要，之后不再改动步骤，确认阶段只做比对。
+//! 计算摘要，步骤在摘要生成后保持不变，确认阶段只做比对。
 
 use diskedit_core::fingerprint::Fingerprint;
+use diskedit_core::table::TableSnapshot;
 
 use super::identity::WriteIdentity;
 
-use super::super::OccupancySnapshot;
+use super::super::{OccupancySnapshot, Refusal};
 use super::digest::plan_digest;
-use super::step::Step;
+use super::step::{Step, StepKind};
+use crate::app::observe::RecoverMode;
+
+/// 步骤所属的执行器类别；一位代表一类。
+mod group {
+    pub(super) const TABLE: u8 = 1 << 0;
+    pub(super) const KERNEL: u8 = 1 << 1;
+    pub(super) const DATA: u8 = 1 << 2;
+    pub(super) const FILESYSTEM: u8 = 1 << 3;
+    pub(super) const RECOVERY: u8 = 1 << 4;
+    pub(super) const LVM: u8 = 1 << 5;
+}
+
+/// 执行 shape 白名单使用的步骤类别；与 [`StepKind`] 的变体一一对应。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepClass {
+    Inspect,
+    Check,
+    ListRecords,
+    VerifyRecord,
+    ScanRecords,
+    WriteTable,
+    SetProperty,
+    MakeFilesystem,
+    GrowFilesystem,
+    ShrinkFilesystem,
+    RebuildSwap,
+    GrowFilesystemOnline,
+    ShrinkFilesystemOnline,
+    LvmPvShrink,
+    LvmGrowChain,
+    CopyPartition,
+    MovePartition,
+    RefreshKernelView,
+    RecoverRecords,
+}
+
+impl StepClass {
+    const DATA: &'static [Self] = &[Self::CopyPartition, Self::MovePartition];
+    const OFFLINE_FS: &'static [Self] = &[
+        Self::SetProperty,
+        Self::MakeFilesystem,
+        Self::GrowFilesystem,
+        Self::ShrinkFilesystem,
+        Self::RebuildSwap,
+    ];
+    const ONLINE_FS: &'static [Self] = &[Self::GrowFilesystemOnline, Self::ShrinkFilesystemOnline];
+    const LVM: &'static [Self] = &[Self::LvmPvShrink, Self::LvmGrowChain];
+
+    fn of(kind: &StepKind) -> Self {
+        match kind {
+            StepKind::Inspect => Self::Inspect,
+            StepKind::Check { .. } => Self::Check,
+            StepKind::ListRecords => Self::ListRecords,
+            StepKind::VerifyRecord { .. } => Self::VerifyRecord,
+            StepKind::ScanRecords => Self::ScanRecords,
+            StepKind::WriteTable { .. } => Self::WriteTable,
+            StepKind::SetProperty { .. } => Self::SetProperty,
+            StepKind::MakeFilesystem { .. } => Self::MakeFilesystem,
+            StepKind::GrowFilesystem { .. } => Self::GrowFilesystem,
+            StepKind::ShrinkFilesystem { .. } => Self::ShrinkFilesystem,
+            StepKind::RebuildSwap { .. } => Self::RebuildSwap,
+            StepKind::GrowFilesystemOnline { .. } => Self::GrowFilesystemOnline,
+            StepKind::ShrinkFilesystemOnline { .. } => Self::ShrinkFilesystemOnline,
+            StepKind::LvmPvShrink { .. } => Self::LvmPvShrink,
+            StepKind::LvmGrowChain { .. } => Self::LvmGrowChain,
+            StepKind::CopyPartition { .. } => Self::CopyPartition,
+            StepKind::MovePartition { .. } => Self::MovePartition,
+            StepKind::RefreshKernelView { .. } => Self::RefreshKernelView,
+            StepKind::RecoverRecords { .. } => Self::RecoverRecords,
+        }
+    }
+
+    const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Inspect
+                | Self::Check
+                | Self::ListRecords
+                | Self::VerifyRecord
+                | Self::ScanRecords
+        )
+    }
+}
+
+/// 判定层选定的执行分派形态。
+///
+/// 每个 [`ShapeContract`] 只绑定一个值；执行层直接匹配确认计划携带的值，步骤种类
+/// 不参与分派推断。新增执行器时必须同时扩展合同与这个穷举类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionShape {
+    ReadOnly,
+    Table,
+    Relocation,
+    OfflineGrow,
+    OfflineShrink,
+    OnlineTable,
+    Online,
+    PvOnline,
+    Filesystem,
+    LvmShrink,
+    LvmGrow,
+    Recovery(RecoverMode),
+}
+
+/// 某一步相对表写或内核视图同步的次序要求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relative {
+    /// 与该类步骤没有次序约束；该类不存在时同样成立。
+    Any,
+    /// 本步必须排在该类步骤之前。
+    Before,
+    /// 本步必须排在该类步骤之后。
+    After,
+}
+
+/// 由步骤种类穷举得到的名称、执行器类别与持久化次序。
+struct StepRule {
+    name: &'static str,
+    groups: u8,
+    table: Relative,
+    kernel: Relative,
+    filesystem: Relative,
+    lvm: Relative,
+}
+
+/// 每一类步骤的唯一次序表。
+///
+/// 表提交前必须完成让旧边界仍可安全读取的动作：离线/在线收缩、PV 收缩与数据搬移。
+/// 表提交并同步内核视图之后才做使用新边界的扩容与 swap 重建。`MakeFilesystem`、
+/// `SetProperty` 现有命令只生成单步计划；若与表写同现，分派器把它们放在表阶段之后，
+/// 因此这里也要求表先提交。
+fn step_rule(kind: &StepKind) -> StepRule {
+    use Relative::{After, Any, Before};
+    let rule = |name, groups, table, kernel, filesystem, lvm| StepRule {
+        name,
+        groups,
+        table,
+        kernel,
+        filesystem,
+        lvm,
+    };
+    match kind {
+        StepKind::Inspect => rule("Inspect", 0, Any, Any, Any, Any),
+        StepKind::Check { .. } => rule("Check", 0, Any, Any, Any, Any),
+        StepKind::ListRecords => rule("ListRecords", 0, Any, Any, Any, Any),
+        StepKind::VerifyRecord { .. } => rule("VerifyRecord", 0, Any, Any, Any, Any),
+        StepKind::ScanRecords => rule("ScanRecords", 0, Any, Any, Any, Any),
+        StepKind::WriteTable { .. } => rule("WriteTable", group::TABLE, Any, Before, Any, Any),
+        StepKind::SetProperty { .. } => {
+            rule("SetProperty", group::FILESYSTEM, After, Any, Any, Before)
+        }
+        StepKind::MakeFilesystem { .. } => {
+            rule("MakeFilesystem", group::FILESYSTEM, After, Any, Any, Before)
+        }
+        StepKind::GrowFilesystem { .. } => rule(
+            "GrowFilesystem",
+            group::FILESYSTEM,
+            After,
+            After,
+            Any,
+            Before,
+        ),
+        StepKind::ShrinkFilesystem { .. } => rule(
+            "ShrinkFilesystem",
+            group::FILESYSTEM,
+            Before,
+            Any,
+            Any,
+            After,
+        ),
+        StepKind::RebuildSwap { .. } => {
+            rule("RebuildSwap", group::FILESYSTEM, After, Any, Any, Before)
+        }
+        StepKind::GrowFilesystemOnline { .. } => rule(
+            "GrowFilesystemOnline",
+            group::FILESYSTEM,
+            After,
+            After,
+            Any,
+            Any,
+        ),
+        StepKind::ShrinkFilesystemOnline { .. } => rule(
+            "ShrinkFilesystemOnline",
+            group::FILESYSTEM,
+            Before,
+            Before,
+            Any,
+            Any,
+        ),
+        StepKind::LvmPvShrink { .. } => rule("LvmPvShrink", group::LVM, Before, Any, Before, Any),
+        // 离线扩容是 WriteTable → GrowFilesystem → LvmGrowChain，没有内核视图步；
+        // 在线 PV 是 WriteTable → RefreshKernelView → LvmGrowChain。After 只约束
+        // 计划中实际存在的表/内核/文件系统步骤，因此两条链都成立。
+        StepKind::LvmGrowChain { .. } => rule("LvmGrowChain", group::LVM, After, After, After, Any),
+        StepKind::CopyPartition { .. } => rule("CopyPartition", group::DATA, Before, Any, Any, Any),
+        StepKind::MovePartition { .. } => rule("MovePartition", group::DATA, Before, Any, Any, Any),
+        StepKind::RefreshKernelView { .. } => {
+            rule("RefreshKernelView", group::KERNEL, After, Any, Any, Any)
+        }
+        StepKind::RecoverRecords { .. } => {
+            rule("RecoverRecords", group::RECOVERY, Any, Any, Any, Any)
+        }
+    }
+}
+
+/// 数据步的目标区间：Move 取最后一段（命令构造只声明目标，部分测试同时声明源与目标），
+/// Copy 只声明目标。
+fn data_target(
+    step: &StepKind,
+    regions: &[diskedit_core::region::Region],
+) -> Option<diskedit_core::region::Region> {
+    match step {
+        StepKind::MovePartition { .. } => regions.last().copied(),
+        StepKind::CopyPartition { .. } => regions.first().copied(),
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::WriteTable { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::GrowFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::RebuildSwap { .. }
+        | StepKind::GrowFilesystemOnline { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::LvmPvShrink { .. }
+        | StepKind::LvmGrowChain { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => None,
+    }
+}
 
 /// 计划期读到的受影响分区几何。
 ///
@@ -22,20 +256,96 @@ pub struct PartitionGeometry {
     pub sectors: u64,
 }
 
+/// 写计划在判定时采集的现场；三项都是执行端重验的输入，不参与计划摘要。
+///
+/// 快照缺失不能用空值表示：没有占用结论、表摘要或几何口径时，命令不得构造写计划。
+#[derive(Clone, Debug)]
+pub struct WriteContext {
+    /// 表区摘要及其取样区间；无法取样时显式说明。
+    stamp: TableStamp,
+    /// 计划期的整目标与受影响分区占用。
+    occupancy: OccupancySnapshot,
+    /// 写前要核对的分区表几何口径。
+    geometry: GeometryExpectation,
+}
+
+impl WriteContext {
+    pub fn new(
+        stamp: TableSnapshot,
+        occupancy: OccupancySnapshot,
+        geometry: GeometryExpectation,
+    ) -> Self {
+        Self {
+            stamp: TableStamp::Sampled(stamp),
+            occupancy,
+            geometry,
+        }
+    }
+
+    /// 目标确实无法提供表区取样；原因随计划保留，执行端按无效计划拒绝而不是跳过。
+    pub fn unavailable_stamp(
+        why: impl Into<String>,
+        occupancy: OccupancySnapshot,
+        geometry: GeometryExpectation,
+    ) -> Self {
+        Self {
+            stamp: TableStamp::Unavailable(why.into()),
+            occupancy,
+            geometry,
+        }
+    }
+
+    pub fn stamp(&self) -> &TableStamp {
+        &self.stamp
+    }
+
+    pub fn occupancy(&self) -> &OccupancySnapshot {
+        &self.occupancy
+    }
+
+    pub fn geometry(&self) -> &GeometryExpectation {
+        &self.geometry
+    }
+}
+
+/// 写计划持有的表摘要；`Unavailable` 是显式的无法取证状态，不是放行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableStamp {
+    Sampled(TableSnapshot),
+    Unavailable(String),
+}
+
+/// 写前分区表几何的适用口径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeometryExpectation {
+    /// 已有表：按计划采集时的逻辑扇区逐项核对编号、起点与长度。
+    Compare(u64, Vec<PartitionGeometry>),
+    /// 建表或空表新增首个分区：没有旧分区项几何可比；表摘要仍须保持不变。
+    NewTable,
+    /// superfloppy、整盘内容或在线挂载点：写的是分区内容，不涉及表项几何。
+    NotApplicable,
+    /// 内容步骤续跑：表摘要不参与核对；当前表已满足的几何仍逐项核对，
+    /// 防止判定后表被再次改动。
+    TableAlreadySatisfied(u64, Vec<PartitionGeometry>),
+}
+
 /// 一份有序计划。
 #[derive(Clone, Debug)]
 pub struct Plan {
     steps: Vec<Step>,
     digest: [u8; 32],
     identity: Option<Fingerprint>,
-    /// 计划期的占用现场；`None` 表示这份计划没有采集占用（不适用），
-    /// 与探测读不出的 [`crate::platform::Occupancy::Unknown`] 不同。
-    occupancy: Option<OccupancySnapshot>,
-    /// 计划期整张分区表的摘要；执行端在首个写步骤前重算并比对。`None` 表示这份
-    /// 计划不涉及表内容（例如恢复流程），执行端不会凭它放行文件系统写入。
-    stamp: Option<[u8; 32]>,
-    /// 计划期受影响分区的起点与长度；执行端重读分区表后逐项比对。
-    geometry: Vec<PartitionGeometry>,
+    shape: ExecutionShape,
+    /// 剩余阶段所接管记录的原完整计划请求摘要。它只用于记录体绑定，绝不覆盖
+    /// [`Self::request_digest`]；`None` 表示本计划就是记录体所绑定的完整计划。
+    record_original: Option<[u8; 32]>,
+    /// 已由判定层核对的剩余步骤摘要；执行层据此要求记录意图携带同一附件。
+    /// 普通完整计划为 `None`，但其内容阶段首次建立记录时仍会写入步骤摘要。
+    stage_resume: Option<[u8; 32]>,
+    /// 普通写计划的现场快照；只读、外部动作与记录链恢复计划没有这份凭据。
+    context: Option<WriteContext>,
+    /// 准入已接受同一目标、摘要与阶段关系的未收尾记录。只由准入成功后设置。
+    resumed_scene: bool,
 }
 
 impl Plan {
@@ -46,9 +356,29 @@ impl Plan {
     pub fn write(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
-        stamp: [u8; 32],
+        context: WriteContext,
     ) -> Result<Self, super::super::Refusal> {
-        Self::build(steps, identity, Some(stamp))
+        Self::build(steps, identity, Some(context))
+    }
+
+    /// 构造表已到位后的剩余内容阶段计划。
+    ///
+    /// `original_digest` 是记录体里的原完整计划摘要，`stage_digest` 是当前剩余
+    /// 步骤按同一算法算出的请求摘要。调用方必须已经从记录意图中解析出相同的
+    /// `stage_digest` 并核对目标、pending 与最近不可逆意图；这里只保存这组受限
+    /// 关系，绝不改变 [`Self::request_digest`]。CLI 没有设置这两个字段的入口。
+    pub(in crate::app::decide) fn write_stage_resume(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+        context: WriteContext,
+        original_digest: [u8; 32],
+        stage_digest: [u8; 32],
+    ) -> Result<Self, super::super::Refusal> {
+        let mut plan = Self::build(steps, identity, Some(context))?;
+        debug_assert_eq!(plan.request_digest(), stage_digest);
+        plan.record_original = Some(original_digest);
+        plan.stage_resume = Some(stage_digest);
+        Ok(plan)
     }
 
     /// 构造以恢复记录为凭据的写计划。
@@ -66,18 +396,43 @@ impl Plan {
     fn build(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
-        stamp: Option<[u8; 32]>,
+        context: Option<WriteContext>,
     ) -> Result<Self, super::super::Refusal> {
-        validate_steps(&steps)?;
+        let shape = validate_steps(&steps)?;
+        if shape == ExecutionShape::ReadOnly {
+            return Err(Refusal::PlanIncompatibleSteps {
+                why: "a write constructor requires at least one executable step; \
+                      use Plan::read_only for read-only steps"
+                    .to_owned(),
+            });
+        }
+        if let Some(WriteContext {
+            geometry: GeometryExpectation::Compare(sector_size, geometry),
+            ..
+        }) = &context
+        {
+            if *sector_size == 0 {
+                return Err(Refusal::GeometryUnknown {
+                    why: "a compared geometry snapshot has no logical sector size".to_owned(),
+                });
+            }
+            if geometry.is_empty() {
+                return Err(Refusal::GeometryUnknown {
+                    why: "a compared geometry snapshot contains no partition".to_owned(),
+                });
+            }
+        }
         let identity = identity.into().inner();
         let digest = plan_digest(Some(identity), &steps);
         Ok(Self {
             steps,
             digest,
             identity: Some(identity),
-            occupancy: None,
-            stamp,
-            geometry: Vec::new(),
+            shape,
+            record_original: None,
+            stage_resume: None,
+            context,
+            resumed_scene: false,
         })
     }
 
@@ -88,9 +443,11 @@ impl Plan {
             steps,
             digest,
             identity: None,
-            occupancy: None,
-            stamp: None,
-            geometry: Vec::new(),
+            shape: ExecutionShape::ReadOnly,
+            record_original: None,
+            stage_resume: None,
+            context: None,
+            resumed_scene: false,
         }
     }
 
@@ -102,57 +459,67 @@ impl Plan {
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
     ) -> Result<Self, super::super::Refusal> {
-        validate_steps(&steps)?;
-        let identity = identity.into().inner();
-        let digest = plan_digest(Some(identity), &steps);
-        Ok(Self {
-            steps,
-            digest,
-            identity: Some(identity),
-            occupancy: None,
-            stamp: None,
-            geometry: Vec::new(),
-        })
-    }
-
-    /// 绑定计划期的占用现场；执行层在写表前据此比对。
-    pub fn with_occupancy(mut self, occupancy: OccupancySnapshot) -> Self {
-        self.occupancy = Some(occupancy);
-        self
-    }
-
-    /// 绑定计划期受影响分区的几何；执行层重读分区表后逐项比对。
-    pub fn with_geometry(mut self, geometry: Vec<PartitionGeometry>) -> Self {
-        self.geometry = geometry;
-        self
+        Self::build(steps, identity, None)
     }
 
     pub fn steps(&self) -> &[Step] {
         &self.steps
     }
 
-    /// 记录的续跑摘要，不包含会被数据步骤改变的写前取样。
+    pub(crate) fn shape(&self) -> ExecutionShape {
+        self.shape
+    }
+
+    /// 当前步骤子序列的请求摘要，不包含会被数据步骤改变的写前取样。
+    ///
+    /// 它始终由当前身份与步骤计算，任何续跑关系都不能覆盖。完整计划与剩余阶段
+    /// 的差异由记录体原摘要和意图附件分别授权。
     pub fn request_digest(&self) -> [u8; 32] {
         super::digest::request_digest(self.identity, &self.steps)
+    }
+
+    /// 剩余阶段所接管记录的原完整计划请求摘要。
+    pub(crate) fn record_original_digest(&self) -> Option<[u8; 32]> {
+        self.record_original
+    }
+
+    /// 判定层已经核对过的阶段摘要；仅跨阶段续跑的剩余计划返回 `Some`。
+    pub(crate) fn stage_resume_digest(&self) -> Option<[u8; 32]> {
+        self.stage_resume
+    }
+
+    /// 准入已接受未收尾记录；执行出口据此保守归档任何早期失败。
+    pub(crate) fn resumed_scene(&self) -> bool {
+        self.resumed_scene
+    }
+
+    /// 只由普通写计划的 prior 准入在目标、摘要与阶段关系全部匹配后调用。
+    pub(in crate::app::decide) fn mark_resumed_scene(&mut self) {
+        self.resumed_scene = true;
     }
 
     pub fn identity(&self) -> Option<Fingerprint> {
         self.identity
     }
 
-    /// 计划期的占用现场；`None` 表示这份计划不涉及占用比对。
-    pub fn occupancy(&self) -> Option<&OccupancySnapshot> {
-        self.occupancy.as_ref()
+    /// 带锁前占用现场的记录链恢复计划；表摘要与旧表几何由记录前像取代。
+    pub fn recover_write_with_occupancy(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+        occupancy: OccupancySnapshot,
+    ) -> Result<Self, super::super::Refusal> {
+        let mut plan = Self::recover_write(steps, identity)?;
+        plan.context = Some(WriteContext::unavailable_stamp(
+            "recovery writes are authorized by the record chain",
+            occupancy,
+            GeometryExpectation::NotApplicable,
+        ));
+        Ok(plan)
     }
 
-    /// 计划期的整表摘要；`None` 表示这份计划不要求比对表内容。
-    pub fn stamp(&self) -> Option<[u8; 32]> {
-        self.stamp
-    }
-
-    /// 计划期受影响分区的几何；空表示这份计划没有可核对的分区表几何。
-    pub fn geometry(&self) -> &[PartitionGeometry] {
-        &self.geometry
+    /// 普通写计划的现场快照；未带占用现场的恢复、外部动作与只读计划为 `None`。
+    pub fn context(&self) -> Option<&WriteContext> {
+        self.context.as_ref()
     }
 
     /// 是否包含写目标字节的步骤。
@@ -171,29 +538,527 @@ impl Plan {
     }
 }
 
-/// 写出前的步骤集合自洽检查：空集合、重复步骤与缺失区间都不是一份可执行计划。
+/// 写出前的步骤集合自洽检查。
 ///
-/// 空计划会让确认与记录都成立却无事可做；同一步骤出现两次会在执行时重复写同一
-/// 区间；会改写目标字节的步骤不声明区间，计划就说不清这一步要写到哪里。三者都
-/// 在计划成形处拒绝。是否“改写目标字节”只由 `Access::writes_target_bytes` 判定，
-/// 这里不再维护第二份变体清单。
-pub(crate) fn validate_steps(steps: &[Step]) -> Result<(), super::super::Refusal> {
+/// 空计划、重复步骤、缺失区间、同类单例、次序、表段几何与数据目标重叠都在计划
+/// 成形处拒绝。是否“改写目标字节”只由 `Access::writes_target_bytes` 判定；
+/// 类别与次序由 [`step_rule`] 的穷举 match 唯一给出。
+pub(crate) fn validate_steps(steps: &[Step]) -> Result<ExecutionShape, Refusal> {
     if steps.is_empty() {
-        return Err(super::super::Refusal::PlanEmpty);
+        return Err(Refusal::PlanEmpty);
     }
-    // 一份计划至多一个 LVM 步骤：PV 缩链与 PV 增长链互斥，两个一起排会在锁内
-    // 互相改对方刚动过的元数据。
-    let lvm_count = steps.iter().filter(|step| step.kind.is_lvm()).count();
-    if lvm_count > 1 {
-        return Err(super::super::Refusal::PlanMultipleLvmSteps);
-    }
+    let rules: Vec<StepRule> = steps.iter().map(|step| step_rule(&step.kind)).collect();
     for (index, step) in steps.iter().enumerate() {
         if steps[..index].contains(step) {
-            return Err(super::super::Refusal::PlanDuplicateStep);
+            return Err(Refusal::PlanDuplicateStep);
         }
+    }
+    // 先区分“多个数据步”和“多个数据步还指向同一目标”，让相交几何有自己的成因。
+    validate_data_targets(steps)?;
+    for (group, multiple) in [
+        (group::LVM, Refusal::PlanMultipleLvmSteps),
+        (group::DATA, Refusal::PlanMultipleDataSteps),
+        (group::TABLE, Refusal::PlanMultipleTableSteps),
+        (group::KERNEL, Refusal::PlanMultipleKernelSteps),
+        (group::FILESYSTEM, Refusal::PlanMultipleFilesystemSteps),
+        (group::RECOVERY, Refusal::PlanMultipleRecoverySteps),
+    ] {
+        if rules.iter().filter(|rule| rule.groups & group != 0).count() > 1 {
+            return Err(multiple);
+        }
+    }
+    if rules.iter().any(|rule| rule.groups & group::DATA != 0)
+        && steps.iter().any(|step| {
+            matches!(
+                step.kind,
+                StepKind::ShrinkFilesystem { .. } | StepKind::ShrinkFilesystemOnline { .. }
+            ) || matches!(step.kind, StepKind::LvmPvShrink { .. })
+        })
+    {
+        return Err(Refusal::PlanRelocationWithShrink);
+    }
+    let shape = validate_execution_shape(steps)?;
+    let table_index = singleton_index(&rules, group::TABLE);
+    let kernel_index = singleton_index(&rules, group::KERNEL);
+    let filesystem_index = singleton_index(&rules, group::FILESYSTEM);
+    let lvm_index = singleton_index(&rules, group::LVM);
+    for (index, (step, rule)) in steps.iter().zip(&rules).enumerate() {
         if step.access().writes_target_bytes() && step.regions.is_empty() {
-            return Err(super::super::Refusal::PlanWriteStepWithoutRegion);
+            return Err(Refusal::PlanWriteStepWithoutRegion);
         }
+        check_relative(index, rule.name, rule.table, table_index, "WriteTable")?;
+        check_relative(
+            index,
+            rule.name,
+            rule.kernel,
+            kernel_index,
+            "RefreshKernelView",
+        )?;
+        let filesystem_name = filesystem_index.map(|other| rules[other].name);
+        let lvm_name = lvm_index.map(|other| rules[other].name);
+        check_relative(
+            index,
+            rule.name,
+            rule.filesystem,
+            filesystem_index,
+            filesystem_name.unwrap_or("filesystem action"),
+        )?;
+        check_relative(
+            index,
+            rule.name,
+            rule.lvm,
+            lvm_index,
+            lvm_name.unwrap_or("LVM action"),
+        )?;
+        // 次序先于几何解释：调用方拿错位步骤组合时仍得到明确的 order 拒绝。
+        if let Some(geometry) = step.content_geometry() {
+            geometry.map_err(|why| Refusal::PlanIncompatibleSteps {
+                why: format!("invalid content geometry: {why}"),
+            })?;
+        }
+        if let StepKind::WriteTable { segments, .. } = &step.kind {
+            validate_table_segments(segments, &step.regions)?;
+        }
+    }
+    Ok(shape)
+}
+
+/// 执行 shape 的步骤配额与必需项。`limits` 未列出的类别不允许出现；只有纯只读
+/// 计划整体进入 `READ_ONLY_SHAPE`，只读步骤不能附着在任何写 shape 上。
+struct ShapeContract {
+    shape: ExecutionShape,
+    name: &'static str,
+    limits: &'static [(StepClass, usize)],
+    required: &'static [StepClass],
+    required_one_of: &'static [StepClass],
+}
+
+impl ShapeContract {
+    fn allows(&self, class: StepClass) -> Option<usize> {
+        self.limits
+            .iter()
+            .find_map(|(allowed, limit)| (*allowed == class).then_some(*limit))
+    }
+
+    fn allows_count(&self, class: StepClass, count: usize) -> bool {
+        self.allows(class).is_some_and(|limit| count <= limit)
+    }
+
+    fn describe(&self) -> String {
+        let mut allowed = Vec::new();
+        for (class, limit) in self.limits {
+            allowed.push(format!("{class:?}≤{limit}"));
+        }
+        allowed.join(", ")
+    }
+}
+
+const READ_ONLY_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::ReadOnly,
+    name: "read-only",
+    limits: &[
+        (StepClass::Inspect, usize::MAX),
+        (StepClass::Check, usize::MAX),
+        (StepClass::ListRecords, usize::MAX),
+        (StepClass::VerifyRecord, usize::MAX),
+        (StepClass::ScanRecords, usize::MAX),
+    ],
+    required: &[],
+    required_one_of: &[],
+};
+const TABLE_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Table,
+    name: "table",
+    limits: &[(StepClass::WriteTable, 1)],
+    required: &[StepClass::WriteTable],
+    required_one_of: &[],
+};
+const RELOCATION_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Relocation,
+    name: "relocation",
+    limits: &[
+        (StepClass::WriteTable, 1),
+        (StepClass::CopyPartition, 1),
+        (StepClass::MovePartition, 1),
+    ],
+    required: &[StepClass::WriteTable],
+    required_one_of: StepClass::DATA,
+};
+const RESIZE_OFFLINE_GROW_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::OfflineGrow,
+    name: "offline grow",
+    limits: &[
+        (StepClass::WriteTable, 1),
+        (StepClass::CopyPartition, 1),
+        (StepClass::MovePartition, 1),
+        (StepClass::SetProperty, 1),
+        (StepClass::MakeFilesystem, 1),
+        (StepClass::GrowFilesystem, 1),
+        (StepClass::RebuildSwap, 1),
+        (StepClass::LvmGrowChain, 1),
+    ],
+    required: &[StepClass::WriteTable],
+    required_one_of: &[
+        StepClass::SetProperty,
+        StepClass::MakeFilesystem,
+        StepClass::GrowFilesystem,
+        StepClass::RebuildSwap,
+        StepClass::LvmGrowChain,
+    ],
+};
+const RESIZE_OFFLINE_SHRINK_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::OfflineShrink,
+    name: "offline shrink",
+    // 收缩执行器在表提交前依次运行 LVM 与文件系统阶段；表后动作和数据搬移
+    // 都不能进入这份集合，否则实际执行次序会违反各步骤的安全边界。
+    limits: &[
+        (StepClass::WriteTable, 1),
+        (StepClass::ShrinkFilesystem, 1),
+        (StepClass::LvmPvShrink, 1),
+    ],
+    required: &[StepClass::WriteTable],
+    required_one_of: &[StepClass::ShrinkFilesystem, StepClass::LvmPvShrink],
+};
+const ONLINE_TABLE_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::OnlineTable,
+    name: "online table",
+    limits: &[
+        (StepClass::WriteTable, 1),
+        (StepClass::RefreshKernelView, 1),
+        (StepClass::GrowFilesystemOnline, 1),
+        (StepClass::ShrinkFilesystemOnline, 1),
+    ],
+    required: &[StepClass::WriteTable, StepClass::RefreshKernelView],
+    required_one_of: StepClass::ONLINE_FS,
+};
+const ONLINE_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Online,
+    name: "online filesystem",
+    limits: &[
+        (StepClass::GrowFilesystemOnline, 1),
+        (StepClass::ShrinkFilesystemOnline, 1),
+    ],
+    required: &[],
+    required_one_of: StepClass::ONLINE_FS,
+};
+const PV_ONLINE_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::PvOnline,
+    name: "online PV",
+    limits: &[
+        (StepClass::WriteTable, 1),
+        (StepClass::RefreshKernelView, 1),
+        (StepClass::LvmGrowChain, 1),
+    ],
+    required: &[
+        StepClass::WriteTable,
+        StepClass::RefreshKernelView,
+        StepClass::LvmGrowChain,
+    ],
+    required_one_of: &[],
+};
+const FILESYSTEM_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Filesystem,
+    name: "filesystem",
+    limits: &[
+        (StepClass::SetProperty, 1),
+        (StepClass::MakeFilesystem, 1),
+        (StepClass::GrowFilesystem, 1),
+        (StepClass::ShrinkFilesystem, 1),
+        (StepClass::RebuildSwap, 1),
+    ],
+    required: &[],
+    required_one_of: StepClass::OFFLINE_FS,
+};
+const LVM_SHRINK_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::LvmShrink,
+    name: "LVM PV shrink",
+    limits: &[(StepClass::LvmPvShrink, 1)],
+    required: &[StepClass::LvmPvShrink],
+    required_one_of: &[],
+};
+const LVM_GROW_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::LvmGrow,
+    name: "LVM grow chain",
+    limits: &[(StepClass::LvmGrowChain, 1)],
+    required: &[StepClass::LvmGrowChain],
+    required_one_of: &[],
+};
+const RECOVERY_LIMITS: &[(StepClass, usize)] = &[(StepClass::RecoverRecords, 1)];
+const RECOVERY_REQUIRED: &[StepClass] = &[StepClass::RecoverRecords];
+const RECOVERY_UNDO_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Recovery(RecoverMode::Undo),
+    name: "recovery undo",
+    limits: RECOVERY_LIMITS,
+    required: RECOVERY_REQUIRED,
+    required_one_of: &[],
+};
+const RECOVERY_REPLAY_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Recovery(RecoverMode::ReplayTableOnly),
+    name: "recovery replay",
+    limits: RECOVERY_LIMITS,
+    required: RECOVERY_REQUIRED,
+    required_one_of: &[],
+};
+const RECOVERY_RELEASE_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Recovery(RecoverMode::Release {
+        discard_replay: false,
+    }),
+    name: "recovery release",
+    limits: RECOVERY_LIMITS,
+    required: RECOVERY_REQUIRED,
+    required_one_of: &[],
+};
+const RECOVERY_RELEASE_DISCARD_SHAPE: ShapeContract = ShapeContract {
+    shape: ExecutionShape::Recovery(RecoverMode::Release {
+        discard_replay: true,
+    }),
+    name: "recovery release and discard replay",
+    limits: RECOVERY_LIMITS,
+    required: RECOVERY_REQUIRED,
+    required_one_of: &[],
+};
+
+/// 选定唯一执行 shape，并逐类核对步骤种类与数量。
+///
+/// 分派器只执行 shape 对应的阶段；未列出的步骤不能以“附带步骤”进入计划。
+/// 表、内核视图与 LVM 的组合是 shape 的判别条件，次序仍由 [`step_rule`] 检查。
+fn validate_execution_shape(steps: &[Step]) -> Result<ExecutionShape, Refusal> {
+    let classes: Vec<StepClass> = steps.iter().map(|step| StepClass::of(&step.kind)).collect();
+    let count = |class: StepClass| {
+        classes
+            .iter()
+            .filter(|candidate| **candidate == class)
+            .count()
+    };
+    let has_any = |allowed: &[StepClass]| allowed.iter().any(|class| count(*class) > 0);
+    let has_table = count(StepClass::WriteTable) > 0;
+    let has_kernel = count(StepClass::RefreshKernelView) > 0;
+    let has_data = has_any(StepClass::DATA);
+    let has_offline_fs = has_any(StepClass::OFFLINE_FS);
+    let has_online_fs = has_any(StepClass::ONLINE_FS);
+    let has_lvm = has_any(StepClass::LVM);
+    let has_recovery = count(StepClass::RecoverRecords) > 0;
+    let has_executable_step = classes.iter().any(|class| !class.is_read_only());
+
+    let contract = if has_recovery {
+        match steps.iter().find_map(|step| step.kind.recovery_mode()) {
+            Some(RecoverMode::Undo) => &RECOVERY_UNDO_SHAPE,
+            Some(RecoverMode::ReplayTableOnly) => &RECOVERY_REPLAY_SHAPE,
+            Some(RecoverMode::Release { discard_replay }) => {
+                if discard_replay {
+                    &RECOVERY_RELEASE_DISCARD_SHAPE
+                } else {
+                    &RECOVERY_RELEASE_SHAPE
+                }
+            }
+            None => unreachable!("has_recovery 已确认存在恢复步骤"),
+        }
+    } else if !has_executable_step {
+        &READ_ONLY_SHAPE
+    } else if has_kernel && has_lvm {
+        &PV_ONLINE_SHAPE
+    } else if has_online_fs && has_table {
+        &ONLINE_TABLE_SHAPE
+    } else if has_online_fs {
+        &ONLINE_SHAPE
+    } else if has_table
+        && (count(StepClass::LvmPvShrink) > 0 || count(StepClass::ShrinkFilesystem) > 0)
+    {
+        &RESIZE_OFFLINE_SHRINK_SHAPE
+    } else if (has_offline_fs || has_lvm) && has_table {
+        &RESIZE_OFFLINE_GROW_SHAPE
+    } else if has_offline_fs {
+        &FILESYSTEM_SHAPE
+    } else if has_lvm {
+        if count(StepClass::LvmPvShrink) > 0 {
+            &LVM_SHRINK_SHAPE
+        } else {
+            &LVM_GROW_SHAPE
+        }
+    } else if has_data {
+        &RELOCATION_SHAPE
+    } else {
+        &TABLE_SHAPE
+    };
+
+    let names = || {
+        steps
+            .iter()
+            .map(|step| step_rule(&step.kind).name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let reject = |why: String| {
+        Err(Refusal::PlanIncompatibleSteps {
+            why: format!(
+                "{} executor accepts {}; plan contains [{}]: {why}",
+                contract.name,
+                contract.describe(),
+                names()
+            ),
+        })
+    };
+
+    if has_recovery && steps.len() != 1 {
+        return reject("a recovery action must be the only step".to_owned());
+    }
+    for class in &classes {
+        let occurrences = count(*class);
+        if !contract.allows_count(*class, occurrences) {
+            return reject(format!(
+                "{class:?} occurs {occurrences} times or is not consumed by this executor"
+            ));
+        }
+    }
+
+    for class in contract.required {
+        if count(*class) != 1 {
+            return reject(format!("{class:?} is required exactly once"));
+        }
+    }
+    if !contract.required_one_of.is_empty() && !has_any(contract.required_one_of) {
+        return reject(format!("one of {:?} is required", contract.required_one_of));
+    }
+    Ok(contract.shape)
+}
+
+/// 组内唯一一步的下标；该组不存在或有多步时返回 `None`，多步已在上方拒绝。
+fn singleton_index(rules: &[StepRule], group: u8) -> Option<usize> {
+    let mut found = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.groups & group != 0)
+        .map(|(index, _)| index);
+    let index = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some(index)
+}
+
+/// 按次序列检查本步与另一类唯一步骤的先后。
+fn check_relative(
+    index: usize,
+    name: &'static str,
+    requirement: Relative,
+    other: Option<usize>,
+    other_name: &'static str,
+) -> Result<(), Refusal> {
+    let Some(other) = other else {
+        return Ok(());
+    };
+    let (before, after) = match requirement {
+        Relative::Any => return Ok(()),
+        Relative::Before if index < other => return Ok(()),
+        Relative::After if index > other => return Ok(()),
+        Relative::Before => (name, other_name),
+        Relative::After => (other_name, name),
+    };
+    Err(Refusal::PlanStepOrder { before, after })
+}
+
+/// 同一表写步骤内的段必须长度一致、两两不相交，且全部落在声明区间的并集内；
+/// 声明区间可以比实际写段更大，也可以彼此重叠。相邻写段允许。
+fn validate_table_segments(
+    segments: &[super::step::TableSegment],
+    declared: &[diskedit_core::region::Region],
+) -> Result<(), Refusal> {
+    if segments.is_empty() {
+        return Err(Refusal::PlanInvalidTableSegments {
+            why: "a table write requires at least one actual segment".to_owned(),
+        });
+    }
+    for segment in segments {
+        let expected = usize::try_from(segment.region.len()).map_err(|_| {
+            Refusal::PlanInvalidTableSegments {
+                why: format!(
+                    "region [{}, {}) does not fit in memory",
+                    segment.region.start(),
+                    segment.region.end()
+                ),
+            }
+        })?;
+        if segment.bytes.len() != expected {
+            return Err(Refusal::PlanInvalidTableSegments {
+                why: format!(
+                    "region [{}, {}) is {} bytes but its payload is {} bytes",
+                    segment.region.start(),
+                    segment.region.end(),
+                    segment.region.len(),
+                    segment.bytes.len()
+                ),
+            });
+        }
+    }
+    let declared = diskedit_core::region::RegionSet::from_regions(declared.iter().copied());
+    for (index, segment) in segments.iter().enumerate() {
+        for other in &segments[..index] {
+            if segment.region.overlaps(other.region) {
+                return Err(Refusal::PlanInvalidTableSegments {
+                    why: format!(
+                        "regions [{}, {}) and [{}, {}) overlap",
+                        segment.region.start(),
+                        segment.region.end(),
+                        other.region.start(),
+                        other.region.end()
+                    ),
+                });
+            }
+        }
+        if !covered_by_union(segment.region, declared.regions()) {
+            return Err(Refusal::PlanInvalidTableSegments {
+                why: format!(
+                    "segment [{}, {}) is not covered by the declared regions",
+                    segment.region.start(),
+                    segment.region.end()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 合并后的声明区间按起点排序且两两分离；沿 segment 起点扫描即可发现空隙。
+fn covered_by_union(
+    segment: diskedit_core::region::Region,
+    declared: &[diskedit_core::region::Region],
+) -> bool {
+    if segment.is_empty() {
+        return true;
+    }
+    let mut covered_through = segment.start();
+    for region in declared {
+        if region.end() <= covered_through {
+            continue;
+        }
+        if region.start() > covered_through {
+            return false;
+        }
+        covered_through = region.end();
+        if covered_through >= segment.end() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 多个数据步已单独拒绝，这里只做目标几何的防御性核对；不跨其它步骤比较区间。
+fn validate_data_targets(steps: &[Step]) -> Result<(), Refusal> {
+    let mut targets: Vec<(&str, diskedit_core::region::Region)> = Vec::new();
+    for step in steps {
+        let name = step_rule(&step.kind).name;
+        let Some(region) = data_target(&step.kind, &step.regions) else {
+            continue;
+        };
+        for (other_name, other) in &targets {
+            if region.overlaps(*other) {
+                return Err(Refusal::PlanDataTargetOverlap {
+                    first: (*other_name).to_owned(),
+                    second: name.to_owned(),
+                });
+            }
+        }
+        targets.push((name, region));
     }
     Ok(())
 }
@@ -205,13 +1070,30 @@ mod tests {
 
     use super::super::step::StepKind;
     use super::*;
-    use crate::app::decide::Refusal;
     use crate::app::decide::plan::identity::DeclaredIdentity;
+    use crate::app::decide::{OccupancyScope, Refusal};
 
     fn identity() -> StrongFingerprint {
         Fingerprint::strong([0x21; 32])
             .try_strong()
             .expect("设备事实指纹可收窄")
+    }
+
+    fn test_snapshot() -> TableSnapshot {
+        TableSnapshot::from_digest([0; 32], vec![Region::sized(0, 512).expect("表区")])
+    }
+
+    fn test_context() -> WriteContext {
+        WriteContext::new(
+            test_snapshot(),
+            OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: crate::platform::Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::NotApplicable,
+        )
     }
 
     #[test]
@@ -234,7 +1116,7 @@ mod tests {
     #[test]
     fn an_empty_plan_is_refused_before_it_can_be_confirmed() {
         assert!(matches!(
-            Plan::write(Vec::new(), identity(), [0; 32]),
+            Plan::write(Vec::new(), identity(), test_context()),
             Err(Refusal::PlanEmpty)
         ));
         assert!(matches!(
@@ -247,7 +1129,7 @@ mod tests {
     fn a_repeated_step_is_refused() {
         let step = write_step();
         assert!(matches!(
-            Plan::write(vec![step.clone(), step], identity(), [0; 32]),
+            Plan::write(vec![step.clone(), step], identity(), test_context()),
             Err(Refusal::PlanDuplicateStep)
         ));
     }
@@ -256,8 +1138,34 @@ mod tests {
         Step::new(
             StepKind::LvmPvShrink {
                 partition: 1,
-                start_bytes: 0,
+                start_bytes: region.start(),
                 bytes: 1024,
+            },
+            vec![region],
+        )
+    }
+
+    fn lvm_grow_step(region: Region) -> Step {
+        Step::new(
+            StepKind::LvmGrowChain {
+                partition: 1,
+                start_bytes: region.start(),
+                old_bytes: 0,
+                new_bytes: region.len(),
+                grow_lv: false,
+                lv: None,
+            },
+            vec![region],
+        )
+    }
+
+    fn shrink_step() -> Step {
+        let region = Region::sized(4096, 512).expect("文件系统区间");
+        Step::new(
+            StepKind::ShrinkFilesystem {
+                partition: 1,
+                filesystem: diskedit_core::fs::FsKind::Ext,
+                bytes: 512,
             },
             vec![region],
         )
@@ -269,16 +1177,20 @@ mod tests {
         let grow = Step::new(
             StepKind::LvmGrowChain {
                 partition: 1,
-                start_bytes: 0,
-                old_bytes: 512,
-                new_bytes: 1024,
+                start_bytes: region.start(),
+                old_bytes: 0,
+                new_bytes: region.len(),
                 grow_lv: false,
                 lv: None,
             },
             vec![region],
         );
         assert!(matches!(
-            Plan::write(vec![lvm_shrink_step(region), grow], identity(), [0; 32]),
+            Plan::write(
+                vec![lvm_shrink_step(region), grow],
+                identity(),
+                test_context()
+            ),
             Err(Refusal::PlanMultipleLvmSteps)
         ));
     }
@@ -294,28 +1206,460 @@ mod tests {
             Vec::new(),
         );
         assert!(matches!(
-            Plan::write(vec![step], identity(), [0; 32]),
+            Plan::write(vec![step], identity(), test_context()),
             Err(Refusal::PlanWriteStepWithoutRegion)
         ));
     }
 
     #[test]
     fn a_distinct_step_set_is_accepted() {
-        let first = write_step();
+        let first = Step::new(StepKind::Check { partition: 1 }, Vec::new());
         let second = Step::new(StepKind::Inspect, Vec::new());
-        let plan = Plan::write(vec![first, second], identity(), [0x5a; 32])
-            .expect("互不相同的步骤可成计划");
-        assert_eq!(plan.stamp(), Some([0x5a; 32]));
+        let plan = Plan::read_only(vec![first, second]);
         assert_eq!(plan.steps().len(), 2);
+
+        let table = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let plan = Plan::write(vec![table], identity(), test_context()).expect("表写计划");
+        assert_eq!(
+            plan.context().expect("写上下文").stamp(),
+            &TableStamp::Sampled(test_snapshot())
+        );
+    }
+
+    fn table_step(region: Region, bytes: Vec<u8>) -> Step {
+        Step::new(
+            StepKind::WriteTable {
+                format: crate::app::observe::TableFormat::Gpt,
+                intent: super::super::step::TableWriteIntent::Edit,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: vec![super::super::step::TableSegment { region, bytes }],
+            },
+            vec![region],
+        )
+    }
+
+    fn grow_step() -> Step {
+        let region = Region::sized(4096, 512).expect("文件系统区间");
+        Step::new(
+            StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: diskedit_core::fs::FsKind::Ext,
+                bytes: 512,
+            },
+            vec![region],
+        )
+    }
+
+    #[test]
+    fn a_grow_before_the_table_is_refused_at_construction() {
+        let table = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        assert!(matches!(
+            Plan::write(vec![grow_step(), table], identity(), test_context()),
+            Err(Refusal::PlanStepOrder {
+                before: "WriteTable",
+                after: "GrowFilesystem"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_shrink_after_the_table_is_refused_at_construction() {
+        let region = Region::sized(4096, 512).expect("文件系统区间");
+        let shrink = Step::new(
+            StepKind::ShrinkFilesystem {
+                partition: 1,
+                filesystem: diskedit_core::fs::FsKind::Ext,
+                bytes: 512,
+            },
+            vec![region],
+        );
+        let table = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        assert!(matches!(
+            Plan::write(vec![table, shrink], identity(), test_context()),
+            Err(Refusal::PlanStepOrder {
+                before: "ShrinkFilesystem",
+                after: "WriteTable"
+            })
+        ));
+    }
+
+    #[test]
+    fn offline_lvm_and_filesystem_steps_follow_executor_phase_order() {
+        let table = || table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let pv_region = || Region::sized(8192, 512).expect("PV 区间");
+
+        Plan::write(
+            vec![table(), grow_step(), lvm_grow_step(pv_region())],
+            identity(),
+            test_context(),
+        )
+        .expect("扩容依次执行 Table → GrowFilesystem → LvmGrowChain");
+
+        let error = Plan::write(
+            vec![table(), lvm_grow_step(pv_region()), grow_step()],
+            identity(),
+            test_context(),
+        )
+        .expect_err("LVM 增长链先于文件系统增长会使计划顺序与执行阶段相反");
+        assert!(matches!(error, Refusal::PlanStepOrder { .. }), "{error:?}");
+
+        Plan::write(
+            vec![lvm_shrink_step(pv_region()), shrink_step(), table()],
+            identity(),
+            test_context(),
+        )
+        .expect("收缩依次执行 LvmPvShrink → ShrinkFilesystem → Table");
+
+        let error = Plan::write(
+            vec![shrink_step(), lvm_shrink_step(pv_region()), table()],
+            identity(),
+            test_context(),
+        )
+        .expect_err("先缩文件系统再缩 PV 与执行器的 LVM→FS 顺序相反");
+        assert!(matches!(error, Refusal::PlanStepOrder { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn pv_online_order_does_not_require_a_filesystem_step() {
+        let region = Region::sized(0, 512).expect("表区间");
+        let table = table_step(region, vec![0; 512]);
+        let refresh = Step::new(
+            StepKind::RefreshKernelView {
+                disk: std::path::PathBuf::from("/dev/sda"),
+                partition: 1,
+                start_bytes: 0,
+                bytes: 512,
+            },
+            Vec::new(),
+        );
+        Plan::write(
+            vec![table, refresh, lvm_grow_step(region)],
+            identity(),
+            test_context(),
+        )
+        .expect("在线 PV 的 Table → Kernel → LVM 链没有 FS 步骤也成立");
+    }
+
+    #[test]
+    fn write_constructors_refuse_a_read_only_shape() {
+        let inspect = || Step::new(StepKind::Inspect, Vec::new());
+        let check = || Step::new(StepKind::Check { partition: 1 }, Vec::new());
+        assert!(matches!(
+            Plan::write(vec![inspect()], identity(), test_context()),
+            Err(Refusal::PlanIncompatibleSteps { .. })
+        ));
+        assert!(matches!(
+            Plan::external(vec![check()], identity()),
+            Err(Refusal::PlanIncompatibleSteps { .. })
+        ));
+        assert!(matches!(
+            Plan::recover_write(vec![inspect()], identity()),
+            Err(Refusal::PlanIncompatibleSteps { .. })
+        ));
+        assert_eq!(
+            Plan::read_only(vec![inspect(), check()]).shape(),
+            ExecutionShape::ReadOnly
+        );
+    }
+
+    #[test]
+    fn an_empty_table_write_has_no_actual_segment() {
+        let declared = Region::sized(0, 512).expect("声明区间");
+        let step = Step::new(
+            StepKind::WriteTable {
+                format: crate::app::observe::TableFormat::Gpt,
+                intent: super::super::step::TableWriteIntent::Edit,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: Vec::new(),
+            },
+            vec![declared],
+        );
+        assert!(matches!(
+            Plan::write(vec![step], identity(), test_context()),
+            Err(Refusal::PlanInvalidTableSegments { .. })
+        ));
+    }
+
+    #[test]
+    fn table_segments_may_not_overlap_or_misstate_their_length() {
+        let first = Region::sized(0, 512).expect("第一段");
+        let overlapping = Region::sized(256, 512).expect("相交段");
+        let step = Step::new(
+            StepKind::WriteTable {
+                format: crate::app::observe::TableFormat::Gpt,
+                intent: super::super::step::TableWriteIntent::Edit,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: vec![
+                    super::super::step::TableSegment {
+                        region: first,
+                        bytes: vec![0; 512],
+                    },
+                    super::super::step::TableSegment {
+                        region: overlapping,
+                        bytes: vec![0; 512],
+                    },
+                ],
+            },
+            vec![first, overlapping],
+        );
+        assert!(matches!(
+            Plan::write(vec![step], identity(), test_context()),
+            Err(Refusal::PlanInvalidTableSegments { .. })
+        ));
+
+        let short = table_step(first, vec![0; 511]);
+        assert!(matches!(
+            Plan::write(vec![short], identity(), test_context()),
+            Err(Refusal::PlanInvalidTableSegments { .. })
+        ));
+    }
+
+    #[test]
+    fn a_legal_grow_chain_with_table_then_filesystem_is_accepted() {
+        let table = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let plan = Plan::write(vec![table, grow_step()], identity(), test_context())
+            .expect("扩容先写表再扩文件系统");
+        assert_eq!(plan.steps().len(), 2);
+    }
+
+    fn copy_step(start_lba: u64, source_lba: u64) -> Step {
+        let region = Region::sized(start_lba * 512, 4 * 512).expect("复制目标区间");
+        Step::new(
+            StepKind::CopyPartition {
+                source: 1,
+                source_lba,
+                start_lba,
+                sectors: 4,
+                chunk: 512,
+            },
+            vec![region],
+        )
+    }
+
+    #[test]
+    fn multiple_data_steps_with_overlapping_targets_are_refused_at_construction() {
+        let first = copy_step(100, 20);
+        let second = copy_step(101, 30);
+        assert!(matches!(
+            Plan::write(vec![first, second], identity(), test_context()),
+            Err(Refusal::PlanDataTargetOverlap { .. })
+        ));
+    }
+
+    #[test]
+    fn multiple_data_steps_with_disjoint_targets_are_still_one_record_scope() {
+        let first = copy_step(100, 20);
+        let second = copy_step(200, 40);
+        assert!(matches!(
+            Plan::write(vec![first, second], identity(), test_context()),
+            Err(Refusal::PlanMultipleDataSteps)
+        ));
+    }
+
+    #[test]
+    fn a_copy_before_the_table_is_the_accepted_relocation_order() {
+        let data = copy_step(100, 20);
+        let table = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let plan = Plan::write(vec![data, table], identity(), test_context())
+            .expect("先复制数据再提交表是合法顺序");
+        assert_eq!(plan.steps().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_compared_geometry_is_refused_instead_of_skipped() {
+        let step = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let context = WriteContext::new(
+            test_snapshot(),
+            OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: crate::platform::Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::Compare(512, Vec::new()),
+        );
+        assert!(matches!(
+            Plan::write(vec![step], identity(), context),
+            Err(Refusal::GeometryUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn every_execution_contract_reaches_plan_and_confirmed_plan_unchanged() {
+        use diskedit_core::evidence::Source;
+
+        let table = || table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let copy = || copy_step(100, 20);
+        let shrink = || {
+            Step::new(
+                StepKind::ShrinkFilesystem {
+                    partition: 1,
+                    filesystem: diskedit_core::fs::FsKind::Ext,
+                    bytes: 512,
+                },
+                vec![Region::sized(4096, 512).expect("文件系统区间")],
+            )
+        };
+        let refresh = || {
+            Step::new(
+                StepKind::RefreshKernelView {
+                    disk: std::path::PathBuf::from("/dev/sda"),
+                    partition: 1,
+                    start_bytes: 0,
+                    bytes: 512,
+                },
+                Vec::new(),
+            )
+        };
+        let online = |shrink: bool| {
+            let kind = if shrink {
+                StepKind::ShrinkFilesystemOnline {
+                    mount_point: std::path::PathBuf::from("/mnt"),
+                    device: std::path::PathBuf::from("/dev/sda1"),
+                    disk: std::path::PathBuf::from("/dev/sda"),
+                    partition: 1,
+                    filesystem: diskedit_core::fs::FsKind::Btrfs,
+                    bytes: 512,
+                }
+            } else {
+                StepKind::GrowFilesystemOnline {
+                    mount_point: std::path::PathBuf::from("/mnt"),
+                    device: std::path::PathBuf::from("/dev/sda1"),
+                    disk: std::path::PathBuf::from("/dev/sda"),
+                    partition: 1,
+                    filesystem: diskedit_core::fs::FsKind::Ext,
+                    bytes: 512,
+                }
+            };
+            Step::new(kind, vec![Region::sized(4096, 512).expect("在线区间")])
+        };
+        let lvm_grow = || {
+            let region = Region::sized(4096, 512).expect("PV 区间");
+            Step::new(
+                StepKind::LvmGrowChain {
+                    partition: 1,
+                    start_bytes: region.start(),
+                    old_bytes: 512,
+                    new_bytes: region.len(),
+                    grow_lv: false,
+                    lv: None,
+                },
+                vec![region],
+            )
+        };
+        let lvm_shrink = || lvm_shrink_step(Region::sized(4096, 512).expect("PV 区间"));
+        let recovery = |mode| Step::new(StepKind::RecoverRecords { mode }, Vec::new());
+
+        let assert_shape = |steps: Vec<Step>, expected: ExecutionShape| {
+            let has_recovery = steps
+                .iter()
+                .any(|step| matches!(step.kind, StepKind::RecoverRecords { .. }));
+            let plan = if has_recovery {
+                Plan::recover_write(steps, identity())
+            } else {
+                Plan::write(steps, identity(), test_context())
+            }
+            .expect("合法步骤组合可构造计划");
+            assert_eq!(plan.shape(), expected, "Plan 的执行形态");
+            assert_eq!(plan.clone().shape(), expected, "Clone 保留执行形态");
+            let current = diskedit_core::evidence::Observation::known(
+                Fingerprint::strong([0x21; 32]),
+                Source::new("test"),
+            );
+            let confirmed =
+                crate::app::decide::confirm(plan, true, &current).expect("可写计划可确认");
+            assert_eq!(confirmed.shape(), expected, "确认时复制执行形态");
+        };
+
+        let inspect = Step::new(StepKind::Inspect, Vec::new());
+        assert_eq!(
+            Plan::read_only(vec![inspect]).shape(),
+            ExecutionShape::ReadOnly
+        );
+        assert_shape(vec![table()], ExecutionShape::Table);
+        assert_shape(vec![copy(), table()], ExecutionShape::Relocation);
+        assert_shape(vec![table(), grow_step()], ExecutionShape::OfflineGrow);
+        assert_shape(vec![shrink(), table()], ExecutionShape::OfflineShrink);
+        assert_shape(
+            vec![table(), refresh(), online(false)],
+            ExecutionShape::OnlineTable,
+        );
+        assert_shape(vec![online(true)], ExecutionShape::Online);
+        assert_shape(
+            vec![table(), refresh(), lvm_grow()],
+            ExecutionShape::PvOnline,
+        );
+        assert_shape(vec![grow_step()], ExecutionShape::Filesystem);
+        assert_shape(vec![lvm_shrink()], ExecutionShape::LvmShrink);
+        assert_shape(vec![lvm_grow()], ExecutionShape::LvmGrow);
+        for mode in [
+            RecoverMode::Undo,
+            RecoverMode::ReplayTableOnly,
+            RecoverMode::Release {
+                discard_replay: false,
+            },
+            RecoverMode::Release {
+                discard_replay: true,
+            },
+        ] {
+            let expected = match mode {
+                RecoverMode::Undo => ExecutionShape::Recovery(RecoverMode::Undo),
+                RecoverMode::ReplayTableOnly => {
+                    ExecutionShape::Recovery(RecoverMode::ReplayTableOnly)
+                }
+                RecoverMode::Release { discard_replay } => {
+                    ExecutionShape::Recovery(RecoverMode::Release { discard_replay })
+                }
+            };
+            assert_shape(vec![recovery(mode)], expected);
+        }
+    }
+
+    #[test]
+    fn a_stage_resume_authorization_never_overrides_the_current_request_digest() {
+        let original_digest = [0x5a; 32];
+        let steps = vec![grow_step()];
+        let stage_digest = super::super::digest::request_digest(Some(identity().inner()), &steps);
+        let resumed = Plan::write_stage_resume(
+            steps,
+            identity(),
+            test_context(),
+            original_digest,
+            stage_digest,
+        )
+        .expect("剩余内容步骤可成计划");
+        assert_ne!(stage_digest, original_digest);
+        assert_eq!(resumed.request_digest(), stage_digest);
+        assert_eq!(resumed.record_original_digest(), Some(original_digest));
+        assert!(resumed.digest_is_current());
+
+        let current_observation = diskedit_core::evidence::Observation::known(
+            Fingerprint::strong([0x21; 32]),
+            diskedit_core::evidence::Source::new("test"),
+        );
+        let confirmed = crate::app::decide::confirm(resumed, true, &current_observation)
+            .expect("确认保留独立的当前摘要与原记录摘要关系");
+        assert_eq!(confirmed.request_digest(), stage_digest);
+        assert_eq!(
+            confirmed.accepted_record_digests(),
+            vec![stage_digest, original_digest]
+        );
+        assert_eq!(confirmed.stage_resume_digest(), Some(stage_digest));
     }
 
     #[test]
     fn only_the_record_chain_constructor_omits_the_table_stamp() {
         // 写计划默认携带整表摘要；恢复写计划是唯一豁免，凭据在记录链。
-        let step = write_step();
-        let planned = Plan::write(vec![step.clone()], identity(), [0x11; 32]).expect("写计划");
-        assert_eq!(planned.stamp(), Some([0x11; 32]));
+        let step = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
+        let planned = Plan::write(vec![step.clone()], identity(), test_context()).expect("写计划");
+        assert!(matches!(
+            planned.context().expect("写上下文").stamp(),
+            TableStamp::Sampled(_)
+        ));
         let recovered = Plan::recover_write(vec![step], identity()).expect("恢复写计划");
-        assert_eq!(recovered.stamp(), None);
+        assert!(recovered.context().is_none());
     }
 }

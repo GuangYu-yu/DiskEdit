@@ -6,6 +6,7 @@
 
 use super::profile::{ContentKind, FsKind, MkfsKind};
 use super::program::Program;
+use crate::geometry::{ArithmeticError, bytes_to_units_exact};
 
 /// 步骤参数：固定文本，或执行时按操作数代入。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,17 @@ pub struct Step {
     pub args: ArgSpec,
 }
 
+impl Arg {
+    /// 与工具单位有关的参数在此唯一换算；其他参数不产生尺寸约束。
+    fn render_size(self, bytes: u64) -> Result<Option<String>, ArithmeticError> {
+        match self {
+            Self::Sectors => Ok(Some(format!("{}s", bytes_to_units_exact(bytes, 512)?))),
+            Self::Kilobytes => Ok(Some(format!("{}k", bytes_to_units_exact(bytes, 1024)?))),
+            Self::Literal(_) | Self::Device | Self::MountPoint | Self::Bytes => Ok(None),
+        }
+    }
+}
+
 impl Step {
     /// 只登记程序、参数由调用点构造的步骤。
     pub const fn caller(program: Program) -> Self {
@@ -49,31 +61,51 @@ impl Step {
         }
     }
 
-    /// 把参数模板代入操作数；模板要求而调用点没给的形态返回 `None`。
+    /// 在计划构造期验证模板中的尺寸参数，避免外部工具启动后才发现余数。
+    pub fn validate_size_args(self, bytes: u64) -> Result<(), ArithmeticError> {
+        let ArgSpec::Template(args) = self.args else {
+            return Ok(());
+        };
+        for arg in args {
+            arg.render_size(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// 把参数模板代入操作数。
     ///
-    /// 这是模板语义的唯一实现：执行层只提供设备、挂载点与目标字节数，
-    /// 不再各自解释 `Arg` 变体。
+    /// `None` 表示步骤不由模板驱动或缺少必需路径；尺寸单位不能无损换算时返回
+    /// `Err`。`resize2fs` 的 `s` 固定表示 512 字节；btrfs 的无后缀尺寸按字节解释。
+    /// 这些工具单位都与设备逻辑扇区无关。
     pub fn expand(
         self,
         device: Option<&str>,
         mount: Option<&str>,
         bytes: u64,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<Vec<String>>, ArithmeticError> {
         let ArgSpec::Template(args) = self.args else {
-            return None;
+            return Ok(None);
         };
         let mut out = Vec::with_capacity(args.len());
         for arg in args {
             out.push(match arg {
                 Arg::Literal(text) => (*text).to_owned(),
-                Arg::Device => device?.to_owned(),
-                Arg::MountPoint => mount?.to_owned(),
+                Arg::Device => match device {
+                    Some(value) => (*value).to_owned(),
+                    None => return Ok(None),
+                },
+                Arg::MountPoint => match mount {
+                    Some(value) => (*value).to_owned(),
+                    None => return Ok(None),
+                },
                 Arg::Bytes => bytes.to_string(),
-                Arg::Sectors => format!("{}s", bytes / 512),
-                Arg::Kilobytes => format!("{}k", bytes / 1024),
+                Arg::Sectors | Arg::Kilobytes => match arg.render_size(bytes)? {
+                    Some(rendered) => rendered,
+                    None => unreachable!("尺寸参数必然生成字符串"),
+                },
             });
         }
-        Some(out)
+        Ok(Some(out))
     }
 }
 
@@ -190,7 +222,7 @@ impl ShrinkFloor {
 
 /// 在已有挂载上扩容文件系统的方式。
 ///
-/// 变体携带完整步骤：程序身份与参数模板同源，执行层不再按程序名另拼 argv。这样
+/// 变体携带完整步骤：程序身份与参数模板同源，argv 只由这份参数模板生成。这样
 /// "档案声明支持在线扩容、执行层却没有参数形态"的分叉无法被构造。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnlineGrow {
@@ -522,7 +554,7 @@ const BTRFS_ONLINE_SHRINK: Step = template(
     &[
         Arg::Literal("filesystem"),
         Arg::Literal("resize"),
-        Arg::Kilobytes,
+        Arg::Bytes,
         Arg::MountPoint,
     ],
 );
@@ -550,7 +582,7 @@ const EXFAT_CHECK: &[Step] = &[Step::caller(Program::FsckExfat)];
 const EXFAT_MKFS: &[Step] = &[Step::caller(Program::MkfsExfat)];
 const SWAP_ATTRS: &[Step] = &[Step::caller(Program::Swaplabel)];
 /// swap 区的重建步骤：保留旧身份重做一个 swap 区，等价于按旧身份建卷。
-/// 程序身份只此一份，执行层不再另写 `Mkswap`。
+/// 程序身份只此一份，执行层直接使用该步骤。
 pub const SWAP_REBUILD_STEP: Step = Step::caller(Program::Mkswap);
 const SWAP_REBUILD: &[Step] = &[SWAP_REBUILD_STEP];
 /// LVM 观测、挂载与写链的单个步骤：程序身份只在 core 登记，执行层只消费。
@@ -1415,6 +1447,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn size_arguments_require_exact_tool_units() {
+        let sectors = Step::caller(Program::Resize2fs);
+        assert_eq!(sectors.expand(Some("dev"), None, 1024), Ok(None));
+        let step = EXT_SHRINK[1];
+        assert_eq!(
+            step.expand(Some("dev"), None, 1024),
+            Ok(Some(vec!["dev".to_owned(), "2s".to_owned()]))
+        );
+        assert_eq!(
+            step.expand(Some("dev"), None, 1023),
+            Err(ArithmeticError::UnalignedBytes {
+                bytes: 1023,
+                unit: 512
+            })
+        );
+        assert_eq!(
+            BTRFS_ONLINE_SHRINK.expand(Some("dev"), Some("/mnt"), 231_936),
+            Ok(Some(vec![
+                "filesystem".to_owned(),
+                "resize".to_owned(),
+                "231936".to_owned(),
+                "/mnt".to_owned()
+            ]))
+        );
+        assert_eq!(
+            Arg::Kilobytes.render_size(4095),
+            Err(ArithmeticError::UnalignedBytes {
+                bytes: 4095,
+                unit: 1024
+            })
+        );
     }
 
     #[test]

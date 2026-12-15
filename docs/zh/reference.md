@@ -153,25 +153,25 @@ DiskEdit delete <TARGET>:N --yes
 DiskEdit set <TARGET>:N name S --yes
 DiskEdit set <TARGET>:N label S --yes
 DiskEdit set <TARGET>:N uuid [U] --yes [--random]
-DiskEdit set <TARGET>:N flag F on|off --yes
+DiskEdit set <TARGET>:N flag F on|off --yes [--type-guid G]
 DiskEdit set <TARGET>:N type GUID|0xXX --yes
 ```
 
 | 属性 | 取值 | 选项 |
 |---|---|---|
-| 必须带 `:N` 或 `:last` | 必须（`--yes`） | `--sector-size`, `--yes`, `--alias`, `--random` |
+| 必须带 `:N` 或 `:last` | 必须（`--yes`） | `--alias`, `--random`, `--sector-size`, `--type-guid`, `--yes` |
 
 ### `check`
 
 检查一个分区的文件系统
 
 ```text
-DiskEdit check <TARGET>:N
+DiskEdit check <TARGET>:N [--json]
 ```
 
 | 属性 | 取值 | 选项 |
 |---|---|---|
-| 必须带 `:N` 或 `:last` | 无 | `--sector-size` |
+| 必须带 `:N` 或 `:last` | 无 | `--json`, `--sector-size` |
 
 ### `mkfs`
 
@@ -201,10 +201,10 @@ DiskEdit new <TARGET> [--table gpt|mbr] --yes [--overwrite-data]
 
 ### `add`
 
-新增一个分区
+新增分区；`--type-guid` 必需
 
 ```text
-DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S] [--type-guid G] [--dry-run] --yes
+DiskEdit add <TARGET> SIZE --type-guid G [--start LBA] [--align A] [--part-number N] [--name S] [--dry-run] --yes
 ```
 
 | 属性 | 取值 | 选项 |
@@ -225,7 +225,7 @@ DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S
 | `--fs-only` | — | 只动文件系统：离线把文件系统长满分区，或经挂载点在线扩容 |
 | `--grow-lv` | — | 同时扩容 LV：由 --lv 指定的一个，否则为唯一的 LV |
 | `--grow-to-end` | — | 把末端固定在最后一个可用 LBA（填充语义） |
-| `--json` | — | 输出结构化逐分区明细，替代文本布局 |
+| `--json` | — | 输出结构化结果替代文本：layout 输出逐分区明细，check 输出检查结论 |
 | `--keep-partuuid` | — | 复用源的 PARTUUID，而不是生成新的 |
 | `--label` | `S` | 文件系统标签（省略即空标签，不是默认值） |
 | `--lv` | `NAME` | 要扩容的 LV（隐含 --grow-lv） |
@@ -238,5 +238,5 @@ DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S
 | `--sector-size` | `N` | raw 镜像的逻辑扇区大小覆盖值（2 的幂，最大 65536 字节） |
 | `--start` | `LBA|end|align` | 新起点：一个 LBA，`end` 表示尾部贴合，或 `align` 表示下一个 1 MiB 边界 |
 | `--table` | `gpt|mbr` | 分区表类型：gpt（默认）或 mbr |
-| `--type-guid` | `GUID|0xNN` | GPT 类型 GUID 文本，或 MBR 类型字节 0xNN |
+| `--type-guid` | `GUID|0xNN` | `add` 必需：GPT 类型 GUID 文本或 MBR 类型字节 0xNN；用于 `set flag` 时，显式给出会在修改旗标的同时设置类型，省略则保留当前类型 |
 | `--yes` | — | 写入开始前予以确认 |

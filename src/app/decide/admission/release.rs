@@ -38,7 +38,10 @@ pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
     let path = record_path(snapshot);
     let Some(bytes) = snapshot.record.bytes.as_deref() else {
         return match snapshot.record.unavailable.as_deref() {
-            Some(_) => Decision::Refuse(Refusal::RecordUnreadable { path }),
+            Some(why) => Decision::Refuse(Refusal::RecordUnreadable {
+                path,
+                why: why.to_owned(),
+            }),
             None => Decision::Unchanged {
                 note: format!(
                     "no recovery record on {} — nothing to release",
@@ -119,6 +122,7 @@ mod tests {
                 kind: TargetKind::File,
                 sector_size: 512,
                 identity: Some(TARGET),
+                is_partition_node: Some(false),
             },
             record: RecordState {
                 directory: Some("state/images/x".into()),

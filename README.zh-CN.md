@@ -8,7 +8,7 @@
 - **GPT/MBR 由本工具自己解析与写入**，不经过 libparted 或 sfdisk。GPT 提交依次写备条目数组、备头、主条目数组、主头，每步 `sync`，任意落点断电都至少留一份自洽副本，不一致由 CRC 检出。块设备上分区处于挂载状态时内核重读必然失败，该路径改用 `sfdisk --no-reread` 写表，再由 `partx -u` 同步内核。
 - **文件系统交给各自的官方工具**：mkfs、fsck、resize、label、UUID 都在 offset loop（`losetup`）上执行。
 - **长作业可续跑**：搬移、扩容或 mkfs 中途中断后，重跑同一条命令即按恢复记录续跑。`records show` 与 `records list` 报告现场，`undo` 回滚已记下的写入，`release` 放弃现场。
-- **输出可被脚本读**：`layout --json`、`records list|verify` 输出 JSON。
+- **输出可被脚本读**：`layout --json`、`check --json` 以及 `records list|verify` 形成的 JSON 报告可供机器读取；`records show` 使用文本。
 
 ## 运行要求
 
@@ -43,7 +43,7 @@ cargo build --release
 ```bash
 truncate -s 8G disk.img
 DiskEdit new disk.img --table gpt --yes
-DiskEdit add disk.img 4G --yes
+DiskEdit add disk.img 4G --type-guid 0FC63DAF-8483-4772-8E79-3D69D8477DE4 --yes
 sudo DiskEdit mkfs disk.img:1 ext4 --yes
 DiskEdit layout disk.img --json | jq .
 ```
@@ -52,13 +52,15 @@ DiskEdit layout disk.img --json | jq .
 
 ```bash
 DiskEdit layout /dev/sdb --json
-DiskEdit add /dev/sdb 10G --dry-run
+DiskEdit add /dev/sdb 10G --type-guid 0FC63DAF-8483-4772-8E79-3D69D8477DE4 --dry-run
 DiskEdit resize /dev/sdb:1 +2G --yes
 DiskEdit resize disk.img grow --allow-move --chunk 4 --yes
 DiskEdit undo /dev/sdb --yes
 ```
 
 `<TARGET>` 为镜像路径或块设备；`:N` 寻址第 N 个分区（1 起），`:last` 指最后一个可操作分区。`DiskEdit help <CMD>` 查看单命令详助。
+
+目标解析只看词法，不检查路径是否存在。Windows 盘符后的第一个冒号属于路径，因此 `C:1`、`C:last` 是驱动器相对路径，不是分区选择器；带盘符的参数只有其后的另一个冒号才可能引入选择器。要选择名为 `C` 的镜像的第 1 个分区，写 `./C:1`。空后缀，或含非 ASCII 数字、任何非数字字符的后缀，按字面路径处理（因此 `+1` 不是分区号码）。纯 ASCII 数字串（包括 `0`、前导零和超出 `u32::MAX` 的值）进入号码解析：`0` 与溢出报用法错误，前导零按其数值接受；唯一的命名选择器是 `last`。数字或 `last` 前的路径为空是用法错误；完全为空的整个 `TARGET`（没有冒号后缀）不在解析期拒绝，而在打开目标阶段以退出码 3 失败。真实存在的 `disk.img:1` 这类冒号文件不会改变上述规则。
 
 `SIZE` 接受绝对值（`10G`）、增量（`+2G`）、百分比（`+10%`）与关键字 `grow`。单位按 1024 进制；不落在扇区边界上的尺寸会被截断，并报告截断。
 
@@ -79,7 +81,7 @@ DiskEdit undo /dev/sdb --yes
   ```
 
 - **`--delete`。** `DiskEdit delete disk.img:2 --yes` 删掉条目，其后的分区留在原位；空洞用上面的配方回收。命令没有点到的分区，数据与位置都保持原样。
-- **追加空分区。** `DiskEdit add disk.img <SIZE> --yes` 追加条目；`resize` 从不创建条目。
+- **追加空分区。** `DiskEdit add disk.img <SIZE> --type-guid GUID|0xNN --yes` 按显式 GPT GUID 或 MBR 类型字节追加条目；类型没有默认值，`resize` 从不创建条目。
 - **预览。** `--dry-run` 打印区间、文件系统步骤与可能的搬移计划，不写盘，也不需要 `--yes`。
 - **起点对齐与 NTFS 引导扇区。** `move`（或因搬移而改变起点的 `resize`）把 NTFS 分区换到新起始 LBA 时，会把 VBR 偏移 0x1c 处的 hidden sectors 字段改写成新 LBA；起点超出 32 位字段时会给出警告。`resize` 保持原起点；`move :1 --start align` 把分区放到下一个 1 MiB 边界。右侧有邻居挡路时按范围重叠拒绝，不会替用户搬移邻居；MBR 分区没有搬移能力。
 - **没有强制开关。** 文件系统无法报告出小于请求的尺寸时，收缩会在任何写表之前被拒绝（ext 的预查用 `resize2fs -P` 取最小尺寸）。
@@ -89,7 +91,7 @@ DiskEdit undo /dev/sdb --yes
 
 识别（`layout`）：ext、xfs、btrfs、f2fs、ntfs、vfat、exfat、swap、squashfs、erofs、hfsplus、apfs、lvm2_pv、luks、bitlocker、bcachefs、jfs、reiserfs、udf；都不匹配则为 `unknown`。后六种只做识别，`mkfs`/`check`/`resize` 均未接线（bcachefs 可跨多块设备，成员列表也不读取）。每条命令按族的能力答案见[能力矩阵](docs/zh/capability-matrix.md)。
 
-- `check` 对档案表接线的类型做只读检查（`e2fsck -n`、`ntfsfix -n`、`xfs_repair -n`、`btrfs check`、`fsck.vfat -n`、`fsck.exfat -n`）；工具退出非零即检查失败（退出码 3）。f2fs 没有只读检查模式，对 f2fs 执行 `check` 会被拒为不支持（退出码 6）。
+- `check` 对档案表接线的类型做只读检查（`e2fsck -n`、`ntfsfix -n`、`xfs_repair -n`、`btrfs check`、`fsck.vfat -n`、`fsck.exfat -n`）。已完成并报告问题的检查返回 3；工具已退出但没有可识别的问题证据、无法形成结论也返回 3；被信号、超时或等待故障打断同样返回 3，且不给出已认证结论。f2fs 没有只读检查模式，对 f2fs 执行 `check` 会被拒为不支持（退出码 6）。
 - `resize` 按尺寸表达式扩缩 GPT 或 MBR 主分区（`+2G`、`-500M`、`10G`、`grow`）；收缩先离线跑文件系统步。MBR 覆盖 1..4，扩展容器与逻辑分区不在此列。`resize --dry-run` 只打印计划，不写盘。`resize --fs-only` 只扩文件系统（离线长满分区，或经挂载点在线扩容），在线 btrfs 形式也能缩。文件系统缩不动就不动表。
 - `mkfs` 拒绝 LVM PV，重建请用 `pvcreate(8)` / `wipefs(8)`。
 - `ntfs` 的 UUID 只能重新生成（`ntfslabel --new-serial`），不能指定；该序号不是 Windows 卷 UUID。
@@ -99,7 +101,7 @@ DiskEdit undo /dev/sdb --yes
 
 ## 输出与退出码
 
-`layout --json` 与 `records list|verify` 恒在 stdout 输出一份 JSON；失败时信封里加一个 `error` 字符串，无法确定的字段为 `null`。文档完整之前 stdout 不输出任何内容，读取方可以直接解析。
+`layout --json` 与 `check --json` 在进入报告/工具执行后向 stdout 输出一份 JSON，包括形成结果后以 3 或 6 退出的 check；目标打开等采集失败发生在报告存在之前，仍只写 stderr。`records list` 与 `records verify` 不需要 `--json`，并在形成记录报告时输出 JSON；报告构造前的拒绝只写 stderr，`records show` 只有文本。已发现条目的部分记录扫描会先输出 JSON 报告，再因遍历不完整或条目读取失败以 4 退出；根目录/打开失败以及报告构造前的请求拒绝仍只写 stderr。文档完整之前 stdout 不输出任何内容。
 
 | 退出码 | 含义 |
 |---|---|

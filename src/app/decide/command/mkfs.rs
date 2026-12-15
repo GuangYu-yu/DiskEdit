@@ -8,7 +8,7 @@ use diskedit_core::fs::{Support, Verb, catalog, label_problem};
 use crate::app::observe::{Command, FilesystemSnapshot, Request};
 
 use super::super::plan::step::{Step, StepKind};
-use super::super::{Decision, Plan, Refusal};
+use super::super::{Decision, Refusal};
 use super::filesystem::{admission, finish, identity, region, selected};
 
 /// 判定 `mkfs`。
@@ -78,7 +78,7 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     );
     finish(
         snapshot,
-        Plan::write(vec![step], identity, snapshot.stamp),
+        super::filesystem::write_plan(snapshot, vec![step], identity, snapshot.stamp),
         format!(
             "created {} on partition #{} (verify with: diskedit layout {})",
             filesystem.as_str(),

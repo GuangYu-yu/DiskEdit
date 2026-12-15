@@ -3,14 +3,16 @@
 //! `mkfs` 与 `resize --fs-only` 只差"选哪种内容能力"和"计划哪一步"，其余前置完
 //! 全一致；这里只保留那部分一致的事实判断，不产生任何写。
 
+use crate::app::observe::table::TableView;
+use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::Region;
 
-use crate::app::observe::table::TableView;
-use crate::app::observe::{FilesystemSnapshot, PartitionFacts, PartitionSelector};
-
 use super::super::plan::model::PartitionGeometry;
-use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::super::{
+    Decision, GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Refusal, Step,
+    WriteContext, WriteIdentity,
+};
 
 /// 写命令的公共前置：分区节点、表形态、占用。
 pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal> {
@@ -25,7 +27,11 @@ pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal
         TableView::Damaged { why, .. } => {
             return Some(Refusal::TableDamaged { why: why.clone() });
         }
-        TableView::Gpt(_) | TableView::Mbr(_) => {}
+        TableView::Gpt(_) | TableView::Mbr(_) => {
+            if let Some(why) = snapshot.view.write_blocker() {
+                return Some(Refusal::TableDamaged { why });
+            }
+        }
     }
     crate::app::decide::admission::usage::admit_usage(
         &snapshot.occupancy,
@@ -65,28 +71,74 @@ pub fn region(partition: &PartitionFacts) -> Result<Region, Refusal> {
     super::super::region_of_span(partition.base_bytes, partition.bytes)
 }
 
-/// 处理未收尾记录：同计划续跑放行，异计划或不可读拒绝。
+/// 构造带完整现场快照的文件系统写计划。
+pub fn write_plan(
+    snapshot: &FilesystemSnapshot,
+    steps: Vec<Step>,
+    identity: impl Into<WriteIdentity>,
+    stamp: [u8; 32],
+) -> Result<Plan, Refusal> {
+    let geometry = geometry_snapshot(snapshot)?;
+    let geometry = if geometry.is_empty() {
+        GeometryExpectation::NotApplicable
+    } else {
+        GeometryExpectation::Compare(
+            snapshot
+                .view
+                .sector_size()
+                .unwrap_or(snapshot.target.sector_size),
+            geometry,
+        )
+    };
+    Plan::write(
+        steps,
+        identity,
+        WriteContext::new(
+            write_snapshot(snapshot, stamp)?,
+            occupancy_snapshot(snapshot),
+            geometry,
+        ),
+    )
+}
+
+fn write_snapshot(
+    snapshot: &FilesystemSnapshot,
+    digest: [u8; 32],
+) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
+    let regions = crate::app::observe::new::stamp_regions(
+        snapshot.target.bytes,
+        snapshot.target.sector_size,
+        &snapshot.view,
+    )
+    .map_err(|error| Refusal::GeometryUnknown {
+        why: error.to_string(),
+    })?;
+    Ok(diskedit_core::table::TableSnapshot::from_digest(
+        digest, regions,
+    ))
+}
+
+/// 处理未收尾记录：同目标、同计划续跑放行，异计划或不可读拒绝。
 pub fn finish(
     snapshot: &FilesystemSnapshot,
     plan: Result<Plan, Refusal>,
     note: String,
 ) -> Decision {
-    let geometry = match geometry_snapshot(snapshot) {
-        Ok(geometry) => geometry,
+    let mut plan = match plan {
+        Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let plan = match plan {
-        Ok(plan) => plan
-            .with_occupancy(occupancy_snapshot(snapshot))
-            .with_geometry(geometry),
+    let resumed = match super::super::admit_prior_plan(
+        &snapshot.prior,
+        plan.request_digest(),
+        snapshot.target.identity,
+        || record_path(snapshot),
+    ) {
+        Ok(resumed) => resumed,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    if let Err(refusal) =
-        super::super::admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
-            record_path(snapshot)
-        })
-    {
-        return Decision::Refuse(refusal);
+    if resumed {
+        plan.mark_resumed_scene();
     }
     Decision::Execute { plan, note }
 }
@@ -125,7 +177,12 @@ fn geometry_snapshot(snapshot: &FilesystemSnapshot) -> Result<Vec<PartitionGeome
             why: "the target reports no logical sector size".to_owned(),
         });
     }
-    let sectors = partition.bytes / sector;
+    let sectors =
+        super::super::plan::step::sectors_exact(partition.bytes, sector).map_err(|error| {
+            Refusal::GeometryUnknown {
+                why: format!("partition {} length: {error}", partition.number),
+            }
+        })?;
     if sectors == 0 {
         return Err(Refusal::GeometryUnknown {
             why: format!(
@@ -134,9 +191,15 @@ fn geometry_snapshot(snapshot: &FilesystemSnapshot) -> Result<Vec<PartitionGeome
             ),
         });
     }
+    let start_lba =
+        super::super::plan::step::sectors_exact(partition.base_bytes, sector).map_err(|error| {
+            Refusal::GeometryUnknown {
+                why: format!("partition {} start: {error}", partition.number),
+            }
+        })?;
     Ok(vec![PartitionGeometry {
         number: partition.number,
-        start_lba: partition.base_bytes / sector,
+        start_lba,
         sectors,
     }])
 }
@@ -158,6 +221,7 @@ mod tests {
                 kind: TargetKind::File,
                 sector_size,
                 identity: None,
+                is_partition_node: Some(false),
             },
             view: TableView::None,
             record: RecordState {
@@ -207,6 +271,36 @@ mod tests {
             geometry_snapshot(&snapshot(Some(partition), 512)),
             Err(Refusal::GeometryUnknown { .. })
         ));
+    }
+
+    #[test]
+    fn a_zero_length_partition_still_has_no_geometry() {
+        let partition = PartitionFacts {
+            number: 1,
+            base_bytes: 0,
+            bytes: 0,
+            content: diskedit_core::fs::ContentKind::Unknown,
+        };
+        assert!(matches!(
+            geometry_snapshot(&snapshot(Some(partition), 512)),
+            Err(Refusal::GeometryUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn unaligned_partition_length_or_start_is_not_truncated() {
+        for (base_bytes, bytes) in [(0, 1000), (1000, 512)] {
+            let partition = PartitionFacts {
+                number: 1,
+                base_bytes,
+                bytes,
+                content: diskedit_core::fs::ContentKind::Unknown,
+            };
+            assert!(matches!(
+                geometry_snapshot(&snapshot(Some(partition), 512)),
+                Err(Refusal::GeometryUnknown { .. })
+            ));
+        }
     }
 
     #[test]

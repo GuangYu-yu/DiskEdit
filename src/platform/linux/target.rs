@@ -13,7 +13,7 @@ use diskedit_core::fingerprint::Fingerprint;
 use sha2::{Digest, Sha256};
 
 use super::LinuxPlatform;
-use super::blkdev::{block_identity, block_sector_size};
+use super::blkdev::{block_identity, block_sector_size, kernel_partition_number, rdev_sysfs_node};
 use crate::platform::{
     DeviceMatch, PlatformError, PlatformResult, TargetHandle, TargetIo, TargetKind, execution, unix,
 };
@@ -23,8 +23,10 @@ impl TargetIo for LinuxPlatform {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            // 不跟随末段符号链接：打开的就是用户看到的那个对象，路径在打开后被
-            // 替换也不会悄悄落到另一个目标上。
+            // O_NOFOLLOW 只阻止末段链接替换；占用结论由写前闸与锁内复核重探，
+            // 打开后的句柄身份由 TargetHandle::identity（fstat）与计划身份比对。
+            // 不使用 O_EXCL：已存在的块设备与镜像正是合法目标，它也不是占用锁；
+            // 不对块设备额外 flock，以免与合法挂载及其他持有者冲突。
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .map_err(|error| PlatformError::io(path, error))?;
@@ -58,29 +60,31 @@ impl TargetIo for LinuxPlatform {
         }
     }
 
-    fn is_partition_node(&self, path: &Path) -> bool {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return false;
+    fn partition_node_probe(&self, path: &Path) -> PlatformResult<bool> {
+        partition_node_at(Path::new(super::blkdev::SYSFS), path)
+    }
+
+    fn partition_node_probe_handle(&self, handle: &dyn TargetHandle) -> PlatformResult<bool> {
+        let Some(fd) = handle.raw_fd() else {
+            return Err(PlatformError::not_supported(
+                "the opened target has no descriptor for partition topology probing",
+            ));
         };
-        if !metadata.file_type().is_block_device() {
-            return false;
+        // SAFETY: fd 由打开的句柄持有，fstat 只在本次调用期间借用它，不关闭。
+        let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut metadata) } != 0 {
+            return Err(PlatformError::io(handle.path(), io::Error::last_os_error()));
         }
-        let Ok(resolved) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        let Some(name) = resolved.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        Path::new("/sys/class/block")
-            .join(name)
-            .join("partition")
-            .exists()
+        if metadata.st_mode & libc::S_IFMT != libc::S_IFBLK {
+            return Ok(false);
+        }
+        partition_node_rdev_at(Path::new(super::blkdev::SYSFS), metadata.st_rdev)
     }
 
     fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
         let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
         if metadata.file_type().is_block_device() {
-            return block_identity(path, &metadata);
+            return Ok(block_identity(&metadata));
         }
         Ok(file_fingerprint(&metadata))
     }
@@ -115,6 +119,29 @@ impl TargetIo for LinuxPlatform {
             DeviceMatch::Different
         }
     }
+}
+
+/// 按路径 `stat` 得到的 rdev 判定分区节点，不依赖 `/dev` 文件名或 canonicalize。
+fn partition_node_at(sysfs: &Path, path: &Path) -> PlatformResult<bool> {
+    let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+    partition_node_metadata_at(sysfs, &metadata)
+}
+
+/// 用已取得的元数据判定；非块设备是明确的 `false`，块设备拓扑无法确认则为 `Err`。
+fn partition_node_metadata_at(sysfs: &Path, metadata: &std::fs::Metadata) -> PlatformResult<bool> {
+    if !metadata.file_type().is_block_device() {
+        return Ok(false);
+    }
+    partition_node_rdev_at(sysfs, metadata.rdev())
+}
+
+/// 块设备 rdev 已确定后的 sysfs 判定；测试直接注入设备号。
+fn partition_node_rdev_at(sysfs: &Path, rdev: u64) -> PlatformResult<bool> {
+    let directory =
+        rdev_sysfs_node(sysfs, rdev).map_err(|error| PlatformError::io(sysfs, error))?;
+    kernel_partition_number(&directory)
+        .map(|number| number.is_some())
+        .map_err(|error| PlatformError::io(&directory, error))
 }
 
 /// 普通文件的稳定身份：设备号、inode 与此刻长度。
@@ -205,10 +232,17 @@ impl TargetHandle for LinuxHandle {
             .metadata()
             .map_err(|error| PlatformError::io(&self.path, error))?;
         if metadata.file_type().is_block_device() {
-            block_identity(&self.path, &metadata)
+            Ok(block_identity(&metadata))
         } else {
             Ok(file_fingerprint(&metadata))
         }
+    }
+
+    fn block_device_number(&self) -> Option<u64> {
+        if self.kind != TargetKind::BlockDevice {
+            return None;
+        }
+        self.file.metadata().ok().map(|metadata| metadata.rdev())
     }
 
     fn sector_size(&self) -> Option<u64> {
@@ -248,7 +282,7 @@ impl TargetHandle for LinuxHandle {
                 ));
             }
         }
-        FileExt::read_at(&self.file, buf, offset)
+        read_at_retrying_eintr(&self.file, offset, buf)
             .map_err(|error| PlatformError::io(&self.path, error))
     }
 
@@ -263,13 +297,16 @@ impl TargetHandle for LinuxHandle {
                     .map_err(|error| PlatformError::io(&self.path, error))?
                     .len(),
             ),
+            // 字符设备、管道或其他句柄没有统一可证明的容器长度；不能拿 fstat 的
+            // 0 当长度，也不能凭空拒绝。唯一写通道对这种形态跳过 PastEnd，但仍
+            // 校验地址溢出、重叠、对齐与声明区间；这里保留 write(2) 的错误传播。
             TargetKind::Other => None,
         };
         if let Some(target_len) = target_len {
             execution::write_range_end(offset, buf.len(), target_len)
                 .map_err(|error| PlatformError::io(&self.path, error))?;
         }
-        FileExt::write_at(&self.file, buf, offset)
+        write_at_retrying_eintr(&self.file, offset, buf)
             .map_err(|error| PlatformError::io(&self.path, error))
     }
 
@@ -307,6 +344,25 @@ impl TargetHandle for LinuxHandle {
         }
         Err(PlatformError::io(&self.path, last.expect("至少尝试一次")))
     }
+}
+
+/// 只重试被信号打断、尚未传输字节的系统调用；`Ok(0)` 原样交给执行层，
+/// 非 `Interrupted` 错误立即上抛，不能伪装成可重试。
+fn retry_eintr<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn write_at_retrying_eintr(file: &File, offset: u64, buf: &[u8]) -> io::Result<usize> {
+    retry_eintr(|| FileExt::write_at(file, buf, offset))
+}
+
+fn read_at_retrying_eintr(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    retry_eintr(|| FileExt::read_at(file, buf, offset))
 }
 
 /// 把 `[offset, offset+len)` 向外扩到整页。内核丢弃 DONTNEED 范围时会保留首尾的
@@ -352,8 +408,81 @@ mod tests {
     }
 
     #[test]
+    fn eintr_is_retried_but_zero_progress_and_other_errors_are_not() {
+        let mut calls = 0;
+        let result = retry_eintr(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(7usize)
+            }
+        })
+        .expect("第二次调用成功");
+        assert_eq!(result, 7);
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        assert_eq!(
+            retry_eintr(|| {
+                calls += 1;
+                Ok(0usize)
+            })
+            .expect("零进展不是错误"),
+            0
+        );
+        assert_eq!(calls, 1, "Ok(0) 不得进入 EINTR 重试");
+
+        let mut calls = 0;
+        let error = retry_eintr(|| {
+            calls += 1;
+            Err::<usize, _>(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .expect_err("非中断错误必须保留");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn partition_node_probe_is_three_state_for_block_devices() {
+        let root = temporary_root("partition-node-probe");
+        let image = root.join("ordinary.img");
+        std::fs::write(&image, b"x").expect("普通文件可写");
+        assert!(
+            !partition_node_at(&root.join("sysfs"), &image).expect("普通文件明确不是分区"),
+            "普通文件无需 sysfs"
+        );
+        assert!(partition_node_at(&root.join("missing-sysfs"), &root.join("missing.img")).is_err());
+
+        // 不创建真实块设备：直接注入 rdev，并在临时 sysfs 中放属性文件。
+        let sysfs = root.join("sysfs");
+        let whole = sysfs.join("dev/block/8:0");
+        let partition = sysfs.join("dev/block/8:1");
+        let bad = sysfs.join("dev/block/8:2");
+        std::fs::create_dir_all(&whole).expect("整盘临时节点");
+        std::fs::create_dir_all(&partition).expect("分区临时节点");
+        std::fs::create_dir_all(&bad).expect("坏属性临时节点");
+        std::fs::write(partition.join("partition"), b"1\n").expect("分区号可写");
+        std::fs::write(bad.join("partition"), b"not-a-number\n").expect("坏分区号可写");
+        assert!(!partition_node_rdev_at(&sysfs, 0x800).expect("无 partition 属性是整盘"));
+        assert!(partition_node_rdev_at(&sysfs, 0x801).expect("partition 属性是分区"));
+        assert!(partition_node_rdev_at(&sysfs, 0x802).is_err());
+        assert!(partition_node_rdev_at(&sysfs, 0x803).is_err());
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn platform_io_preserves_the_error_kind() {
+        let error = PlatformError::io(
+            Path::new("target"),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert_eq!(error.kind(), Some(io::ErrorKind::NotFound));
+    }
+
+    #[test]
     fn a_block_device_write_past_the_open_length_is_refused() {
-        let directory = temporary_root("x03");
+        let directory = temporary_root("write-past-open-length");
         let path = directory.join("stub.img");
         std::fs::write(&path, vec![0u8; 4096]).expect("临时文件可写");
         let file = OpenOptions::new()

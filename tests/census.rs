@@ -412,11 +412,43 @@ fn external_tool_outcomes_are_three_state_and_deadline_bound() {
     );
 }
 
-/// 写计划的整表摘要只能由构造口强制，豁免口只有记录链一处。
+/// 记录链豁免构造口：方法名、定义锚点与调用锚点使用同一登记表。
+/// 每个锚点都带紧随名称的 `(`，基础版不会匹配 `_with_occupancy` 版。
+const RECOVERY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
+    (
+        "recover_write",
+        "pub fn recover_write(",
+        "Plan::recover_write(",
+    ),
+    (
+        "recover_write_with_occupancy",
+        "pub fn recover_write_with_occupancy(",
+        "Plan::recover_write_with_occupancy(",
+    ),
+];
+
+fn non_exempt_recovery_calls(relative: &str, code: &str) -> Vec<String> {
+    if relative == "src/app/decide/admission/undo.rs"
+        || relative.starts_with("src/app/execute/undo/")
+    {
+        return Vec::new();
+    }
+    RECOVERY_CONSTRUCTORS
+        .iter()
+        .filter(|(_, _, call)| code.contains(call))
+        .map(|(name, _, _)| {
+            format!(
+                "{relative} 使用了记录链豁免构造口 `Plan::{name}`；该出口只服务于 undo/recover 判定"
+            )
+        })
+        .collect()
+}
+
+/// 写计划的整表摘要只能由构造口强制，豁免口只有记录链构造口。
 ///
-/// 判定层产出的写计划在构造期携带整表摘要；回滚/回放的写计划以记录链为凭据，
-/// 由 `Plan::recover_write` 一个出口表达。任何事后补绑定整表摘要的构造口若重新
-/// 出现，判定层就能再次产出"先有写计划、凭据后补"的中间态。
+/// 判定层产出的写计划在构造期携带整表摘要；回滚/回放的写计划以记录链为凭据。
+/// 任何事后补绑定整表摘要的构造口若重新出现，判定层就能再次产出"先有写计划、
+/// 凭据后补"的中间态。
 #[test]
 fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -424,7 +456,7 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
     let roots = support::root_src_and_crate_srcs(base, &mut errors);
     let sources = support::collect_text(&roots, &support::WalkOptions::rust_text_track_errors())
         .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
-    let mut recover_definitions = 0;
+    let mut recover_definitions = vec![0usize; RECOVERY_CONSTRUCTORS.len()];
     for (path, source) in &sources {
         let relative = support::relative_path(base, path);
         let code = support::code_only(&support::non_test_code(source));
@@ -434,30 +466,68 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
             ));
         }
         if relative == "src/app/decide/plan/model.rs" {
-            if !code.contains("pub fn write(") || !code.contains("stamp: [u8; 32],") {
+            if !code.contains("pub fn write(") || !code.contains("context: WriteContext,") {
                 errors.push(
-                    "src/app/decide/plan/model.rs 的 `Plan::write` 未把整表摘要作为构造参数"
+                    "src/app/decide/plan/model.rs 的 `Plan::write` 未把完整写前上下文作为必填参数"
                         .to_owned(),
                 );
             }
-            recover_definitions += code.matches("pub fn recover_write(").count();
-        } else if code.contains("Plan::recover_write(")
-            && relative != "src/app/decide/admission/undo.rs"
-            && !relative.starts_with("src/app/execute/undo/")
-        {
-            errors.push(format!(
-                "{relative} 使用了记录链豁免构造口 `Plan::recover_write`；该出口只服务于 undo/recover 判定"
-            ));
+            for field in [
+                "stamp: TableStamp",
+                "occupancy: OccupancySnapshot",
+                "geometry: GeometryExpectation",
+            ] {
+                if !code.contains(field) {
+                    errors.push(format!(
+                        "src/app/decide/plan/model.rs 的 WriteContext 缺少 `{field}`；写前快照不能退回可缺失值"
+                    ));
+                }
+            }
+            for (index, (_, definition, _)) in RECOVERY_CONSTRUCTORS.iter().enumerate() {
+                recover_definitions[index] += code.matches(definition).count();
+            }
+        } else {
+            errors.extend(non_exempt_recovery_calls(&relative, &code));
         }
     }
-    if recover_definitions != 1 {
-        errors.push(format!(
-            "记录链豁免构造口应只有一处定义，实际找到 {recover_definitions} 处"
-        ));
+    for ((name, _, _), count) in RECOVERY_CONSTRUCTORS.iter().zip(recover_definitions) {
+        if count != 1 {
+            errors.push(format!(
+                "记录链豁免构造口 `{name}` 应恰有一处定义，实际找到 {count} 处"
+            ));
+        }
     }
     assert!(
         errors.is_empty(),
         "写计划摘要凭据回潮：\n{}",
         errors.join("\n")
+    );
+}
+
+#[test]
+fn recovery_call_audit_names_each_constructor_separately() {
+    let occupancy_call = "fn f() { Plan::recover_write_with_occupancy(steps, id, occupancy); }";
+    assert!(
+        non_exempt_recovery_calls("src/app/decide/admission/replay.rs", occupancy_call)
+            .iter()
+            .any(|error| error.contains("recover_write_with_occupancy")),
+        "第二个构造口的非豁免调用必须被报告"
+    );
+    assert!(
+        non_exempt_recovery_calls("src/app/decide/admission/undo.rs", occupancy_call).is_empty(),
+        "既有 undo 判定入口仍按路径豁免"
+    );
+    assert!(
+        non_exempt_recovery_calls("src/app/execute/undo/tests.rs", occupancy_call).is_empty(),
+        "undo 执行测试仍按既有规则豁免"
+    );
+    assert!(
+        non_exempt_recovery_calls(
+            "src/app/decide/admission/replay.rs",
+            "fn f() { Plan::recover_write(steps, id); }"
+        )
+        .iter()
+        .any(|error| error.contains("`Plan::recover_write`")),
+        "基础构造口仍单独受检"
     );
 }

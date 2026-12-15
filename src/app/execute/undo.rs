@@ -33,16 +33,13 @@ fn execute(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<Outcome, (ExecError, bool)> {
-    let mode = plan
-        .steps()
-        .iter()
-        .find_map(|step| step.kind.recovery_mode())
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the plan has no recovery step".to_owned()),
-                false,
-            )
-        })?;
+    let recovery_index = super::single_step_index(plan, "record recovery", |kind| {
+        kind.recovery_mode().is_some()
+    })?;
+    let mode = plan.steps()[recovery_index]
+        .kind
+        .recovery_mode()
+        .expect("按恢复步骤选出");
     match mode {
         RecoverMode::Undo | RecoverMode::ReplayTableOnly => {}
         RecoverMode::Release { .. } => {
@@ -117,7 +114,8 @@ pub(super) fn prepare(
     let lock = platform
         .lock_state(&directory.join(LOCK_FILE))
         .map_err(|error| (ExecError::from(error), false))?;
-    // 持锁后重探身份，计划指向的对象必须仍是当前对象。
+    // 持锁后重探身份，计划指向的对象必须仍是当前对象；实际回写前还会在
+    // `Restore`/`Resume` 分支要求可自证的强身份。
     if !super::identity_still_matches(platform, target, identity) {
         return Err((
             ExecError::IdentityChanged("target identity changed after planning".to_owned()),
@@ -160,7 +158,7 @@ fn rollback(
         // `permit` 只在记录末帧已是已提交终态时由恢复器签发：事务已写完，只差
         // 清理记录文件；这里凭它跳过回写。
         Disposition::Discard { permit, .. } => {
-            discard(platform, file, &bytes, permit).map_err(|error| (error, false))?;
+            discard(platform, file, &bytes, permit).map_err(|error| (error, true))?;
             Ok(Outcome::completed())
         }
         Disposition::Foreign { magic } => Err((
@@ -172,9 +170,6 @@ fn rollback(
         )),
         Disposition::Manual { why } => Err((ExecError::Record(why.to_string()), false)),
         Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
-            // 判定层已按同一份事实判过准入；持锁后只核对事实未变，不重新分类。
-            super::preflight::verify_occupancy(platform, target, plan)
-                .map_err(|error| (error, false))?;
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
@@ -237,14 +232,26 @@ fn rollback(
                     unreachable!("release is rejected before the record is read")
                 }
             };
-            let pending =
-                admit_restore(platform, target, &items, payload).map_err(|error| (error, false))?;
-            let wrote = if pending {
-                restore(platform, target, &items, payload)?
-            } else {
-                false
-            };
-            clear(platform, file, &bytes).map_err(|error| (error, wrote))?;
+            // 只读判定阶段的打开与读取失败发生在确认记录仍待处理之后，不能报未写；
+            // 盘面被外部改写等记录拒绝仍是拒绝。
+            admit_restore(platform, target, &items, payload).map_err(|error| {
+                let inherited = matches!(error, ExecError::Io(_) | ExecError::Platform(_));
+                (error, inherited)
+            })?;
+            // 能走到实际恢复阶段的记录来自未终结事务；即使本次尚未回写，也可能
+            // 已包含数据搬移或表后状态，后续打开、复核与清理失败不能报完全未写。
+            let inherited_risk = true;
+            let (wrote, durable) = restore(
+                platform,
+                target,
+                plan,
+                identity,
+                &items,
+                payload,
+                inherited_risk,
+            )?;
+            clear_after_restore(platform, file, &bytes, &durable)
+                .map_err(|error| (error, wrote || inherited_risk))?;
 
             Ok(match mode {
                 RecoverMode::Undo => Outcome::rolled_back(),
@@ -292,18 +299,18 @@ fn preimages(frames: &[Frame]) -> Result<Vec<Preimage>, ExecError> {
 
 /// 当前字节相对原像/写后字节的归类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecordedWrite {
+pub(super) enum RecordedWrite {
     /// 已是本步写后的样子。
     After,
     /// 已是原文。
     Original,
-    /// 本工具的写在区间内停下。
-    Torn { cut: usize },
+    /// 本工具的写在区间内停下；`forward` 表示当前字节也符合正向写后前缀形态。
+    Torn { cut: usize, forward: bool },
 }
 
 impl RecordedWrite {
     /// 前缀与后缀分别计算；一次写只留一个切点。
-    fn of(now: &[u8], after: &[u8], pre: &[u8]) -> Option<Self> {
+    pub(super) fn of(now: &[u8], after: &[u8], pre: &[u8]) -> Option<Self> {
         if now == after {
             return Some(Self::After);
         }
@@ -317,6 +324,7 @@ impl RecordedWrite {
             |of: &[u8], front: &[u8]| of.iter().zip(front).take_while(|(a, b)| a == b).count();
         let suffix = |of: &[u8], back: &[u8]| {
             of.iter()
+                .rev()
                 .zip(back.iter().rev())
                 .take_while(|(a, b)| a == b)
                 .count()
@@ -324,13 +332,21 @@ impl RecordedWrite {
         let fits = |p: usize, s: usize, len: usize| p + s >= len;
         let forward = (prefix(after, now), suffix(pre, now));
         let backward = (prefix(pre, now), suffix(after, now));
-        match (
-            fits(forward.0, forward.1, now.len()),
-            fits(backward.0, backward.1, now.len()),
-        ) {
-            (true, true) if backward.0 > forward.0 => Some(Self::Torn { cut: backward.0 }),
-            (true, _) => Some(Self::Torn { cut: forward.0 }),
-            (false, true) => Some(Self::Torn { cut: backward.0 }),
+        let forward_fits = fits(forward.0, forward.1, now.len());
+        let backward_fits = fits(backward.0, backward.1, now.len());
+        match (forward_fits, backward_fits) {
+            (true, true) if backward.0 > forward.0 => Some(Self::Torn {
+                cut: backward.0,
+                forward: forward_fits,
+            }),
+            (true, _) => Some(Self::Torn {
+                cut: forward.0,
+                forward: forward_fits,
+            }),
+            (false, true) => Some(Self::Torn {
+                cut: backward.0,
+                forward: forward_fits,
+            }),
             (false, false) => None,
         }
     }
@@ -357,7 +373,7 @@ impl TearLog {
     }
 }
 
-/// 把逆序回放中原先写过的区间叠加到读出字节上。
+/// 把逆序回放已经写出的区间叠加到读出字节上。
 fn read_virtual(
     mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, ExecError>,
     offset: u64,
@@ -365,16 +381,21 @@ fn read_virtual(
     patches: &[(u64, Vec<u8>)],
 ) -> Result<Vec<u8>, ExecError> {
     let mut buffer = read(offset, len)?;
+    let range_end = offset.checked_add(len as u64).ok_or_else(|| {
+        ExecError::InvalidPlan("the recovery read range overflows u64".to_owned())
+    })?;
     for (patch_at, patch) in patches {
-        let patch_end = patch_at.saturating_add(patch.len() as u64);
+        let patch_end = patch_at.checked_add(patch.len() as u64).ok_or_else(|| {
+            ExecError::InvalidPlan("a recovery patch range overflows u64".to_owned())
+        })?;
         let overlap_start = (*patch_at).max(offset);
-        let overlap_end = patch_end.min(offset + len as u64);
+        let overlap_end = patch_end.min(range_end);
         if overlap_start >= overlap_end {
             continue;
         }
-        let copy = (overlap_end - overlap_start) as usize;
-        let from = (overlap_start - patch_at) as usize;
-        let to = (overlap_start - offset) as usize;
+        let copy = recovery_usize(overlap_end - overlap_start)?;
+        let from = recovery_usize(overlap_start - patch_at)?;
+        let to = recovery_usize(overlap_start - offset)?;
         buffer[to..to + copy].copy_from_slice(&patch[from..from + copy]);
     }
     Ok(buffer)
@@ -386,20 +407,26 @@ fn image_of(preimages: &[Preimage], payload: Payload) -> Result<Vec<(u64, Vec<u8
     for item in preimages.iter().rev() {
         let offset = item.region.start();
         let mut merged = item.bytes(payload).to_vec();
-        let end = offset + merged.len() as u64;
+        let end = offset.checked_add(merged.len() as u64).ok_or_else(|| {
+            ExecError::InvalidPlan("a recovery image range overflows u64".to_owned())
+        })?;
         // 让新段覆盖已有段的重叠部分。
         let mut next: Vec<(u64, Vec<u8>)> = Vec::with_capacity(image.len() + 1);
         for (at, bytes) in &image {
-            let other_end = at + bytes.len() as u64;
+            let other_end = at.checked_add(bytes.len() as u64).ok_or_else(|| {
+                ExecError::InvalidPlan("a recovery image range overflows u64".to_owned())
+            })?;
             if other_end <= offset || *at >= end {
                 next.push((*at, bytes.clone()));
                 continue;
             }
             if *at < offset {
-                next.push((*at, bytes[..(offset - at) as usize].to_vec()));
+                let cut = recovery_usize(offset - at)?;
+                next.push((*at, bytes[..cut].to_vec()));
             }
             if other_end > end {
-                next.push((end, bytes[(end - at) as usize..].to_vec()));
+                let cut = recovery_usize(end - at)?;
+                next.push((end, bytes[cut..].to_vec()));
             }
         }
         next.push((offset, std::mem::take(&mut merged)));
@@ -407,6 +434,14 @@ fn image_of(preimages: &[Preimage], payload: Payload) -> Result<Vec<(u64, Vec<u8
         image = next;
     }
     Ok(image)
+}
+
+fn recovery_usize(value: u64) -> Result<usize, ExecError> {
+    usize::try_from(value).map_err(|_| {
+        ExecError::InvalidPlan(format!(
+            "recovery offset {value} does not fit this platform's usize"
+        ))
+    })
 }
 
 fn target_matches_image(
@@ -473,7 +508,7 @@ fn admit_restore<P: TargetIo + ?Sized>(
         if now != wanted {
             let torn = match RecordedWrite::of(&now, &item.after, &item.data) {
                 Some(RecordedWrite::After) => None,
-                Some(RecordedWrite::Torn { cut }) => Some(cut),
+                Some(RecordedWrite::Torn { cut, .. }) => Some(cut),
                 Some(RecordedWrite::Original) => {
                     // 盘面仍是原像，而要落的字节是写后字节：这条必须写。
                     pending = true;
@@ -504,20 +539,27 @@ fn admit_restore<P: TargetIo + ?Sized>(
 }
 
 /// 逆序写入选定的一侧字节，随后按并集图像读回核对。首个字节写出去之后的任何失败都按待恢复报告。
-fn restore<P: TargetIo + ?Sized>(
-    platform: &P,
+fn restore(
+    platform: &dyn Platform,
     target: &Path,
+    plan: &ConfirmedPlan,
+    bound: Fingerprint,
     preimages: &[Preimage],
     payload: Payload,
-) -> Result<bool, (ExecError, bool)> {
+    inherited_risk: bool,
+) -> Result<(bool, super::TargetDurable), (ExecError, bool)> {
     let mut handle = platform
         .open_target(target)
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(|error| (ExecError::from(error), inherited_risk))?;
+    super::preflight::verify_identity(plan, handle.as_ref()).map_err(|error| (error, false))?;
+    let pass = super::preflight::recovery_gate(platform, target, plan, handle.as_ref())
+        .map_err(|error| (error, inherited_risk))?;
     let declared: Vec<Region> = preimages.iter().map(|item| item.region).collect();
-    // 恢复写入也走唯一写通道：原始写原语只留在通道内部，授权来自记录里的字节。
-    let mut channel = super::WriteChannel::for_recovery(handle.as_mut(), &declared);
+    // 记录原像授权具体写入；闸凭据证明打开的目标身份与占用已复核。
+    let mut channel = super::WriteChannel::for_recovery(handle.as_mut(), &pass, bound, &declared)
+        .map_err(|error| (error, inherited_risk))?;
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut wrote = false;
+    let mut wrote = inherited_risk;
     for item in preimages.iter().rev() {
         let offset = item.region.start();
         let wanted = item.bytes(payload);
@@ -532,7 +574,7 @@ fn restore<P: TargetIo + ?Sized>(
             patches.push((offset, wanted.to_vec()));
             continue;
         }
-        // 判定与写之间不再留窗口：这里重新按同一判据核对。
+        // 写入前在这里按同一判据重新核对，使用读取到的当前字节。
         if RecordedWrite::of(&now, &item.after, &item.data).is_none() {
             return Err((
                 ExecError::Record(format!(
@@ -550,7 +592,10 @@ fn restore<P: TargetIo + ?Sized>(
         wrote = true;
         patches.push((offset, wanted.to_vec()));
     }
-    channel.barrier().map_err(|error| (error, wrote))?;
+    let durable = channel.finish().map_err(|error| {
+        let touched = wrote || matches!(payload, Payload::After);
+        (error, touched)
+    })?;
     let image = image_of(preimages, payload).map_err(|error| (error, wrote))?;
     if !target_matches_image(|at, len| channel.read_exact(at, len), &image)
         .map_err(|error| (error, wrote))?
@@ -563,11 +608,15 @@ fn restore<P: TargetIo + ?Sized>(
             wrote,
         ));
     }
-    Ok(wrote)
+    Ok((wrote, durable))
 }
 
 /// 从目标读满 `len` 字节；短读按环境故障处理。
-fn read_exact(handle: &dyn TargetHandle, offset: u64, len: usize) -> Result<Vec<u8>, ExecError> {
+pub(super) fn read_exact(
+    handle: &dyn TargetHandle,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, ExecError> {
     let mut buffer = vec![0u8; len];
     let mut filled = 0usize;
     while filled < len {
@@ -590,6 +639,15 @@ fn discard(
     file: &Path,
     expected: &[u8],
     _permit: CleanupPermit,
+) -> Result<(), ExecError> {
+    clear(platform, file, expected)
+}
+
+fn clear_after_restore(
+    platform: &dyn Platform,
+    file: &Path,
+    expected: &[u8],
+    _durable: &super::TargetDurable,
 ) -> Result<(), ExecError> {
     clear(platform, file, expected)
 }

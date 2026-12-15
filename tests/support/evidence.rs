@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 /// 证据目录，相对仓库根；该目录被 git 忽略。
@@ -231,7 +231,7 @@ fn worktree_status(root: &Path) -> Result<(), String> {
 }
 
 fn git_status_lines(root: &Path) -> Result<(), String> {
-    let output = Command::new("git")
+    let output = super::process::git("evidence-git-status")
         .current_dir(root)
         .args([
             "status",
@@ -268,7 +268,7 @@ fn git_status_lines(root: &Path) -> Result<(), String> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    let output = super::process::git("evidence-git-head")
         .current_dir(root)
         .args(args)
         .output()
@@ -282,7 +282,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 /// 锚点指纹。优先 `sha256sum`，退到 `shasum`；都缺失时不写证据。
 fn sha256(input: &str) -> Option<String> {
     for (program, args) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
-        let Ok(mut child) = Command::new(program)
+        let Ok(mut child) = super::process::external(program, "evidence-sha256")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use diskedit_core::fs::{LVM_LV_REPORT, LVM_PV_REPORT, LVM_VG_REPORT, Program};
+use diskedit_core::fs::{LVM_LV_REPORT, LVM_PV_REPORT, LVM_VG_REPORT, LvmPositional, Program};
 
 use crate::platform::{DeviceMatch, PlatformError, TargetIo, ToolOutcome, ToolRunner};
 
@@ -81,6 +81,7 @@ pub(crate) fn tool_stdout<P: ToolRunner + ?Sized>(
     program: Program,
     args: &[String],
 ) -> Result<String, LvmError> {
+    validate_arguments(program, args)?;
     let name = platform.tool_name(program);
     if !platform.tool_available(program) {
         return Err(LvmError::ToolMissing(format!(
@@ -107,6 +108,34 @@ pub(crate) fn tool_stdout<P: ToolRunner + ?Sized>(
 
 fn describe(error: &PlatformError) -> String {
     error.to_string()
+}
+
+fn report_value(value: &str, field: &str, kind: LvmPositional) -> Result<(), LvmError> {
+    if kind.value_is_valid(value) {
+        return Ok(());
+    }
+    let description = match kind {
+        LvmPositional::Device => "an absolute device path",
+        LvmPositional::Volume => "a safe volume name",
+    };
+    Err(LvmError::Failed(format!(
+        "LVM report field {field} is not {description}: {value:?} — refusing to pass it to the tool"
+    )))
+}
+
+fn report_name(value: &str, field: &str) -> Result<(), LvmError> {
+    report_value(value, field, LvmPositional::Volume)
+}
+
+fn report_device(value: &str, field: &str) -> Result<(), LvmError> {
+    report_value(value, field, LvmPositional::Device)
+}
+
+/// 所有报表来源的值都只能出现在 `--` 之后；位置参数类别由 core 的程序身份描述给出。
+fn validate_arguments(program: Program, args: &[String]) -> Result<(), LvmError> {
+    program
+        .validate_lvm_arguments(args)
+        .map_err(|error| LvmError::Failed(error.to_string()))
 }
 
 /// 报表里"是否为同一设备"的判据。
@@ -163,14 +192,17 @@ fn parse_pv_vg(
         let Some(name) = row.get("pv_name").and_then(|value| value.as_str()) else {
             continue;
         };
+        report_device(name, "pv_name")?;
         match device_matches(name) {
             DeviceMatch::Same => {
                 saw_target = true;
-                if let Some(vg) = row
-                    .get("vg_name")
-                    .and_then(|value| value.as_str())
-                    .filter(|vg| !vg.is_empty())
-                {
+                if let Some(vg) = row.get("vg_name").and_then(|value| value.as_str()) {
+                    // 空 vg_name 是"不属于任何 VG"的既有报表表达；非空值将作为
+                    // lvs/vgs 的位置参数，必须在离开报表解析前拒绝危险形状。
+                    if vg.is_empty() {
+                        continue;
+                    }
+                    report_name(vg, "vg_name")?;
                     return Ok(Some(vg.to_string()));
                 }
             }
@@ -213,6 +245,7 @@ fn parse_lvs_on_pv(
         if name.starts_with('[') {
             continue;
         }
+        report_name(&name, "lv_name")?;
         let Some(path) = row
             .get("lv_path")
             .and_then(|value| value.as_str())
@@ -222,6 +255,7 @@ fn parse_lvs_on_pv(
                 "lvs report row for {name} has no lv_path although the report asked for it — refusing to trust it"
             )));
         };
+        report_device(&path, "lv_path")?;
         let Some(devices) = row.get("devices").and_then(|value| value.as_str()) else {
             return Err(LvmError::Failed(format!(
                 "lvs report row for {name} has no devices although the report asked for it — refusing to trust it"
@@ -229,7 +263,9 @@ fn parse_lvs_on_pv(
         };
         let mut on_target = false;
         for entry in devices.split(',') {
-            match device_matches(strip_pe_offset(entry)) {
+            let reported = strip_pe_offset(entry);
+            report_device(reported, "devices")?;
+            match device_matches(reported) {
                 DeviceMatch::Same => {
                     on_target = true;
                     break;
@@ -311,7 +347,9 @@ fn parse_pv_size(
             fields.len()
         )));
     }
-    match device_matches(fields[0].trim()) {
+    let reported_device = fields[0].trim();
+    report_device(reported_device, "pv_name")?;
+    match device_matches(reported_device) {
         DeviceMatch::Same => {}
         DeviceMatch::Different => {
             return Err(LvmError::Failed(format!(
@@ -373,7 +411,9 @@ fn parse_alloc_end(
                 fields.len()
             )));
         }
-        match device_matches(fields[0].trim()) {
+        let reported_device = fields[0].trim();
+        report_device(reported_device, "pv_name")?;
+        match device_matches(reported_device) {
             DeviceMatch::Same => {}
             DeviceMatch::Different => {
                 return Err(LvmError::Failed(format!(
@@ -454,11 +494,13 @@ fn parse_lv_rows(stdout: &str) -> Result<Vec<LvRow>, LvmError> {
             fields[2].trim(),
             fields[4].trim(),
         );
-        if name.is_empty() || vg.is_empty() {
-            return Err(LvmError::Failed(format!(
-                "lvs: empty lv_name/vg_name in {line:?}"
-            )));
+        // LVM 内部池元数据 LV 不是可扩展的顶层 LV；其空 lv_path 不参与选取。
+        if name.starts_with('[') {
+            continue;
         }
+        report_name(name, "lv_name")?;
+        report_name(vg, "vg_name")?;
+        report_device(path, "lv_path")?;
         rows.push(LvRow {
             name: name.to_string(),
             vg: vg.to_string(),
@@ -497,6 +539,7 @@ pub fn vg_of<P: ToolRunner + TargetIo + ?Sized>(
             "json".to_string(),
             "-o".to_string(),
             "pv_name,vg_name".to_string(),
+            "--".to_string(),
             part_dev.to_string(),
         ],
     )?;
@@ -524,6 +567,7 @@ pub fn lvs_on_pv<P: ToolRunner + TargetIo + ?Sized>(
             "json".to_string(),
             "-o".to_string(),
             "lv_name,lv_path,devices".to_string(),
+            "--".to_string(),
             vg.to_string(),
         ],
     )?;
@@ -550,6 +594,7 @@ pub fn vg_extent_size<P: ToolRunner + ?Sized>(platform: &P, vg: &str) -> Result<
             "--nosuffix".to_string(),
             "-o".to_string(),
             "vg_extent_size".to_string(),
+            "--".to_string(),
             vg.to_string(),
         ],
     )?;
@@ -590,6 +635,7 @@ pub fn lv_state<P: ToolRunner + TargetIo + ?Sized>(
             "|".to_string(),
             "-o".to_string(),
             "lv_name,vg_name,lv_path,lv_size,lv_attr".to_string(),
+            "--".to_string(),
             vg.to_string(),
         ],
     )?;
@@ -633,6 +679,7 @@ pub fn pv_size_report<P: ToolRunner + TargetIo + ?Sized>(
             "|".to_string(),
             "-o".to_string(),
             "pv_name,dev_size,pv_size,pe_start,pv_pe_count,pv_pe_alloc_count".to_string(),
+            "--".to_string(),
             part_dev.to_string(),
         ],
     )?;
@@ -641,12 +688,32 @@ pub fn pv_size_report<P: ToolRunner + TargetIo + ?Sized>(
     })
 }
 
+/// 只读采集 PV 当前尺寸；无法取得唯一可信报表时保留错误，不折算成“已完成”。
+pub fn pv_current_report<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    device: &Path,
+) -> Result<PvSizeReport, LvmError> {
+    let device = device.to_str().ok_or_else(|| {
+        LvmError::Failed("the partition device path is not valid UTF-8".to_owned())
+    })?;
+    pv_size_report(platform, device)
+}
+
 /// 已分配 extent 的最小合法末端字节数 `pe_start + max_end × extent`。
 pub fn pv_allocated_end_bytes<P: ToolRunner + TargetIo + ?Sized>(
     platform: &P,
     part_dev: &str,
 ) -> Result<u64, LvmError> {
     let report = pv_size_report(platform, part_dev)?;
+    pv_allocated_end_from_report(platform, part_dev, &report)
+}
+
+/// 在同一份 PV 报表上继续求已分配 extent 末端，避免为两个事实重复运行 `pvs`。
+pub fn pv_allocated_end_from_report<P: ToolRunner + TargetIo + ?Sized>(
+    platform: &P,
+    part_dev: &str,
+    report: &PvSizeReport,
+) -> Result<u64, LvmError> {
     if report.pv_pe_alloc_count == 0 {
         return Ok(report.pe_start);
     }
@@ -668,6 +735,7 @@ pub fn pv_allocated_end_bytes<P: ToolRunner + TargetIo + ?Sized>(
             "|".to_string(),
             "-o".to_string(),
             "pv_name,pvseg_start,pvseg_size,lv_name".to_string(),
+            "--".to_string(),
             part_dev.to_string(),
         ],
     )?;
@@ -964,6 +1032,56 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn report_values_that_could_be_argv_options_are_refused() {
+        for bad in ["", "--all", "-o", "bad\nname", "bad\0name"] {
+            assert!(report_name(bad, "vg_name").is_err(), "{bad:?}");
+        }
+        for bad in ["", "sda3", "-q", "dev/sda3\n", "relative/image"] {
+            assert!(report_device(bad, "pv_name").is_err(), "{bad:?}");
+        }
+        assert!(report_name("vg-0", "vg_name").is_ok());
+        assert!(report_device("dev/vg0/root", "lv_path").is_ok());
+        assert!(report_device("/dev/vg0/root", "lv_path").is_ok());
+    }
+
+    #[test]
+    fn argv_positional_validation_covers_every_lvm_entry_point() {
+        let lv = Program::from_kind(ProgramKind::Lvs);
+        let valid = [
+            "--reportformat".to_string(),
+            "json".to_string(),
+            "-o".to_string(),
+            "lv_name,vg_name".to_string(),
+            "--".to_string(),
+            "vg-0".to_string(),
+        ];
+        validate_arguments(lv, &valid).expect("正常报表参数与 VG 名应通过");
+        for bad in ["--all", "-o", "vg\nname"] {
+            let mut args = valid.clone();
+            args[5] = bad.to_owned();
+            assert!(validate_arguments(lv, &args).is_err(), "{bad:?}");
+        }
+        let without_separator = &valid[..4];
+        assert!(validate_arguments(lv, without_separator).is_err());
+
+        let pvresize = Program::from_kind(ProgramKind::Pvresize);
+        let device = |value: &str| vec!["--yes".to_string(), "--".to_string(), value.to_owned()];
+        validate_arguments(pvresize, &device("dev/sda3")).expect("既有报表设备形态应通过");
+        validate_arguments(pvresize, &device("/dev/sda3")).expect("绝对设备路径应通过");
+        assert!(validate_arguments(pvresize, &device("--setphysicalvolumesize")).is_err());
+
+        let lvextend = Program::from_kind(ProgramKind::Lvextend);
+        let args = [
+            "-l".to_string(),
+            "+8".to_string(),
+            "-r".to_string(),
+            "--".to_string(),
+            "dev/vg0/root".to_string(),
+        ];
+        validate_arguments(lvextend, &args).expect("-l 的数值是选项值，LV 路径按设备校验");
     }
 
     #[test]

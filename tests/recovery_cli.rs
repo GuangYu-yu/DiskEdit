@@ -7,9 +7,9 @@
 #![cfg(unix)]
 
 mod fixtures;
+mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{
@@ -22,7 +22,7 @@ const OFFSET: u64 = 4096;
 const LEN: u64 = 16;
 
 fn run(argv: &[&str], state: &str) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let output = support::process::diskedit("recovery-cli")
         .args(argv)
         .env("XDG_STATE_HOME", state)
         .output()
@@ -199,7 +199,8 @@ fn records_verify_finds_the_record_it_names() {
 #[test]
 fn records_list_keeps_a_damaged_record_visible() {
     let scene = scene("list-damaged");
-    let garbage = vec![0x5Au8; 200];
+    let mut garbage = vec![0x5Au8; 200];
+    garbage[..4].copy_from_slice(b"DREC");
     write_record(&scene, &garbage);
     let (code, stdout, stderr) = run(&["records", "list", &scene.image], &scene.state);
     assert_eq!(code, 0, "损坏记录仍应被列出：{stderr}");
@@ -221,6 +222,75 @@ fn a_corrupt_record_is_refused_without_writing() {
     assert!(stderr.contains("CRC"), "{stderr}");
     assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
     assert_eq!(std::fs::read(&record).expect("记录可读"), bytes);
+}
+
+#[test]
+fn empty_record_files_are_damaged_and_kept_by_undo_and_replay() {
+    for command in ["undo", "replay"] {
+        let scene = scene(&format!("empty-{command}"));
+        let before = std::fs::read(&scene.image).expect("镜像可读");
+        let record = write_record(&scene, b"");
+        let (code, stdout, stderr) = run(&[command, &scene.image, "--yes"], &scene.state);
+        assert_eq!(code, 3, "{command} 不得把空文件当缺席：{stderr}");
+        assert!(
+            stderr.contains("record") && stderr.contains("empty"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("no recovery record"), "{stderr}");
+        assert!(
+            stderr.contains("if it is a leftover")
+                && stderr.contains("remove that empty record file by hand after inspection"),
+            "{command} 必须说明空记录需人工确认遗留后删除：{stderr}"
+        );
+        assert!(
+            !stderr.contains("only `diskedit release` may abandon"),
+            "不得声称 release 可以放弃空记录：{stderr}"
+        );
+        assert!(!stdout.contains("nothing to"), "{stdout}");
+        assert_eq!(std::fs::read(&record).expect("空记录仍在"), b"");
+        assert_eq!(std::fs::read(&scene.image).expect("镜像未写"), before);
+    }
+}
+
+#[test]
+fn foreign_magic_refuses_new_and_add_without_overwriting_the_record() {
+    let foreign = b"ZZZZ\x00\x00\x00\x00foreign-payload".to_vec();
+
+    let new_scene = scene("foreign-new");
+    let new_before = std::fs::read(&new_scene.image).expect("镜像可读");
+    let new_record = write_record(&new_scene, &foreign);
+    let (code, _stdout, stderr) = run(&["new", &new_scene.image, "--yes"], &new_scene.state);
+    assert_eq!(code, 3, "new 必须拒绝外来记录：{stderr}");
+    assert!(stderr.contains("foreign"), "{stderr}");
+    assert!(!stderr.contains("cannot be decoded"), "{stderr}");
+    assert_eq!(std::fs::read(&new_record).expect("记录保留"), foreign);
+    assert_eq!(
+        std::fs::read(&new_scene.image).expect("镜像未写"),
+        new_before
+    );
+
+    let add_scene = scene_from("foreign-add", fixtures::BASE, "gpt.img");
+    let add_before = std::fs::read(&add_scene.image).expect("镜像可读");
+    let add_record = write_record(&add_scene, &foreign);
+    let (code, _stdout, stderr) = run(
+        &[
+            "add",
+            &add_scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &add_scene.state,
+    );
+    assert_eq!(code, 3, "add 必须拒绝外来记录：{stderr}");
+    assert!(stderr.contains("foreign"), "{stderr}");
+    assert!(!stderr.contains("cannot be decoded"), "{stderr}");
+    assert_eq!(std::fs::read(&add_record).expect("记录保留"), foreign);
+    assert_eq!(
+        std::fs::read(&add_scene.image).expect("镜像未写"),
+        add_before
+    );
 }
 
 #[test]
@@ -344,7 +414,17 @@ fn a_foreign_record_in_the_slot_refuses_writes() {
     let bytes = encode(&foreign, &[]).expect("记录可编码");
     let record = write_record(&scene, &bytes);
     let before = std::fs::read(&scene.image).expect("镜像可读");
-    let (code, _stdout, stderr) = run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    let (code, _stdout, stderr) = run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     assert_eq!(code, 3, "{stderr}");
     assert!(stderr.contains("record"), "{stderr}");
     assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
@@ -357,7 +437,17 @@ fn a_pending_record_refuses_a_different_request() {
     let bytes = encode(&body(&scene), &[]).expect("记录可编码");
     let record = write_record(&scene, &bytes);
     let before = std::fs::read(&scene.image).expect("镜像可读");
-    let (code, _stdout, stderr) = run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    let (code, _stdout, stderr) = run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     assert_eq!(code, 3, "未收尾记录上的异请求必须拒绝：{stderr}");
     assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
     assert_eq!(std::fs::read(&record).expect("记录可读"), bytes);

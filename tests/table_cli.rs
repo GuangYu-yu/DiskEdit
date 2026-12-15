@@ -4,16 +4,16 @@
 #![cfg(unix)]
 
 mod fixtures;
+mod support;
 
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
 fn run(argv: &[&str], state: &str) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let output = support::process::diskedit("table-cli")
         .args(argv)
         .env("XDG_STATE_HOME", state)
         .output()
@@ -157,7 +157,17 @@ fn keep_partuuid_copies_the_source_identifier() {
 fn an_external_rewrite_is_visible_to_the_next_read() {
     let scene = scene("rewrite", fixtures::S2_BASE, "blank.img");
     run(&["new", &scene.image, "--yes"], &scene.state);
-    run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     // 外部进程覆盖前 1 MiB：下一次读取不得复用任何缓存状态。
     use std::io::{Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
@@ -169,16 +179,34 @@ fn an_external_rewrite_is_visible_to_the_next_read() {
     drop(file);
 
     let (code, stdout, stderr) = run(&["layout", &scene.image, "--json"], &scene.state);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("\"label\":\"none\""), "{stdout}");
-    assert!(stdout.contains("\"partitions\":[]"), "{stdout}");
+    assert_eq!(code, 0, "完整备份仍可读取：{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("完整 JSON");
+    assert_eq!(report["label"], "gpt", "备份副本仍可识别：{stdout}");
+    assert_eq!(
+        report["damaged"], true,
+        "主副本被覆盖必须显示待修复：{stdout}"
+    );
+    assert_eq!(
+        report["partitions"][0]["num"], 1,
+        "备份中的分区仍可见：{stdout}"
+    );
 }
 
 #[test]
 fn an_external_truncation_is_visible_to_the_next_read() {
     let scene = scene("truncate", fixtures::S2_BASE, "blank.img");
     run(&["new", &scene.image, "--yes"], &scene.state);
-    run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(&scene.image)
@@ -262,11 +290,30 @@ fn a_committed_run_keeps_one_private_record_directory_and_no_sidecar() {
 fn a_refused_repeat_leaves_the_image_and_the_record_area_untouched() {
     let scene = scene("repeat", fixtures::S2_BASE, "blank.img");
     run(&["new", &scene.image, "--yes"], &scene.state);
-    run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     let image = std::fs::read(&scene.image).expect("镜像可读");
     let records = snapshot(&scene.record_dir);
     let (code, _stdout, stderr) = run(
-        &["add", &scene.image, "1M", "--part-number", "1", "--yes"],
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--part-number",
+            "1",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
         &scene.state,
     );
     assert_eq!(code, 3, "重复占用同一槽位必须拒绝：{stderr}");
@@ -289,7 +336,17 @@ fn bytes_outside_the_table_survive_a_table_change() {
     file.write_all(&marker).expect("标记可写");
     drop(file);
 
-    let (code, _stdout, stderr) = run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    let (code, _stdout, stderr) = run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     assert_eq!(code, 0, "{stderr}");
     let mut file = std::fs::File::open(&scene.image).expect("镜像可读");
     file.seek(SeekFrom::Start(2 * 1024 * 1024))
@@ -305,18 +362,35 @@ fn an_external_lock_serializes_writers_but_not_readers() {
 
     let scene = scene("lock", fixtures::S2_BASE, "blank.img");
     run(&["new", &scene.image, "--yes"], &scene.state);
-    run(&["add", &scene.image, "1M", "--yes"], &scene.state);
+    run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+        &scene.state,
+    );
     let lock = scene.record_dir.join("record.lock");
     assert!(lock.exists(), "写路径应留下锁文件");
 
-    let mut locker = Command::new("flock")
+    let mut locker = support::process::external("flock", "table-cli-lock")
         .args(["-x", lock.to_str().expect("路径为 UTF-8"), "sleep", "2"])
         .spawn()
         .expect("flock 可启动");
     std::thread::sleep(Duration::from_millis(300));
 
-    let mut writer = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
-        .args(["add", &scene.image, "1M", "--yes"])
+    let mut writer = support::process::diskedit("table-cli")
+        .args([
+            "add",
+            &scene.image,
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ])
         .env("XDG_STATE_HOME", &scene.state)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

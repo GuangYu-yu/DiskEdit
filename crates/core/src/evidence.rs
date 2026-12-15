@@ -1,6 +1,6 @@
 //! 外部事实的三态容器：已观测、不可判定、不适用。
 //!
-//! 一条事实 = 值 + 来源 + 观测代次。事实位不得用 `Option` 或空集合表达"不知道"；
+//! 一条事实 = 值 + 来源。事实位不得用 `Option` 或空集合表达"不知道"；
 //! "未观测"与"观测到没有"在类型上不同。读不到、判不出只能是 [`Observation::Unknown`]，
 //! 不适用且已证明不适用才是 [`Observation::NotApplicable`]。
 //!
@@ -21,35 +21,11 @@ impl Source {
     }
 }
 
-/// 观测代次：同一目标上依次递增的读数序号。
-///
-/// 代次只表示先后，不表示时间；执行期重探所得代次必须不早于判定所用快照的代次，
-/// 否则该事实按"目标已变"处理。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Generation(u64);
-
-impl Generation {
-    /// 首个观测代次。
-    pub const FIRST: Generation = Generation(0);
-
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// 一条带来源与代次的事实。
+/// 一条带来源的事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observation<T> {
-    /// 已读到的值。
-    Known {
-        value: T,
-        source: Source,
-        generation: Generation,
-    },
+    /// 已读到的值及其来源。
+    Known { value: T, source: Source },
     /// 读不出或判不出，附带原因。
     Unknown { why: String },
     /// 已证明该事实对目标不适用。
@@ -57,12 +33,8 @@ pub enum Observation<T> {
 }
 
 impl<T> Observation<T> {
-    pub fn known(value: T, source: Source, generation: Generation) -> Self {
-        Self::Known {
-            value,
-            source,
-            generation,
-        }
+    pub fn known(value: T, source: Source) -> Self {
+        Self::Known { value, source }
     }
 
     pub fn unknown(why: impl Into<String>) -> Self {
@@ -104,14 +76,6 @@ impl<T> Observation<T> {
         }
     }
 
-    /// 已观测事实的代次；未知与不适用没有代次。
-    pub fn generation(&self) -> Option<Generation> {
-        match self {
-            Self::Known { generation, .. } => Some(*generation),
-            Self::Unknown { .. } | Self::NotApplicable { .. } => None,
-        }
-    }
-
     /// 不可判定或不适用的原因。
     pub fn why(&self) -> Option<&str> {
         match self {
@@ -120,33 +84,10 @@ impl<T> Observation<T> {
         }
     }
 
-    /// 观测代次是否不早于 `floor`；未知与不适用不满足任何代次下限。
-    pub fn is_at_least(&self, floor: Generation) -> bool {
-        matches!(self, Self::Known { generation, .. } if *generation >= floor)
-    }
-
-    /// 把早于 `floor` 的已观测事实降级为不可判定，其余原样返回。
-    pub fn require_generation(self, floor: Generation) -> Self {
-        match self {
-            Self::Known { generation, .. } if generation < floor => Self::unknown(format!(
-                "observation generation {} predates the required generation {}",
-                generation.get(),
-                floor.get()
-            )),
-            other @ (Self::Known { .. } | Self::Unknown { .. } | Self::NotApplicable { .. }) => {
-                other
-            }
-        }
-    }
-
     /// 只变换已观测的值；未知与不适用原样保留。
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Observation<U> {
         match self {
-            Self::Known {
-                value,
-                source,
-                generation,
-            } => Observation::known(f(value), source, generation),
+            Self::Known { value, source } => Observation::known(f(value), source),
             Self::Unknown { why } => Observation::unknown(why),
             Self::NotApplicable { why } => Observation::not_applicable(why),
         }
@@ -208,11 +149,10 @@ mod tests {
     const PROBE: Source = Source::new("probe.test");
 
     #[test]
-    fn known_carries_value_source_and_generation() {
-        let fact = Observation::known(4096u64, PROBE, Generation::new(7));
+    fn known_carries_value_and_source() {
+        let fact = Observation::known(4096u64, PROBE);
         assert_eq!(fact.value(), Some(&4096));
         assert_eq!(fact.source(), Some(PROBE));
-        assert_eq!(fact.generation(), Some(Generation::new(7)));
         assert_eq!(fact.why(), None);
         assert!(fact.is_known());
         assert!(!fact.is_unknown());
@@ -223,7 +163,6 @@ mod tests {
         let fact: Observation<u64> = Observation::unknown("探测结果不可解析");
         assert_eq!(fact.value(), None);
         assert_eq!(fact.source(), None);
-        assert_eq!(fact.generation(), None);
         assert_eq!(fact.why(), Some("探测结果不可解析"));
         assert!(fact.is_unknown());
     }
@@ -239,7 +178,7 @@ mod tests {
 
     #[test]
     fn map_touches_only_known_values() {
-        let mapped = Observation::known(2u8, PROBE, Generation::new(1)).map(u64::from);
+        let mapped = Observation::known(2u8, PROBE).map(u64::from);
         assert_eq!(mapped.value(), Some(&2));
 
         let unknown: Observation<u8> = Observation::unknown("读不出");
@@ -247,22 +186,6 @@ mod tests {
 
         let absent: Observation<u8> = Observation::not_applicable("不适用");
         assert!(absent.map(u64::from).is_not_applicable());
-    }
-
-    #[test]
-    fn generation_floor_downgrades_only_stale_known_facts() {
-        let floor = Generation::new(5);
-        let fresh = Observation::known(1u8, PROBE, Generation::new(5));
-        assert!(fresh.is_at_least(floor));
-        assert_eq!(fresh.clone().require_generation(floor), fresh);
-
-        let stale = Observation::known(1u8, PROBE, Generation::new(4));
-        assert!(!stale.is_at_least(floor));
-        assert!(stale.require_generation(floor).is_unknown());
-
-        let unknown: Observation<u8> = Observation::unknown("读不出");
-        assert!(!unknown.is_at_least(floor));
-        assert!(unknown.clone().require_generation(floor).is_unknown());
     }
 
     #[test]

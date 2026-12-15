@@ -345,7 +345,7 @@ const OPTIONS: &[(&str, &str, &str)] = &[
     (
         "--json",
         "—",
-        "print the structured per-partition detail instead of the text layout",
+        "print structured output instead of text: per-partition detail for layout, the check conclusion for check",
     ),
     (
         "--keep-partuuid",
@@ -402,7 +402,7 @@ const OPTIONS: &[(&str, &str, &str)] = &[
     (
         "--type-guid",
         "`GUID|0xNN`",
-        "GPT type GUID text, or an MBR type byte 0xNN",
+        "required by `add`: GPT type GUID text or MBR type byte 0xNN; with `set flag`, explicitly sets the type while changing the flag, while omission preserves the current type",
     ),
     ("--yes", "—", "acknowledge a write before it starts"),
 ];
@@ -657,11 +657,15 @@ fn exit_codes() -> String {
         (exit::USAGE, "usage or parse error"),
         (
             exit::REFUSED,
-            "request refused, record damaged, or evidence points at a foreign or damaged object",
+            "request refused, record damaged, evidence points at a foreign or damaged object, or \
+             check found problems, was refused, was interrupted, or ended without a conclusive \
+             filesystem result",
         ),
         (
             exit::ENVIRONMENT,
-            "I/O or environment failure after execution began, with no target bytes changed",
+            "I/O or environment failure with no target bytes or record entry changed; includes an \
+             incomplete record directory walk, a directory-enumeration error, or a failed \
+             record-entry read during a read-only scan",
         ),
         (
             exit::PARTIAL,
@@ -687,6 +691,17 @@ fn usage() {
     );
 }
 
+/// 解析 `--i18n` 的 stdin；读取或 JSON 失败都是用法错误，不是 panic。
+fn parse_i18n_input(
+    mut input: impl std::io::Read,
+) -> Result<Vec<(String, String, String, String)>, String> {
+    let mut text = String::new();
+    input
+        .read_to_string(&mut text)
+        .map_err(|error| format!("无法读入对照对: {error}"))?;
+    serde_json::from_str(&text).map_err(|error| format!("对照对应为四元组数组: {error}"))
+}
+
 /// 四种模式互斥：`--write` 把生成物与对照表落盘；`--dump`、`--i18n`、`--pairs`
 /// 只打印到 stdout，不写盘。参数解析分四个独立分支：
 ///
@@ -710,7 +725,7 @@ fn main() {
             unknown
         );
         usage();
-        std::process::exit(2);
+        std::process::exit(i32::from(exit::USAGE));
     }
 
     let selected: Vec<&str> = modes
@@ -725,7 +740,7 @@ fn main() {
             "错误: 同时指定了 {:?}；--write 写盘，--dump/--i18n/--pairs 只打印，四种模式互斥，混用会让副作用不可判读。",
             selected
         );
-        std::process::exit(2);
+        std::process::exit(i32::from(exit::USAGE));
     }
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -745,10 +760,14 @@ fn main() {
             print!("{json}");
         }
         "--i18n" => {
-            let mut input = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).expect("读入对照对");
-            let pairs: Vec<(String, String, String, String)> =
-                serde_json::from_str(&input).expect("对照对应为四元组数组");
+            let pairs = match parse_i18n_input(std::io::stdin()) {
+                Ok(pairs) => pairs,
+                Err(error) => {
+                    eprintln!("用法错误: {error}");
+                    usage();
+                    std::process::exit(i32::from(exit::USAGE));
+                }
+            };
             let refs: Vec<(&str, &str, &str, &str)> = pairs
                 .iter()
                 .map(|(en, en_text, zh, zh_text)| {
@@ -788,6 +807,14 @@ fn write_docs(root: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_i18n_json_is_a_usage_error_instead_of_a_panic() {
+        let error = parse_i18n_input(&b"not json"[..]).expect_err("无效 JSON 必须返回错误");
+        assert!(error.contains("四元组数组"), "{error}");
+        let valid = parse_i18n_input(&b"[]"[..]).expect("空数组是合法输入");
+        assert!(valid.is_empty());
+    }
 
     #[test]
     fn reference_mentions_every_declared_syntax() {

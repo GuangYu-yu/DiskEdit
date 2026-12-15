@@ -21,8 +21,9 @@ pub struct TypeGuidChange {
 
 /// GPT 元数据占用的 LBA 区间：保护性 MBR、主头、主项数组、备份项数组、备份头。
 ///
-/// 结果为半开区间集合，单位是 LBA。备份项数组位于容器末端、备份头之前，
-/// 其起点为 `last_lba - span`；容器容不下时返回错误而不是截断。
+/// 结果为半开区间集合，单位是 LBA。主项数组同时覆盖头声明的读取位置与规范
+/// 写回位置（两者在 canonical 布局下重合）；备份写回数组位于容器末端、备份头
+/// 之前，其起点为 `last_lba - span`。容器容不下时返回错误而不是截断。
 pub fn metadata_regions(
     header: &GptHeader,
     last_lba: u64,
@@ -30,6 +31,13 @@ pub fn metadata_regions(
 ) -> Result<RegionSet, TableError> {
     // 与编辑/读取路径同一来源：数组位置与跨度由头字段加当前几何算出。
     let layout = GptArrayLayout::for_table(header, last_lba, sector_size)?;
+    let observed_primary_end =
+        header
+            .partition_entry_lba
+            .checked_add(layout.span)
+            .ok_or(TableError::InvalidGeometry(
+                "primary entry array range overflow",
+            ))?;
     let primary_end =
         layout
             .primary_array_lba
@@ -44,6 +52,9 @@ pub fn metadata_regions(
     let mut set = RegionSet::new();
     set.insert(lba_region(0, 1)?);
     set.insert(lba_region(PRIMARY_HEADER_LBA, 1)?);
+    set.insert(
+        Region::new(header.partition_entry_lba, observed_primary_end).map_err(region_error)?,
+    );
     set.insert(Region::new(layout.primary_array_lba, primary_end).map_err(region_error)?);
     set.insert(Region::new(layout.backup_array_lba, last_lba).map_err(region_error)?);
     set.insert(Region::new(last_lba, backup_header_end).map_err(region_error)?);
@@ -82,7 +93,7 @@ pub fn preserved_type_guids(
 /// 修复动作：判定该用哪种方式把损坏的表重写为双副本一致的规范形态。
 ///
 /// 动作本身即状态，不用布尔旗标；需要重算的 `last_usable_lba` 在判定期算好后随
-/// 动作携带，写路径不再重新推导。
+/// 动作携带，写路径直接读取这个值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairAction {
     /// 无需修复。
@@ -157,6 +168,8 @@ pub enum RepairError {
     ContainerTooSmall,
     /// 既有分区越出修复后的可用区上界。
     PartitionsBeyondNewUsable { max_end: u64, new_last_usable: u64 },
+    /// 条目步长不是 128 的倍数，不能按本实现的写盘格式重建。
+    UnsupportedEntrySize { size: u32 },
 }
 
 impl fmt::Display for RepairError {
@@ -176,6 +189,10 @@ impl fmt::Display for RepairError {
                 f,
                 "partitions end at LBA {max_end}, beyond the repaired last usable LBA \
                  {new_last_usable} — refusing to shrink the table under them"
+            ),
+            Self::UnsupportedEntrySize { size } => write!(
+                f,
+                "GPT entry size {size} is not a multiple of 128 bytes — refusing to rewrite it"
             ),
         }
     }
@@ -200,6 +217,12 @@ pub fn repair_action(
         return Err(RepairError::ProtectiveMbrInconsistent);
     }
     let rewrites_pmbr = matches!(pmbr, PmbrSize::NeedsRepair { .. });
+    if let GptState::NeedsRepair {
+        cause: HeaderIssue::EntrySizeNotMultiple { size },
+    } = state
+    {
+        return Err(RepairError::UnsupportedEntrySize { size });
+    }
     if state == GptState::Valid {
         return Ok(if rewrites_pmbr {
             RepairAction::RepairProtectiveMbr
@@ -227,6 +250,13 @@ pub fn repair_action(
         GptState::NeedsRepair {
             cause: HeaderIssue::BackupLbaStale { .. },
         } => (computed, true),
+        GptState::NeedsRepair {
+            cause: HeaderIssue::EntrySizeNotMultiple { .. },
+        } => {
+            return Err(RepairError::UnsupportedEntrySize {
+                size: header.size_of_partition_entry,
+            });
+        }
         GptState::Valid => (computed, true),
     };
     if bounds_from_container {
@@ -305,6 +335,7 @@ mod tests {
             ending_lba: 40,
             attributes: 0,
             name: PartitionName::EMPTY,
+            tail: Vec::new(),
         }
     }
 
@@ -325,13 +356,12 @@ mod tests {
     }
 
     #[test]
-    fn metadata_regions_follow_the_header_array_position() {
-        // 主数组位置取头字段而不是常量：换个位置，保护区跟着换。
+    fn metadata_regions_cover_observed_and_canonical_primary_array_positions() {
         let mut moved = header();
         moved.partition_entry_lba = 4;
         let set = metadata_regions(&moved, 1000, 512).expect("几何应可计算");
-        assert!(!set.contains_offset(2), "LBA 2 不再是数组起点");
-        assert!(set.contains_offset(4), "保护区应从头的数组位置开始");
+        assert!(set.contains_offset(2), "canonical 写回数组仍须覆盖");
+        assert!(set.contains_offset(4), "头声明的读取数组也须覆盖");
     }
 
     #[test]

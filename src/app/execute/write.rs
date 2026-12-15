@@ -1,20 +1,47 @@
 //! 唯一写通道：把本步的写入限制在本步声明的区间内。
 //!
-//! 每次写入都要求 [`Recorded`] 令牌，并在通道内检查区间被声明集合覆盖、长度
-//! 与区间一致；通道同时记住"写了哪段、写下去的摘要是什么"，后置核对据此回读
-//! 比对。原始写原语只在通道内部被调用。
+//! 普通步骤的写入要求 [`Recorded`] 令牌，恢复写入由记录原像授权；两种构造都
+//! 要求写前闸凭据。通道检查区间被声明集合覆盖、长度与区间一致，并记住"写了
+//! 哪段、写下去的摘要是什么"，后置核对据此回读比对。原始写原语只在通道内部调用。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::{Region, RegionSet};
+use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 
 use super::ExecError;
-use super::digest::{Digest, Hasher};
+use super::digest::{Digest, Hasher, digest};
 use super::preflight::GatePass;
 use super::token::{Recorded, RegionDigest, SessionId};
-use crate::platform::TargetHandle;
+use crate::platform::{TargetHandle, TargetIo};
+
+/// 目标屏障已成功的凭据；事务完成帧与提交帧必须持有它。
+pub(crate) struct TargetDurable(());
+
+impl TargetDurable {
+    #[cfg(test)]
+    pub(crate) const fn for_test() -> Self {
+        Self(())
+    }
+}
 
 /// 单次回读的块大小。
 const VERIFY_CHUNK: usize = 1 << 20;
+
+/// 当前最终图像中的一段；各段互不重叠，摘要只覆盖该段自身的字节。
+#[derive(Clone, Copy)]
+struct ExpectedWrite {
+    region: Region,
+    digest: Digest,
+}
+
+/// 一次新写入对既有覆盖段的替换。
+struct ExpectedChanges {
+    removed: Vec<u64>,
+    remainders: Vec<ExpectedWrite>,
+}
 
 /// 受声明区间约束的写通道。
 pub struct WriteChannel<'a> {
@@ -25,6 +52,10 @@ pub struct WriteChannel<'a> {
     /// 写前闸铸造的凭据；通道只认闸里取出的身份与摘要，不另信调用方参数。
     _pass: Option<&'a GatePass>,
     written: Vec<(Region, Digest)>,
+    /// 最终写入图像的覆盖关系，按起点有序且互不重叠。
+    expected: BTreeMap<u64, ExpectedWrite>,
+    /// 自上次成功 `finish` 后新增或拆分出的待回读段起点。
+    pending: BTreeSet<u64>,
     writes_done: usize,
     fail_after: Option<usize>,
 }
@@ -71,27 +102,64 @@ impl<'a> WriteChannel<'a> {
             _pass: Some(pass),
 
             written: Vec::new(),
+            expected: BTreeMap::new(),
+            pending: BTreeSet::new(),
             writes_done: 0,
             fail_after: None,
         })
     }
 
-    /// 恢复回滚专用：授权来自记录里的原像，而不是本步令牌。
-    ///
-    /// 这是记录事务之外唯一的写入口，也是第二写入通道。它绕过的只是"本步令牌
-    /// 已铸造"这一步：能走到回滚，前提是记录里已有原像帧，而记录与锁在打开时
-    /// 已核对过目标身份。逐条准入（区间是否仍落在当前目标内、内容摘要是否相符）
-    /// 由恢复执行器负责。
-    pub(crate) fn for_recovery(target: &'a mut dyn TargetHandle, declared: &[Region]) -> Self {
-        Self {
+    /// 把已由记录摘要验证的续跑前缀纳入最终图像核对，不加入 checkpoint 待读集合。
+    pub(super) fn include_confirmed_prefix(
+        &mut self,
+        written: &[(Region, Digest)],
+    ) -> Result<(), ExecError> {
+        for (region, _) in written {
+            if !self.declared.covers(*region) {
+                return Err(ExecError::InvalidPlan(format!(
+                    "confirmed prefix region [{}, {}) not declared by this step",
+                    region.start(),
+                    region.end()
+                )));
+            }
+        }
+        self.expected.extend(written.iter().map(|(region, digest)| {
+            (
+                region.start(),
+                ExpectedWrite {
+                    region: *region,
+                    digest: *digest,
+                },
+            )
+        }));
+        Ok(())
+    }
+
+    /// 恢复回滚与表区回放专用：`pass` 复核目标身份与占用，记录里的原像帧授权
+    /// 具体字节和区间，因此 `_token` 为 `None`。逐条内容准入由恢复执行器负责。
+    pub(crate) fn for_recovery(
+        target: &'a mut dyn TargetHandle,
+        pass: &'a GatePass,
+        bound: Fingerprint,
+        declared: &[Region],
+    ) -> Result<Self, ExecError> {
+        if !pass.identity().matches(bound) {
+            return Err(ExecError::InvalidPlan(
+                "the recovery gate pass does not match the record's bound identity".to_owned(),
+            ));
+        }
+        Ok(Self {
             target,
             declared: RegionSet::from_regions(declared.iter().copied()),
+            // 恢复令牌是记录里的原像帧；`pass` 证明身份与占用已在写前复核。
             _token: None,
-            _pass: None,
+            _pass: Some(pass),
             written: Vec::new(),
+            expected: BTreeMap::new(),
+            pending: BTreeSet::new(),
             writes_done: 0,
             fail_after: None,
-        }
+        })
     }
 
     /// 在第 `writes` 次写入后注入失败；仅测试使用。
@@ -118,21 +186,17 @@ impl<'a> WriteChannel<'a> {
                 region.end()
             )));
         }
-        if bytes.len() as u64 != region.len() {
-            return Err(ExecError::InvalidPlan(format!(
-                "region length {} and byte length {} mismatch",
-                region.len(),
-                bytes.len()
-            )));
-        }
-        if region.end() > self.target.len() {
-            return Err(ExecError::InvalidPlan(format!(
-                "write region [{}, {}) ends past the target length {}",
-                region.start(),
-                region.end(),
-                self.target.len()
-            )));
-        }
+        let request = WriteRequest::from_region_bytes(region, bytes.to_vec())
+            .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+        let disk_len = match self.target.kind() {
+            crate::platform::TargetKind::Other => DiskLength::Unknown,
+            crate::platform::TargetKind::File | crate::platform::TargetKind::BlockDevice => {
+                DiskLength::Known(self.target.len())
+            }
+        };
+        validate_batch(std::slice::from_ref(&request), disk_len, None)
+            .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+        let bytes = request.bytes();
         if let Some(limit) = self.fail_after
             && self.writes_done >= limit
         {
@@ -140,16 +204,14 @@ impl<'a> WriteChannel<'a> {
                 "write channel interrupted during write".into(),
             ));
         }
-        let mut offset = region.start();
+        let changes = self.expected_changes(&*self.target, region)?;
+        let mut offset = request.offset();
         let mut written_bytes = 0;
         while written_bytes < bytes.len() {
             let written = match self.target.write_at(offset, &bytes[written_bytes..]) {
                 Ok(written) => written,
-                // 本区段尚未写出字节才能说"没写"；已有进度时任何失败都意味着
-                // 盘面已被部分改写，包括这次调用自身没有写出字节的错误。
-                Err(error) if written_bytes == 0 => {
-                    return Err(ExecError::Io(error.to_string()));
-                }
+                // 一旦调用底层写原语，Err 就不能证明本次调用没有产生副作用；
+                // 已确认的短写进度同样无法界定后续错误影响了哪些字节。
                 Err(error) => return Err(ExecError::WriteUncertain(error.to_string())),
             };
             // 零进展本身就是异常；即使本区段尚未写出字节，也无法确认磁盘状态，
@@ -164,26 +226,199 @@ impl<'a> WriteChannel<'a> {
             written_bytes += written;
         }
         self.writes_done += 1;
-        let mut hasher = Hasher::new();
-        hasher.update(bytes);
-        self.written.push((region, hasher.finish()));
+        let content_digest = digest(bytes);
+        self.written.push((region, content_digest));
+        for start in changes.removed {
+            self.expected.remove(&start);
+            self.pending.remove(&start);
+        }
+        for entry in changes.remainders {
+            self.pending.insert(entry.region.start());
+            self.expected.insert(entry.region.start(), entry);
+        }
+        let entry = ExpectedWrite {
+            region,
+            digest: content_digest,
+        };
+        self.pending.insert(region.start());
+        self.expected.insert(region.start(), entry);
         Ok(())
     }
 
-    /// 提交目标缓存。
-    pub fn barrier(&mut self) -> Result<(), ExecError> {
-        self.target.barrier().map_err(ExecError::from)
+    /// 计算新写入会替换的覆盖段。部分覆盖前先核对旧段，再为未被覆盖的
+    /// 首尾残余区间生成摘要；不复制或重新哈希整份写数据。
+    fn expected_changes(
+        &self,
+        target: &dyn TargetHandle,
+        write: Region,
+    ) -> Result<ExpectedChanges, ExecError> {
+        let mut removed = Vec::new();
+        let mut remainders = Vec::new();
+        let first = self
+            .expected
+            .range(..write.end())
+            .next_back()
+            .map(|(start, _)| *start);
+        let mut current = first;
+        while let Some(start) = current {
+            let entry = self.expected[&start];
+            let old = entry.region;
+            if old.end() <= write.start() {
+                break;
+            }
+            current = self
+                .expected
+                .range(..start)
+                .next_back()
+                .map(|(previous, _)| *previous);
+            removed.push(start);
+            if write.start() <= old.start() && old.end() <= write.end() {
+                continue;
+            }
+            remainders.extend(split_region(target, old, entry.digest, write)?);
+        }
+        Ok(ExpectedChanges {
+            removed,
+            remainders,
+        })
     }
 
-    /// 已写入的分段及其摘要。
+    /// 持久化当前目标并回读最终图像中尚未核对的区间；记录推进只能发生在成功之后。
+    pub(crate) fn finish(&mut self) -> Result<TargetDurable, ExecError> {
+        self.finish_with(false)
+    }
+
+    /// 数据阶段收尾：先执行一次目标 barrier，再回读全部最终覆盖段，包括此前已
+    /// checkpoint 的区间。同区间多次写只核对后写覆盖后的最终摘要。
+    pub(crate) fn finish_final(&mut self) -> Result<TargetDurable, ExecError> {
+        self.finish_with(true)
+    }
+
+    fn finish_with(&mut self, full_image: bool) -> Result<TargetDurable, ExecError> {
+        let durable = barrier_target(self.target)?;
+        let expected = if full_image {
+            self.image_digests()
+        } else {
+            self.pending_digests()
+        };
+        verify_digests(&*self.target, &expected)?;
+        self.pending.clear();
+        Ok(durable)
+    }
+
+    /// 已写入的分段及其摘要，保留每次写入供审计与恢复使用。
     pub fn written(&self) -> &[(Region, Digest)] {
         &self.written
     }
 
-    /// 回读并逐个核对已写入分段的摘要。
+    /// 按后写覆盖先写的最终图像回读全部已写区间。
     pub fn verify_written(&self) -> Result<(), ExecError> {
-        verify_digests(&*self.target, &self.written)
+        verify_digests(&*self.target, &self.image_digests())
     }
+
+    fn pending_digests(&self) -> Vec<(Region, Digest)> {
+        self.pending
+            .iter()
+            .filter_map(|start| self.expected.get(start))
+            .map(|entry| (entry.region, entry.digest))
+            .collect()
+    }
+
+    fn image_digests(&self) -> Vec<(Region, Digest)> {
+        self.expected
+            .values()
+            .map(|entry| (entry.region, entry.digest))
+            .collect()
+    }
+}
+
+/// 一次读取旧段，同时验证整段摘要并计算未被覆盖的左右残余摘要。
+fn split_region(
+    target: &dyn TargetHandle,
+    old: Region,
+    old_digest: Digest,
+    write: Region,
+) -> Result<Vec<ExpectedWrite>, ExecError> {
+    let left = (old.start() < write.start())
+        .then(|| Region::new(old.start(), write.start()).expect("左残余区间有效"));
+    let right = (write.end() < old.end())
+        .then(|| Region::new(write.end(), old.end()).expect("右残余区间有效"));
+    let mut whole = Hasher::new();
+    let mut left_hasher = left.map(|_| Hasher::new());
+    let mut right_hasher = right.map(|_| Hasher::new());
+    let mut offset = old.start();
+    let mut remaining = old.len();
+    while remaining > 0 {
+        let take = remaining.min(VERIFY_CHUNK as u64);
+        let take_usize = usize::try_from(take).map_err(|_| {
+            ExecError::InvalidPlan("a read-back chunk does not fit this platform".to_owned())
+        })?;
+        let bytes = read_exact_region(target, offset, take_usize)?;
+        whole.update(&bytes);
+        for (region, hasher) in [(left, left_hasher.as_mut()), (right, right_hasher.as_mut())] {
+            if let (Some(region), Some(hasher)) = (region, hasher) {
+                update_intersection(hasher, offset, &bytes, region);
+            }
+        }
+        offset += take;
+        remaining -= take;
+    }
+    if whole.finish() != old_digest {
+        return Err(digest_mismatch(old));
+    }
+    let mut remainders = Vec::with_capacity(2);
+    if let (Some(region), Some(hasher)) = (left, left_hasher) {
+        remainders.push(ExpectedWrite {
+            region,
+            digest: hasher.finish(),
+        });
+    }
+    if let (Some(region), Some(hasher)) = (right, right_hasher) {
+        remainders.push(ExpectedWrite {
+            region,
+            digest: hasher.finish(),
+        });
+    }
+    Ok(remainders)
+}
+
+/// 只把当前块与 `region` 的交集送入哈希器。
+fn update_intersection(hasher: &mut Hasher, chunk_start: u64, bytes: &[u8], region: Region) {
+    let chunk_end = chunk_start + bytes.len() as u64;
+    let start = chunk_start.max(region.start());
+    let end = chunk_end.min(region.end());
+    if start >= end {
+        return;
+    }
+    let from = usize::try_from(start - chunk_start).expect("交集起点位于当前读取块内");
+    let to = usize::try_from(end - chunk_start).expect("交集终点位于当前读取块内");
+    hasher.update(&bytes[from..to]);
+}
+
+fn digest_mismatch(region: Region) -> ExecError {
+    ExecError::Postcondition(format!(
+        "read-back digest mismatch for region [{}, {})",
+        region.start(),
+        region.end()
+    ))
+}
+
+/// 读取一个区间并计算内容摘要，读取长度不足时失败。
+fn read_digest(target: &dyn TargetHandle, region: Region) -> Result<Digest, ExecError> {
+    let mut hasher = Hasher::new();
+    let mut offset = region.start();
+    let mut remaining = region.len();
+    while remaining > 0 {
+        let take = remaining.min(VERIFY_CHUNK as u64);
+        let take_usize = usize::try_from(take).map_err(|_| {
+            ExecError::InvalidPlan("a read-back chunk does not fit this platform".to_owned())
+        })?;
+        let bytes = read_exact_region(target, offset, take_usize)?;
+        hasher.update(&bytes);
+        offset += take;
+        remaining -= take;
+    }
+    Ok(hasher.finish())
 }
 
 /// 从目标读满 `len` 字节；读到 0 表示对端提前结束。
@@ -217,25 +452,25 @@ pub(crate) fn verify_digests(
     expected: &[(Region, Digest)],
 ) -> Result<(), ExecError> {
     for (region, digest) in expected {
-        let mut hasher = Hasher::new();
-        let mut offset = region.start();
-        let mut remaining = region.len();
-        while remaining > 0 {
-            let take = remaining.min(VERIFY_CHUNK as u64) as usize;
-            let bytes = read_exact_region(target, offset, take)?;
-            hasher.update(&bytes);
-            offset += take as u64;
-            remaining -= take as u64;
-        }
-        if hasher.finish() != *digest {
-            return Err(ExecError::Postcondition(format!(
-                "read-back digest mismatch for region [{}, {})",
-                region.start(),
-                region.end()
-            )));
+        if read_digest(target, *region)? != *digest {
+            return Err(digest_mismatch(*region));
         }
     }
     Ok(())
+}
+
+/// 外部写者完成后，经同一目标端口持久化设备，再允许完成帧或提交帧落盘。
+pub(crate) fn barrier_target(target: &mut dyn TargetHandle) -> Result<TargetDurable, ExecError> {
+    target.barrier()?;
+    Ok(TargetDurable(()))
+}
+
+pub(crate) fn sync_external_writer<P: TargetIo + ?Sized>(
+    platform: &P,
+    device: &Path,
+) -> Result<TargetDurable, ExecError> {
+    let mut handle = platform.open_target(device)?;
+    barrier_target(handle.as_mut())
 }
 
 #[cfg(test)]
@@ -434,6 +669,210 @@ mod tests {
             .write(region, &[0x5au8; 512])
             .expect("区间内的写入应成功");
         channel.verify_written().expect("回读摘要应一致");
+    }
+
+    #[test]
+    fn repeated_writes_to_one_region_read_back_the_final_bytes() {
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let region = Region::sized(0, 512).expect("区间");
+        let declared = [region];
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        for byte in [0xAA, 0xBB, 0xCC] {
+            channel
+                .write(region, &[byte; 512])
+                .expect("同区间的连续写入应成功");
+        }
+        assert_eq!(channel.written().len(), 3, "每次写入都要保留审计记录");
+        channel
+            .finish()
+            .expect("回读必须核对最后一次写入的 C，而不是旧摘要");
+    }
+
+    #[test]
+    fn final_verification_rechecks_checkpointed_regions_with_the_current_image_digest() {
+        let first = Region::sized(0, 512).expect("第一区间");
+        let second = Region::sized(512, 512).expect("第二区间");
+        let declared = [first, second];
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+
+        channel.write(first, &[0x11; 512]).expect("首块写入");
+        channel.finish().expect("首块 checkpoint");
+        channel.write(second, &[0x22; 512]).expect("次块写入");
+        channel.finish().expect("次块 checkpoint");
+        channel
+            .target
+            .write_at(first.start() + 7, &[0xEE])
+            .expect("checkpoint 后改动首块");
+        let error = channel
+            .verify_written()
+            .expect_err("最终全量回读必须覆盖已 checkpoint 的首块");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("[{}, {})", first.start(), first.end())),
+            "应指出首块：{error}"
+        );
+
+        channel
+            .target
+            .write_at(first.start() + 7, &[0x11])
+            .expect("恢复首块");
+        let mut final_bytes = [0x11; 512];
+        final_bytes[7] = 0x33;
+        channel.write(first, &final_bytes).expect("同区间再次写入");
+        channel.finish().expect("按当前图像推进 checkpoint");
+        channel
+            .target
+            .write_at(first.start() + 7, &[0x11])
+            .expect("把唯一变化的字节恢复成首次写入的旧值");
+        let error = channel
+            .finish_final()
+            .err()
+            .expect("最终摘要必须发现该字节；首次写入的旧摘要会误判通过");
+        assert!(error.to_string().contains("mismatch"), "实际错误：{error}");
+    }
+
+    #[test]
+    fn confirmed_prefixes_stay_out_of_checkpoint_pending_and_need_declared_regions() {
+        let region = Region::sized(0, 512).expect("首块区间");
+        let bytes = vec![0x11; 512];
+        let digest = digest(&bytes);
+        let mut target = MemoryTarget { bytes };
+        let declared = [region];
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+
+        let outside = Region::sized(512, 512).expect("未声明区间");
+        let error = channel
+            .include_confirmed_prefix(&[(outside, digest)])
+            .expect_err("续跑前缀必须落在本步声明区间内");
+        assert!(error.to_string().contains("not declared"), "{error}");
+
+        channel
+            .include_confirmed_prefix(&[(region, digest)])
+            .expect("已声明前缀");
+        channel
+            .target
+            .write_at(7, &[0xEE])
+            .expect("模拟前缀在确认后被改动");
+        channel
+            .finish()
+            .expect("前缀不加入普通 checkpoint 的待回读集合");
+        let error = channel
+            .verify_written()
+            .expect_err("最终图像核对仍须覆盖前缀");
+        assert!(error.to_string().contains("mismatch"), "{error}");
+    }
+
+    #[test]
+    fn read_back_covers_adjacent_and_disjoint_regions() {
+        let first = Region::sized(0, 512).expect("区间");
+        for second_start in [512, 1024] {
+            let second = Region::sized(second_start, 512).expect("区间");
+            for (tampered, expected) in [(first, first), (second, second)] {
+                let mut target = MemoryTarget {
+                    bytes: vec![0u8; 4096],
+                };
+                let declared = [first, second];
+                let pass = GatePass::for_test();
+                let mut channel =
+                    channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+                channel.write(first, &[0x11; 512]).expect("第一段写入");
+                channel.write(second, &[0x22; 512]).expect("第二段写入");
+                channel
+                    .target
+                    .write_at(tampered.start() + 7, &[0xEE])
+                    .expect("模拟外部改动");
+                let error = channel.finish().err().expect("任一区间被改动都必须失败");
+                let message = error.to_string();
+                assert!(
+                    message.contains(&format!("[{}, {})", expected.start(), expected.end())),
+                    "应指出被改动的区间 {expected:?}：{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_external_change_to_the_final_image_is_reported_after_repeated_writes() {
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let region = Region::sized(0, 512).expect("区间");
+        let declared = [region];
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        for byte in [0xAA, 0xBB, 0xCC] {
+            channel.write(region, &[byte; 512]).expect("写入");
+        }
+        channel
+            .target
+            .write_at(region.end() - 1, &[0x5A])
+            .expect("模拟最终字节被外部改动");
+        let error = channel.finish().err().expect("最终字节不符必须失败");
+        assert!(error.to_string().contains("mismatch"), "实际错误：{error}");
+    }
+
+    #[test]
+    fn partially_overlapping_writes_keep_the_uncovered_bytes_in_the_image() {
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let whole = Region::sized(0, 1024).expect("区间");
+        let replacement = Region::sized(256, 512).expect("区间");
+        let declared = [whole];
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        channel.write(whole, &[0xAA; 1024]).expect("首次写入");
+        channel
+            .write(replacement, &[0xBB; 512])
+            .expect("部分覆盖写入");
+        channel.finish().expect("首尾未覆盖字节仍应按 A 核对");
+
+        channel
+            .target
+            .write_at(17, &[0x5A])
+            .expect("改动未被覆盖的前缀");
+        let error = channel
+            .verify_written()
+            .expect_err("未被新写入覆盖的前缀仍须参与最终图像核对");
+        assert!(error.to_string().contains("mismatch"), "实际错误：{error}");
+    }
+
+    #[test]
+    fn a_partial_overlap_does_not_adopt_a_change_made_after_checkpoint() {
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let whole = Region::sized(0, 1024).expect("区间");
+        let replacement = Region::sized(256, 512).expect("区间");
+        let declared = [whole];
+        let pass = GatePass::for_test();
+        let mut channel =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        channel.write(whole, &[0xAA; 1024]).expect("首次写入");
+        channel.finish().expect("首次 checkpoint 应成功");
+        channel
+            .target
+            .write_at(17, &[0x5A])
+            .expect("checkpoint 后模拟外部改动");
+        let error = channel
+            .write(replacement, &[0xBB; 512])
+            .expect_err("部分覆盖前必须发现旧段已被外部改动");
+        assert!(error.to_string().contains("mismatch"), "实际错误：{error}");
+        assert_eq!(channel.written().len(), 1, "被拒绝的第二次写入不得记账");
     }
 
     #[test]
@@ -659,6 +1098,103 @@ mod tests {
         fn refresh_partitions(&mut self) -> PlatformResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn pre_write_rejections_do_not_claim_an_uncertain_target_write() {
+        let mut target = MemoryTarget {
+            bytes: vec![0u8; 4096],
+        };
+        let declared = [Region::sized(0, 512).expect("区间")];
+        let pass = GatePass::for_test();
+        let mut failing = channel(&mut target, &pass, SessionId::next(), 0, &declared)
+            .expect("通道")
+            .with_fail_after(Some(0));
+        let region = declared[0];
+        let injected = failing
+            .write(region, &[0u8; 512])
+            .expect_err("fail_after 在底层调用前注入");
+        assert!(matches!(injected, ExecError::Injected(_)));
+        assert!(!injected.may_have_written());
+        drop(failing);
+
+        let mut checked =
+            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let outside = Region::sized(512, 512).expect("未声明区间");
+        let refused = checked
+            .write(outside, &[0u8; 512])
+            .expect_err("声明检查必须先于底层写");
+        assert!(matches!(refused, ExecError::InvalidPlan(_)));
+        assert!(!refused.may_have_written());
+        assert_eq!(target.bytes, vec![0u8; 4096]);
+    }
+
+    struct FirstWriteErrorAfterSideEffect {
+        bytes: Vec<u8>,
+    }
+
+    impl TargetHandle for FirstWriteErrorAfterSideEffect {
+        fn path(&self) -> &Path {
+            Path::new("write-error-after-side-effect")
+        }
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn kind(&self) -> TargetKind {
+            TargetKind::File
+        }
+        fn sector_size(&self) -> Option<u64> {
+            Some(512)
+        }
+        fn raw_fd(&self) -> Option<i32> {
+            None
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+            let start = offset as usize;
+            let len = buf.len().min(self.bytes.len().saturating_sub(start));
+            buf[..len].copy_from_slice(&self.bytes[start..start + len]);
+            Ok(len)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> PlatformResult<usize> {
+            let start = offset as usize;
+            self.bytes[start..start + buf.len()].copy_from_slice(buf);
+            Err(crate::platform::PlatformError::parse(
+                "injected side effect followed by error",
+            ))
+        }
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_first_write_error_after_a_target_side_effect_is_uncertain() {
+        let mut target = FirstWriteErrorAfterSideEffect {
+            bytes: vec![0u8; 4096],
+        };
+        let declared = [Region::sized(0, 512).expect("区间")];
+        let pass = GatePass::for_test();
+        let session = SessionId::next();
+        let mut channel = WriteChannel::new(
+            &mut target,
+            &pass,
+            session,
+            Fingerprint::strong([0x42; 32]),
+            token(session, 0, &declared),
+            0,
+            &declared,
+        )
+        .expect("通道");
+        let error = channel
+            .write(declared[0], &[0x5a; 512])
+            .expect_err("底层写原语返回 Err");
+        assert!(error.may_have_written(), "实际分类：{error:?}");
+        assert!(matches!(error, ExecError::WriteUncertain(_)));
+        drop(channel);
+        assert!(target.bytes[..512].iter().all(|byte| *byte == 0x5a));
     }
 
     #[test]

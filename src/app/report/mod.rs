@@ -1,7 +1,9 @@
-//! 报告层：只读判定结果的唯一出口。
+//! 报告层：判定报告的文本与 JSON 渲染，以及进程退出码。
 //!
-//! 结构化结果统一为单行 JSON（`layout --json`、`records list`/`verify`）；
-//! 诊断、现场与预览结论用固定文本行。退出码不在这里产生，由 [`exit`] 统一映射。
+//! [`render`] 负责 `Report` 中进入统一结论出口的 records、resize、add 等报告；
+//! layout 由 CLI 按 `--json` 渲染，show 与 `Report::Check` 也有专门分支。
+//! `check --json` 的结构化诊断由 `cli::check` 直接调用 [`json::check`] 生成。
+//! 退出码由 [`exit`] 映射。
 
 pub mod exit;
 pub mod json;
@@ -67,7 +69,7 @@ impl LayoutField {
     }
 }
 
-/// 渲染一份只读报告；`Check` 由执行层产出文本，不经过这里。
+/// 渲染统一结论出口中的报告；layout/show/check 由 CLI 的专门分支处理。
 pub fn render(report: &Report) -> Option<Rendered> {
     match report {
         Report::Layout(_) | Report::Show(_) => None,

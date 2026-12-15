@@ -1,7 +1,7 @@
 //! 探测裸 `bool` 的消费方向 Census。
 //!
-//! `tool_available` / `filesystem_ready` / `is_directory` / `is_partition_node` 仍返回
-//! 裸 `bool`：探测失败折成 `false`。本闸登记 `src/` 里每一个消费点及其允许的形态，
+//! `tool_available` / `filesystem_ready` / `is_directory` 仍返回裸 `bool`：其中
+//! 前两者的不可用结论与目录标记按各自语义消费。本闸登记 `src/` 里每一个消费点及其允许的形态，
 //! 保证 `false` 只流向报错、拒绝、降级或采集入三态快照；新增一处"探测不可用就继续写"
 //! 的裸用会因为不在登记表里而报红。
 //!
@@ -12,10 +12,7 @@
 //! - `MatchGuard`：匹配守卫为真才走原生路径，否则降级载体或报不支持。
 //! - `CapabilityArgument`：作为 `capability_refusal(` 的入参，块设备且不可用时拒绝。
 //! - `KindPredicate`：`&& platform.<probe>(...)` 参与目标形态分类，不进入占用/可用判断。
-//! - `SnapshotCapture`：`let <field> = platform.<probe>(...)` 采集进快照字段。
 //! - `DirectoryFlag`：目录是否存在的标记；记录是否可读由 `read_record` 的 `Err` 落不可用。
-//! - `DecisionGuard`：读快照字段 `snapshot.is_partition_node`，为真即返回拒绝。
-//! - `EligibilityGuard`：读快照字段参与资格排除，不满足资格返回 `None`。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +24,6 @@ enum Probe {
     ToolAvailable,
     FilesystemReady,
     IsDirectory,
-    IsPartitionNode,
 }
 
 impl Probe {
@@ -36,7 +32,6 @@ impl Probe {
             Probe::ToolAvailable => ".tool_available(",
             Probe::FilesystemReady => ".filesystem_ready(",
             Probe::IsDirectory => ".is_directory(",
-            Probe::IsPartitionNode => ".is_partition_node(",
         }
     }
 
@@ -45,7 +40,6 @@ impl Probe {
             Probe::ToolAvailable => "tool_available",
             Probe::FilesystemReady => "filesystem_ready",
             Probe::IsDirectory => "is_directory",
-            Probe::IsPartitionNode => "is_partition_node",
         }
     }
 }
@@ -57,10 +51,7 @@ enum Form {
     MatchGuard,
     CapabilityArgument,
     KindPredicate,
-    SnapshotCapture,
     DirectoryFlag,
-    DecisionGuard,
-    EligibilityGuard,
 }
 
 struct Site {
@@ -164,74 +155,6 @@ const SITES: &[Site] = &[
         form: Form::DirectoryFlag,
         anchor: "let directory_exists = platform.is_directory(&directory)",
     },
-    // is_partition_node —— 采集进快照字段
-    Site {
-        path: "src/app/observe/edit.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::SnapshotCapture,
-        anchor: "let is_partition_node = platform.is_partition_node(&target.path)",
-    },
-    Site {
-        path: "src/app/observe/filesystem.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::SnapshotCapture,
-        anchor: "let is_partition_node = platform.is_partition_node(&target.path)",
-    },
-    Site {
-        path: "src/app/observe/new.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::SnapshotCapture,
-        anchor: "let is_partition_node = platform.is_partition_node(&target.path)",
-    },
-    Site {
-        path: "src/app/observe/snapshot.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::SnapshotCapture,
-        anchor: "let is_partition_node = platform.is_partition_node(&target.path)",
-    },
-    Site {
-        path: "src/app/observe/resize.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::SnapshotCapture,
-        anchor: "let is_partition_node = platform.is_partition_node(&target.path)",
-    },
-    // is_partition_node —— 快照字段在判定层守卫/资格排除
-    Site {
-        path: "src/app/decide/command/edit.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::DecisionGuard,
-        anchor: "if snapshot.is_partition_node",
-    },
-    Site {
-        path: "src/app/decide/command/new.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::DecisionGuard,
-        anchor: "if snapshot.is_partition_node",
-    },
-    Site {
-        path: "src/app/decide/admission/undo.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::DecisionGuard,
-        anchor: "if snapshot.is_partition_node",
-    },
-    Site {
-        path: "src/app/decide/command/filesystem.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::DecisionGuard,
-        anchor: "if snapshot.is_partition_node",
-    },
-    Site {
-        path: "src/app/decide/command/resize/mod.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::DecisionGuard,
-        anchor: "if snapshot.is_partition_node",
-    },
-    Site {
-        path: "src/app/decide/command/resize/pv.rs",
-        probe: Probe::IsPartitionNode,
-        form: Form::EligibilityGuard,
-        anchor: "snapshot.is_partition_node",
-    },
 ];
 
 #[test]
@@ -267,19 +190,12 @@ fn audit(sources: &[(PathBuf, String)], base: &Path) -> Result<(), Vec<String>> 
             Probe::ToolAvailable,
             Probe::FilesystemReady,
             Probe::IsDirectory,
-            Probe::IsPartitionNode,
         ] {
-            let call_occurrences = count_platform_calls(&code, probe);
-            let field_occurrences = if probe == Probe::IsPartitionNode {
-                count_snapshot_field_reads(&code)
-            } else {
-                0
-            };
+            let actual = count_platform_calls(&code, probe);
             let expected = registered
                 .get(&(relative.as_str(), probe))
                 .map(|sites| sites.len())
                 .unwrap_or(0);
-            let actual = call_occurrences + field_occurrences;
 
             if actual != expected {
                 errors.push(format!(
@@ -326,23 +242,6 @@ fn count_platform_calls(code: &str, probe: Probe) -> usize {
         let before = code[..absolute].chars().next_back();
         let is_definition = before == Some('n') && code[..absolute].ends_with("fn ");
         if !is_definition {
-            count += 1;
-        }
-        from = absolute + marker.len();
-    }
-    count
-}
-
-/// 统计快照字段读取 `snapshot.is_partition_node`（不带调用括号）。
-fn count_snapshot_field_reads(code: &str) -> usize {
-    let marker = ".is_partition_node";
-    let mut count = 0;
-    let mut from = 0;
-    while let Some(at) = code[from..].find(marker) {
-        let absolute = from + at;
-        let after = code[absolute + marker.len()..].chars().next();
-        // 字段读取后面不是 `(`；`platform.is_partition_node(` 已计入平台调用。
-        if after != Some('(') {
             count += 1;
         }
         from = absolute + marker.len();

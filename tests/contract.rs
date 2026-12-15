@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Command;
 
 use diskedit::app::cli::{declare, declared_entries};
 use diskedit::app::decide::Refusal;
@@ -22,7 +21,7 @@ fn run(arguments: &[&str]) -> u8 {
 
 /// 进程级捕获：退出码与两路输出都要能看，成因不能只靠退出码推断。
 fn capture(arguments: &[&str]) -> (u8, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let output = support::process::diskedit("contract-cli")
         .args(arguments)
         .output()
         .expect("运行被测二进制");

@@ -25,17 +25,31 @@ impl HostEnvironment for LinuxPlatform {
         let root = images
             .parent()
             .ok_or_else(|| PlatformError::parse("the record directory has no grandparent"))?;
+        let mut created = Vec::new();
         if let Some(parent) = root.parent() {
+            let mut missing = Vec::new();
+            let mut current = parent;
+            while !current.exists() {
+                missing.push(current.to_path_buf());
+                let Some(next) = current.parent() else { break };
+                current = next;
+            }
             std::fs::create_dir_all(parent).map_err(|error| PlatformError::io(parent, error))?;
+            missing.reverse();
+            created.extend(missing);
         }
         for directory in [root, images, path] {
             match std::fs::DirBuilder::new().mode(0o700).create(directory) {
-                Ok(()) => {}
+                Ok(()) => created.push(directory.to_path_buf()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(PlatformError::io(directory, error)),
             }
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
                 .map_err(|error| PlatformError::io(directory, error))?;
+        }
+        for directory in created {
+            super::record::sync_parent(&directory)
+                .map_err(|error| PlatformError::io(&directory, error))?;
         }
         Ok(())
     }
@@ -78,7 +92,8 @@ mod tests {
     #[test]
     fn state_files_are_private_and_written_atomically() {
         let platform = LinuxPlatform;
-        let base = std::env::temp_dir().join(format!("diskedit-b5-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("diskedit-state-private-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&base));
         std::fs::create_dir_all(&base).expect("临时根可建立");
         let directory = base.join("images").join("abcdef");
@@ -124,7 +139,9 @@ mod tests {
     #[test]
     fn temporary_directory_is_owner_only() {
         let platform = LinuxPlatform;
-        let path = platform.temporary_directory("r14").expect("临时目录可建立");
+        let path = platform
+            .temporary_directory("owner-only")
+            .expect("临时目录可建立");
         let mode = std::fs::metadata(&path)
             .expect("目录可读")
             .permissions()

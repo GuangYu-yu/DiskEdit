@@ -54,11 +54,53 @@ mod linux {
 
     use diskedit::platform::{RecordEntry, RecordStore, host};
 
-    fn fixture(name: &str) -> PathBuf {
-        let directory = PathBuf::from("target/fixtures/record-site").join(name);
-        drop(std::fs::remove_dir_all(&directory));
-        std::fs::create_dir_all(&directory).expect("夹具目录可建");
-        directory
+    fn records_list_without_target(
+        state_home: &std::path::Path,
+        tmp: &std::path::Path,
+    ) -> (i32, String, String) {
+        let output = crate::support::process::diskedit("record-site")
+            .args(["records", "list"])
+            .env("XDG_STATE_HOME", state_home)
+            .env("TMPDIR", tmp)
+            .env("DISKEDIT_EVIDENCE", "0")
+            .output()
+            .expect("运行无目标 records list");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    fn fixture_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "diskedit-record-site-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn fixture(name: &str) -> crate::support::OwnedDir {
+        crate::support::OwnedDir::create(fixture_path(name)).expect("夹具目录可建")
+    }
+
+    #[test]
+    fn a_preexisting_fixture_directory_is_refused_and_left_unchanged() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟晚于纪元")
+            .as_nanos();
+        let path = fixture_path(&format!("preexisting-{unique}"));
+        std::fs::create_dir(&path).expect("预置目录可建");
+        std::fs::write(path.join("keep"), b"original").expect("预置内容可写");
+
+        let created = crate::support::OwnedDir::create(path.clone());
+        assert!(created.is_err(), "同名目录已存在时不能视为本次创建");
+        assert_eq!(
+            std::fs::read(path.join("keep")).expect("预置内容可读"),
+            b"original",
+            "构造失败后原目录内容不变"
+        );
+        std::fs::remove_dir_all(&path).expect("预置目录可清理");
     }
 
     #[test]
@@ -203,15 +245,157 @@ mod linux {
         );
     }
 
-    /// 跑一次 `records list --root`，返回退出码与标准错误。
-    fn list_root(root: &std::path::Path) -> (i32, String) {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    #[test]
+    fn records_list_without_a_target_enumerates_every_state_record() {
+        let base = fixture("global-records");
+        let state_home = base.join("xdg");
+        let state = state_home.join("diskedit");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(state.join("images/aa")).expect("aa 记录目录可建");
+        std::fs::create_dir_all(state.join("images/bb")).expect("bb 记录目录可建");
+        std::fs::create_dir_all(&tmp).expect("临时目录可建");
+        std::fs::write(state.join("images/aa/record"), b"DREC-aa-damaged").expect("aa 可写");
+        std::fs::write(state.join("images/bb/record"), b"DREC-bb-damaged").expect("bb 可写");
+
+        let (code, stdout, stderr) = records_list_without_target(&state_home, &tmp);
+        assert_eq!(code, 0, "损坏行仍可列出且不是条目读取失败：{stderr}");
+        let document: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("输出一个 JSON 文档");
+        assert_eq!(document["complete"], true, "{document}");
+        let records = document["records"].as_array().expect("records 数组");
+        assert_eq!(records.len(), 2, "两个状态目录都必须被枚举：{document}");
+        let paths: Vec<&str> = records
+            .iter()
+            .map(|record| record["path"].as_str().expect("路径"))
+            .collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("/images/aa/record")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with("/images/bb/record")),
+            "{paths:?}"
+        );
+        assert!(records.iter().all(|record| record["state"] == "damaged"));
+        assert!(document["root"].is_null(), "扫描报告沿用 root=None");
+        assert_eq!(
+            document["scanned"],
+            serde_json::Value::String(state.to_string_lossy().into_owned()),
+            "{document}"
+        );
+    }
+
+    #[test]
+    fn records_list_without_a_target_completes_for_an_empty_state_root() {
+        let base = fixture("global-empty");
+        let state_home = base.join("xdg");
+        let state = state_home.join("diskedit");
+        std::fs::create_dir_all(&state).expect("状态根可建");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&tmp).expect("临时目录可建");
+
+        let (code, stdout, stderr) = records_list_without_target(&state_home, &tmp);
+        assert_eq!(code, 0, "已知空状态根是一次完整枚举：{stderr}");
+        let document: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("输出一个 JSON 文档");
+        assert_eq!(document["complete"], true, "{document}");
+        assert_eq!(document["records"], serde_json::json!([]), "{document}");
+        assert!(document["root"].is_null(), "{document}");
+        assert_eq!(
+            document["scanned"],
+            serde_json::Value::String(state.to_string_lossy().into_owned()),
+            "{document}"
+        );
+    }
+
+    #[test]
+    fn records_list_without_a_target_keeps_partial_report_and_exit_for_bad_entry() {
+        let base = fixture("global-bad-entry");
+        let state_home = base.join("xdg");
+        let state = state_home.join("diskedit");
+        let key = state.join("images/aa");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&key).expect("记录目录可建");
+        std::fs::create_dir_all(&tmp).expect("临时目录可建");
+        let elsewhere = base.join("elsewhere");
+        std::fs::write(&elsewhere, b"payload").expect("链接目标可写");
+        std::os::unix::fs::symlink(&elsewhere, key.join("record")).expect("链接可建");
+
+        let (code, stdout, stderr) = records_list_without_target(&state_home, &tmp);
+        assert_eq!(code, 4, "非普通恢复文件是环境读取失败：{stderr}");
+        let document: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("输出部分 JSON 报告");
+        assert_eq!(document["complete"], false, "{document}");
+        assert_eq!(document["records"].as_array().expect("数组").len(), 1);
+        assert_eq!(document["records"][0]["state"], "not_a_recovery_file");
+        assert!(document["error"].is_string(), "{document}");
+    }
+
+    #[test]
+    fn records_list_without_a_target_refuses_a_missing_state_tree() {
+        let base = fixture("global-missing");
+        let state_home = base.join("xdg");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&state_home).expect("XDG 目录可建");
+        std::fs::create_dir_all(&tmp).expect("临时目录可建");
+
+        let (code, stdout, stderr) = records_list_without_target(&state_home, &tmp);
+        assert_eq!(code, 3, "状态根未建立时不能声称完成枚举：{stderr}");
+        assert!(stdout.is_empty(), "失败前不得输出伪造的完整报告：{stdout}");
+        assert!(
+            stderr.contains("does not exist or is not a directory"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn records_list_without_target_or_state_root_does_not_report_success() {
+        let output = crate::support::process::diskedit("record-site")
+            .args(["records", "list"])
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HOME")
+            .env("DISKEDIT_EVIDENCE", "0")
+            .output()
+            .expect("运行无状态根的 records list");
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(code, 3, "没有可枚举状态根必须按拒绝退出：{stderr}");
+        assert!(stderr.contains("no state directory"), "{stderr}");
+    }
+
+    #[test]
+    fn records_list_for_a_target_without_a_state_root_reports_the_real_cause() {
+        let base = fixture("list-no-state-root");
+        let image = base.join("image.img");
+        std::fs::create_dir_all(&base).expect("用例目录可建");
+        std::fs::write(&image, [0u8; 4096]).expect("镜像可写");
+        let output = crate::support::process::diskedit("record-site")
+            .args(["records", "list"])
+            .arg(&image)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HOME")
+            .env("TMPDIR", base.join("tmp"))
+            .env("DISKEDIT_EVIDENCE", "0")
+            .output()
+            .expect("运行无状态根的目标记录列表");
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(code, 3, "没有状态目录按记录不可用拒绝：{stderr}");
+        assert!(stderr.contains("no state directory"), "{stderr}");
+        assert!(!stderr.contains("no stable identity"), "{stderr}");
+        assert!(!stderr.contains("--alias"), "{stderr}");
+    }
+
+    /// 跑一次 `records list --root`，返回退出码、标准输出与标准错误。
+    fn list_root(root: &std::path::Path) -> (i32, String, String) {
+        let output = crate::support::process::diskedit("record-site")
             .args(["records", "list", "--root"])
             .arg(root)
             .output()
             .expect("命令可运行");
         (
             output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     }
@@ -224,9 +408,38 @@ mod linux {
         let target = directory.join("elsewhere");
         std::fs::write(&target, b"payload").expect("目标可写");
         std::os::unix::fs::symlink(&target, key.join("record")).expect("链接可建");
-        let (code, stderr) = list_root(&directory);
+        let (code, stdout, stderr) = list_root(&directory);
         assert_eq!(code, 4, "链接不能被报告成完整扫描：{stderr}");
         assert!(stderr.contains("is not a recovery file"), "{stderr}");
+        let document: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("部分扫描仍输出一个 JSON 文档");
+        assert_eq!(document["complete"], false, "{document}");
+        assert!(
+            document["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not a regular recovery file")),
+            "{document}"
+        );
+        assert_eq!(document["records"][0]["state"], "not_a_recovery_file");
+        assert!(document["records"][0]["id"].is_null());
+        assert!(document["records"][0]["bytes"].is_null());
+    }
+
+    #[test]
+    fn scanning_root_reports_a_regular_record_as_complete_json() {
+        let directory = fixture("scan-complete");
+        let key = directory.join("images").join("aa");
+        std::fs::create_dir_all(&key).expect("目录可建");
+        std::fs::write(key.join("record"), b"payload").expect("记录可写");
+
+        let (code, stdout, stderr) = list_root(&directory);
+        assert_eq!(code, 0, "完整遍历且条目可读才成功：{stderr}");
+        assert!(stderr.is_empty(), "成功扫描不应报告遍历错误：{stderr}");
+        let document: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("完整扫描输出一个 JSON 文档");
+        assert_eq!(document["complete"], true, "{document}");
+        assert_eq!(document["records"].as_array().expect("数组").len(), 1);
+        assert!(document.get("error").is_none(), "{document}");
     }
 
     #[test]
@@ -235,7 +448,7 @@ mod linux {
         let key = directory.join("images").join("aa");
         std::fs::create_dir_all(&key).expect("目录可建");
         std::fs::write(key.join("record"), b"payload").expect("记录可写");
-        let (code, stderr) = list_root(&directory);
+        let (code, _stdout, stderr) = list_root(&directory);
         assert_eq!(code, 0, "普通记录必须能列出：{stderr}");
     }
 

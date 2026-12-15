@@ -9,6 +9,19 @@ use diskedit_core::fingerprint::Fingerprint;
 
 use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore};
 
+/// 根扫描无法形成报告的失败类别；部分目录结果不经过这里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanError {
+    NotDirectory,
+    Enumerate,
+    ReadEntry,
+}
+
+/// 完整 magic 可读且不是 DREC 时，记录属于其他格式；短前缀仍按损坏处理。
+pub fn has_foreign_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] != *b"DREC"
+}
+
 /// 记录文件的文件名。
 pub const RECORD_FILE: &str = "record";
 

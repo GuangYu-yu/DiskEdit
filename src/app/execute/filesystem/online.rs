@@ -3,10 +3,12 @@
 //! 本模块只处理在线路径；离线尺寸回读在 [`super::verify`]，搬迁与顺序执行在
 //! [`super::resize`]。
 
-use super::{check_identity, target_sector_size};
+use super::target_sector_size;
 use crate::app::execute::ExecError;
+use crate::app::execute::preflight::verify_identity;
 use crate::app::execute::transaction::RecordSession;
 use crate::app::observe::records::hex16;
+use crate::app::recovery::ONLINE_FS_INTENT_PREFIX;
 
 use std::path::Path;
 
@@ -15,7 +17,7 @@ use diskedit_core::fs::{ContentKind, FsKind, Program, online_grow, online_shrink
 
 use super::verify::{SizeDirection, verify_size};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
-use crate::platform::{MountControl, Platform, ToolOutcome};
+use crate::platform::{MountControl, MountFacts, Platform, TargetHandle, TargetKind, ToolOutcome};
 
 pub(super) struct Online<'a> {
     pub(super) mount_point: &'a Path,
@@ -32,7 +34,7 @@ pub(super) fn execute_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
 ) -> Result<(), (ExecError, bool)> {
-    let step = single_online_step(plan.steps()).map_err(|error| (error, false))?;
+    let step = online_step(plan).map_err(|error| (error, false))?;
     execute_online_step(platform, plan, step)
 }
 
@@ -44,11 +46,12 @@ pub(super) fn execute_online(
 pub(crate) fn verify_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
 ) -> Result<(), ExecError> {
-    let step = online_step(plan.steps())?;
+    let step = online_step(plan)?;
     let online = online_facts(step)?;
-    confirm_mount(platform, &online)?;
-    check_identity(platform, online.disk, plan)
+    confirm_mount(platform, &online, handle)?;
+    verify_identity(plan, handle)
 }
 
 /// 执行一个已确认计划里的在线步骤；调用方负责保证表阶段已成功。
@@ -61,9 +64,9 @@ pub(crate) fn verify_online(
 /// "未写"。能力表拒绝与写前闸失败都不启动工具，但它们同样排在 `continued` 之后，
 /// 因此已接手记录时按续跑归档。
 ///
-/// 写前闸与离线文件系统步同一口径：只有在线步是计划里首个写目标字节的步骤时才过闸。
-/// 复合计划（例如先写表再扩文件系统）里表已被本计划改写，在线步看到的表不再等于
-/// 计划前的快照，那种顺序由先写表的表阶段在它自己的 `prepare` 之后过闸。
+/// 闸口按阶段复核：`TableAndData` 核对旧表摘要与计划几何；`ContentAfterTable`
+/// 核对当前表与内核的新几何。意图帧落盘后、工具 spawn 前还会按同一阶段再复核一次，
+/// 缩小记录已写明但外部工具尚未启动时的目标变化窗口。
 ///
 /// 工具返回且回读确认之后才追加完成帧并提交记录；工具没能启动时撤回本次刚写下的
 /// 意图，本次之前已在盘上的记录原样留给恢复流程。
@@ -79,7 +82,7 @@ pub(crate) fn execute_online_step(
         .open_target_read_only(online.disk)
         .map_err(|error| (ExecError::from(error), false))?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
+    let mut session = RecordSession::prepare_for_plan(platform, plan, total_bytes)
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
@@ -87,28 +90,36 @@ pub(crate) fn execute_online_step(
     // `prepare` 之后、工具启动之前的失败出口全部走这里：本次没启动工具，但盘上的
     // 续跑记录说明上一次运行可能已经动过目标字节，这时不能再报"目标未改"。
     let fail = |error: ExecError| (error, continued);
-    let Some((program, args)) = online_invocation(&online) else {
+    let invocation = match online_invocation(&online) {
+        Ok(invocation) => invocation,
+        Err(error) => return Err(fail(ExecError::InvalidPlan(error.to_string()))),
+    };
+    let Some((program, args)) = invocation else {
         // 在线能力表说这个内容没有在线方式：按表给出的理由拒绝，不去试探载体，
         // 也不会启动任何工具。
         return Err(fail(ExecError::Unsupported(online_refusal(&online))));
     };
-    confirm_mount(platform, &online).map_err(fail)?;
-    check_identity(platform, online.disk, plan).map_err(fail)?;
+    confirm_mount(platform, &online, probe.as_ref()).map_err(fail)?;
+    verify_identity(plan, probe.as_ref()).map_err(fail)?;
     // 在线步骤直接改写挂载分区上的字节：工具启动之前过同一道写前重验闸。
-    let step_index = plan
-        .steps()
-        .iter()
-        .position(|candidate| candidate.kind.online_disk().is_some())
-        .ok_or_else(|| {
-            fail(ExecError::InvalidPlan(
-                "the plan has no online step".to_owned(),
-            ))
-        })?;
-    if crate::app::execute::preflight::first_target_write(plan.steps()) == Some(step_index) {
-        crate::app::execute::preflight::gate(platform, online.disk, plan, probe.as_ref(), None)
-            .map_err(fail)?;
-    }
-    drop(probe);
+    let step_index = super::super::single_step_index(plan, "online filesystem", |kind| {
+        matches!(
+            kind,
+            StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
+        )
+    })
+    .map_err(|(error, _)| fail(error))?;
+    let phase = crate::app::execute::preflight::phase_for_step(plan, step_index);
+    crate::app::execute::preflight::gate_for_step(
+        platform,
+        online.disk,
+        plan,
+        step_index,
+        probe.as_ref(),
+        None,
+        phase,
+    )
+    .map_err(fail)?;
     let (native, tool) = if platform.tool_available(program) {
         (
             true,
@@ -117,7 +128,8 @@ pub(crate) fn execute_online_step(
     } else {
         (false, "vm-carrier".to_owned())
     };
-    let intent = online_intent(plan.identity(), &online, &tool);
+    let base = online_intent(plan.identity(), &online, &tool);
+    let intent = plan.bound_stage_intent(step_index, &base);
     session
         .begin_irreversible(plan.request_digest(), &intent)
         .map_err(fail)?;
@@ -129,6 +141,21 @@ pub(crate) fn execute_online_step(
                 .to_owned(),
         )));
     }
+    // 意图落盘与工具选择之后、真正 spawn 之前再缩小一次 TOCTOU 窗口；只读目标
+    // 探针仍由本函数持有，不提前释放。几何闸必须再次覆盖独立 fs-only 的在线 grow，
+    // 不能只复核挂载字符串与身份。
+    crate::app::execute::preflight::gate_for_step(
+        platform,
+        online.disk,
+        plan,
+        step_index,
+        probe.as_ref(),
+        None,
+        phase,
+    )
+    .map_err(written)?;
+    verify_online(platform, plan, probe.as_ref()).map_err(written)?;
+    verify_online_device(platform, &online, step, probe.as_ref()).map_err(written)?;
 
     let result = if native {
         run_online_native(platform, &online, program, &args)
@@ -137,20 +164,30 @@ pub(crate) fn execute_online_step(
     };
     match result {
         Ok(()) => {
-            session.complete_irreversible().map_err(written)?;
-            session.commit().into_exec(true)?;
+            let synced = if native { online.device } else { online.disk };
+            let durable =
+                super::super::write::sync_external_writer(platform, synced).map_err(written)?;
+            session.complete_irreversible(&durable).map_err(written)?;
+            session.commit(&durable).into_exec(true)?;
             Ok(())
         }
         Err((error, started)) => {
             if !started {
                 // 工具没能启动：本次没有写目标字节，撤回本次刚写下的意图帧；续跑
                 // 读到的记录不属于本次，`discard_unstarted` 会原样留给恢复流程。
-                session.discard_unstarted().map_err(|cleanup| {
-                    fail(ExecError::Record(format!(
-                        "{error}; the intent record could not be removed after the online \
-                         tool did not start: {cleanup}"
-                    )))
-                })?;
+                if let Err(cleanup) = session.discard_unstarted() {
+                    // 撤回失败时本次新记录可能仍在盘上，不能证明操作回到"未写"。
+                    return Err((
+                        ExecError::WithContext {
+                            primary: Box::new(error),
+                            context: format!(
+                                "the intent record could not be removed after the online tool \
+                                 did not start: {cleanup}"
+                            ),
+                        },
+                        true,
+                    ));
+                }
             }
             // 工具没启动不等于目标字节未变：本次新建的意图帧已经撤回，但续跑读到的
             // 记录仍留在盘上，说明上一次运行可能已经动过它。
@@ -166,7 +203,7 @@ pub(crate) fn execute_online_step(
 fn online_intent(identity: Fingerprint, online: &Online<'_>, tool: &str) -> Vec<u8> {
     let direction = if online.shrink { "shrink" } else { "grow" };
     format!(
-        "online-filesystem-resize\ntarget={}\nbytes={}\ndirection={}\nfilesystem={}\n\
+        "{ONLINE_FS_INTENT_PREFIX}target={}\nbytes={}\ndirection={}\nfilesystem={}\n\
          partition={}\nmount={}\ndevice={}\ntool={}\n",
         hex16(identity),
         online.bytes,
@@ -180,23 +217,16 @@ fn online_intent(identity: Fingerprint, online: &Online<'_>, tool: &str) -> Vec<
     .into_bytes()
 }
 
-/// 计划里的在线步骤；必须恰好一个。
-pub(super) fn online_step(steps: &[Step]) -> Result<&Step, ExecError> {
-    let mut found = steps.iter().filter(|step| {
+/// 计划里唯一的在线步骤。
+pub(super) fn online_step(plan: &ConfirmedPlan) -> Result<&Step, ExecError> {
+    let index = super::super::single_step_index(plan, "online step", |kind| {
         matches!(
-            step.kind,
+            kind,
             StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
         )
-    });
-    let step = found
-        .next()
-        .ok_or_else(|| ExecError::InvalidPlan("the plan has no online step".to_owned()))?;
-    if found.next().is_some() {
-        return Err(ExecError::InvalidPlan(
-            "a plan may hold only one online step".to_owned(),
-        ));
-    }
-    Ok(step)
+    })
+    .map_err(|(error, _)| error)?;
+    Ok(&plan.steps()[index])
 }
 
 /// 在线步骤的现场事实。
@@ -256,75 +286,110 @@ pub(super) fn online_facts(step: &Step) -> Result<Online<'_>, ExecError> {
     }
 }
 
-/// 计划里必须恰好有一个在线步骤。
-pub(super) fn single_online_step(steps: &[Step]) -> Result<&Step, ExecError> {
-    let mut found = steps.iter().filter(|step| {
-        matches!(
-            step.kind,
-            StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
-        )
-    });
-    let step = found
-        .next()
-        .ok_or_else(|| ExecError::InvalidPlan("the plan has no online step".to_owned()))?;
-    if steps.len() != 1 || found.next().is_some() {
-        return Err(ExecError::InvalidPlan(
-            "an online plan must contain exactly one online step".to_owned(),
-        ));
-    }
-    Ok(step)
-}
-
 /// 挂载点必须仍指向计划确认时的同一个分区。
 pub(super) fn confirm_mount<P: MountControl + ?Sized>(
     platform: &P,
     online: &Online<'_>,
+    disk: &dyn TargetHandle,
 ) -> Result<(), ExecError> {
-    use crate::platform::MountFacts;
-    match platform
+    let facts = platform
         .mount_facts(online.mount_point)
-        .map_err(ExecError::from)?
-    {
+        .map_err(ExecError::from)?;
+    match &facts {
         MountFacts::Mounted {
             device,
             disk,
             partition,
             ..
-        } if device == online.device && disk == online.disk && partition == online.partition => {
-            Ok(())
-        }
+        } if device == online.device && disk == online.disk && *partition == online.partition => {}
         MountFacts::Mounted { .. }
         | MountFacts::NotMounted
         | MountFacts::NotPartition { .. }
         | MountFacts::Ambiguous
-        | MountFacts::Unmapped { .. } => Err(ExecError::IdentityChanged(
-            "the mount point no longer resolves to the confirmed partition".to_owned(),
-        )),
+        | MountFacts::Unmapped { .. } => {
+            return Err(ExecError::IdentityChanged(
+                "the mount point no longer resolves to the confirmed partition".to_owned(),
+            ));
+        }
     }
+    if disk.kind() != TargetKind::BlockDevice {
+        return Ok(());
+    }
+    platform
+        .verify_online_mount_device(&facts, disk.block_device_number())
+        .map_err(|error| {
+            ExecError::IdentityChanged(format!(
+                "the online mount device is not bound to its source: {error}"
+            ))
+        })
+}
+
+/// spawn 前最后一次设备绑定：块设备在线路径不能只凭计划中的路径字符串。
+/// 授权区间取自同一步骤的 `content_geometry`，因此起点与长度必须在计划构造时
+/// 已与显式字节数自洽。内存文件载体没有内核 rdev，仍由既有挂载/几何闸覆盖。
+fn verify_online_device(
+    platform: &dyn Platform,
+    online: &Online<'_>,
+    step: &Step,
+    disk: &dyn TargetHandle,
+) -> Result<(), ExecError> {
+    if platform.path_kind(online.disk) != TargetKind::BlockDevice {
+        return Ok(());
+    }
+    let geometry = step
+        .content_geometry()
+        .ok_or_else(|| ExecError::InvalidPlan("online step has no content geometry".to_owned()))?
+        .map_err(ExecError::InvalidPlan)?;
+    let expected_disk_rdev = disk.block_device_number();
+    let verified = platform.open_verified_partition(
+        online.disk,
+        expected_disk_rdev,
+        online.partition,
+        geometry.start,
+        geometry.len,
+    )?;
+    if verified != online.device {
+        return Err(ExecError::IdentityChanged(format!(
+            "the verified online partition node {} does not match the planned device {}",
+            verified.display(),
+            online.device.display()
+        )));
+    }
+    Ok(())
 }
 
 /// 在线扩缩用的程序与参数。
 ///
 /// 程序身份与参数模板都取自档案的在线列；本函数只把模板里的设备、挂载点与目标
-/// 字节数代入，不再按程序名另拼 argv。档案说没有在线方式时返回 `None`，因此
+/// 字节数代入，argv 只由这份参数模板生成。档案说没有在线方式时返回 `None`，因此
 /// "档案支持在线扩缩、执行层却没有参数形态"的分叉无法出现。
-pub(super) fn online_invocation(online: &Online<'_>) -> Option<(Program, Vec<String>)> {
+pub(super) fn online_invocation(
+    online: &Online<'_>,
+) -> Result<Option<(Program, Vec<String>)>, diskedit_core::geometry::ArithmeticError> {
     let kind = ContentKind::Filesystem(online.filesystem);
     let step = if online.shrink {
         // 在线收缩要求档案允许收缩，且该内容的在线形态本身存在。
         if !profile(kind).shrink.is_supported() {
-            return None;
+            return Ok(None);
         }
-        online_shrink(kind)?
+        let Some(step) = online_shrink(kind) else {
+            return Ok(None);
+        };
+        step
     } else {
-        online_grow(kind).step()?
+        let Some(step) = online_grow(kind).step() else {
+            return Ok(None);
+        };
+        step
     };
     let device = online.device.display().to_string();
     let mount = online.mount_point.display().to_string();
     // 在线步骤缺少设备/挂载点模板时，与载体侧同一处置：当作档案没有在线参数
     // 形态拒绝，不在执行路径上 panic。
-    let args = step.expand(Some(&device), Some(&mount), online.bytes)?;
-    Some((step.program, args))
+    let Some(args) = step.expand(Some(&device), Some(&mount), online.bytes)? else {
+        return Ok(None);
+    };
+    Ok(Some((step.program, args)))
 }
 
 /// 在线形态被拒绝的理由；与档案表保持同一句话。
@@ -483,7 +548,10 @@ mod tests {
         for filesystem in FsKind::ALL {
             let kind = ContentKind::Filesystem(filesystem);
             let grow = online_step_facts(filesystem, false);
-            match (online_grow(kind).program(), online_invocation(&grow)) {
+            match (
+                online_grow(kind).program(),
+                online_invocation(&grow).expect("尺寸对齐"),
+            ) {
                 (Some(expected), Some((program, _))) => {
                     assert_eq!(program, expected, "{filesystem:?} 的程序必须来自档案表")
                 }
@@ -499,7 +567,7 @@ mod tests {
             let shrink_expected =
                 filesystem == FsKind::Btrfs && profile(kind).shrink.is_supported();
             assert_eq!(
-                online_invocation(&shrink).is_some(),
+                online_invocation(&shrink).expect("尺寸对齐").is_some(),
                 shrink_expected,
                 "{filesystem:?} 的在线收缩只由档案表同时允许时成立"
             );
@@ -508,18 +576,21 @@ mod tests {
 
     #[test]
     fn online_grow_hands_the_tool_the_device_or_the_mount_point_it_asks_for() {
-        let ext =
-            online_invocation(&online_step_facts(FsKind::Ext, false)).expect("ext 有在线扩容");
+        let ext = online_invocation(&online_step_facts(FsKind::Ext, false))
+            .expect("尺寸可换算")
+            .expect("ext 有在线扩容");
         assert_eq!(ext.0, Program::from_kind(ProgramKind::Resize2fs));
         assert_eq!(ext.1, vec!["dev0".to_owned()]);
 
-        let xfs =
-            online_invocation(&online_step_facts(FsKind::Xfs, false)).expect("xfs 有在线扩容");
+        let xfs = online_invocation(&online_step_facts(FsKind::Xfs, false))
+            .expect("尺寸可换算")
+            .expect("xfs 有在线扩容");
         assert_eq!(xfs.0, Program::from_kind(ProgramKind::XfsGrowfs));
         assert_eq!(xfs.1, vec!["/mnt".to_owned()]);
 
-        let btrfs =
-            online_invocation(&online_step_facts(FsKind::Btrfs, false)).expect("btrfs 有在线扩容");
+        let btrfs = online_invocation(&online_step_facts(FsKind::Btrfs, false))
+            .expect("尺寸可换算")
+            .expect("btrfs 有在线扩容");
         assert_eq!(
             btrfs.1,
             vec![
@@ -531,13 +602,14 @@ mod tests {
         );
 
         let shrink = online_invocation(&online_step_facts(FsKind::Btrfs, true))
+            .expect("尺寸可换算")
             .expect("挂载中的 btrfs 可以收缩");
         assert_eq!(
             shrink.1,
             vec![
                 "filesystem".to_owned(),
                 "resize".to_owned(),
-                "65536k".to_owned(),
+                "67108864".to_owned(),
                 "/mnt".to_owned()
             ]
         );
@@ -546,7 +618,7 @@ mod tests {
         for filesystem in [FsKind::Ntfs, FsKind::F2fs, FsKind::Vfat] {
             let facts = online_step_facts(filesystem, false);
             assert!(
-                online_invocation(&facts).is_none(),
+                online_invocation(&facts).expect("尺寸对齐").is_none(),
                 "{filesystem:?} 不得凭空得到在线程序"
             );
             assert!(

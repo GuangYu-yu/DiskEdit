@@ -17,10 +17,48 @@ pub enum DiagnoseResult {
     Problems { message: String },
     /// 缺少所需程序。
     Missing { message: String },
-    /// 拒绝执行：绑定检查视图或启动工具失败。
+    /// 工具在检查前拒绝运行，没有形成文件系统结论。
     Refused { message: String },
-    /// 环境或 I/O 故障，未结论。
-    Environment { message: String },
+    /// 检查工具没有完成，或其输出不足以形成结论；目标未被认证。
+    CheckUnavailable { message: String },
+}
+
+impl DiagnoseResult {
+    /// 机器可读的检查状态；未完成的状态不得使用 `clean` 或 `problems`。
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Clean { .. } => "clean",
+            Self::Problems { .. } => "problems",
+            Self::Missing { .. } => "unsupported",
+            Self::Refused { .. } => "refused",
+            Self::CheckUnavailable { .. } => "check_unavailable",
+        }
+    }
+
+    /// 工具是否实际完成了检查并给出确定结论。
+    pub fn completed(&self) -> bool {
+        matches!(self, Self::Clean { .. } | Self::Problems { .. })
+    }
+
+    /// 已完成检查的结论；拒绝、能力缺失与工具故障均为 `None`。
+    pub fn conclusion(&self) -> Option<&'static str> {
+        match self {
+            Self::Clean { .. } => Some("clean"),
+            Self::Problems { .. } => Some("problems"),
+            Self::Missing { .. } | Self::Refused { .. } | Self::CheckUnavailable { .. } => None,
+        }
+    }
+
+    /// 供文本与 JSON 共用的人读说明。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Clean { message }
+            | Self::Problems { message }
+            | Self::Missing { message }
+            | Self::Refused { message }
+            | Self::CheckUnavailable { message } => message,
+        }
+    }
 }
 
 /// 运行一次 `check`。
@@ -53,8 +91,11 @@ pub fn run<P: ToolRunner + MountControl + ?Sized>(
     let run = match platform.run(query.program, &args, crate::platform::TOOL_DEADLINE) {
         Ok(run) => run,
         Err(error) => {
-            return DiagnoseResult::Refused {
-                message: format!("check failed: {error}"),
+            return DiagnoseResult::CheckUnavailable {
+                message: format!(
+                    "checker did not complete; the target was not certified: could not start {}: {error}",
+                    platform.tool_name(query.program)
+                ),
             };
         }
     };
@@ -87,9 +128,17 @@ pub fn run<P: ToolRunner + MountControl + ?Sized>(
                 output.trim()
             ),
         },
-        Verdict::Environment => DiagnoseResult::Environment {
+        Verdict::CheckUnavailable => DiagnoseResult::CheckUnavailable {
             message: format!(
-                "check failed: the tool terminated without an exit status{}",
+                "checker did not complete; the target was not certified: the tool failed without \
+                 a recognizable filesystem problem conclusion{}",
+                suffix(&output)
+            ),
+        },
+        Verdict::Interrupted => DiagnoseResult::CheckUnavailable {
+            message: format!(
+                "checker did not complete; the target was not certified: the tool terminated \
+                 without an exit status{}",
                 suffix(&output)
             ),
         },
@@ -101,7 +150,8 @@ enum Verdict {
     Clean,
     Problems,
     Refused,
-    Environment,
+    CheckUnavailable,
+    Interrupted,
 }
 
 fn classify(outcome: &ToolOutcome, output: &str) -> Verdict {
@@ -109,41 +159,46 @@ fn classify(outcome: &ToolOutcome, output: &str) -> Verdict {
         ToolOutcome::Succeeded if reports_problem(output) => Verdict::Problems,
         ToolOutcome::Succeeded => Verdict::Clean,
         ToolOutcome::Failed(_) if is_pre_run_refusal(output) => Verdict::Refused,
-        ToolOutcome::Failed(_) => Verdict::Problems,
-        ToolOutcome::Indeterminate(_) => Verdict::Environment,
+        // 非零退出只有在输出确实报告了文件系统问题时才形成 Problems 结论。
+        // 其余非零码可能来自用法、依赖或工具自身，不能反推目标损坏。
+        ToolOutcome::Failed(_) if reports_problem(output) => Verdict::Problems,
+        ToolOutcome::Failed(_) => Verdict::CheckUnavailable,
+        ToolOutcome::Indeterminate(_) => Verdict::Interrupted,
     }
 }
+
+const PROBLEM_MARKERS: &[&str] = &[
+    "corrupt",
+    "corruption",
+    "damage",
+    "bad block",
+    "bad inode",
+    "orphan",
+    "errors detected",
+    "error:",
+    "errors:",
+    "checksum",
+    "wrong fs",
+];
 
 /// 退出码 0 时也要扫的问题措辞：个别检查工具发现问题仍以 0 退出，命中这些标记按
 /// 有问题处理。工具自身的退出码与措辞语义仍属 bounded-unknown，这里不声称已证实。
 // report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN
 fn reports_problem(output: &str) -> bool {
-    const PROBLEM_MARKERS: &[&str] = &[
-        "corrupt",
-        "corruption",
-        "damage",
-        "bad block",
-        "bad inode",
-        "orphan",
-        "errors detected",
-        "error:",
-        "errors:",
-        "checksum",
-        "wrong fs",
-    ];
+    reports_marker(output, PROBLEM_MARKERS)
+}
+
+fn reports_marker(output: &str, markers: &[&str]) -> bool {
     let lower = output.to_ascii_lowercase();
-    PROBLEM_MARKERS.iter().any(|marker| lower.contains(marker))
+    markers.iter().any(|marker| lower.contains(marker))
 }
 
 /// 非零退出里区分"运行前拒绝"与"检查发现问题"。
 ///
 /// fsck 类工具在真正检查之前就可能拒绝运行（目标已挂载、设备忙、无权限、参数
 /// 不认），这些不是文件系统问题。它们的退出码与"发现问题"常常相同，只能依据
-/// 工具落盘的诊断措辞区分；无任何输出也按拒绝处理（没有检查证据就不是问题结论）。
+/// 工具落盘的诊断措辞区分；无任何输出不能证明检查已完成，交由未完成结论处理。
 fn is_pre_run_refusal(output: &str) -> bool {
-    if output.trim().is_empty() {
-        return true;
-    }
     const MARKERS: &[&str] = &[
         "is mounted",
         "already mounted",
@@ -204,12 +259,16 @@ fn suffix(output: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Verdict, classify, is_pre_run_refusal, reports_problem};
+    use super::{DiagnoseResult, Verdict, classify, is_pre_run_refusal, reports_problem};
     use crate::platform::ToolOutcome;
 
     #[test]
     fn refusal_markers_split_from_reported_problems() {
-        assert!(is_pre_run_refusal(""), "无输出按拒绝处理");
+        assert!(!is_pre_run_refusal(""), "无输出不能证明是运行前拒绝");
+        assert!(matches!(
+            classify(&ToolOutcome::Failed(1), ""),
+            Verdict::CheckUnavailable
+        ));
         assert!(
             is_pre_run_refusal("ERROR: sda1 is mounted"),
             "已挂载是运行前拒绝"
@@ -246,6 +305,68 @@ mod tests {
             ),
             Verdict::Clean
         ));
+    }
+
+    #[test]
+    fn tool_failure_without_problem_evidence_is_unavailable_not_problems() {
+        for output in [
+            "dependency missing: helper program not found",
+            "unsupported option for this filesystem",
+            "fsck terminated unexpectedly",
+        ] {
+            assert!(
+                matches!(
+                    classify(&ToolOutcome::Failed(7), output),
+                    Verdict::CheckUnavailable
+                ),
+                "{output}"
+            );
+        }
+        assert!(matches!(
+            classify(&ToolOutcome::Failed(4), "corruption found in inode 12"),
+            Verdict::Problems
+        ));
+        assert!(matches!(
+            classify(
+                &ToolOutcome::Indeterminate(crate::platform::IndeterminateReason::TimedOut),
+                "pass 1"
+            ),
+            Verdict::Interrupted
+        ));
+    }
+
+    #[test]
+    fn an_interrupted_tool_is_reported_as_unavailable() {
+        let result = DiagnoseResult::CheckUnavailable {
+            message: "checker did not complete; the target was not certified: the tool terminated without an exit status".to_owned(),
+        };
+        assert_eq!(result.status(), "check_unavailable");
+        assert!(!result.completed());
+        assert_eq!(result.conclusion(), None);
+        let json = crate::app::report::json::check(&result);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("检查 JSON 可解析");
+        assert_eq!(value["status"], "check_unavailable");
+        assert_eq!(value["completed"], false);
+        assert!(value["conclusion"].is_null());
+    }
+
+    #[test]
+    fn unavailable_and_refused_render_without_a_certified_conclusion() {
+        let unavailable = DiagnoseResult::CheckUnavailable {
+            message: "checker did not complete; the target was not certified".to_owned(),
+        };
+        assert!(!unavailable.completed());
+        assert_eq!(unavailable.conclusion(), None);
+        let json = crate::app::report::json::check(&unavailable);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("检查 JSON 可解析");
+        assert_eq!(value["status"], "check_unavailable");
+        assert_eq!(value["completed"], false);
+        assert!(value["conclusion"].is_null());
+        assert_eq!(value["certified"], false);
+        let text = crate::app::report::text::check(&unavailable);
+        assert!(text.contains("checker did not complete"), "{text}");
+        assert!(!text.contains("clean:"));
+        assert!(!text.contains("problems:"));
     }
 
     #[test]

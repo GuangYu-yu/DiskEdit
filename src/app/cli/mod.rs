@@ -11,7 +11,10 @@ use std::ffi::OsString;
 use crate::app::decide::{self, Decision};
 use crate::app::execute;
 use crate::app::observe::{self, Command};
-use crate::app::report::{self, exit};
+use crate::app::report::{
+    self,
+    exit::{self, CliExit},
+};
 use crate::platform::{self, MountControl, Platform, RecordStore, TargetIo, ToolRunner};
 
 pub use declare::declared_entries;
@@ -42,7 +45,7 @@ pub fn dispatch_with(platform: &dyn Platform, args: impl IntoIterator<Item = OsS
     }
     if argv.len() == 1 && (argv[0] == "--version" || argv[0] == "-V") {
         println!("diskedit {}", crate::version::VERSION);
-        return exit::SUCCESS;
+        return exit::exit_of_process(CliExit::Success);
     }
 
     match parse::parse(&argv) {
@@ -70,7 +73,7 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
              cannot write them",
             platform::WRITING_HOSTS.join(" or ")
         );
-        return exit::UNSUPPORTED;
+        return exit::exit_of_process(CliExit::Unsupported);
     }
 
     let decision = match request.command() {
@@ -79,13 +82,21 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
             Err(code) => return code,
         },
         Command::RecordsList { root: None } if request.target_spec().is_none() => {
-            decide::plan::records::list(None, platform.state_root())
+            match platform.state_root() {
+                Some(root) => match scan_root(platform, &root) {
+                    Ok(decision) => decision,
+                    Err(code) => return code,
+                },
+                None => Decision::Refuse(decide::Refusal::RecordUnavailable {
+                    why: "this host has no state directory".to_owned(),
+                }),
+            }
         }
         Command::Layout { .. } => match observe_or_exit(platform, request, observe::capture) {
             Ok(snapshot) => decide::command::layout::decide(&snapshot, request),
             Err(code) => return code,
         },
-        Command::Check { partition } => {
+        Command::Check { partition, .. } => {
             match observe_or_exit(platform, request, observe::capture) {
                 Ok(snapshot) => decide::admission::check::decide(&snapshot, *partition),
                 Err(code) => return code,
@@ -99,7 +110,7 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
         }
         Command::RecordsList { root: None } => {
             match observe_or_exit(platform, request, observe::capture_records) {
-                Ok(snapshot) => decide::plan::records::list(Some(&snapshot), platform.state_root()),
+                Ok(snapshot) => decide::plan::records::list(&snapshot, platform.state_root()),
                 Err(code) => return code,
             }
         }
@@ -170,44 +181,131 @@ fn run(platform: &dyn Platform, request: &observe::Request) -> u8 {
 
 /// `records list --root`：先证明根是可读目录，再交给判定层。
 fn scan_root(platform: &dyn RecordStore, root: &std::path::Path) -> Result<Decision, u8> {
+    scan_root_to(
+        platform,
+        root,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// 部分报告与扫描错误分别写入调用方提供的输出流。
+fn scan_root_to(
+    platform: &dyn RecordStore,
+    root: &std::path::Path,
+    partial_output: &mut impl std::io::Write,
+    error_output: &mut impl std::io::Write,
+) -> Result<Decision, u8> {
+    use decide::plan::records::ScannedRecord;
+    use observe::records::ScanError;
+
     if !platform.is_directory(root) {
-        eprintln!(
+        writeln!(
+            error_output,
             "refused: {} does not exist or is not a directory",
             root.display()
-        );
-        return Err(exit::REFUSED);
+        )
+        .expect("扫描错误应可写入标准错误");
+        return Err(exit_of_scan(ScanError::NotDirectory));
     }
-    let files = match platform.list_record_entries(root, observe::records::RECORD_FILE) {
-        Ok(files) => files,
+    let listing = match platform.list_record_entries(root, observe::records::RECORD_FILE) {
+        Ok(listing) => listing,
         Err(error) => {
-            eprintln!("error: cannot scan {}: {error}", root.display());
-            return Err(exit::ENVIRONMENT);
+            writeln!(
+                error_output,
+                "error: cannot scan {}: {error}",
+                root.display()
+            )
+            .expect("扫描错误应可写入标准错误");
+            return Err(exit_of_scan(ScanError::Enumerate));
         }
     };
-    let records: Vec<(std::path::PathBuf, Vec<u8>)> = {
-        let mut records = Vec::new();
-        for file in files {
-            // 读失败或"不是恢复文件"都不能当作"没有记录"跳过：否则扫描会把
-            // 不完整的结果报告成完整。
-            match platform.read_record(&file) {
-                Ok(crate::platform::RecordEntry::Contents(bytes)) => records.push((file, bytes)),
-                Ok(crate::platform::RecordEntry::Absent) => {
-                    eprintln!("error: {} disappeared while scanning", file.display());
-                    return Err(exit::ENVIRONMENT);
-                }
-                Ok(crate::platform::RecordEntry::NotARecoveryFile) => {
-                    eprintln!("error: {} is not a recovery file", file.display());
-                    return Err(exit::ENVIRONMENT);
-                }
-                Err(error) => {
-                    eprintln!("error: cannot read {}: {error}", file.display());
-                    return Err(exit::ENVIRONMENT);
-                }
+    if let Some(error) = &listing.error {
+        writeln!(
+            error_output,
+            "error: incomplete scan of {}: {error}",
+            root.display()
+        )
+        .expect("扫描错误应可写入标准错误");
+    } else if !listing.complete {
+        writeln!(
+            error_output,
+            "error: incomplete scan of {}: directory listing did not complete",
+            root.display()
+        )
+        .expect("扫描错误应可写入标准错误");
+    }
+    let mut records = Vec::new();
+    let mut read_failed = false;
+    for file in &listing.entries {
+        // 读失败或"不是恢复文件"都保留为一行，不能当作"没有记录"消失。
+        match platform.read_record(file) {
+            Ok(crate::platform::RecordEntry::Contents(bytes)) => {
+                records.push(ScannedRecord::Contents {
+                    path: file.clone(),
+                    bytes,
+                });
+            }
+            Ok(crate::platform::RecordEntry::Absent) => {
+                let why = "record disappeared while scanning".to_owned();
+                eprintln!("error: {}: {why}", file.display());
+                records.push(ScannedRecord::Unreadable {
+                    path: file.clone(),
+                    why,
+                });
+                read_failed = true;
+            }
+            Ok(crate::platform::RecordEntry::NotARecoveryFile) => {
+                eprintln!("error: {} is not a recovery file", file.display());
+                records.push(ScannedRecord::NotRecoveryFile { path: file.clone() });
+                read_failed = true;
+            }
+            Err(error) => {
+                let why = format!("cannot read record: {error}");
+                eprintln!("error: cannot read {}: {error}", file.display());
+                records.push(ScannedRecord::Unreadable {
+                    path: file.clone(),
+                    why,
+                });
+                read_failed = true;
             }
         }
-        records
-    };
-    Ok(decide::plan::records::scan_with(root, &records))
+    }
+    let mut decision = decide::plan::records::scan_with(
+        root,
+        &records,
+        listing.complete && listing.error.is_none(),
+    );
+    if let Some(error) = &listing.error
+        && let Decision::Report {
+            report: decide::Report::Records(report),
+            ..
+        } = &mut decision
+        && report.error.is_none()
+    {
+        // 纯判定函数只表达条目错误；遍历错误由 CLI 的扫描事实补入报告，
+        // 已经存在的条目错误保持原样，不把两种故障混成一种。
+        report.error = Some(error.clone());
+    }
+    let incomplete = read_failed || !listing.complete || listing.error.is_some();
+    if incomplete {
+        // 失败前保留已经得到的部分结构化报告；遍历错误已在上面单独说明。
+        if let Decision::Report {
+            report: decide::Report::Records(report),
+            ..
+        } = &decision
+        {
+            writeln!(partial_output, "{}", report::json::records_report(report))
+                .expect("部分记录报告应可写入标准输出");
+        }
+        let error = if read_failed {
+            ScanError::ReadEntry
+        } else {
+            ScanError::Enumerate
+        };
+        return Err(exit_of_scan(error));
+    }
+    Ok(decision)
 }
 
 /// 采集失败直接折算成进程出口。
@@ -219,9 +317,55 @@ fn observe_or_exit<P: ?Sized, T>(
     capture(platform, request).map_err(|error| capture_failed(request, error))
 }
 
+/// `records list --root` 的扫描失败：根目录拒绝与条目读取故障分开归类。
+fn exit_of_scan(error: observe::records::ScanError) -> u8 {
+    use observe::records::ScanError;
+
+    match error {
+        ScanError::NotDirectory => exit::REFUSED,
+        ScanError::Enumerate | ScanError::ReadEntry => exit::ENVIRONMENT,
+    }
+}
+
+/// 观察阶段的采集失败；命令上下文只影响 `check` 的既有归类。
+fn exit_of_capture(request: &observe::Request, error: &observe::CaptureError) -> u8 {
+    use observe::CaptureError;
+
+    match error {
+        CaptureError::DeclaredIdentityNotApplicable => exit::USAGE,
+        CaptureError::SectorSizeOnBlockDevice
+        | CaptureError::SectorSizeUnknown
+        | CaptureError::NoTarget
+        | CaptureError::Identity(_)
+        | CaptureError::TooSmall { .. } => exit::REFUSED,
+        CaptureError::UnsupportedSector { .. }
+        | CaptureError::Platform(platform::PlatformError::NotSupported(_)) => exit::UNSUPPORTED,
+        CaptureError::Platform(_) => exit::REFUSED,
+        CaptureError::Unreadable { .. } => match request.command() {
+            Command::Check { .. } => exit::ENVIRONMENT,
+            Command::Layout { .. }
+            | Command::RecordsList { .. }
+            | Command::RecordsShow
+            | Command::RecordsVerify { .. }
+            | Command::Resize(_)
+            | Command::Move(_)
+            | Command::Copy(_)
+            | Command::Delete { .. }
+            | Command::Set(_)
+            | Command::Mkfs { .. }
+            | Command::Undo
+            | Command::Replay
+            | Command::Release { .. }
+            | Command::New { .. }
+            | Command::Add(_) => exit::REFUSED,
+        },
+    }
+}
+
 /// 观察失败：只读命令把打不开的目标当作拒绝。
 fn capture_failed(request: &observe::Request, error: observe::CaptureError) -> u8 {
-    let error = match error {
+    let code = exit_of_capture(request, &error);
+    match &error {
         observe::CaptureError::DeclaredIdentityNotApplicable => {
             eprintln!(
                 "diskedit: --alias applies only to block devices with no readable WWN, EUI or \
@@ -234,75 +378,42 @@ fn capture_failed(request: &observe::Request, error: observe::CaptureError) -> u
                 "diskedit: --sector-size applies to image files only; a block device's logical \
                  sector size is reported by the kernel (BLKSSZGET) and cannot be overridden"
             );
-            return exit::REFUSED;
-        }
-        observe::CaptureError::SectorSizeUnknown => {
-            eprintln!(
-                "refused: the target does not report a logical sector size and none was \
-                 declared — pass --sector-size"
-            );
-            return exit::REFUSED;
         }
         observe::CaptureError::UnsupportedSector { bytes } => {
             eprintln!(
                 "unsupported: the target's sector size {bytes} is outside the supported set \
                  (512..=65536, powers of two) — geometry cannot be constructed"
             );
-            return exit::UNSUPPORTED;
         }
-        // 宿主本身不提供这项能力：不是目标拒绝，而是平台不支持。
         observe::CaptureError::Platform(platform::PlatformError::NotSupported(why)) => {
             eprintln!("unsupported: {why}");
-            return exit::UNSUPPORTED;
+        }
+        _ if matches!(request.command(), Command::Check { .. })
+            && matches!(error, observe::CaptureError::TooSmall { .. }) =>
+        {
+            // 装不下一个扇区的目标对 `check` 等于没有分区表。
+            return refuse(&decide::Refusal::TableMissing);
+        }
+        observe::CaptureError::Unreadable { why }
+            if matches!(request.command(), Command::Check { .. }) =>
+        {
+            eprintln!("error: {why}");
         }
         other @ (observe::CaptureError::Platform(_)
         | observe::CaptureError::NoTarget
         | observe::CaptureError::Identity(_)
         | observe::CaptureError::TooSmall { .. }
-        | observe::CaptureError::Unreadable { .. }) => other,
-    };
-    let why = match &error {
-        observe::CaptureError::Platform(error) => error.to_string(),
-        observe::CaptureError::NoTarget => "the command needs a target".to_owned(),
-        observe::CaptureError::Identity(error) => error.to_string(),
-        observe::CaptureError::TooSmall { .. } => error.to_string(),
-        observe::CaptureError::Unreadable { why } => why.clone(),
-        observe::CaptureError::UnsupportedSector { .. } => unreachable!("上面已处理"),
-        observe::CaptureError::SectorSizeUnknown => unreachable!("上面已处理"),
-        observe::CaptureError::DeclaredIdentityNotApplicable => unreachable!("上面已处理"),
-        observe::CaptureError::SectorSizeOnBlockDevice => unreachable!("上面已处理"),
-    };
-    match request.command() {
-        // 装不下一个扇区的目标对 `check` 等于没有分区表；对 `layout` 是读失败。
-        Command::Check { .. } if matches!(error, observe::CaptureError::TooSmall { .. }) => {
-            refuse(&decide::Refusal::TableMissing)
-        }
-        // `check` 已经进入执行阶段：目标字节读不出来是环境故障，不是拒绝。
-        // 打开失败仍按拒绝处理。
-        Command::Check { .. } if matches!(error, observe::CaptureError::Unreadable { .. }) => {
-            eprintln!("error: {why}");
-            exit::ENVIRONMENT
-        }
-        Command::Layout { .. }
-        | Command::RecordsList { .. }
-        | Command::RecordsShow
-        | Command::RecordsVerify { .. }
-        | Command::Resize(_)
-        | Command::Move(_)
-        | Command::Copy(_)
-        | Command::Delete { .. }
-        | Command::Set(_)
-        | Command::Check { .. }
-        | Command::Mkfs { .. }
-        | Command::Undo
-        | Command::Replay
-        | Command::Release { .. }
-        | Command::New { .. }
-        | Command::Add(_) => {
-            eprintln!("refused: {why}");
-            exit::REFUSED
+        | observe::CaptureError::Unreadable { .. }
+        | observe::CaptureError::SectorSizeUnknown) => {
+            let prefix = if exit::is_unsupported(code) {
+                "unsupported"
+            } else {
+                "refused"
+            };
+            eprintln!("{prefix}: {other}");
         }
     }
+    code
 }
 
 /// 把判定结果落到进程出口。
@@ -310,11 +421,16 @@ fn conclude(platform: &dyn Platform, request: &observe::Request, decision: Decis
     match decision {
         Decision::Refuse(refusal) => refuse(&refusal),
         Decision::Report { report, .. } => match report {
-            decide::Report::Check(query) => check(platform, &query),
+            decide::Report::Check(query) => {
+                let Command::Check { json, .. } = request.command() else {
+                    return exit::exit_of_process(CliExit::Internal);
+                };
+                check(platform, &query, *json)
+            }
             // `layout` 的输出形态由请求里的 `--json` 选择。
             decide::Report::Layout(report) => {
                 let Command::Layout { json } = request.command() else {
-                    return exit::INTERNAL;
+                    return exit::exit_of_process(CliExit::Internal);
                 };
                 let text = if *json {
                     report::json::layout(&report)
@@ -322,26 +438,26 @@ fn conclude(platform: &dyn Platform, request: &observe::Request, decision: Decis
                     report::text::layout(&report)
                 };
                 println!("{text}");
-                exit::SUCCESS
+                exit::exit_of_process(CliExit::Success)
             }
             decide::Report::Show(report) => {
                 println!("{}", report::text::show(&report));
-                exit::SUCCESS
+                exit::exit_of_process(CliExit::Success)
             }
             other @ (decide::Report::Records(_)
             | decide::Report::Resize(_)
             | decide::Report::Add(_)) => match report::render(&other) {
                 Some(report::Rendered::Json(text)) | Some(report::Rendered::Text(text)) => {
                     println!("{text}");
-                    exit::SUCCESS
+                    exit::exit_of_process(CliExit::Success)
                 }
-                None => exit::INTERNAL,
+                None => exit::exit_of_process(CliExit::Internal),
             },
         },
         Decision::Execute { plan, note } => write(platform, request, plan, note),
         Decision::Unchanged { note } => {
             println!("{note}");
-            exit::SUCCESS
+            exit::exit_of_process(CliExit::Success)
         }
     }
 }
@@ -349,9 +465,9 @@ fn conclude(platform: &dyn Platform, request: &observe::Request, decision: Decis
 /// 拒绝的统一出口。
 fn refuse(refusal: &decide::Refusal) -> u8 {
     let code = exit::exit_of_refusal(refusal);
-    let prefix = if code == exit::UNSUPPORTED {
+    let prefix = if exit::is_unsupported(code) {
         "unsupported"
-    } else if code == exit::USAGE {
+    } else if exit::is_usage(code) {
         "diskedit"
     } else {
         "refused"
@@ -386,16 +502,16 @@ fn write(
     let code = exit::exit_of(&outcome);
     if outcome.succeeded() {
         println!("{note}");
+        if let Some(boundary) =
+            report::text::success_verification_note(&plan, |program| platform.tool_name(program))
+        {
+            println!("{boundary}");
+        }
     } else if let Some(reason) = outcome.reason() {
-        if code == exit::PARTIAL {
+        if exit::is_partial(code) {
             eprintln!("{}", report::text::recovery(reason));
         } else {
-            let prefix = if code == exit::REFUSED {
-                "refused"
-            } else {
-                "error"
-            };
-            eprintln!("{prefix}: {reason}");
+            eprintln!("{}: {reason}", exit::failure_prefix(code));
         }
     }
     code
@@ -412,67 +528,53 @@ fn observe_identity(
     path: &std::path::Path,
     declared: Option<&str>,
 ) -> diskedit_core::evidence::Observation<diskedit_core::fingerprint::Fingerprint> {
-    use diskedit_core::evidence::{Generation, Observation, Source};
+    use diskedit_core::evidence::{Observation, Source};
     use diskedit_core::fingerprint::Fingerprint;
     match observe::snapshot::probe_identity(platform, path) {
         Err(error) => Observation::unknown(error.to_string()),
-        Ok(Some(fingerprint)) => Observation::known(
-            fingerprint,
-            Source::new("platform.identity"),
-            Generation::FIRST,
-        ),
+        Ok(Some(fingerprint)) => Observation::known(fingerprint, Source::new("platform.identity")),
         Ok(None) => match declared {
-            Some(name) => Observation::known(
-                Fingerprint::declared(name),
-                Source::new("--alias"),
-                Generation::FIRST,
-            ),
+            Some(name) => Observation::known(Fingerprint::declared(name), Source::new("--alias")),
             None => Observation::not_applicable("the target gives no comparable identity"),
         },
     }
 }
 
-/// 只读检查：执行层给出结论变体，这里映射退出码。
+/// 只读检查：执行层给出结论，退出码只经报告层映射。
 fn check<P: ToolRunner + MountControl + ?Sized>(
     platform: &P,
     query: &decide::report_value::CheckQuery,
+    json: bool,
 ) -> u8 {
-    match execute::diagnose::run(platform, query) {
-        execute::diagnose::DiagnoseResult::Clean { message } => {
-            println!("{message}");
-            exit::SUCCESS
-        }
-        execute::diagnose::DiagnoseResult::Problems { message } => {
-            eprintln!("{message}");
-            exit::REFUSED
-        }
-        execute::diagnose::DiagnoseResult::Missing { message } => {
-            eprintln!("unsupported: {message}");
-            exit::UNSUPPORTED
-        }
-        execute::diagnose::DiagnoseResult::Refused { message } => {
-            eprintln!("refused: {message}");
+    let result = execute::diagnose::run(platform, query);
+    let code = exit::exit_of_diagnose(&result);
+    if json {
+        println!("{}", report::json::check(&result));
+        return code;
+    }
+    let text = report::text::check(&result);
+    if exit::is_success(code) {
+        println!("{text}");
+    } else {
+        eprintln!("{text}");
+        if matches!(result, execute::diagnose::DiagnoseResult::Refused { .. }) {
             eprintln!("— this run changed no persistent state");
-            exit::REFUSED
-        }
-        execute::diagnose::DiagnoseResult::Environment { message } => {
-            eprintln!("error: {message}");
-            exit::ENVIRONMENT
         }
     }
+    code
 }
 
 /// 一个帮助主题：空为顶层帮助，命令名可含空格（`records list`）。
 fn help_topic(words: &[String]) -> u8 {
     if words.is_empty() {
         print_help();
-        return exit::SUCCESS;
+        return exit::exit_of_process(CliExit::Success);
     }
     let name = words.join(" ");
     match declare::find(&name) {
         Some(command) => {
             print_command_help(command);
-            exit::SUCCESS
+            exit::exit_of_process(CliExit::Success)
         }
         None => usage(),
     }
@@ -525,5 +627,171 @@ fn usage() -> u8 {
     for command in declare::COMMANDS {
         eprintln!("  {:14} {}", command.name, command.summary);
     }
-    exit::USAGE
+    exit::exit_of_process(CliExit::Usage)
+}
+
+#[cfg(test)]
+mod exit_mapping_tests {
+    use super::*;
+    use observe::records::ScanError;
+
+    #[test]
+    fn scan_errors_keep_their_existing_exit_codes() {
+        assert_eq!(exit_of_scan(ScanError::NotDirectory), exit::REFUSED);
+        assert_eq!(exit_of_scan(ScanError::Enumerate), exit::ENVIRONMENT);
+        assert_eq!(exit_of_scan(ScanError::ReadEntry), exit::ENVIRONMENT);
+    }
+
+    struct ScanStore {
+        listing: crate::platform::RecordListing,
+        directory: bool,
+    }
+
+    impl crate::platform::PlatformRole for ScanStore {}
+
+    impl RecordStore for ScanStore {
+        fn state_root(&self) -> Option<std::path::PathBuf> {
+            Some(std::path::PathBuf::from("/state"))
+        }
+
+        fn is_directory(&self, _path: &std::path::Path) -> bool {
+            self.directory
+        }
+
+        fn list_record_entries(
+            &self,
+            _root: &std::path::Path,
+            _name: &str,
+        ) -> crate::platform::PlatformResult<crate::platform::RecordListing> {
+            Ok(self.listing.clone())
+        }
+
+        fn read_record(
+            &self,
+            _path: &std::path::Path,
+        ) -> crate::platform::PlatformResult<crate::platform::RecordEntry> {
+            Ok(crate::platform::RecordEntry::Contents(b"partial".to_vec()))
+        }
+
+        fn write_record(
+            &self,
+            _path: &std::path::Path,
+            _bytes: &[u8],
+        ) -> crate::platform::PlatformResult<()> {
+            unreachable!("扫描测试不写记录")
+        }
+
+        fn remove_record(&self, _path: &std::path::Path) -> crate::platform::PlatformResult<()> {
+            unreachable!("扫描测试不删记录")
+        }
+
+        fn rename_record(
+            &self,
+            _from: &std::path::Path,
+            _to: &std::path::Path,
+        ) -> crate::platform::PlatformResult<()> {
+            unreachable!("扫描测试不改名记录")
+        }
+
+        fn lock_state(
+            &self,
+            _path: &std::path::Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::StateLock>> {
+            unreachable!("扫描测试不取状态锁")
+        }
+    }
+
+    fn scan_store(complete: bool, error: Option<&str>) -> ScanStore {
+        ScanStore {
+            directory: true,
+            listing: crate::platform::RecordListing {
+                entries: vec![std::path::PathBuf::from("/state/images/aa/record")],
+                complete,
+                error: error.map(str::to_owned),
+            },
+        }
+    }
+
+    #[test]
+    fn an_incomplete_listing_keeps_partial_json_and_exits_as_enumeration_failure() {
+        for (complete, error) in [(false, None), (true, Some("directory read failed"))] {
+            let store = scan_store(complete, error);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = scan_root_to(
+                &store,
+                std::path::Path::new("/state"),
+                &mut stdout,
+                &mut stderr,
+            )
+            .expect_err("不完整遍历不得作为成功决定返回");
+            assert_eq!(code, exit::ENVIRONMENT);
+            let stderr = String::from_utf8(stderr).expect("错误文本是 UTF-8");
+            assert!(
+                stderr.contains("incomplete scan of /state"),
+                "必须按遍历不完整报告环境失败：{stderr}"
+            );
+            let document: serde_json::Value =
+                serde_json::from_slice(&stdout).expect("部分报告必须是单个 JSON 文档");
+            assert_eq!(document["complete"], false);
+            assert_eq!(document["records"].as_array().expect("数组").len(), 1);
+            match error {
+                Some(message) => {
+                    assert_eq!(document["error"], message, "{document}");
+                    assert!(stderr.contains(message), "{stderr}");
+                }
+                None => assert!(
+                    document.get("error").is_none(),
+                    "没有遍历错误详情时不得伪造条目读取错误：{document}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_complete_listing_without_errors_remains_a_successful_scan() {
+        let store = scan_store(true, None);
+        let decision = scan_root(&store, std::path::Path::new("/state"))
+            .expect("完整枚举且条目可读时不得产生环境失败");
+        assert!(matches!(
+            decision,
+            Decision::Report {
+                report: decide::Report::Records(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_missing_scan_root_keeps_the_refusal_exit() {
+        let mut store = scan_store(true, None);
+        store.directory = false;
+        assert!(matches!(
+            scan_root(&store, std::path::Path::new("/missing")),
+            Err(code) if code == exit::REFUSED
+        ));
+    }
+
+    #[test]
+    fn capture_errors_keep_usage_refusal_and_environment_classes() {
+        let request = observe::Request::without_target(Command::RecordsList { root: None });
+        assert_eq!(
+            exit_of_capture(
+                &request,
+                &observe::CaptureError::DeclaredIdentityNotApplicable
+            ),
+            exit::USAGE
+        );
+        assert_eq!(
+            exit_of_capture(&request, &observe::CaptureError::NoTarget),
+            exit::REFUSED
+        );
+        assert_eq!(
+            exit_of_capture(
+                &request,
+                &observe::CaptureError::UnsupportedSector { bytes: 4096 }
+            ),
+            exit::UNSUPPORTED
+        );
+    }
 }

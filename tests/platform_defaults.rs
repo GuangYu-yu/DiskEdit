@@ -13,6 +13,7 @@ mod support;
 /// `(角色, 方法)`：允许保留默认体的完整白名单。
 const PURE_CONVENIENCE: &[(&str, &str)] = &[
     ("TargetIo", "supports_writes"),
+    ("TargetIo", "partition_node_probe_handle"),
     ("OccupancyProbe", "occupancy_for_lvm"),
 ];
 

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 mod support;
 
@@ -37,7 +37,7 @@ fn real_kernel_behaviour_suite() {
         return;
     }
 
-    let euid = Command::new("id")
+    let euid = host_command("id")
         .arg("-u")
         .output()
         .expect("run id")
@@ -65,7 +65,7 @@ fn real_kernel_behaviour_suite() {
     fs::create_dir_all(&dir).expect("create the scenario directory");
 
     let ctx = Ctx {
-        de: PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit")),
+        de: support::process::Scenario::binary().into(),
         dir,
     };
 
@@ -132,7 +132,7 @@ struct Ctx {
 
 impl Ctx {
     fn de(&self, args: &[&str]) -> Output {
-        Command::new(&self.de)
+        support::process::product(&self.de, "real-kernel")
             .args(args)
             // 外部工具的输出可能被宿主语言环境改写；固定 C 让结构化解析稳定。
             .env("LC_ALL", "C")
@@ -287,8 +287,21 @@ fn unavailable(required: bool, why: &str) {
 
 // ---- 进程与清理 -------------------------------------------------------------
 
+/// root 场景的外部工具直接操作宿主设备与 LVM；保留调用方的用户/缓存/临时目录配置。
+fn host_command(program: &str) -> support::process::IsolatedCommand {
+    let mut command = support::process::external(program, "real-kernel-host");
+    command.inherit_vars(&[
+        "HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+    ]);
+    command
+}
+
 fn output(program: &str, args: &[&str], stdin: Option<&str>) -> Result<Output, String> {
-    let mut command = Command::new(program);
+    let mut command = host_command(program);
     command.args(args);
     if stdin.is_some() {
         command.stdin(Stdio::piped());
@@ -351,7 +364,7 @@ fn must(program: &str, args: &[&str]) -> R {
 }
 
 fn exists(program: &str) -> bool {
-    Command::new("sh")
+    host_command("sh")
         .args(["-c", &format!("command -v {program} >/dev/null 2>&1")])
         .status()
         .map(|status| status.success())
@@ -1223,7 +1236,14 @@ fn s10(ctx: &Ctx) -> R {
         layout.contains("\"label\":\"gpt\""),
         "layout is not gpt: {layout}"
     );
-    ctx.de_ok(&["add", &disk.device, "64M", "--yes"])?;
+    ctx.de_ok(&[
+        "add",
+        &disk.device,
+        "64M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ])?;
     disk.rescan()?;
     ensure!(
         Path::new(&disk.part(1)).exists(),

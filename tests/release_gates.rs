@@ -9,7 +9,7 @@ use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::{Command, RecoverSnapshot, Request, TargetFacts, TargetSpec};
 use diskedit::platform::{Occupancy, TargetKind};
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{Frame, FrameKind, Preimage, RecordBody, encode};
+use diskedit_core::record::{Frame, FrameKind, Preimage, RecordBody, encode, encode_frame};
 
 mod support;
 
@@ -26,6 +26,7 @@ fn snapshot(bytes: Option<Vec<u8>>, unavailable: Option<&str>) -> RecoverSnapsho
             kind: TargetKind::File,
             sector_size: 512,
             identity: Some(TARGET),
+            is_partition_node: Some(false),
         },
         record: RecordState {
             directory: Some("state/images/x".into()),
@@ -95,7 +96,7 @@ fn undo_does_not_turn_an_unreadable_record_into_no_record() {
         Some("cannot read state/images/x/record: permission denied"),
     ));
     match decision {
-        Decision::Refuse(Refusal::RecordUnreadable { path }) => {
+        Decision::Refuse(Refusal::RecordUnreadable { path, .. }) => {
             assert_eq!(path, "state/images/x/record");
         }
         other @ (Decision::Refuse(_) | Decision::Report { .. } | Decision::Execute { .. }) => {
@@ -116,7 +117,7 @@ fn release_does_not_turn_an_unreadable_record_into_nothing_to_release() {
         ),
         true,
     );
-    let Decision::Refuse(Refusal::RecordUnreadable { path }) = decision else {
+    let Decision::Refuse(Refusal::RecordUnreadable { path, .. }) = decision else {
         panic!("an unreadable record must be refused as unreadable, got {decision:?}");
     };
     assert_eq!(path, "state/images/x/record");
@@ -165,9 +166,13 @@ fn release_refuses_a_record_whose_layout_cannot_be_read() {
 #[test]
 fn release_refuses_an_empty_record_file() {
     let decision = release_decision(&snapshot(Some(Vec::new()), None), true);
+    let Decision::Refuse(Refusal::RecordDamaged { why }) = decision else {
+        panic!("an empty record file is not an absent record, got {decision:?}");
+    };
+    assert!(why.contains("if it is a leftover"), "{why}");
     assert!(
-        matches!(decision, Decision::Refuse(Refusal::RecordDamaged { .. })),
-        "an empty record file is not an absent record, got {decision:?}"
+        why.contains("remove that empty record file by hand"),
+        "{why}"
     );
 }
 
@@ -192,8 +197,9 @@ fn release_honours_the_replayable_boundary() {
 
 #[test]
 fn release_requires_discard_when_the_ranges_cannot_be_enumerated() {
-    // 帧序号断档：载荷前缀可读、身份已核对，但能回放的区间数无从枚举。
-    let bytes = encode(&body(TARGET), &[preimage_frame(1, &[0xAA; 4])]).expect("记录可编码");
+    // 头长度只覆盖空帧前缀，后面的完整帧序号从 1 开始：能回放的区间数无从枚举。
+    let mut bytes = encode(&body(TARGET), &[]).expect("记录可编码");
+    bytes.extend_from_slice(&encode_frame(&preimage_frame(1, &[0xAA; 4])).expect("断档帧可编码"));
     let decision = release_decision(&snapshot(Some(bytes.clone()), None), false);
     let Decision::Refuse(Refusal::RecoveryRefused { why }) = decision else {
         panic!("an unenumerable record must not be released silently, got {decision:?}");
@@ -221,7 +227,6 @@ fn a_foreign_layout_is_released_only_as_an_explicit_abandon() {
 #[cfg(target_os = "linux")]
 mod cli {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::record::{Frame, FrameKind, Preimage, RecordBody, encode};
@@ -301,7 +306,7 @@ mod cli {
     }
 
     fn run(state: &Path, args: &[&str]) -> (i32, String, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+        let output = crate::support::process::diskedit("release-gates")
             .args(args)
             .env("XDG_STATE_HOME", state)
             .output()
@@ -361,12 +366,14 @@ mod cli {
         let (code, stdout, stderr) = run(&state, &["undo", target, "--yes"]);
         assert_eq!(code, 3, "不可读的记录必须拒绝撤销：{stderr}");
         assert!(stderr.contains("cannot be decoded"), "{stderr}");
+        assert!(stderr.contains("not a regular file"), "{stderr}");
         assert!(!stderr.contains("no recovery record"), "{stderr}");
         assert!(!stdout.contains("nothing to undo"), "{stdout}");
 
         let (code, stdout, stderr) = run(&state, &["release", target, "--yes"]);
         assert_eq!(code, 3, "不可读的记录必须拒绝释放：{stderr}");
         assert!(stderr.contains("cannot be decoded"), "{stderr}");
+        assert!(stderr.contains("not a regular file"), "{stderr}");
         assert!(!stderr.contains("nothing to release"), "{stderr}");
         assert!(!stdout.contains("nothing to release"), "{stdout}");
         assert!(abandoned(&directory).is_empty(), "拒绝时不得归档记录");

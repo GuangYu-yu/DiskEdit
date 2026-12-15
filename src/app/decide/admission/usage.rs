@@ -33,7 +33,9 @@ impl UsageReading {
     pub(crate) fn of(occupancy: &Occupancy) -> Self {
         match occupancy {
             Occupancy::Idle => Self::Idle,
-            Occupancy::Used { evidence } => Self::Occupied(evidence.clone()),
+            Occupancy::Used { evidence } | Occupancy::UsedByDeviceMapper { evidence } => {
+                Self::Occupied(evidence.clone())
+            }
             Occupancy::MultiDeviceBtrfsMember { evidence } => {
                 Self::MultiDeviceMember(evidence.clone())
             }
@@ -103,12 +105,13 @@ impl UsageBlock {
     }
 }
 
-/// 设备是否被某个持有者占用（挂载、swap 或 device-mapper）。
+/// 设备是否被明确且仅由 device-mapper 持有。
 ///
-/// 只回答"被持有"，不回答准入：在线 PV 路径比较 `Probe` 时用它选择走哪条路径，
-/// 未命中就交回 [`admit_usage`]。三态的展开因此仍只在本模块发生。
-pub(crate) fn held_by_someone(occupancy: &Occupancy) -> bool {
-    matches!(occupancy, Occupancy::Used { .. })
+/// 只回答"可走在线 PV 的 DM 例外"，不回答准入：mount、swap、md、其他 holder、
+/// 普通 `Used` 与 `Unknown` 都返回 `false`，交回 [`admit_usage`] 按原规则拒绝。
+/// 三态的展开因此仍只在本模块发生，且不解析英文 evidence。
+pub(crate) fn held_by_device_mapper(occupancy: &Occupancy) -> bool {
+    matches!(occupancy, Occupancy::UsedByDeviceMapper { .. })
 }
 
 /// 整目标占用与分区级使用合在一起的准入。
@@ -135,7 +138,43 @@ pub(crate) fn admit_whole_occupancy(what: &str, occupancy: &Occupancy) -> Option
     }
 }
 
-/// 分区级使用：`Device` 核挂载、swap、holders 三项，`ImageContent` 只核内容占用。
+/// 一组分区使用事实的统一准入：枚举不完整时整体拒绝；完整时逐项复用同一判据。
+///
+/// 成功时返回已通过准入的切片，调用方只能从这个 `Known` 分支构造执行期占用快照，
+/// 不能另行把 `Unknown` 转成空列表。
+pub(crate) fn admit_partition_usage_set(
+    usage: &Probe<Vec<PartitionUsageFacts>>,
+) -> Result<&[PartitionUsageFacts], UsageBlock> {
+    admit_table_partition_usage_set(usage, None)
+}
+
+/// 整表写准入：`except` 只用于在线 resize 的选中分区，该号由在线专项判据处理；
+/// 其余号码仍逐项复用普通占用规则。集合本身 Unknown 时不返回空切片。
+pub(crate) fn admit_table_partition_usage_set(
+    usage: &Probe<Vec<PartitionUsageFacts>>,
+    except: Option<u32>,
+) -> Result<&[PartitionUsageFacts], UsageBlock> {
+    let partitions = match usage {
+        Probe::Known(partitions) => partitions,
+        Probe::Unknown { why } => {
+            return Err(UsageBlock::Unknown(format!(
+                "the target's partition usage is incomplete: {why}"
+            )));
+        }
+    };
+    for partition in partitions {
+        if except == Some(partition.number()) {
+            continue;
+        }
+        if let Some(block) = admit_partition_usage(partition) {
+            return Err(block);
+        }
+    }
+    Ok(partitions)
+}
+
+/// 分区级使用：节点存在时核挂载、swap 与设备占用；节点缺失只豁免无法执行的
+/// 设备占用探测，挂载和 swap 仍须明确空闲；镜像只核内容占用。
 pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<UsageBlock> {
     match usage {
         PartitionUsageFacts::Device {
@@ -146,6 +185,12 @@ pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<Usage
         } => admit_partition_mount(*number, mount, false)
             .or_else(|| admit_partition_swap(*number, swap_active))
             .or_else(|| admit_partition_occupancy(*number, occupancy)),
+        PartitionUsageFacts::DeviceNodeAbsent {
+            number,
+            mount,
+            swap_active,
+        } => admit_partition_mount(*number, mount, false)
+            .or_else(|| admit_partition_swap(*number, swap_active)),
         PartitionUsageFacts::ImageContent {
             number, occupancy, ..
         } => admit_partition_occupancy(*number, occupancy),
@@ -270,6 +315,56 @@ mod tests {
         assert!(matches!(
             partition_is(unknown()),
             Some(UsageBlock::Unknown(_))
+        ));
+    }
+
+    fn absent_node(mount: Probe<PartitionMount>, swap_active: Probe<bool>) -> PartitionUsageFacts {
+        PartitionUsageFacts::DeviceNodeAbsent {
+            number: 1,
+            mount,
+            swap_active,
+        }
+    }
+
+    #[test]
+    fn an_absent_device_node_still_requires_known_idle_mount_and_swap() {
+        assert_eq!(
+            admit_partition_usage(&absent_node(
+                Probe::Known(PartitionMount::NotMounted),
+                Probe::Known(false),
+            )),
+            None
+        );
+        let unknown_mount = absent_node(
+            Probe::unknown("mount namespace unreadable"),
+            Probe::Known(false),
+        );
+        assert!(matches!(
+            admit_partition_usage(&unknown_mount),
+            Some(UsageBlock::Unknown(_))
+        ));
+        let unknown_swap = absent_node(
+            Probe::Known(PartitionMount::NotMounted),
+            Probe::unknown("swap table unreadable"),
+        );
+        assert!(matches!(
+            admit_partition_usage(&unknown_swap),
+            Some(UsageBlock::Unknown(_))
+        ));
+        let mounted = absent_node(
+            Probe::Known(PartitionMount::Here {
+                mount_point: PathBuf::from("/mnt"),
+            }),
+            Probe::Known(false),
+        );
+        assert!(matches!(
+            admit_partition_usage(&mounted),
+            Some(UsageBlock::Occupied(_))
+        ));
+        let swap = absent_node(Probe::Known(PartitionMount::NotMounted), Probe::Known(true));
+        assert!(matches!(
+            admit_partition_usage(&swap),
+            Some(UsageBlock::Occupied(_))
         ));
     }
 

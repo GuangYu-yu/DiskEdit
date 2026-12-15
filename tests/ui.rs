@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+mod support;
 
 struct Case {
     file: &'static str,
@@ -76,6 +77,11 @@ const CASES: &[Case] = &[
         subject: &["RecordStore", "open_target"],
     },
     Case {
+        file: "write_plan_requires_context",
+        code: "E0061",
+        subject: &["Plan::write"],
+    },
+    Case {
         file: "write_plan_rejects_unusable_identity",
         code: "E0277",
         subject: &["WriteIdentity", "Fingerprint"],
@@ -89,10 +95,17 @@ fn compile_failures_reject_the_intended_boundary() {
     assert_registry_covers_every_fixture(&ui);
 
     let project = prepare_project(&root, &ui);
-    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+    let output = support::process::cargo("ui-contract-check")
         .current_dir(&project)
-        .args(["check", "--bins", "--keep-going", "--message-format=json"])
+        .args([
+            "check",
+            "--locked",
+            "--bins",
+            "--keep-going",
+            "--message-format=json",
+        ])
         .env("CARGO_TARGET_DIR", root.join("target/ui-contract-target"))
+        .env("CARGO_NET_OFFLINE", "true")
         .output()
         .expect("运行 cargo check");
 
@@ -240,6 +253,22 @@ fn prepare_project(root: &Path, ui: &Path) -> PathBuf {
         ));
     }
     std::fs::write(project.join("Cargo.toml"), manifest).expect("写入 UI 检查清单");
+    // 临时工程复用外层已解析、验证过的依赖版本。根 lock 含外层 dev-deps，
+    // 且没有 ui-contract 根包条目；先离线规范化这两项，不升级任何共享版本，
+    // 随后真正的 cargo check 以 --locked 禁止重新选版。
+    std::fs::copy(root.join("Cargo.lock"), project.join("Cargo.lock"))
+        .expect("复制仓库 Cargo.lock 到 UI 检查工程");
+    let resolve = support::process::cargo("ui-contract-metadata")
+        .current_dir(&project)
+        .args(["metadata", "--offline", "--format-version=1"])
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .expect("离线规范化 UI 检查工程 lock");
+    assert!(
+        resolve.status.success(),
+        "无法在离线状态下复用根 Cargo.lock：\n{}",
+        String::from_utf8_lossy(&resolve.stderr)
+    );
     project
 }
 

@@ -20,8 +20,8 @@ use crate::platform::{
 use super::new::{PriorState, prior_state, read_region, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{
-    CaptureError, PartitionUsageFacts, TargetFacts, capture_affected_partition, open_target,
-    record_state,
+    CaptureError, PartitionUsageFacts, Probe, TargetFacts, capture_affected_partition, open_target,
+    opened_partition_node, partition_facts_for_view, record_state,
 };
 use super::table::{self, TableView};
 use super::{Command, PartitionSelector, Request, SetKey, SetRequest};
@@ -61,9 +61,11 @@ pub struct EditSnapshot {
     pub facts: Option<TableFacts>,
     pub stamp: [u8; 32],
     pub is_partition_node: bool,
-    /// 受影响分区的使用事实（`move`/`copy` 的源、`delete`/`set` 的目标）；不涉及
-    /// 某个分区时为 `None`。设备形态下逐项采集，`Unknown` 由判定层拒绝。
+    /// 命令直接指向的分区使用事实；不涉及单个分区时为 `None`。
     pub partition_usage: Option<PartitionUsageFacts>,
+    /// 表写会覆盖的完整分区集合；块设备含内核表外子分区，镜像在表可能漏项时 Unknown。
+    /// 只有 `Known` 且逐项准入通过后才能构造执行期重探列表。
+    pub table_partitions: Probe<Vec<PartitionUsageFacts>>,
     /// `set label` / `set uuid` 需要的程序及其可用性；其余命令为空。
     pub tools: Vec<(Program, bool)>,
 }
@@ -95,21 +97,22 @@ pub fn capture_edit<
         })?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
-    let is_partition_node = platform.is_partition_node(&target.path);
-    let sector_size = match &view {
-        TableView::Gpt(view) => view.sector_size,
-        TableView::Mbr(view) => view.sector_size,
-        TableView::Damaged { sector_size, .. } => *sector_size,
-        TableView::None => target.sector_size,
-    };
-    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size)?;
+    let is_partition_node = opened_partition_node(&target)?;
+    let sector_size = view.sector_size().unwrap_or(target.sector_size);
+    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
     let facts = match &view {
-        TableView::Gpt(_) => Some(capture_gpt(handle.as_ref(), target.bytes, sector_size)?),
+        TableView::Gpt(_) => Some(capture_gpt_view(
+            handle.as_ref(),
+            target.bytes,
+            sector_size,
+            Some(&view),
+        )?),
         TableView::Mbr(_) => Some(capture_mbr(handle.as_ref(), target.bytes, sector_size)?),
         TableView::Damaged { .. } | TableView::None => None,
     };
     let prior = prior_state(&record);
     let partition_usage = affected_partition_usage(platform, &target, &view, request);
+    let table_partitions = partition_facts_for_view(platform, &target, &view);
     let tools = match request.command() {
         Command::Set(set) => set_tools(&view, set, platform),
         Command::Layout { .. }
@@ -141,6 +144,7 @@ pub fn capture_edit<
         stamp,
         is_partition_node,
         partition_usage,
+        table_partitions,
         tools,
     })
 }
@@ -203,11 +207,17 @@ fn set_tools<P: ToolRunner + ?Sized>(
     })
 }
 
-pub(super) fn capture_gpt(
+pub(super) fn capture_gpt_view(
     handle: &dyn TargetHandle,
     total_bytes: u64,
     sector_size: u64,
+    view: Option<&TableView>,
 ) -> Result<TableFacts, CaptureError> {
+    if sector_size == 0 {
+        return Err(CaptureError::Unreadable {
+            why: "the target reports no logical sector size".to_owned(),
+        });
+    }
     let last_lba = total_bytes / sector_size;
     if last_lba < 2 {
         return Err(CaptureError::Unreadable {
@@ -229,13 +239,23 @@ pub(super) fn capture_gpt(
         (primary, backup) => (primary.ok(), backup.ok()),
     };
     // 每份条目数组都按它自己的头字段定位与定长；头不可解析时那份数组不参与判定。
-    let primary_array = match &primary_shape {
-        Some(header) => read_entry_array(handle, header, sector_size)?,
-        None => Vec::new(),
+    let observed_arrays = match view {
+        Some(TableView::Gpt(view)) => Some(view.entry_arrays),
+        _ => None,
     };
-    let backup_array = match &backup_shape {
-        Some(header) => read_entry_array(handle, header, sector_size)?,
-        None => Vec::new(),
+    let primary_array = match (&primary_shape, observed_arrays.and_then(|arrays| arrays[0])) {
+        (Some(header), Some(region)) if entry_array_region(header, sector_size) == Some(region) => {
+            read_region(handle, region)?
+        }
+        (Some(header), _) => read_entry_array(handle, header, sector_size)?,
+        (None, _) => Vec::new(),
+    };
+    let backup_array = match (&backup_shape, observed_arrays.and_then(|arrays| arrays[1])) {
+        (Some(header), Some(region)) if entry_array_region(header, sector_size) == Some(region) => {
+            read_region(handle, region)?
+        }
+        (Some(header), _) => read_entry_array(handle, header, sector_size)?,
+        (None, _) => Vec::new(),
     };
     let lba0 = read_region(
         handle,
@@ -269,6 +289,18 @@ pub(super) fn capture_gpt(
             why: "the GPT disappeared while it was being read".to_owned(),
         }),
     }
+}
+
+fn entry_array_region(header: &GptHeader, sector_size: u64) -> Option<Region> {
+    let span = entry_array_span(
+        header.number_of_partition_entries,
+        header.size_of_partition_entry,
+        sector_size,
+    )
+    .ok()?;
+    let bytes = span.checked_mul(sector_size)?;
+    let start = header.partition_entry_lba.checked_mul(sector_size)?;
+    Region::sized(start, bytes).ok()
 }
 
 /// 按头字段读取一份条目数组：位置与长度都取自该副本自己的头。
@@ -318,6 +350,11 @@ pub(super) fn capture_mbr(
     total_bytes: u64,
     sector_size: u64,
 ) -> Result<TableFacts, CaptureError> {
+    if sector_size == 0 {
+        return Err(CaptureError::Unreadable {
+            why: "the target reports no logical sector size".to_owned(),
+        });
+    }
     let len = sector_size.max(MBR_SECTOR_BYTES as u64);
     let bytes = read_region(
         handle,
@@ -343,10 +380,12 @@ fn sector(lba: u64, sector_size: u64) -> Region {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::observe::TargetSpec;
     use crate::platform::TargetIo;
     use crate::platform::testing::{FakePlatform, SECTOR};
     use diskedit_core::table::Guid;
     use diskedit_core::table::create::gpt_content;
+    use diskedit_core::table::mbr::primary::MBR_ENTRY_BASE;
 
     /// 现场采集的数组位置来自头字段：有效的规范 GPT 能被完整读出。
     #[test]
@@ -366,7 +405,7 @@ mod tests {
             .expect("内存目标可打开");
         let TableFacts::Gpt {
             header, entries, ..
-        } = capture_gpt(handle.as_ref(), total, sector_size).expect("应读出 GPT")
+        } = capture_gpt_view(handle.as_ref(), total, sector_size, None).expect("应读出 GPT")
         else {
             panic!("应得到 GPT 事实");
         };
@@ -375,5 +414,46 @@ mod tests {
             diskedit_core::table::PRIMARY_ARRAY_LBA
         );
         assert_eq!(entries.len(), header.number_of_partition_entries as usize);
+    }
+
+    #[test]
+    fn capture_mbr_keeps_the_user_selected_4k_sector_size() {
+        let sector_size = 4096;
+        let total_lba = 2048;
+        let mut bytes = vec![0u8; total_lba * sector_size];
+        let offset = MBR_ENTRY_BASE;
+        bytes[offset + 4] = 0x83;
+        bytes[offset + 8..offset + 12].copy_from_slice(&34u32.to_le_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(&100u32.to_le_bytes());
+        bytes[510] = 0x55;
+        bytes[511] = 0xAA;
+        let mut platform = FakePlatform::with_target(bytes);
+        platform.content_occupancy = std::sync::Mutex::new(Some(Occupancy::Idle));
+        let request = Request::new(
+            TargetSpec::new("memory", None),
+            Command::Add(crate::app::observe::AddRequest {
+                size: 100 * sector_size as u64,
+                start: None,
+                align: crate::app::observe::Alignment::None,
+                part_number: None,
+                name: None,
+                type_guid: None,
+                dry_run: true,
+            }),
+        )
+        .with_sector_size(Some(sector_size as u64));
+        let snapshot = capture_edit(&platform, &request).expect("MBR 现场应可采集");
+        assert_eq!(snapshot.target.sector_size, 4096);
+        let Some(TableFacts::Mbr { total_lba, lba0 }) = snapshot.facts else {
+            panic!("应得到 MBR 事实");
+        };
+        assert_eq!(total_lba, 2048);
+        assert_eq!(lba0.len(), 4096);
+        let TableView::Mbr(view) = &snapshot.view else {
+            panic!("应得到 MBR 视图");
+        };
+        assert_eq!(view.sector_size, 4096);
+        assert_eq!(view.partitions[0].base_bytes, 34 * 4096);
+        assert_eq!(view.partitions[0].bytes, 100 * 4096);
     }
 }

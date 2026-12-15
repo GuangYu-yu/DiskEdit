@@ -3,6 +3,8 @@
 //! 解析只产出 [`Request`]；任何不认识、重复或缺失的参数都变成 [`UsageError`]，
 //! 由命令层统一以用法错误退出。目标上的分区是否存在不在这里判断。
 
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
 
 use diskedit_core::fs::MkfsKind;
@@ -78,7 +80,7 @@ fn command_tokens(args: &[String], name: &str) -> Result<Tokens, UsageError> {
     }
     // 哪些位置参数按值收下以 `-` 开头的相对尺寸，由命令声明给出；其余位置上的
     // 单横线记号是旗标笔误。
-    Tokens::scan(args, &values, &switches, command.hyphen_values)
+    Tokens::scan(args, name, &values, &switches, command.hyphen_values)
 }
 
 /// 解析一条命令：路由与解析器都取自命令面声明。
@@ -183,7 +185,14 @@ pub(super) fn parse_check(args: &[String]) -> Result<Request, UsageError> {
     let partition = target
         .partition
         .ok_or_else(|| UsageError::new("check needs <TARGET>:N"))?;
-    Ok(Request::new(target, Command::Check { partition }).with_sector_size(sector_size(&tokens)?))
+    Ok(Request::new(
+        target,
+        Command::Check {
+            partition,
+            json: tokens.has("--json"),
+        },
+    )
+    .with_sector_size(sector_size(&tokens)?))
 }
 
 pub(super) fn parse_mkfs(args: &[String]) -> Result<Request, UsageError> {
@@ -574,6 +583,15 @@ pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
             (extras[0].clone(), extras[1].clone())
         }
     };
+    let type_guid = tokens
+        .value("--type-guid")
+        .map(parse_type_selector)
+        .transpose()?;
+    if type_guid.is_some() && key != SetKey::Flag {
+        return Err(UsageError::new(
+            "`--type-guid` applies to `add` and `set flag`; use `set type` to change only the type",
+        ));
+    }
     if tokens.has("--random") && key != SetKey::Uuid {
         return Err(UsageError::new("`--random` only applies to `set uuid`"));
     }
@@ -588,6 +606,7 @@ pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
         value,
         state,
         random: tokens.has("--random"),
+        type_guid,
     });
     Ok(Request::new(target, command)
         .with_sector_size(sector_size(&tokens)?)
@@ -780,28 +799,45 @@ fn optional_target(tokens: &Tokens) -> Result<Option<TargetSpec>, UsageError> {
 }
 
 fn target_spec(raw: &str) -> Result<TargetSpec, UsageError> {
+    // 盘符冒号属于路径；只有其后的另一个冒号才可能是分区选择器。
+    // 因此 `C:1`、`C:last` 是驱动器相对路径；要选择名为 `C` 的镜像分区，
+    // 使用 `./C:1`。
+    if has_windows_drive_prefix(raw) && !raw.get(2..).is_some_and(|rest| rest.contains(':')) {
+        return Ok(TargetSpec::new(raw, None));
+    }
     let Some((path, suffix)) = raw.rsplit_once(':') else {
         return Ok(TargetSpec::new(raw, None));
     };
-    if path.is_empty() {
+    let numeric = !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit());
+    if (suffix == "last" || numeric) && path.is_empty() {
         return Err(UsageError::new("target path is empty"));
     }
     if suffix == "last" {
         return Ok(TargetSpec::new(path, Some(PartitionSelector::Last)));
     }
-    if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-        let number: u32 = suffix
-            .parse()
-            .map_err(|_| UsageError::new(format!("partition number `{suffix}` is too large")))?;
-        if number == 0 {
-            return Err(UsageError::new("partition numbers start at 1"));
-        }
+    if numeric {
+        let number = match suffix.parse::<u32>() {
+            Ok(0) => return Err(UsageError::new("partition numbers start at 1")),
+            Ok(number) => number,
+            Err(_) => {
+                return Err(UsageError::new(format!(
+                    "partition number `{suffix}` is too large"
+                )));
+            }
+        };
         return Ok(TargetSpec::new(
             path,
             Some(PartitionSelector::Number(number)),
         ));
     }
     Ok(TargetSpec::new(raw, None))
+}
+
+/// Windows 盘符后的第一个冒号属于路径，包括 `C:disk.img` 这类驱动器相对路径。
+/// 该判断不依赖编译目标，保证非 Windows 交叉构建采用同一套语法。
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':')
 }
 
 fn record_token(raw: &str) -> Result<String, UsageError> {
@@ -851,6 +887,7 @@ struct Tokens {
 impl Tokens {
     fn scan(
         args: &[String],
+        command: &str,
         value_flags: &[&str],
         bool_flags: &[&str],
         hyphen_slots: &[usize],
@@ -899,6 +936,11 @@ impl Tokens {
                             value
                         }
                     };
+                    if value.is_empty() && !option_allows_empty(command, &name) {
+                        return Err(UsageError::new(format!(
+                            "{name} requires a non-empty value"
+                        )));
+                    }
                     push_option(&mut options, name, value)?;
                 } else {
                     return Err(UsageError::new(format!("unknown option `{name}`")));
@@ -933,6 +975,15 @@ impl Tokens {
             .find(|(option, _)| option == name)
             .map(|(_, value)| value.as_str())
     }
+}
+
+/// 空卷标表示无卷标；`add --name ""` 建立无名条目，`copy --name ""` 清除源名称。
+/// 其他取值选项没有已声明的空值语义。
+fn option_allows_empty(command: &str, name: &str) -> bool {
+    matches!(
+        (command, name),
+        ("mkfs", "--label") | ("add" | "copy", "--name")
+    )
 }
 
 fn push_option(
@@ -983,7 +1034,17 @@ mod tests {
             (&["replay", "disk.img", "--yes"], "replay"),
             (&["release", "disk.img", "--yes"], "release"),
             (&["new", "disk.img", "--yes"], "new"),
-            (&["add", "disk.img", "1M", "--yes"], "add"),
+            (
+                &[
+                    "add",
+                    "disk.img",
+                    "1M",
+                    "--type-guid",
+                    "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                    "--yes",
+                ],
+                "add",
+            ),
         ];
         let covered: BTreeSet<&str> = samples.iter().map(|(_, entry)| *entry).collect();
         let declared: BTreeSet<&str> = declare::declared_entries().collect();
@@ -1063,6 +1124,15 @@ mod tests {
     }
 
     #[test]
+    fn check_json_uses_the_existing_structured_output_option() {
+        let request = parse_words(&["check", "disk.img:1", "--json"]).expect("合法");
+        assert!(matches!(
+            request.command(),
+            Command::Check { json: true, .. }
+        ));
+    }
+
+    #[test]
     fn layout_json_selects_the_structured_detail() {
         let request = parse_words(&["layout", "disk.img", "--json"]).expect("合法");
         assert!(matches!(request.command(), Command::Layout { json: true }));
@@ -1128,8 +1198,8 @@ mod tests {
 
     #[test]
     fn the_option_whitelist_comes_from_the_declared_surface() {
-        // 每个命令收下的选项集合必须恰好等于命令面声明的并集：解析器不再另抄
-        // 一份白名单，多收或少收一条都会让这条红。
+        // 每个命令收下的选项集合必须恰好等于命令面声明的并集：解析器直接使用
+        // 这份声明，多收或少收一条都会让这条红。
         for command in declare::COMMANDS {
             let declared = command.options();
             for option in &declared {
@@ -1176,13 +1246,229 @@ mod tests {
     }
 
     #[test]
-    fn target_suffix_keeps_unparseable_colons_in_the_path() {
-        let request = parse_words(&["layout", "weird:name.img"]).expect("合法");
+    fn target_suffix_accepts_selectors_and_windows_drive_paths() {
+        let request = parse_words(&["check", "disk.img:last"]).expect("last 选择器");
+        assert_eq!(request.partition_selector(), Some(PartitionSelector::Last));
+        let request = parse_words(&["check", "disk.img:2"]).expect("数字选择器");
         assert_eq!(
-            request.target().expect("目标").to_str(),
-            Some("weird:name.img")
+            request.partition_selector(),
+            Some(PartitionSelector::Number(2))
         );
+
+        let request =
+            parse_words(&["layout", "disk.img:xyz"]).expect("未知非数字后缀是完整字面路径");
+        assert_eq!(request.target(), Some(Path::new("disk.img:xyz")));
+        assert_eq!(request.partition_selector(), None);
+        let request = parse_words(&["layout", ":xyz"]).expect("空前缀未知后缀仍是字面路径");
+        assert_eq!(request.target(), Some(Path::new(":xyz")));
+        assert_eq!(request.partition_selector(), None);
+        let request =
+            parse_words(&["layout", "disk.img:999999x"]).expect("数字前缀加未知字母仍是字面路径");
+        assert_eq!(request.target(), Some(Path::new("disk.img:999999x")));
+        assert_eq!(request.partition_selector(), None);
+        let request = parse_words(&["layout", "disk.img:+1"]).expect("+1 不是 ASCII 十进制选择器");
+        assert_eq!(request.target(), Some(Path::new("disk.img:+1")));
+        assert_eq!(request.partition_selector(), None);
+        let request = parse_words(&["layout", ""]).expect("整个空 TARGET 留给观察层拒绝");
+        assert_eq!(request.target(), Some(Path::new("")));
         assert!(parse_words(&["layout", "disk.img:0"]).is_err());
+        assert!(parse_words(&["layout", "disk.img:4294967296"]).is_err());
+        assert!(parse_words(&["layout", ":0"]).is_err());
+        assert!(parse_words(&["layout", ":4294967296"]).is_err());
+        assert!(parse_words(&["layout", ":last"]).is_err());
+        assert!(parse_words(&["layout", "disk.img:last"]).is_err());
+
+        for raw in [
+            r"C:\disk.img",
+            "C:/disk.img",
+            "C:disk.img",
+            "C:1",
+            "C:last",
+            "C:0",
+        ] {
+            let request = parse_words(&["layout", raw]).expect("Windows 盘符不是选择器");
+            assert_eq!(request.target(), Some(Path::new(raw)));
+            assert_eq!(request.partition_selector(), None);
+        }
+        for raw in [r"C:\disk.img:2", "C:disk.img:last"] {
+            let request = parse_words(&["check", raw]).expect("盘符路径后的选择器仍可识别");
+            assert!(request.target_spec().is_some_and(|target| {
+                target.partition
+                    == Some(if raw.ends_with(":last") {
+                        PartitionSelector::Last
+                    } else {
+                        PartitionSelector::Number(2)
+                    })
+            }));
+        }
+        let request = parse_words(&["check", "./C:1"]).expect("非盘符路径仍可选择分区");
+        assert_eq!(
+            request.partition_selector(),
+            Some(PartitionSelector::Number(1))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_colon_filename_stays_a_literal_target() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟晚于纪元")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "diskedit-colon-target:{}-{unique}.img",
+            std::process::id()
+        ));
+        std::fs::write(&path, []).expect("创建含冒号的真实文件名");
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                drop(std::fs::remove_file(&self.0));
+            }
+        }
+        let _cleanup = RemoveOnDrop(path.clone());
+        let raw = path.to_str().expect("临时路径为 UTF-8");
+        let request = parse_words(&["layout", raw]).expect("真实存在的冒号文件名应保留");
+        assert_eq!(request.target(), Some(path.as_path()));
+        assert_eq!(request.partition_selector(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_colon_files_do_not_shadow_valid_partition_selectors() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟晚于纪元")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "diskedit-selector-priority-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("创建临时目录");
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+        let _cleanup = RemoveDir(directory.clone());
+        let base = directory.join("base.img");
+        let numeric = directory.join("base.img:1");
+        let last = directory.join("base.img:last");
+        std::fs::write(&base, b"base").expect("创建基础路径");
+        std::fs::write(&numeric, b"numeric colon file").expect("创建数字冒号文件");
+        std::fs::write(&last, b"last colon file").expect("创建 last 冒号文件");
+
+        let base_raw = base.to_str().expect("临时路径为 UTF-8");
+        let numeric_raw = format!("{base_raw}:1");
+        let request = parse_words(&["check", &numeric_raw]).expect("数字后缀是选择器");
+        assert_eq!(request.target(), Some(base.as_path()));
+        assert_eq!(
+            request.partition_selector(),
+            Some(PartitionSelector::Number(1))
+        );
+        let last_raw = format!("{base_raw}:last");
+        let request = parse_words(&["check", &last_raw]).expect("last 后缀是选择器");
+        assert_eq!(request.target(), Some(base.as_path()));
+        assert_eq!(request.partition_selector(), Some(PartitionSelector::Last));
+
+        // 解析层直接拒绝禁止选择器的写命令，不会进入打开或创建冒号文件的执行路径。
+        for argv in [
+            vec!["new", numeric_raw.as_str(), "--yes"],
+            vec!["add", numeric_raw.as_str(), "1M", "--yes"],
+        ] {
+            let error = parse_words(&argv).expect_err("整盘写命令不得接受分区选择器");
+            assert!(
+                error.message.contains("drop the :N suffix"),
+                "{argv:?}: {}",
+                error.message
+            );
+        }
+        assert_eq!(
+            std::fs::read(&numeric).expect("冒号文件仍在"),
+            b"numeric colon file"
+        );
+        assert_eq!(
+            std::fs::read(&last).expect("last 冒号文件仍在"),
+            b"last colon file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_colon_suffix_is_literal_when_both_paths_exist() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟晚于纪元")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "diskedit-colon-ambiguity-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("创建临时目录");
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+        let _cleanup = RemoveDir(directory.clone());
+        let base = directory.join("base.img");
+        let colon = directory.join("base.img:unknown");
+        std::fs::write(&base, []).expect("创建去后缀路径");
+        std::fs::write(&colon, []).expect("创建完整冒号路径");
+        let raw = colon.to_str().expect("临时路径为 UTF-8");
+        let request = parse_words(&["layout", raw]).expect("未知后缀不产生歧义");
+        assert_eq!(request.target(), Some(colon.as_path()));
+        assert_eq!(request.partition_selector(), None);
+    }
+
+    #[test]
+    fn empty_option_values_use_the_declared_whitelist() {
+        for argv in [
+            &["layout", "disk.img", "--sector-size="][..],
+            &["layout", "disk.img", "--sector-size", ""][..],
+        ] {
+            let error = parse_words(argv).expect_err("普通选项的空值必须拒绝");
+            assert!(
+                error
+                    .message
+                    .contains("--sector-size requires a non-empty value"),
+                "{}",
+                error.message
+            );
+        }
+
+        let request = parse_words(&["mkfs", "disk.img:1", "ext4", "--label=", "--yes"])
+            .expect("空文件系统标签是合法语义");
+        assert!(matches!(
+            request.command(),
+            Command::Mkfs { label: Some(label), .. } if label.is_empty()
+        ));
+        assert!(
+            parse_words(&[
+                "add",
+                "disk.img",
+                "1M",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                "--name=",
+                "--yes",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_words(&[
+                "copy",
+                "disk.img:1",
+                "--start",
+                "5000",
+                "--name",
+                "",
+                "--yes",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

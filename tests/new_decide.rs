@@ -10,7 +10,7 @@ use diskedit::app::decide::command::new::decide;
 use diskedit::app::observe::records::RecordState;
 use diskedit::app::observe::table::{GptView, TableView};
 use diskedit::app::observe::{
-    CapturedRegion, Command, NewSnapshot, PriorRecord, PriorState, Request, TableFormat,
+    CapturedRegion, Command, NewSnapshot, PriorRecord, PriorState, Probe, Request, TableFormat,
     TargetFacts,
 };
 use diskedit::platform::{Occupancy, TargetKind};
@@ -42,9 +42,10 @@ fn snapshot(prior: PriorState) -> NewSnapshot {
             kind: TargetKind::File,
             sector_size: 512,
             identity: Some(identity()),
+            is_partition_node: Some(false),
         },
         occupancy: Occupancy::Idle,
-        partition_usage: Vec::new(),
+        partition_usage: Probe::Known(Vec::new()),
         record: RecordState {
             directory: None,
             directory_exists: false,
@@ -60,6 +61,11 @@ fn snapshot(prior: PriorState) -> NewSnapshot {
             last_usable_lba: 4095,
             partitions: Vec::new(),
             reserved_damaged: false,
+            needs_repair: false,
+            issues: Vec::new(),
+            stamp_regions: Vec::new(),
+            entry_arrays: [None; 2],
+            unadopted_entries: false,
         }),
         is_partition_node: false,
         captured: vec![CapturedRegion {
@@ -110,8 +116,11 @@ fn a_matching_request_continues_the_pending_table_record() {
     );
     let digest = diskedit::app::decide::plan::digest::request_digest(Some(identity()), &[step]);
     let mut snapshot = snapshot(PriorState::Present(PriorRecord {
+        target: identity(),
         plan_digest: digest,
         pending: true,
+        intent: None,
+        table_preimage: false,
         create_intent: true,
         relocation_chunk: None,
     }));
@@ -125,8 +134,11 @@ fn a_matching_request_continues_the_pending_table_record() {
 fn an_unreadable_postimage_collection_is_not_an_empty_resume_plan() {
     let request = request();
     let prior = PriorState::Present(PriorRecord {
+        target: identity(),
         plan_digest: digest(),
         pending: true,
+        intent: None,
+        table_preimage: false,
         create_intent: true,
         relocation_chunk: None,
     });
@@ -140,8 +152,11 @@ fn an_unreadable_postimage_collection_is_not_an_empty_resume_plan() {
 fn a_different_request_does_not_continue_the_record() {
     let request = request();
     let prior = PriorState::Present(PriorRecord {
+        target: identity(),
         plan_digest: [0x99; 32],
         pending: true,
+        intent: None,
+        table_preimage: false,
         create_intent: true,
         relocation_chunk: None,
     });
@@ -161,11 +176,37 @@ fn a_different_request_does_not_continue_the_record() {
 }
 
 #[test]
+fn unknown_partition_usage_refuses_instead_of_becoming_an_empty_list() {
+    let request = Request::new(
+        diskedit::app::observe::TargetSpec::new(PathBuf::from("memory"), None),
+        Command::New {
+            table: TableFormat::Gpt,
+            overwrite: true,
+        },
+    );
+    let mut snapshot = snapshot(PriorState::Absent);
+    snapshot.partition_usage = Probe::unknown("kernel partition enumeration is incomplete");
+    match decide(&snapshot, &request) {
+        Decision::Refuse(diskedit::app::decide::Refusal::OccupancyUnknown { why }) => {
+            assert!(why.contains("partition usage is incomplete"), "{why}");
+            assert!(why.contains("enumeration is incomplete"), "{why}");
+        }
+        other @ (Decision::Report { .. }
+        | Decision::Execute { .. }
+        | Decision::Unchanged { .. }
+        | Decision::Refuse(_)) => panic!("未知分区事实必须拒绝，实际：{other:?}"),
+    }
+}
+
+#[test]
 fn a_settled_record_must_be_cleared_before_another_table_is_written() {
     let request = request();
     let prior = PriorState::Present(PriorRecord {
+        target: identity(),
         plan_digest: digest(),
         pending: false,
+        intent: None,
+        table_preimage: false,
         create_intent: true,
         relocation_chunk: None,
     });

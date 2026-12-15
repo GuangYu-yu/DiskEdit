@@ -33,6 +33,34 @@ const REGISTRY: &[RegistryEntry] = &[
     ("PlanWriteStepWithoutRegion", || {
         Refusal::PlanWriteStepWithoutRegion
     }),
+    ("PlanStepOrder", || Refusal::PlanStepOrder {
+        before: "WriteTable",
+        after: "GrowFilesystem",
+    }),
+    ("PlanInvalidTableSegments", || {
+        Refusal::PlanInvalidTableSegments { why: String::new() }
+    }),
+    ("PlanMultipleDataSteps", || Refusal::PlanMultipleDataSteps),
+    ("PlanMultipleTableSteps", || Refusal::PlanMultipleTableSteps),
+    ("PlanMultipleKernelSteps", || {
+        Refusal::PlanMultipleKernelSteps
+    }),
+    ("PlanMultipleFilesystemSteps", || {
+        Refusal::PlanMultipleFilesystemSteps
+    }),
+    ("PlanMultipleRecoverySteps", || {
+        Refusal::PlanMultipleRecoverySteps
+    }),
+    ("PlanDataTargetOverlap", || Refusal::PlanDataTargetOverlap {
+        first: String::new(),
+        second: String::new(),
+    }),
+    ("PlanRelocationWithShrink", || {
+        Refusal::PlanRelocationWithShrink
+    }),
+    ("PlanIncompatibleSteps", || Refusal::PlanIncompatibleSteps {
+        why: String::new(),
+    }),
     ("OccupancyUnknown", || Refusal::OccupancyUnknown {
         why: String::new(),
     }),
@@ -108,6 +136,9 @@ const REGISTRY: &[RegistryEntry] = &[
     ("ArgumentOutOfRange", || Refusal::ArgumentOutOfRange {
         what: String::new(),
     }),
+    ("PartitionTypeRequired", || Refusal::PartitionTypeRequired {
+        command: "add",
+    }),
     ("PartitionNodeTarget", || Refusal::PartitionNodeTarget {
         command: String::new(),
         target: String::new(),
@@ -124,6 +155,10 @@ const REGISTRY: &[RegistryEntry] = &[
     }),
     ("RecordUnreadable", || Refusal::RecordUnreadable {
         path: String::new(),
+        why: String::new(),
+    }),
+    ("RecordUnavailable", || Refusal::RecordUnavailable {
+        why: String::new(),
     }),
     ("RecordDamaged", || Refusal::RecordDamaged {
         why: String::new(),
@@ -182,6 +217,47 @@ fn the_plan_shape_refusals_are_distinguishable() {
         (Refusal::PlanMultipleLvmSteps, "more than one LVM step"),
         (Refusal::PlanDuplicateStep, "repeats a step"),
         (Refusal::PlanWriteStepWithoutRegion, "declares no region"),
+        (
+            Refusal::PlanStepOrder {
+                before: "ShrinkFilesystem",
+                after: "WriteTable",
+            },
+            "must precede",
+        ),
+        (
+            Refusal::PlanInvalidTableSegments {
+                why: "overlap".to_owned(),
+            },
+            "segments are invalid",
+        ),
+        (Refusal::PlanMultipleDataSteps, "more than one move/copy"),
+        (Refusal::PlanMultipleTableSteps, "more than one table write"),
+        (
+            Refusal::PlanMultipleKernelSteps,
+            "more than one kernel view",
+        ),
+        (
+            Refusal::PlanMultipleFilesystemSteps,
+            "more than one filesystem/content",
+        ),
+        (
+            Refusal::PlanMultipleRecoverySteps,
+            "more than one record recovery",
+        ),
+        (
+            Refusal::PlanDataTargetOverlap {
+                first: "a".to_owned(),
+                second: "b".to_owned(),
+            },
+            "destinations overlap",
+        ),
+        (Refusal::PlanRelocationWithShrink, "both relocates data"),
+        (
+            Refusal::PlanIncompatibleSteps {
+                why: "recovery".to_owned(),
+            },
+            "one execution path",
+        ),
     ];
     let mut texts = BTreeSet::new();
     for (refusal, marker) in cases {

@@ -2,9 +2,13 @@
 
 use super::LayoutField;
 use crate::app::decide::report_value::{
-    AddPreview, LayoutPartition, LayoutReport, RecordSiteReport, RecordVerdict, ResizePreview,
+    AddPreview, LayoutPartition, LayoutReport, RecordEntry, RecordSiteReport, RecordVerdict,
+    ResizePreview,
 };
+use crate::app::decide::{ConfirmedPlan, StepKind};
+use crate::app::execute::diagnose::DiagnoseResult;
 use crate::platform::Occupancy;
+use diskedit_core::fs::{ContentKind, SWAP_REBUILD_STEP, profile};
 
 /// `layout` 的固定文本行；`--json` 的结构化明细走 `json::layout`。
 pub fn layout(report: &LayoutReport) -> String {
@@ -49,6 +53,42 @@ fn partition_line(partition: &LayoutPartition) -> String {
     )
 }
 
+/// 记录列表的一行；损坏与不可读记录保留路径并显式标记。
+pub fn record_entry(entry: &RecordEntry) -> String {
+    let id = entry.id.as_deref().unwrap_or("-");
+    let bytes = entry
+        .bytes
+        .map(|bytes| bytes.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!(
+        "{id} {} bytes={} state={} damaged={} {}",
+        entry.path.display(),
+        bytes,
+        entry.state.as_str(),
+        entry.damaged,
+        entry.decoded
+    )
+}
+
+/// `check` 的文本结论；工具未完成时明确“未认证”，不输出 clean/problems 结论。
+pub fn check(result: &DiagnoseResult) -> String {
+    match result {
+        DiagnoseResult::Clean { message } => message.clone(),
+        DiagnoseResult::Problems { message } => message.clone(),
+        DiagnoseResult::Missing { message } => {
+            format!(
+                "unsupported: checker did not complete; {message}; the target was not certified"
+            )
+        }
+        DiagnoseResult::Refused { message } => {
+            format!("refused: {message}; no filesystem conclusion was reached")
+        }
+        DiagnoseResult::CheckUnavailable { message } => {
+            format!("check_unavailable: {message}")
+        }
+    }
+}
+
 /// `records show` 的固定文本行。
 pub fn show(report: &RecordSiteReport) -> String {
     let evidence = match &report.evidence {
@@ -64,7 +104,9 @@ pub fn show(report: &RecordSiteReport) -> String {
     };
     let occupancy = match &report.occupancy {
         Occupancy::Idle => "idle".to_owned(),
-        Occupancy::Used { evidence } => format!("used: {evidence}"),
+        Occupancy::Used { evidence } | Occupancy::UsedByDeviceMapper { evidence } => {
+            format!("used: {evidence}")
+        }
         Occupancy::MultiDeviceBtrfsMember { evidence } => {
             format!("multi-device btrfs member (cannot be written alone): {evidence}")
         }
@@ -106,6 +148,62 @@ pub fn add_preview(preview: &AddPreview) -> String {
     )
 }
 
+/// 成功摘要必须保留的验证边界；没有附加事实时为空。
+///
+/// 这不是 `verified=true`：无探针族的工具退出状态只能说明外部程序自报成功。
+pub fn success_verification_note(
+    plan: &ConfirmedPlan,
+    program_name: impl Fn(diskedit_core::fs::Program) -> &'static str,
+) -> Option<String> {
+    let mut notes = Vec::new();
+    for step in plan.steps() {
+        let sized = match &step.kind {
+            StepKind::GrowFilesystem { filesystem, .. }
+            | StepKind::ShrinkFilesystem { filesystem, .. }
+            | StepKind::GrowFilesystemOnline { filesystem, .. }
+            | StepKind::ShrinkFilesystemOnline { filesystem, .. } => Some(*filesystem),
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::WriteTable { .. }
+            | StepKind::SetProperty { .. }
+            | StepKind::MakeFilesystem { .. }
+            | StepKind::RebuildSwap { .. }
+            | StepKind::LvmPvShrink { .. }
+            | StepKind::LvmGrowChain { .. }
+            | StepKind::CopyPartition { .. }
+            | StepKind::MovePartition { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => None,
+        };
+        if let Some(filesystem) = sized
+            && !profile(ContentKind::Filesystem(filesystem))
+                .size_readback
+                .is_probe()
+        {
+            notes.push(format!(
+                "{} size was not read back; success is based only on the tool exit status",
+                filesystem.as_str()
+            ));
+        }
+        if matches!(step.kind, StepKind::RebuildSwap { .. }) {
+            let program = program_name(SWAP_REBUILD_STEP.program);
+            notes.push(format!(
+                "swap was rebuilt by {program}; its UUID/label identity was not read back afterwards"
+            ));
+        }
+    }
+    notes.sort();
+    notes.dedup();
+    if notes.is_empty() {
+        None
+    } else {
+        Some(format!("verification boundary: {}", notes.join("; ")))
+    }
+}
+
 /// 退出码 `5` 的人读指引：三要素（发生了什么、证据在哪、下一步）固定，
 /// 末尾追加本次运行的具体原因，便于排障。
 pub fn recovery(cause: &str) -> String {
@@ -133,7 +231,9 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
             "record present and resumable; rerun the original command to continue from the last complete frame"
         }
         (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
-        (_, Occupancy::Used { .. }) => "target is in use; read-only commands remain available",
+        (_, Occupancy::Used { .. } | Occupancy::UsedByDeviceMapper { .. }) => {
+            "target is in use; read-only commands remain available"
+        }
         (_, Occupancy::Unknown { .. }) => {
             "occupancy cannot be decided; treat the target as occupied"
         }
@@ -144,6 +244,8 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::decide::{ExecutionShape, Step};
+    use diskedit_core::fs::FsKind;
 
     #[test]
     fn recovery_text_keeps_the_three_elements_and_adds_the_cause() {
@@ -155,6 +257,37 @@ mod tests {
         assert!(text.contains("evidence:"), "{text}");
         assert!(text.contains("next:"), "{text}");
         assert!(text.contains("cause: the write barrier failed"), "{text}");
+    }
+
+    #[test]
+    fn successful_unprobed_filesystem_and_swap_keep_their_verification_boundary() {
+        let unprobed = Step::new(
+            StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: FsKind::F2fs,
+                bytes: 4096,
+            },
+            Vec::new(),
+        );
+        let plan = ConfirmedPlan::for_test(ExecutionShape::Filesystem, vec![unprobed]);
+        let note = success_verification_note(&plan, |_| "mkswap").expect("无探针族必须附说明");
+        assert!(note.contains("f2fs size was not read back"), "{note}");
+        assert!(note.contains("tool exit status"), "{note}");
+
+        let swap = Step::new(
+            StepKind::RebuildSwap {
+                partition: 1,
+                start_bytes: 0,
+                bytes: 4096,
+            },
+            Vec::new(),
+        );
+        let plan = ConfirmedPlan::for_test(ExecutionShape::Filesystem, vec![swap]);
+        let note = success_verification_note(&plan, |_| "mkswap").expect("swap 必须附说明");
+        assert!(
+            note.contains("UUID/label identity was not read back"),
+            "{note}"
+        );
     }
 
     #[test]

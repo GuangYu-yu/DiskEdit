@@ -1,6 +1,7 @@
 //! 持久记录：16 字节头、帧编解码与纯前缀恢复。
 //!
-//! 记录只追加，帧序号连续。载荷固定前缀描述目标身份与计划摘要，随后是帧。
+//! 帧序号连续。`encode` 写出的头长度覆盖全部帧；头长度只覆盖初始前缀的记录
+//! 仍可读取。载荷固定前缀描述目标身份与计划摘要，随后是帧。
 //! 恢复器不读目标、不看时钟：输入为记录字节与当前指纹，输出为确定的恢复结论。
 
 pub mod codec;
@@ -135,11 +136,14 @@ pub mod seal {
 
 pub use codec::{
     DecodedPrefix, DecodedRecord, RecordError, decode, decode_prefix, encode, encode_frame,
+    push_frame,
 };
 pub use frame::{Frame, FrameKind, Preimage};
 pub use header::{HEADER_LEN, MAGIC, RecordHeader};
 pub use recover::{CleanupPermit, Disposition, ManualReason, RecoveryExpectation, recover};
-pub use relocation::{RelocationSpec, resumable_relocation_chunk, tail_is_resumable};
+pub use relocation::{
+    RelocationGeometryError, RelocationSpec, resumable_relocation_chunk, torn_tail_is_resumable,
+};
 
 use crate::fingerprint::Fingerprint;
 

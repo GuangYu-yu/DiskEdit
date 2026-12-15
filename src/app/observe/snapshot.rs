@@ -13,6 +13,7 @@ use crate::platform::{
     MountControl, Occupancy, OccupancyProbe, PartitionMount, PlatformError, PlatformResult,
     RecordStore, TargetIo, TargetKind,
 };
+use std::io::ErrorKind;
 
 use super::records::{self, RecordState};
 use super::table::{self, TableView};
@@ -53,17 +54,24 @@ impl<T> Probe<T> {
     }
 }
 
-/// 一个分区的使用事实；语义按目标形态分开，只有 `Device` 才谈挂载与 swap。
+/// 一个分区的使用事实；语义按目标形态分开，只有设备形态才谈挂载与 swap。
 ///
-/// 各项都可能采集失败，统一用 [`Probe`] 表达；任一项 `Unknown` 都由判定层拒绝。
+/// 各项都可能采集失败，统一用 [`Probe`] 表达；准入只接受明确空闲的必需事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartitionUsageFacts {
-    /// 有独立设备节点的分区：挂载、活动 swap、设备占用三项都要确定空闲。
+    /// 已定位设备节点的分区：挂载、活动 swap、设备占用三项都要确定空闲。
     Device {
         number: u32,
         mount: Probe<PartitionMount>,
         swap_active: Probe<bool>,
         occupancy: Probe<Occupancy>,
+    },
+    /// 设备节点确认不存在：仍须由 sysfs/proc 等来源证明未挂载且不是活动 swap。
+    /// 节点缺失使逐节点 holders 与内容探测无从执行，整目标占用检查不因此豁免。
+    DeviceNodeAbsent {
+        number: u32,
+        mount: Probe<PartitionMount>,
+        swap_active: Probe<bool>,
     },
     /// 镜像里的分区：没有设备节点与独立挂载，只按偏移核内容占用。
     ImageContent {
@@ -76,14 +84,16 @@ pub enum PartitionUsageFacts {
 impl PartitionUsageFacts {
     pub fn number(&self) -> u32 {
         match self {
-            Self::Device { number, .. } | Self::ImageContent { number, .. } => *number,
+            Self::Device { number, .. }
+            | Self::DeviceNodeAbsent { number, .. }
+            | Self::ImageContent { number, .. } => *number,
         }
     }
 
     /// 挂载事实；镜像分区没有设备节点，返回 `None`。
     pub fn mount(&self) -> Option<&Probe<PartitionMount>> {
         match self {
-            Self::Device { mount, .. } => Some(mount),
+            Self::Device { mount, .. } | Self::DeviceNodeAbsent { mount, .. } => Some(mount),
             Self::ImageContent { .. } => None,
         }
     }
@@ -91,19 +101,26 @@ impl PartitionUsageFacts {
     /// 活动 swap 事实；镜像分区没有独立 swap，返回 `None`。
     pub fn swap_active(&self) -> Option<&Probe<bool>> {
         match self {
-            Self::Device { swap_active, .. } => Some(swap_active),
+            Self::Device { swap_active, .. } | Self::DeviceNodeAbsent { swap_active, .. } => {
+                Some(swap_active)
+            }
             Self::ImageContent { .. } => None,
         }
     }
 
-    pub fn occupancy(&self) -> &Probe<Occupancy> {
+    pub fn occupancy(&self) -> Option<&Probe<Occupancy>> {
         match self {
-            Self::Device { occupancy, .. } | Self::ImageContent { occupancy, .. } => occupancy,
+            Self::Device { occupancy, .. } | Self::ImageContent { occupancy, .. } => {
+                Some(occupancy)
+            }
+            Self::DeviceNodeAbsent { .. } => None,
         }
     }
 }
 
-/// 采集一个分区的使用事实；任何一项读不到都留下 `Unknown`，不折成"没有"。
+/// 采集一个分区的使用事实；必需项读不到都留下 `Unknown`，不折成"没有"。
+/// 只有平台保留为 [`ErrorKind::NotFound`] 的设备节点缺失单独归类；其它设备
+/// 定位失败仍是 `Device` 上的占用未知。
 pub fn capture_partition_usage<P: MountControl + OccupancyProbe + ?Sized>(
     platform: &P,
     disk: &std::path::Path,
@@ -117,17 +134,29 @@ pub fn capture_partition_usage<P: MountControl + OccupancyProbe + ?Sized>(
         platform.swap_active(disk, number),
         "the partition swap state",
     );
-    let occupancy = Probe::from_result(
-        platform
-            .partition_device(disk, number)
-            .and_then(|device| platform.occupancy(&device)),
-        "the partition usage",
-    );
-    PartitionUsageFacts::Device {
-        number,
-        mount,
-        swap_active,
-        occupancy,
+    match platform.partition_device(disk, number) {
+        Ok(device) => {
+            let occupancy = Probe::from_result(platform.occupancy(&device), "the partition usage");
+            PartitionUsageFacts::Device {
+                number,
+                mount,
+                swap_active,
+                occupancy,
+            }
+        }
+        Err(error) if error.kind() == Some(ErrorKind::NotFound) => {
+            PartitionUsageFacts::DeviceNodeAbsent {
+                number,
+                mount,
+                swap_active,
+            }
+        }
+        Err(error) => PartitionUsageFacts::Device {
+            number,
+            mount,
+            swap_active,
+            occupancy: Probe::unknown(format!("the partition usage could not be probed: {error}")),
+        },
     }
 }
 
@@ -152,10 +181,10 @@ pub fn capture_partition_content<P: OccupancyProbe + ?Sized>(
     }
 }
 
-/// 写命令影响的分区使用事实：设备形态逐项采集，镜像按分区起点读内容。
-///
-/// 镜像按内容类型分流由平台决定：当前只有 btrfs 分区会被真正识别，其余按 `Idle`
-/// 记录——即"没有核过内容"，不是"核过且空闲"。`TargetKind::Other` 没有分区级事实。
+/// 写命令影响的分区使用事实：块设备逐项采集，镜像按分区起点读内容。
+/// 镜像的内容占用探测覆盖多设备 btrfs 成员与不可读超级块；未识别为 btrfs
+/// 只表示该内容探针没有发现成员证据，整镜像的 loop、挂载与 swap 检查仍另行执行。
+/// `TargetKind::Other` 没有分区级事实。
 pub fn capture_affected_partition<P: MountControl + OccupancyProbe + ?Sized>(
     platform: &P,
     target: &TargetFacts,
@@ -236,6 +265,15 @@ impl std::fmt::Display for CaptureError {
     }
 }
 
+/// 写命令复用打开句柄上的分区拓扑结论；缺失说明采集入口没有执行必需的探测。
+pub(crate) fn opened_partition_node(target: &TargetFacts) -> Result<bool, CaptureError> {
+    target
+        .is_partition_node
+        .ok_or_else(|| CaptureError::Unreadable {
+            why: "the opened target's partition topology was not probed".to_owned(),
+        })
+}
+
 /// 目标的基本事实。
 #[derive(Clone, Debug)]
 pub struct TargetFacts {
@@ -248,6 +286,8 @@ pub struct TargetFacts {
     pub sector_size: u64,
     /// 目标自身证明的稳定身份；读不到或等级不足时为 `None`。
     pub identity: Option<Fingerprint>,
+    /// 本次打开句柄上的分区拓扑结论；只读布局/记录入口未请求时为 `None`。
+    pub is_partition_node: Option<bool>,
 }
 
 /// 一次完整观察的结果：`layout` 与 `check` 消费。
@@ -360,7 +400,7 @@ pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + MountControl
     request: &Request,
 ) -> Result<RecoverSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
-    let is_partition_node = platform.is_partition_node(&target.path);
+    let is_partition_node = opened_partition_node(&target)?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     let partition_usage = partition_facts(platform, &target);
@@ -390,14 +430,102 @@ fn partition_facts<P: TargetIo + OccupancyProbe + MountControl + ?Sized>(
             return Probe::unknown(format!("the partition table could not be read: {error}"));
         }
     };
-    Probe::Known(
-        view.partitions()
-            .iter()
-            .filter_map(|partition| {
-                capture_affected_partition(platform, target, partition.number, partition.base_bytes)
-            })
-            .collect(),
-    )
+    partition_facts_for_view(platform, target, &view)
+}
+
+/// 按表项采集，并核对内核实际子分区全集。
+///
+/// 块设备即使拥有看似完整的表视图，也必须枚举内核：旧表被擦改后，内核仍可能保留
+/// 旧分区。枚举或补采不完整时整体 Unknown。镜像没有独立的内核子分区，只在表损坏
+/// 或可能漏项时 Unknown；有效表维持原有结论。
+pub(super) fn partition_facts_for_view<P: OccupancyProbe + MountControl + ?Sized>(
+    platform: &P,
+    target: &TargetFacts,
+    view: &TableView,
+) -> Probe<Vec<PartitionUsageFacts>> {
+    let mut facts = Vec::new();
+    let mut known_numbers = std::collections::BTreeSet::new();
+    for partition in view.partitions() {
+        known_numbers.insert(partition.number);
+        if let Some(usage) =
+            capture_affected_partition(platform, target, partition.number, partition.base_bytes)
+        {
+            facts.push(usage);
+        }
+    }
+    if target.kind != TargetKind::BlockDevice {
+        if table_may_have_hidden_entries(view) {
+            return Probe::unknown(
+                "the partition table is damaged or incomplete and an image has no independently \
+                 enumerable kernel child partitions; absence of in-use partitions cannot be proven",
+            );
+        }
+        return Probe::Known(facts);
+    }
+
+    let mut kernel_numbers = match platform.kernel_partitions(&target.path) {
+        Ok(numbers) => numbers,
+        Err(error) => {
+            return Probe::unknown(format!(
+                "the kernel's actual child partitions could not be enumerated completely: {error}"
+            ));
+        }
+    };
+    kernel_numbers.sort_unstable();
+    let mut previous = None;
+    for number in &kernel_numbers {
+        if *number == 0 {
+            return Probe::unknown(
+                "the kernel reported illegal partition number 0; the partition set is invalid",
+            );
+        }
+        if previous == Some(*number) {
+            return Probe::unknown(format!(
+                "the kernel reported partition number {number} more than once; the enumeration \
+                 is invalid"
+            ));
+        }
+        previous = Some(*number);
+    }
+
+    for number in kernel_numbers {
+        if known_numbers.contains(&number) {
+            continue;
+        }
+        // kernel_partition 同时读取 start 与 size；任一失败都不能用表中不存在的偏移猜。
+        let start = match platform.kernel_partition(&target.path, number) {
+            Ok(Some((start, _len))) => start,
+            Ok(None) => {
+                return Probe::unknown(format!(
+                    "kernel partition #{number} disappeared before its geometry could be read; \
+                     the partition set cannot be proven complete"
+                ));
+            }
+            Err(error) => {
+                return Probe::unknown(format!(
+                    "kernel partition #{number} was enumerated but its start or size could not \
+                     be read: {error}"
+                ));
+            }
+        };
+        if let Some(usage) = capture_affected_partition(platform, target, number, start) {
+            facts.push(usage);
+        }
+    }
+    Probe::Known(facts)
+}
+
+/// 表格解析是否可能漏掉仍存在的条目。`Damaged`、MBR damage、GPT 条目尺寸异常
+/// 与另一副本中经验证的未采纳非空条目，都可能让当前视图不完整；镜像无法借助
+/// 内核枚举补齐，只能整体 Unknown。主副本损坏但备份自洽不属于这一类：备份修复
+/// 必须能进入写准入，且其唯一可信条目集已由 classify 选中。
+pub(super) fn table_may_have_hidden_entries(view: &TableView) -> bool {
+    match view {
+        TableView::Mbr(view) => view.damage.is_some(),
+        TableView::Damaged { .. } => true,
+        TableView::Gpt(view) => view.write_blocker().is_some() || view.unadopted_entries,
+        TableView::None => false,
+    }
 }
 
 /// 打开目标并解析身份；`--alias` 的适用性在这里判定一次。
@@ -423,12 +551,20 @@ pub(crate) fn open_target<P: TargetIo + ?Sized>(
     if early && alias_not_applicable(platform.path_kind(&spec.path), declared, strong) {
         return Err(CaptureError::DeclaredIdentityNotApplicable);
     }
+    let strict_partition_topology = !matches!(
+        request.command(),
+        Command::Layout { .. }
+            | Command::RecordsList { .. }
+            | Command::RecordsVerify { .. }
+            | Command::RecordsShow
+    );
     open_with_identity(
         platform,
         &spec.path,
         declared,
         request.sector_size(),
         strong,
+        strict_partition_topology,
     )
 }
 
@@ -444,7 +580,7 @@ pub(super) fn open_path<P: TargetIo + ?Sized>(
     }
     let strong = probe_identity(platform, path)?;
     check_shape(platform, path)?;
-    open_with_identity(platform, path, declared, sector_override, strong)
+    open_with_identity(platform, path, declared, sector_override, strong, true)
 }
 
 /// 探测目标自身证明的身份：只有 Strong 等级构成身份，不可用等级返回 `None`。
@@ -459,7 +595,7 @@ pub(crate) fn probe_identity<P: TargetIo + ?Sized>(
     Ok((fingerprint.strength() == Strength::Strong).then_some(fingerprint))
 }
 
-/// 目标形态由端口探一次，之后不再靠"打开是否成功"推断：目录在有的宿主上能只读
+/// 目标形态由端口探测结果给出，"打开是否成功"不参与推断：目录在有的宿主上能只读
 /// 打开、在别的宿主上打开即失败，两种结果不该给出不同的退出码。这条判定放在身份
 /// 探测之后：目标不存在时先报打开失败，而不是"形态不认识"。
 fn check_shape<P: TargetIo + ?Sized>(
@@ -490,9 +626,15 @@ fn open_with_identity<P: TargetIo + ?Sized>(
     declared: Option<&str>,
     sector_override: Option<u64>,
     strong: Option<Fingerprint>,
+    strict_partition_topology: bool,
 ) -> Result<TargetFacts, CaptureError> {
     let handle = platform.open_target_read_only(path)?;
     let kind = handle.kind();
+    // 消费分区节点守卫的观察必须得到确定答案；读取/拓扑失败直接中止，不能在旧
+    // 布尔快照字段里变成 false。纯记录与布局读取不需要这项写前拓扑事实。
+    let is_partition_node = strict_partition_topology
+        .then(|| platform.partition_node_probe_handle(handle.as_ref()))
+        .transpose()?;
     if overrides_block_sector(kind, sector_override) {
         return Err(CaptureError::SectorSizeOnBlockDevice);
     }
@@ -517,6 +659,7 @@ fn open_with_identity<P: TargetIo + ?Sized>(
         kind,
         sector_size,
         identity,
+        is_partition_node,
     })
 }
 
@@ -537,8 +680,626 @@ pub(crate) fn record_state<P: RecordStore + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::decide::Decision;
     use crate::app::observe::TargetSpec;
-    use crate::platform::UnsupportedPlatform;
+    use crate::platform::{LoopBinding, PlatformRole, TargetHandle, UnsupportedPlatform};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PartitionProbe {
+        device_error: Option<ErrorKind>,
+        mount_error: bool,
+        occupancy_calls: AtomicUsize,
+        kernel_calls: AtomicUsize,
+        kernel_geometry_calls: AtomicUsize,
+        kernel_numbers: Option<Vec<u32>>,
+        kernel_start: Option<(u64, u64)>,
+        kernel_geometry_missing: bool,
+        kernel_geometry_error: bool,
+    }
+
+    impl PartitionProbe {
+        fn new(device_error: Option<ErrorKind>, mount_error: bool) -> Self {
+            Self {
+                device_error,
+                mount_error,
+                occupancy_calls: AtomicUsize::new(0),
+                kernel_calls: AtomicUsize::new(0),
+                kernel_geometry_calls: AtomicUsize::new(0),
+                // 未注入枚举就是明确的端口故障；需要成功空集的测试自行写 Some(vec![])。
+                kernel_numbers: None,
+                kernel_start: None,
+                kernel_geometry_missing: false,
+                kernel_geometry_error: false,
+            }
+        }
+    }
+
+    impl PlatformRole for PartitionProbe {}
+
+    impl OccupancyProbe for PartitionProbe {
+        fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+            self.occupancy_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Occupancy::Idle)
+        }
+
+        fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
+            Ok(None)
+        }
+
+        fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
+            Ok(Occupancy::Idle)
+        }
+    }
+
+    impl MountControl for PartitionProbe {
+        fn filesystem_ready(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn mount_facts(&self, _path: &Path) -> PlatformResult<crate::platform::MountFacts> {
+            Err(PlatformError::not_supported("not probed"))
+        }
+
+        fn verify_online_mount_device(
+            &self,
+            _facts: &crate::platform::MountFacts,
+            _disk_rdev: Option<u64>,
+        ) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
+            if self.mount_error {
+                Err(PlatformError::io(
+                    Path::new("/proc/self/mountinfo"),
+                    std::io::Error::new(ErrorKind::PermissionDenied, "denied"),
+                ))
+            } else {
+                Ok(PartitionMount::NotMounted)
+            }
+        }
+
+        fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+            Ok(false)
+        }
+
+        fn resize_partition_live(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+            _start_bytes: u64,
+            _len_bytes: u64,
+            _expected: Fingerprint,
+        ) -> PlatformResult<()> {
+            Err(PlatformError::not_supported("not probed"))
+        }
+
+        fn kernel_partition(
+            &self,
+            _disk: &Path,
+            _partition: u32,
+        ) -> PlatformResult<Option<(u64, u64)>> {
+            self.kernel_geometry_calls.fetch_add(1, Ordering::SeqCst);
+            if self.kernel_geometry_missing {
+                return Ok(None);
+            }
+            if self.kernel_geometry_error {
+                return Err(PlatformError::io(
+                    Path::new("start"),
+                    std::io::Error::new(ErrorKind::PermissionDenied, "denied"),
+                ));
+            }
+            match self.kernel_start {
+                Some(start) => Ok(Some(start)),
+                None => Err(PlatformError::not_supported("kernel geometry not injected")),
+            }
+        }
+
+        fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+            self.kernel_calls.fetch_add(1, Ordering::SeqCst);
+            match &self.kernel_numbers {
+                Some(numbers) => Ok(numbers.clone()),
+                None => Err(PlatformError::not_supported("enumeration not injected")),
+            }
+        }
+
+        fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+            Err(PlatformError::not_supported("not probed"))
+        }
+
+        fn verify_loop_binding(
+            &self,
+            _binding: &LoopBinding,
+            _target: &Path,
+            _expected_target: Fingerprint,
+            _offset: u64,
+            _len: u64,
+        ) -> PlatformResult<()> {
+            Err(PlatformError::not_supported("not probed"))
+        }
+
+        fn open_verified_partition(
+            &self,
+            _disk: &Path,
+            _expected_disk_rdev: Option<u64>,
+            _partition: u32,
+            _start: u64,
+            _len: u64,
+        ) -> PlatformResult<PathBuf> {
+            Err(PlatformError::not_supported("not probed"))
+        }
+
+        fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+            match self.device_error {
+                Some(kind) => Err(PlatformError::io_with_kind(
+                    Path::new("partition"),
+                    kind,
+                    "injected device lookup failure",
+                )),
+                None => Ok(PathBuf::from("/dev/sda1")),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_not_found_partition_node_becomes_absent() {
+        let missing = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+        let usage = capture_partition_usage(&missing, Path::new("/dev/sda"), 1);
+        assert!(matches!(
+            usage,
+            PartitionUsageFacts::DeviceNodeAbsent { .. }
+        ));
+        assert_eq!(missing.occupancy_calls.load(Ordering::SeqCst), 0);
+
+        let denied = PartitionProbe::new(Some(ErrorKind::PermissionDenied), false);
+        let usage = capture_partition_usage(&denied, Path::new("/dev/sda"), 1);
+        assert!(matches!(
+            usage,
+            PartitionUsageFacts::Device {
+                occupancy: Probe::Unknown { .. },
+                ..
+            }
+        ));
+        assert_eq!(denied.occupancy_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            crate::app::decide::admission::usage::admit_partition_usage(&usage),
+            Some(crate::app::decide::admission::usage::UsageBlock::Unknown(_))
+        ));
+
+        let unreadable_mount = PartitionProbe::new(Some(ErrorKind::NotFound), true);
+        let usage = capture_partition_usage(&unreadable_mount, Path::new("/dev/sda"), 1);
+        let PartitionUsageFacts::DeviceNodeAbsent { mount, .. } = usage else {
+            panic!("节点缺失应单独归类");
+        };
+        assert!(matches!(mount, Probe::Unknown { .. }));
+    }
+
+    fn block_target() -> TargetFacts {
+        TargetFacts {
+            display: "disk".to_owned(),
+            path: PathBuf::from("/dev/sda"),
+            bytes: 4096,
+            kind: TargetKind::BlockDevice,
+            sector_size: 512,
+            identity: None,
+            is_partition_node: Some(false),
+        }
+    }
+
+    fn mbr_view(
+        partitions: Vec<crate::app::observe::table::PartitionView>,
+        damage: bool,
+    ) -> TableView {
+        TableView::Mbr(crate::app::observe::table::MbrView {
+            sector_size: 512,
+            partitions,
+            damage: damage.then(|| "one invalid entry".to_owned()),
+            stamp_regions: Vec::new(),
+        })
+    }
+
+    fn gpt_view(entry_size_issue: bool, copies_diverge: bool, unadopted: bool) -> TableView {
+        let mut issues = Vec::new();
+        if entry_size_issue {
+            issues.push(diskedit_core::table::gpt::HeaderIssue::EntrySizeNotMultiple { size: 130 });
+        }
+        if copies_diverge {
+            issues.push(diskedit_core::table::gpt::HeaderIssue::CopiesDiverge);
+        }
+        TableView::Gpt(crate::app::observe::table::GptView {
+            sector_size: 512,
+            disk_guid: String::new(),
+            last_usable_lba: 0,
+            partitions: Vec::new(),
+            reserved_damaged: false,
+            needs_repair: copies_diverge,
+            issues,
+            stamp_regions: Vec::new(),
+            entry_arrays: [None, None],
+            unadopted_entries: unadopted,
+        })
+    }
+
+    fn table_partition(number: u32, base_bytes: u64) -> crate::app::observe::table::PartitionView {
+        crate::app::observe::table::PartitionView {
+            number,
+            first_lba: base_bytes / 512,
+            last_lba: base_bytes / 512,
+            type_text: String::new(),
+            name: String::new(),
+            base_bytes,
+            bytes: 512,
+            content: diskedit_core::fs::ContentKind::Unknown,
+        }
+    }
+
+    #[test]
+    fn block_devices_always_require_complete_kernel_partition_enumeration() {
+        let target = block_target();
+        let intact = mbr_view(Vec::new(), false);
+        let damaged = mbr_view(Vec::new(), true);
+
+        for view in [&intact, &damaged, &TableView::None] {
+            let probe = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+            assert!(
+                matches!(
+                    partition_facts_for_view(&probe, &target, view),
+                    Probe::Unknown { .. }
+                ),
+                "即使表完整或为 None，内核枚举失败也必须 Unknown：{view:?}"
+            );
+            assert_eq!(probe.kernel_calls.load(Ordering::SeqCst), 1);
+        }
+
+        let mut empty = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+        empty.kernel_numbers = Some(Vec::new());
+        assert!(
+            matches!(
+                partition_facts_for_view(&empty, &target, &intact),
+                Probe::Known(partitions) if partitions.is_empty()
+            ),
+            "明确的内核空枚举才是已知空集合"
+        );
+
+        let mut image = target.clone();
+        image.kind = TargetKind::File;
+        image.path = PathBuf::from("disk.img");
+        let probe = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+        let gpt_entry_size_issue = gpt_view(true, false, false);
+        let gpt_divergent = gpt_view(false, true, true);
+        let gpt_no_extra = gpt_view(false, false, false);
+        for incomplete in [&damaged, &gpt_entry_size_issue, &gpt_divergent] {
+            assert!(
+                matches!(
+                    partition_facts_for_view(&probe, &image, incomplete),
+                    Probe::Unknown { .. }
+                ),
+                "镜像损坏表、GPT EntrySize 异常或主备分歧必须 Unknown：{incomplete:?}"
+            );
+        }
+        assert_eq!(
+            probe.kernel_calls.load(Ordering::SeqCst),
+            0,
+            "镜像不得调用内核子分区枚举"
+        );
+        assert!(
+            matches!(
+                partition_facts_for_view(&probe, &image, &gpt_no_extra),
+                Probe::Known(partitions) if partitions.is_empty()
+            ),
+            "完整认证且没有额外项的 GPT 不依赖内核枚举"
+        );
+        assert_eq!(probe.kernel_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn kernel_only_partitions_are_supplemented_without_repeating_view_entries() {
+        let target = block_target();
+        let view = mbr_view(vec![table_partition(1, 2048 * 512)], false);
+        let mut probe = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+        probe.kernel_numbers = Some(vec![7, 1]);
+        probe.kernel_start = Some((1024 * 512, 2048 * 512));
+
+        let Probe::Known(facts) = partition_facts_for_view(&probe, &target, &view) else {
+            panic!("完整内核枚举应给出已知分区集合");
+        };
+        assert_eq!(
+            facts
+                .iter()
+                .map(PartitionUsageFacts::number)
+                .collect::<Vec<_>>(),
+            vec![1, 7]
+        );
+        assert_eq!(
+            probe.kernel_geometry_calls.load(Ordering::SeqCst),
+            1,
+            "视图已有的 1 号不得重复读取几何；只补采 7 号"
+        );
+    }
+
+    #[test]
+    fn incomplete_or_invalid_kernel_partition_facts_are_unknown() {
+        let target = block_target();
+        let view = TableView::None;
+
+        let cases: Vec<(&str, Vec<u32>, bool, bool)> = vec![
+            ("disappeared", vec![7], true, false),
+            ("geometry read failure", vec![7], false, true),
+            ("duplicate number", vec![7, 7], false, false),
+            ("zero number", vec![0], false, false),
+        ];
+        for (why, numbers, missing, geometry_error) in cases {
+            let mut probe = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+            probe.kernel_numbers = Some(numbers);
+            probe.kernel_start = Some((1024 * 512, 2048 * 512));
+            probe.kernel_geometry_missing = missing;
+            probe.kernel_geometry_error = geometry_error;
+            assert!(
+                matches!(
+                    partition_facts_for_view(&probe, &target, &view),
+                    Probe::Unknown { .. }
+                ),
+                "{why} 不能被当成完整分区集合"
+            );
+        }
+    }
+
+    mod handle_probe {
+        use super::*;
+
+        struct MemoryHandle(Vec<u8>);
+        impl TargetHandle for MemoryHandle {
+            fn path(&self) -> &Path {
+                Path::new("disk.img")
+            }
+
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+
+            fn kind(&self) -> TargetKind {
+                TargetKind::File
+            }
+
+            fn raw_fd(&self) -> Option<i32> {
+                None
+            }
+
+            fn sector_size(&self) -> Option<u64> {
+                None
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+                let start = usize::try_from(offset).expect("test offset fits usize");
+                let available = self.0.get(start..).unwrap_or_default();
+                let count = available.len().min(buf.len());
+                buf[..count].copy_from_slice(&available[..count]);
+                Ok(count)
+            }
+
+            fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+                Err(PlatformError::not_supported("read-only test handle"))
+            }
+
+            fn barrier(&mut self) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn refresh_partitions(&mut self) -> PlatformResult<()> {
+                Ok(())
+            }
+        }
+
+        struct HandleProbe {
+            path_calls: AtomicUsize,
+            handle_calls: AtomicUsize,
+            strong_identity: bool,
+        }
+        impl PlatformRole for HandleProbe {}
+        impl crate::platform::RecordStore for HandleProbe {
+            fn state_root(&self) -> Option<PathBuf> {
+                Some(PathBuf::from("/state"))
+            }
+
+            fn is_directory(&self, _path: &Path) -> bool {
+                true
+            }
+
+            fn list_record_entries(
+                &self,
+                _root: &Path,
+                _name: &str,
+            ) -> crate::platform::PlatformResult<crate::platform::RecordListing> {
+                unreachable!("target-scoped record capture does not scan roots")
+            }
+
+            fn read_record(
+                &self,
+                _path: &Path,
+            ) -> crate::platform::PlatformResult<crate::platform::RecordEntry> {
+                unreachable!("an identity-less target has no record directory to read")
+            }
+
+            fn write_record(
+                &self,
+                _path: &Path,
+                _bytes: &[u8],
+            ) -> crate::platform::PlatformResult<()> {
+                unreachable!("read-only capture does not write records")
+            }
+
+            fn remove_record(&self, _path: &Path) -> crate::platform::PlatformResult<()> {
+                unreachable!("read-only capture does not remove records")
+            }
+
+            fn rename_record(
+                &self,
+                _from: &Path,
+                _to: &Path,
+            ) -> crate::platform::PlatformResult<()> {
+                unreachable!("read-only capture does not rename records")
+            }
+
+            fn lock_state(
+                &self,
+                _path: &Path,
+            ) -> crate::platform::PlatformResult<Box<dyn crate::platform::StateLock>> {
+                unreachable!("read-only capture does not lock records")
+            }
+        }
+
+        impl crate::platform::OccupancyProbe for HandleProbe {
+            fn occupancy(
+                &self,
+                _path: &Path,
+            ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+                Ok(crate::platform::Occupancy::Idle)
+            }
+
+            fn minimum_content_bytes(
+                &self,
+                _path: &Path,
+            ) -> crate::platform::PlatformResult<Option<u64>> {
+                Ok(None)
+            }
+
+            fn content_occupancy_at(
+                &self,
+                _path: &Path,
+                _offset: u64,
+            ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+                Ok(crate::platform::Occupancy::Idle)
+            }
+        }
+        impl TargetIo for HandleProbe {
+            fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                self.open_target_read_only(path)
+            }
+
+            fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                Ok(Box::new(MemoryHandle(vec![0u8; 512])))
+            }
+
+            fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                self.open_target(path)
+            }
+
+            fn path_kind(&self, _path: &Path) -> TargetKind {
+                TargetKind::File
+            }
+
+            fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+                self.path_calls.fetch_add(1, Ordering::SeqCst);
+                Err(PlatformError::not_supported(
+                    "path probing must not be repeated after opening",
+                ))
+            }
+
+            fn partition_node_probe_handle(
+                &self,
+                _handle: &dyn TargetHandle,
+            ) -> PlatformResult<bool> {
+                self.handle_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+
+            fn identity(
+                &self,
+                _path: &Path,
+            ) -> PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+                if self.strong_identity {
+                    Ok(diskedit_core::fingerprint::Fingerprint::strong([0x33; 32]))
+                } else {
+                    Ok(diskedit_core::fingerprint::Fingerprint::unusable(
+                        [0x33; 32],
+                    ))
+                }
+            }
+
+            fn compare_devices(
+                &self,
+                _target: &Path,
+                _reported: &Path,
+            ) -> crate::platform::DeviceMatch {
+                crate::platform::DeviceMatch::Unknown("not compared".to_owned())
+            }
+        }
+
+        #[test]
+        fn opened_handle_topology_is_reused_without_a_second_path_probe() {
+            let platform = HandleProbe {
+                path_calls: AtomicUsize::new(0),
+                handle_calls: AtomicUsize::new(0),
+                strong_identity: true,
+            };
+            let request = Request::new(
+                TargetSpec::new("disk.img", None),
+                Command::Add(crate::app::observe::AddRequest {
+                    size: 1,
+                    start: None,
+                    align: crate::app::observe::Alignment::Default,
+                    part_number: None,
+                    name: None,
+                    type_guid: None,
+                    dry_run: true,
+                }),
+            );
+            let target = open_target(&platform, &request).expect("句柄拓扑探测应成功");
+            assert_eq!(target.is_partition_node, Some(false));
+            assert_eq!(platform.handle_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(platform.path_calls.load(Ordering::SeqCst), 0);
+            assert!(!opened_partition_node(&target).expect("已有结论"));
+        }
+
+        #[test]
+        fn identity_less_record_capture_reports_unavailable_or_unresolved_without_a_record_read() {
+            let platform = HandleProbe {
+                path_calls: AtomicUsize::new(0),
+                handle_calls: AtomicUsize::new(0),
+                strong_identity: false,
+            };
+            let target = TargetSpec::new("disk.img", None);
+            let list = Request::new(target.clone(), Command::RecordsList { root: None });
+            let snapshot = capture_records(&platform, &list).expect("记录采集本身应成功");
+            assert!(snapshot.target.identity.is_none());
+            assert_eq!(snapshot.record.directory, None);
+            assert!(snapshot.record.bytes.is_none());
+            let Decision::Refuse(crate::app::decide::Refusal::RecordUnavailable { why }) =
+                crate::app::decide::plan::records::list(&snapshot, platform.state_root())
+            else {
+                panic!("无身份的 list 必须拒绝，实际：{snapshot:?}");
+            };
+            assert!(why.contains("identity"), "{why}");
+
+            let verify = Request::new(
+                target.clone(),
+                Command::RecordsVerify {
+                    token: "0".repeat(32),
+                },
+            );
+            let snapshot = capture_records(&platform, &verify).expect("记录采集本身应成功");
+            assert!(matches!(
+                crate::app::decide::plan::records::verify(&snapshot, &"0".repeat(32)),
+                Decision::Refuse(crate::app::decide::Refusal::RecordUnavailable { .. })
+            ));
+
+            let show = Request::new(target, Command::RecordsShow);
+            let snapshot = capture_record_site(&platform, &show).expect("show 采集应成功");
+            let Decision::Report { report, .. } =
+                crate::app::decide::plan::records::show(&snapshot)
+            else {
+                panic!("无身份的 show 应给出 unresolved 报告");
+            };
+            let crate::app::decide::Report::Show(site) = report else {
+                panic!("show 必须给出现场报告");
+            };
+            assert!(matches!(
+                site.record,
+                crate::app::decide::report_value::RecordVerdict::Unresolved { .. }
+            ));
+        }
+    }
 
     #[test]
     fn a_probe_failure_with_an_alias_is_not_turned_into_an_identity() {

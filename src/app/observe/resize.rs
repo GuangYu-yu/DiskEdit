@@ -1,11 +1,13 @@
 //! `resize` 的现场：可编辑表事实、所选分区几何、占用、记录与所需外部程序的一次采集。
 //!
 //! 判定层需要"当前表长什么样""所选分区占哪几个 LBA""分区里是什么内容""哪些工具
-//! 可用"，这些事实在锁前采一次；判定只消费它们，不再读盘。
+//! 可用"，这些事实在锁前采一次；判定只消费这份快照，磁盘探测止于采集阶段。
 
 use std::path::PathBuf;
 
-use diskedit_core::fs::{ContentKind, MinSizeParse, Program, ShrinkFloor, Verb, catalog};
+use diskedit_core::fs::{
+    ContentKind, MinSizeParse, ProbeTarget, Program, ShrinkFloor, SizeParse, Verb, catalog,
+};
 
 use crate::app::lvm::{self, LvSelection, LvmError};
 use crate::platform::{
@@ -13,12 +15,14 @@ use crate::platform::{
     TargetIo, TargetKind, ToolRunner,
 };
 
+use super::content;
 use super::edit::{self, TableFacts};
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{
     CaptureError, PartitionUsageFacts, Probe, TargetFacts, capture_affected_partition,
-    capture_partition_usage, open_target, record_state,
+    capture_partition_usage, open_target, opened_partition_node, partition_facts_for_view,
+    record_state,
 };
 use super::table::{self, PartitionView, TableView};
 use super::{Command, PartitionSelector, Request, ResizeRequest, SizeSpec};
@@ -46,8 +50,14 @@ pub struct ResizeSnapshot {
     pub lvm: Option<LvmFacts>,
     /// 所选分区正在本命名空间里挂载时的在线现场；离线形态为 `None`。
     pub online: Option<OnlineFacts>,
+    /// 内核当前看到的分区起点与字节长度；只在块设备上采集，读取失败显式保留。
+    pub kernel_partition: Option<Result<Option<(u64, u64)>, String>>,
+    /// 只读探得的当前内容尺寸；仅在“表几何已满足、判断剩余内容阶段”时采集。
+    pub content_size: Option<Result<ContentSize, String>>,
     /// 所选分区的使用事实；`Device` 带挂载与活动 swap，`ImageContent` 只带内容占用。
     pub partition_usage: Option<PartitionUsageFacts>,
+    /// 整表写前必须确认的完整分区集合；包含内核表外子分区。
+    pub table_partitions: Probe<Vec<PartitionUsageFacts>>,
     /// 计划搬迁的右侧分区占用。
     pub relocation_usage: Vec<PartitionUsageFacts>,
     /// 收缩时的最小字节估算（ext 为最小块数 × 超级块块大小；ntfs 为 info 探针报的
@@ -85,6 +95,37 @@ pub struct LvmFacts {
     pub selection: Option<Result<LvSelection, LvmError>>,
     /// 缩容方向必须让出的已分配末端字节数。
     pub allocated_end: Result<u64, LvmError>,
+    /// PV 当前报表；表已达标后判断 PV 是否仍未吸收空间时使用。
+    pub current: Option<Result<LvmCurrent, LvmError>>,
+}
+
+/// 判断 PV 是否已吸收新增空间所需的当前尺寸。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LvmCurrent {
+    pub dev_size: u64,
+    pub pv_size: u64,
+    pub pv_pe_count: u64,
+}
+
+/// 只读探针得到的内容当前尺寸。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentSize {
+    /// 文件系统覆盖的字节数；按族允许一个分配单元内的取整差。
+    Filesystem { bytes: u64, unit: u64 },
+    /// PV 的 `pv_size` 与 extent 数；`dev_size` 用于识别内核/设备是否已扩大。
+    Pv(LvmCurrent),
+    /// swap 没有尺寸回读出口；不能据此宣称内容阶段已完成。
+    Unverifiable,
+}
+
+impl ResizeRequest {
+    /// 未携带显式终点的裸 `grow`。
+    ///
+    /// 同时检查 `end` 与 `grow_to_end`：即使调用方绕过解析器构造出混合字段，
+    /// 也不能把 `--grow-to-end` 误归为普通裸 `grow`。
+    pub fn is_plain_grow(&self) -> bool {
+        self.end.is_none() && !self.grow_to_end && self.size.as_ref() == Some(&SizeSpec::Grow)
+    }
 }
 
 /// 采集一次 `resize` 现场。
@@ -112,14 +153,15 @@ pub fn capture_resize<
         })?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
-    let is_partition_node = platform.is_partition_node(&target.path);
+    let is_partition_node = opened_partition_node(&target)?;
     let sector_size = view.sector_size().unwrap_or(target.sector_size);
-    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size)?;
+    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
     let facts = match &view {
-        TableView::Gpt(_) => Some(edit::capture_gpt(
+        TableView::Gpt(_) => Some(edit::capture_gpt_view(
             handle.as_ref(),
             target.bytes,
             sector_size,
+            Some(&view),
         )?),
         TableView::Mbr(_) => Some(edit::capture_mbr(
             handle.as_ref(),
@@ -152,11 +194,12 @@ pub fn capture_resize<
     };
     // 设备形态：所选分区的挂载、swap 与 holders 都要在锁前如实采集。任何一项读不到
     // 都是 `Unknown`，不折叠成"未挂载/空闲"；整盘占用看不到分区级的 dm 持有者，所以
-    // 不再按"内容是否识别为 PV"决定要不要探分区，而是只要选中就探。镜像形态没有
+    // 只要分区被选中就探测，与"内容是否识别为 PV"无关。镜像形态没有
     // 设备节点，按分区起点读内容，才能看见多设备成员。
     let partition_usage = selected.as_ref().and_then(|partition| {
         capture_affected_partition(platform, &target, partition.number, partition.base_bytes)
     });
+    let table_partitions = partition_facts_for_view(platform, &target, &view);
     let relocation_usage = match (&selected, resize.allow_move) {
         (Some(selected), true) => view
             .partitions()
@@ -225,6 +268,43 @@ pub fn capture_resize<
         )),
         _ => None,
     };
+    let kernel_partition = match (&selected, target.kind, &online) {
+        (Some(partition), TargetKind::BlockDevice, _) | (Some(partition), _, Some(_)) => Some(
+            platform
+                .kernel_partition(&target.path, partition.number)
+                .map_err(|error| error.to_string()),
+        ),
+        _ => None,
+    };
+    let content_size = if resize.fs_only {
+        None
+    } else if let Some(partition) = &selected {
+        let requested_end = requested_end_for_probe(resize, partition, target.sector_size);
+        content_probe_needed(
+            requested_end,
+            resize,
+            partition,
+            ContentProbeTable {
+                view: &view,
+                target_bytes: target.bytes,
+                sector_size,
+            },
+            &prior,
+            kernel_partition.as_ref(),
+        )
+        .then(|| {
+            capture_content_size(
+                platform,
+                &target,
+                partition,
+                &tools,
+                lvm.as_ref(),
+                online.as_ref(),
+            )
+        })
+    } else {
+        None
+    };
     let min_bytes = offline_min_bytes(
         platform,
         &target,
@@ -251,7 +331,10 @@ pub fn capture_resize<
         tools,
         lvm,
         online,
+        kernel_partition,
+        content_size,
         partition_usage,
+        table_partitions,
         relocation_usage,
         min_bytes,
     })
@@ -306,12 +389,13 @@ fn capture_mounted<
     let record = record_state(platform, &target)?;
     let prior = prior_state(&record);
     let sector_size = view.sector_size().unwrap_or(target.sector_size);
-    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size)?;
+    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
     let table_facts = match &view {
-        TableView::Gpt(_) => Some(edit::capture_gpt(
+        TableView::Gpt(_) => Some(edit::capture_gpt_view(
             handle.as_ref(),
             target.bytes,
             sector_size,
+            Some(&view),
         )?),
         TableView::Mbr(_) => Some(edit::capture_mbr(
             handle.as_ref(),
@@ -329,9 +413,10 @@ fn capture_mounted<
         .map(|program| (program, platform.tool_available(program)))
         .collect();
     // 在线形态：目标就是用户已挂载的挂载点，占用闸改由在线前置处理；这里仍如实
-    // 探测整盘占用与分区级使用，读不到就是 `Unknown`，不再硬编码成空闲。
+    // 探测整盘占用与分区级使用，读不到就是 `Unknown`，空闲只由明确的探测结果给出。
     let occupancy = platform.occupancy(&target.path)?;
     let partition_usage = Some(capture_partition_usage(platform, &target.path, number));
+    let table_partitions = partition_facts_for_view(platform, &target, &view);
     let online = match partition_usage.as_ref().and_then(|usage| usage.mount()) {
         Some(Probe::Known(PartitionMount::Here { mount_point })) => Some(OnlineFacts {
             mount_point: mount_point.clone(),
@@ -347,6 +432,42 @@ fn capture_mounted<
             | Probe::Unknown { .. },
         )
         | None => None,
+    };
+    let kernel_partition = selected.as_ref().map(|partition| {
+        platform
+            .kernel_partition(&target.path, partition.number)
+            .map_err(|error| error.to_string())
+    });
+    let Command::Resize(resize) = request.command() else {
+        return Err(CaptureError::Unreadable {
+            why: "capture_mounted reached for a different command".to_owned(),
+        });
+    };
+    let content_size = match (&selected, online.as_ref()) {
+        (Some(partition), Some(online))
+            if content_probe_needed(
+                requested_end_for_probe(resize, partition, target.sector_size),
+                resize,
+                partition,
+                ContentProbeTable {
+                    view: &view,
+                    target_bytes: target.bytes,
+                    sector_size,
+                },
+                &prior,
+                kernel_partition.as_ref(),
+            ) =>
+        {
+            Some(capture_content_size(
+                platform,
+                &target,
+                partition,
+                &tools,
+                None,
+                Some(online),
+            ))
+        }
+        _ => None,
     };
     Ok(ResizeSnapshot {
         target: TargetFacts {
@@ -366,7 +487,10 @@ fn capture_mounted<
         tools,
         lvm: None,
         online,
+        kernel_partition,
+        content_size,
         partition_usage,
+        table_partitions,
         relocation_usage: Vec::new(),
         min_bytes: None,
     })
@@ -394,7 +518,8 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
         ));
         return LvmFacts {
             selection: grow_lv.then(|| Err(error.clone())),
-            allocated_end: Err(error),
+            allocated_end: Err(error.clone()),
+            current: Some(Err(error)),
         };
     }
     let start = partition.first_lba.saturating_mul(target.sector_size);
@@ -416,7 +541,8 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
         Err(error) => {
             return LvmFacts {
                 selection: grow_lv.then(|| Err(error.clone())),
-                allocated_end: Err(error),
+                allocated_end: Err(error.clone()),
+                current: Some(Err(error)),
             };
         }
     };
@@ -424,12 +550,24 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
         let error = LvmError::Failed("the partition device path is not valid UTF-8".to_owned());
         return LvmFacts {
             selection: grow_lv.then(|| Err(error.clone())),
-            allocated_end: Err(error),
+            allocated_end: Err(error.clone()),
+            current: Some(Err(error)),
         };
     };
+    let report = lvm::pv_size_report(platform, device);
+    let allocated_end = match &report {
+        Ok(report) => lvm::pv_allocated_end_from_report(platform, device, report),
+        Err(error) => Err(error.clone()),
+    };
+    let current = Some(report.map(|report| LvmCurrent {
+        dev_size: report.dev_size,
+        pv_size: report.pv_size,
+        pv_pe_count: report.pv_pe_count,
+    }));
     LvmFacts {
         selection: grow_lv.then(|| lvm::select_lv(platform, device, want_lv)),
-        allocated_end: lvm::pv_allocated_end_bytes(platform, device),
+        allocated_end,
+        current,
     }
 }
 
@@ -665,6 +803,211 @@ fn leading_number(text: &str, prefix: &str) -> Option<u64> {
             digits.parse().ok()
         }
     })
+}
+
+struct ContentProbeTable<'a> {
+    view: &'a TableView,
+    target_bytes: u64,
+    sector_size: u64,
+}
+
+/// 是否可能已经进入“表几何满足、剩余内容待完成”的现场。
+///
+/// 显式目标只在不短于当前末端时需要内容尺寸；普通仍有右侧空间的 grow 不增加
+/// 探针。裸 grow/grow-to-end 的目标末端是动态的，因此用当前表右侧直接空间、
+/// 已有记录或内核几何已变化作为补采信号；这些信号只决定是否只读探测，不授权
+/// 写计划，最终方向、准入与摘要仍由判定层核对。
+///
+/// 无记录的纯 `SizeSpec::Grow` 在表终点不变时仍走原 TableEdit 拒绝，不需要为
+/// 该路径补采内容尺寸；`grow_to_end` 与已有记录仍需探测表后剩余阶段。
+fn content_probe_needed(
+    requested_end: Option<u64>,
+    resize: &ResizeRequest,
+    partition: &PartitionView,
+    table: ContentProbeTable<'_>,
+    prior: &PriorState,
+    kernel_partition: Option<&Result<Option<(u64, u64)>, String>>,
+) -> bool {
+    if requested_end.is_some_and(|end| end >= partition.last_lba) {
+        return true;
+    }
+    if matches!(prior, PriorState::Absent) && resize.is_plain_grow() {
+        return false;
+    }
+    let bare_grow = resize.size.as_ref() == Some(&SizeSpec::Grow) || resize.grow_to_end;
+    if !bare_grow {
+        return false;
+    }
+    let has_prior = !matches!(prior, PriorState::Absent);
+    let ContentProbeTable {
+        view,
+        target_bytes,
+        sector_size,
+    } = table;
+    let last_usable = match view {
+        TableView::Gpt(gpt) => Some(gpt.last_usable_lba),
+        // MBR 主分区可写到容器末端；扩展链的精确上界由判定层的可编辑表复核。
+        TableView::Mbr(_) => target_bytes
+            .checked_div(sector_size)
+            .and_then(|sectors| sectors.checked_sub(1)),
+        TableView::None | TableView::Damaged { .. } => None,
+    };
+    let no_direct_free = last_usable.is_some_and(|last| {
+        if partition.last_lba >= last {
+            return true;
+        }
+        view.partitions()
+            .iter()
+            .filter(|other| other.first_lba > partition.last_lba)
+            .any(|other| other.first_lba <= partition.last_lba + 1)
+    });
+    let kernel_changed = kernel_partition.is_some_and(|observed| {
+        matches!(observed, Ok(Some((start, len))) if *start == partition.base_bytes && *len != partition.bytes)
+    });
+    has_prior || no_direct_free || kernel_changed
+}
+
+fn requested_end_for_probe(
+    resize: &ResizeRequest,
+    partition: &PartitionView,
+    sector: u64,
+) -> Option<u64> {
+    if resize.grow_to_end {
+        return None;
+    }
+    if let Some(end) = resize.end {
+        return Some(end);
+    }
+    let size = resize.size.as_ref()?;
+    let bytes = match size {
+        SizeSpec::Grow => return None,
+        SizeSpec::Absolute(bytes) => *bytes,
+        SizeSpec::Delta { grow, bytes } => {
+            if *grow {
+                partition.bytes.checked_add(*bytes)?
+            } else {
+                partition.bytes.checked_sub(*bytes)?
+            }
+        }
+        SizeSpec::Percent { grow, num, denom } => {
+            let raw = (partition.bytes as u128)
+                .checked_mul(*num as u128)
+                .and_then(|value| value.checked_div(100u128 * *denom as u128))?
+                as u64;
+            let delta =
+                raw / diskedit_core::geometry::units::MIB * diskedit_core::geometry::units::MIB;
+            if *grow {
+                partition.bytes.checked_add(delta)?
+            } else {
+                partition.bytes.checked_sub(delta)?
+            }
+        }
+    };
+    // 末端 LBA 允许字节数落在扇区中间：向下取整得到最后一个完整扇区。
+    let sector = diskedit_core::geometry::SectorSize::new(sector).ok()?;
+    let sectors = diskedit_core::geometry::sectors_floor(bytes, sector);
+    partition.first_lba.checked_add(sectors)?.checked_sub(1)
+}
+
+/// 采集剩余内容阶段所需的当前尺寸。设备定位或探针失败都保留为 `Err`。
+fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe + ?Sized>(
+    platform: &P,
+    target: &TargetFacts,
+    partition: &PartitionView,
+    tools: &[(Program, bool)],
+    lvm: Option<&LvmFacts>,
+    online: Option<&OnlineFacts>,
+) -> Result<ContentSize, String> {
+    if partition.content == ContentKind::Lvm2Pv {
+        let current = lvm
+            .and_then(|facts| facts.current.as_ref())
+            .ok_or_else(|| "the LVM PV facts were not captured".to_owned())?;
+        return current
+            .clone()
+            .map(ContentSize::Pv)
+            .map_err(|error| error.to_string());
+    }
+    let Some(filesystem) = partition.content.filesystem() else {
+        return Ok(ContentSize::Unverifiable);
+    };
+    let profile = catalog::profile(partition.content);
+    let Some((program, flags, parse, probe_target)) = profile.size_readback.probe() else {
+        return Ok(ContentSize::Unverifiable);
+    };
+    if !tools
+        .iter()
+        .any(|(known, available)| *known == program && *available)
+    {
+        return Err(format!("{} is unavailable", platform.tool_name(program)));
+    }
+    let device = if probe_target == ProbeTarget::Device {
+        Some(
+            probe_device(platform, target, partition)
+                .map_err(|why| format!("cannot locate partition #{}: {why}", partition.number))?,
+        )
+    } else {
+        None
+    };
+    let probe_path = match probe_target {
+        ProbeTarget::Device => device.expect("设备探针已建立").path().to_owned(),
+        ProbeTarget::MountPoint => online
+            .map(|facts| facts.mount_point.display().to_string())
+            .ok_or_else(|| {
+                format!(
+                    "the {} size probe for partition #{} requires its mount point",
+                    filesystem.as_str(),
+                    partition.number
+                )
+            })?,
+    };
+    let mut args = flags
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .collect::<Vec<_>>();
+    args.push(probe_path);
+    let run = platform
+        .run(program, &args, crate::platform::TOOL_DEADLINE)
+        .map_err(|error| error.to_string())?;
+    if !run.succeeded() {
+        return Err(format!(
+            "{} {}: {}",
+            platform.tool_name(program),
+            run.outcome_text(),
+            run.stderr.trim()
+        ));
+    }
+    let (bytes, unit) = match parse {
+        SizeParse::ExtGeometry | SizeParse::XfsDataGeometry => {
+            let (blocks, unit) = if parse == SizeParse::ExtGeometry {
+                content::ext_geometry(&run.stdout)
+            } else {
+                content::xfs_geometry(&run.stdout)
+            }
+            .ok_or_else(|| "the filesystem probe did not report its geometry".to_owned())?;
+            (
+                blocks
+                    .checked_mul(unit)
+                    .ok_or_else(|| "the filesystem size overflows".to_owned())?,
+                unit,
+            )
+        }
+        SizeParse::BtrfsSuperblock => {
+            let bytes = content::leading_field(&run.stdout, "total_bytes")
+                .ok_or_else(|| "the btrfs probe did not report total_bytes".to_owned())?;
+            let unit = content::leading_field(&run.stdout, "sectorsize")
+                .ok_or_else(|| "the btrfs probe did not report sectorsize".to_owned())?
+                .max(1);
+            (bytes, unit)
+        }
+        SizeParse::NtfsVolume => {
+            let bytes = content::ntfs_current_size(&run.stdout)
+                .ok_or_else(|| "the NTFS probe did not report Current volume size".to_owned())?;
+            let unit = content::ntfs_cluster_size(&run.stdout)
+                .ok_or_else(|| "the NTFS probe did not report its cluster size".to_owned())?;
+            (bytes, unit)
+        }
+    };
+    Ok(ContentSize::Filesystem { bytes, unit })
 }
 
 fn resolve(view: &TableView, selector: PartitionSelector) -> Option<&PartitionView> {

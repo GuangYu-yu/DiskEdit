@@ -12,13 +12,16 @@ pub(super) fn wipe(channel: &mut WriteChannel<'_>, ranges: &[(u64, u64)]) -> Res
         let mut at = 0;
         while at < len {
             let take = (len - at).min(WIPE_CHUNK as u64);
+            let take_usize = usize::try_from(take).map_err(|_| {
+                ExecError::InvalidPlan("an erase chunk does not fit this platform".to_owned())
+            })?;
             let region = Region::sized(offset + at, take).map_err(|_| {
                 ExecError::InvalidPlan("an erase range does not fit the partition".to_owned())
             })?;
-            channel.write(region, &zeros[..take as usize])?;
+            channel.write(region, &zeros[..take_usize])?;
             at += take;
         }
-        channel.barrier()?;
+        channel.finish()?;
     }
     Ok(())
 }

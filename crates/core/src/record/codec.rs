@@ -1,11 +1,11 @@
-//! 记录的整体编解码：头、载荷前缀与帧序列。
+//! 记录的整体编解码：头、载荷与帧序列。
 //!
-//! 头部声明的长度与 CRC 只认证载荷前缀；前缀之后可以继续追加帧，每帧自带 CRC
-//! 与连续序号。边界因此是明确的：载荷 CRC 不覆盖追加帧，任何追加帧都由
-//! [`Frame::parse`] 逐帧校验自己的 CRC，损坏帧不会被当成完整帧接受。`decode` 要求记录
-//! 完整，末尾不足一帧的残片报 [`RecordError::IncompleteTail`]；`decode_prefix` 解码到
-//! 最后一个完整帧并报告其后的残尾字节数。残尾是否可续由恢复层按记录类型判定，见
-//! [`mod@super::recover`]。
+//! 当前写者经头部声明的长度与 CRC 覆盖 [`encode`] 写入的全部帧，并整文件替换
+//! 记录。头长度只覆盖初始前缀的记录按声明前缀及其后的完整帧解析：声明长度之后的
+//! 完整帧由 [`Frame::parse`] 逐帧校验自己的 CRC，损坏帧不会被当成完整帧接受。
+//! `decode` 要求记录完整，末尾不足一帧的残片报
+//! [`RecordError::IncompleteTail`]；`decode_prefix` 解码到最后一个完整帧并报告其后的
+//! 残尾字节数。残尾是否可续由恢复层按记录类型判定，见 [`mod@super::recover`]。
 
 use super::frame::{Frame, FrameError};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
@@ -58,6 +58,8 @@ pub enum RecordError {
     ReservedFrameFlags(u8),
     /// 终态帧之后仍有帧。
     FramesAfterTerminal,
+    /// 帧数超出 `u32` 序号空间。
+    TooManyFrames,
     /// 意图长度超出 `u16`。
     IntentTooLong,
     /// 区间数超出 `u16`。
@@ -103,6 +105,9 @@ impl std::fmt::Display for RecordError {
                 write!(f, "record frame flags {flags:#04x} carry undefined bits")
             }
             Self::FramesAfterTerminal => f.write_str("record continues after a terminal frame"),
+            Self::TooManyFrames => {
+                f.write_str("record has more frames than the sequence can address")
+            }
             Self::IntentTooLong => f.write_str("record intent text is too long"),
             Self::TooManyRegions => f.write_str("record frame declares too many regions"),
             Self::PreimageLengthMismatch => {
@@ -152,10 +157,9 @@ impl From<FrameError> for RecordError {
     }
 }
 
-/// 编码一份记录的前缀。载荷超过上限或帧字段越界时返回错误。
-///
-/// 前缀之后的帧用 [`encode_frame`] 逐帧追加，不重写头部。
+/// 编码一份完整记录。载荷超过上限、帧序列不合法或帧字段越界时返回错误。
 pub fn encode(body: &RecordBody, frames: &[Frame]) -> Result<Vec<u8>, RecordError> {
+    validate_sequence(frames)?;
     let mut payload = Vec::new();
     encode_body(body, &mut payload);
     for frame in frames {
@@ -169,7 +173,7 @@ pub fn encode(body: &RecordBody, frames: &[Frame]) -> Result<Vec<u8>, RecordErro
     Ok(out)
 }
 
-/// 编码单帧，供追加写入使用；帧字段越界时返回错误。
+/// 编码单帧，供构造头长度只覆盖初始前缀的记录样本与帧级测试；帧字段越界时返回错误。
 pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, RecordError> {
     let mut out = Vec::new();
     frame.encode_into(&mut out)?;
@@ -194,8 +198,8 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
 
 /// 解码到最后一个完整帧，并报告其后的残尾字节数。
 ///
-/// 供需要续跑追加式检查点的调用方使用：载荷前缀、每个完整帧的 CRC 与序号仍要
-/// 成立；末尾不足一帧的残片只计为 `trailing`，不当作错误。
+/// 头长度只覆盖初始前缀的记录也按实际字节逐帧解析；每个完整帧的 CRC 与序号都要
+/// 成立。末尾不足一帧的残片只计为 `trailing`，不当作错误。
 pub fn decode_prefix(bytes: &[u8]) -> Result<DecodedPrefix, RecordError> {
     let header = RecordHeader::parse(bytes)?;
     let available = &bytes[HEADER_LEN..];
@@ -204,9 +208,9 @@ pub fn decode_prefix(bytes: &[u8]) -> Result<DecodedPrefix, RecordError> {
         return Err(RecordError::IncompletePrefix);
     }
     if available.len() > MAX_PAYLOAD_BYTES as usize {
-        return Err(RecordError::PayloadTooLarge(
-            u32::try_from(available.len()).unwrap_or(u32::MAX),
-        ));
+        let declared = u32::try_from(available.len())
+            .map_err(|_| RecordError::PayloadTooLarge(MAX_PAYLOAD_BYTES))?;
+        return Err(RecordError::PayloadTooLarge(declared));
     }
     if crc32(&available[..declared]) != header.payload_crc {
         return Err(RecordError::PayloadCrcMismatch);
@@ -217,11 +221,7 @@ pub fn decode_prefix(bytes: &[u8]) -> Result<DecodedPrefix, RecordError> {
     while offset < available.len() {
         match Frame::parse(&available[offset..]) {
             Ok((frame, used)) => {
-                check_sequence(&frames, &frame)?;
-                if frames.last().is_some_and(|prev| prev.kind.is_terminal()) {
-                    return Err(RecordError::FramesAfterTerminal);
-                }
-                frames.push(frame);
+                push_frame(&mut frames, frame)?;
                 offset += used;
             }
             Err(FrameError::Incomplete) => break,
@@ -285,14 +285,35 @@ pub fn decode_body(payload: &[u8]) -> Result<RecordBody, RecordError> {
     })
 }
 
-/// 帧序号必须从 0 起连续。
-pub fn check_sequence(frames: &[Frame], frame: &Frame) -> Result<(), RecordError> {
-    let expected = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+/// 校验下一帧能否接入现有序列；序号从 0 起连续，终态帧之后不得再有帧。
+fn check_next(frames: &[Frame], frame: &Frame) -> Result<(), RecordError> {
+    let expected = u32::try_from(frames.len()).map_err(|_| RecordError::TooManyFrames)?;
     if frame.seq != expected {
         return Err(RecordError::FrameSequence {
             expected,
             actual: frame.seq,
         });
+    }
+    if frames
+        .last()
+        .is_some_and(|previous| previous.kind.is_terminal())
+    {
+        return Err(RecordError::FramesAfterTerminal);
+    }
+    Ok(())
+}
+
+/// 把一帧接入序列并完成连续性与终态检查。
+pub fn push_frame(frames: &mut Vec<Frame>, frame: Frame) -> Result<(), RecordError> {
+    check_next(frames, &frame)?;
+    frames.push(frame);
+    Ok(())
+}
+
+/// 校验完整帧序列；编码前逐帧经过与解码相同的判据。
+fn validate_sequence(frames: &[Frame]) -> Result<(), RecordError> {
+    for (index, frame) in frames.iter().enumerate() {
+        check_next(&frames[..index], frame)?;
     }
     Ok(())
 }
@@ -394,8 +415,25 @@ mod tests {
     }
 
     #[test]
+    fn encode_rejects_invalid_frame_sequences() {
+        assert!(matches!(
+            encode(&body(), &[frame(1)]),
+            Err(RecordError::FrameSequence {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        let frames = [frame(0), frame(1), frame(2), frame(3)];
+        assert!(matches!(
+            encode(&body(), &frames),
+            Err(RecordError::FramesAfterTerminal)
+        ));
+    }
+
+    #[test]
     fn frame_sequence_must_be_contiguous() {
-        let bytes = encode(&body(), &[frame(1)]).expect("编码应成立");
+        let mut bytes = encode(&body(), &[]).expect("编码应成立");
+        bytes.extend_from_slice(&encode_frame(&frame(1)).expect("编码应成立"));
         assert!(matches!(
             decode(&bytes),
             Err(RecordError::FrameSequence {
@@ -407,11 +445,46 @@ mod tests {
 
     #[test]
     fn frames_after_a_terminal_frame_are_rejected() {
-        let bytes = encode(&body(), &[frame(0), frame(1), frame(2), frame(3)]).expect("编码应成立");
+        let frames = [frame(0), frame(1), frame(2), frame(3)];
+        let mut bytes = encode(&body(), &frames[..3]).expect("编码应成立");
+        bytes.extend_from_slice(&encode_frame(&frames[3]).expect("编码应成立"));
         assert!(matches!(
             decode(&bytes),
             Err(RecordError::FramesAfterTerminal)
         ));
+    }
+
+    #[test]
+    fn a_declared_prefix_and_appended_frames_form_one_decoded_sequence() {
+        let intent = Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: b"step".to_vec(),
+            regions: Vec::new(),
+        };
+        let preimage = frame(1);
+        let progress = Frame {
+            seq: 2,
+            kind: FrameKind::Progress,
+            completed: true,
+            irreversible: true,
+            intent: Vec::new(),
+            regions: Vec::new(),
+        };
+        let mut bytes =
+            encode(&body(), &[intent.clone(), preimage.clone()]).expect("初始前缀应编码");
+        bytes.extend_from_slice(&encode_frame(&progress).expect("追加帧应编码"));
+
+        let decoded = decode(&bytes).expect("完整记录应可严格解码");
+        assert_eq!(
+            decoded.frames,
+            vec![intent.clone(), preimage.clone(), progress]
+        );
+        let prefix = decode_prefix(&bytes).expect("前缀解码应成立");
+        assert_eq!(prefix.frames, decoded.frames);
+        assert_eq!(prefix.trailing, 0);
     }
 
     #[test]
@@ -460,8 +533,9 @@ mod tests {
 
     #[test]
     fn a_corrupt_byte_inside_an_appended_frame_is_caught_by_its_own_crc() {
-        // 载荷 CRC 只认证到头部声明的长度为止；追加帧不在其覆盖范围内。追加帧
-        // 仍由自带的 CRC 逐帧保护：改动帧内部（而不是尾部 CRC 字段）同样会被发现。
+        // 旧追加格式的载荷 CRC 只认证到头部声明的长度；声明长度之后的帧不在其
+        // 覆盖范围内，但仍由自带的 CRC 逐帧保护：改动帧内部（而不是尾部 CRC
+        // 字段）同样会被发现。
         let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
         let mut appended = encode_frame(&frame(1)).expect("编码应成立");
         let interior = appended.len() - 8;

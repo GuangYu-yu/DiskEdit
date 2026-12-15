@@ -6,6 +6,72 @@
 use super::GeometryError;
 use super::sector::SectorSize;
 
+/// 字节数不能无损换算成指定单位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArithmeticError {
+    /// 单位为零，不能作除数。
+    ZeroUnit,
+    /// 扇区尺寸不在几何允许集合内。
+    UnsupportedSectorSize(u64),
+    /// 字节数不是单位的整数倍。
+    UnalignedBytes { bytes: u64, unit: u64 },
+    /// 乘法越过 `u64` 上界。
+    Overflow,
+}
+
+impl std::fmt::Display for ArithmeticError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroUnit => f.write_str("byte unit is zero"),
+            Self::UnsupportedSectorSize(size) => {
+                write!(f, "unsupported logical sector size {size}")
+            }
+            Self::UnalignedBytes { bytes, unit } => {
+                write!(f, "{bytes} bytes is not a multiple of {unit}")
+            }
+            Self::Overflow => f.write_str("byte offset overflows u64"),
+        }
+    }
+}
+
+impl std::error::Error for ArithmeticError {}
+
+impl From<GeometryError> for ArithmeticError {
+    fn from(error: GeometryError) -> Self {
+        match error {
+            GeometryError::ZeroSectorSize | GeometryError::MisalignedPowerOfTwo(0) => {
+                Self::ZeroUnit
+            }
+            GeometryError::UnsupportedSectorSize(size) => Self::UnsupportedSectorSize(size),
+            GeometryError::MisalignedPowerOfTwo(_) | GeometryError::Overflow => Self::Overflow,
+        }
+    }
+}
+
+/// 要求 `bytes` 是 `unit` 的整数倍，返回精确单位数；绝不截断余数。
+pub fn bytes_to_units_exact(bytes: u64, unit: u64) -> Result<u64, ArithmeticError> {
+    if unit == 0 {
+        return Err(ArithmeticError::ZeroUnit);
+    }
+    if !bytes.is_multiple_of(unit) {
+        return Err(ArithmeticError::UnalignedBytes { bytes, unit });
+    }
+    Ok(bytes / unit)
+}
+
+/// 字节数精确换算为扇区数。
+pub fn bytes_to_sectors_exact(bytes: u64, sector: u64) -> Result<u64, ArithmeticError> {
+    bytes_to_units_exact(bytes, sector)
+}
+
+/// LBA 换算成字节偏移，并检查乘法溢出。
+pub fn lba_byte_offset(lba: u64, sector: u64) -> Result<u64, ArithmeticError> {
+    if sector == 0 {
+        return Err(ArithmeticError::ZeroUnit);
+    }
+    lba.checked_mul(sector).ok_or(ArithmeticError::Overflow)
+}
+
 pub const KIB: u64 = 1024;
 pub const MIB: u64 = KIB * 1024;
 pub const GIB: u64 = MIB * 1024;
@@ -98,6 +164,29 @@ mod tests {
         assert_eq!(floor_to_sector(511, s), 0);
         assert_eq!(floor_to_sector(512, s), 512);
         assert_eq!(floor_to_sector(1025, s), 1024);
+    }
+
+    #[test]
+    fn exact_conversions_refuse_remainders_zero_units_and_overflow() {
+        assert_eq!(bytes_to_sectors_exact(1024, 512), Ok(2));
+        assert_eq!(
+            bytes_to_sectors_exact(1023, 512),
+            Err(ArithmeticError::UnalignedBytes {
+                bytes: 1023,
+                unit: 512
+            })
+        );
+        assert_eq!(bytes_to_sectors_exact(0, 512), Ok(0));
+        assert_eq!(
+            bytes_to_sectors_exact(512, 0),
+            Err(ArithmeticError::ZeroUnit)
+        );
+        assert_eq!(lba_byte_offset(2048, 512), Ok(1 << 20));
+        assert_eq!(
+            lba_byte_offset(u64::MAX, 512),
+            Err(ArithmeticError::Overflow)
+        );
+        assert_eq!(lba_byte_offset(0, 0), Err(ArithmeticError::ZeroUnit));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::app::observe::{Command, FilesystemSnapshot, Request, ResizeRequest, S
 
 use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
 use super::super::super::report_value::{Report, ResizePreview};
-use super::super::super::{Decision, Plan, Refusal};
+use super::super::super::{Decision, Refusal};
 
 use super::table::{EndContext, editable, free_right, resolve_end, table_step};
 use crate::app::decide::command::filesystem as command_fs;
@@ -47,8 +47,8 @@ pub(super) fn filesystem_step(
     if !grow && !shrink {
         return Ok(None);
     }
-    // swap 没有原地 resize：新尺寸只有按盘上的新分区重建才生效（旧 `resize` 收尾
-    // 的换区重建）。收缩没有对应能力，按目录里的不支持理由拒绝。
+    // swap 没有原地 resize：新尺寸只有按盘上的新分区重建才生效；这里安排表提交后的
+    // 换区重建。收缩没有对应能力，按目录里的不支持理由拒绝。
     if content == ContentKind::Swap {
         let verb = if shrink { Verb::Shrink } else { Verb::Grow };
         let profile = catalog::profile(content);
@@ -113,7 +113,15 @@ pub(super) fn filesystem_step(
     let verb = if shrink { Verb::Shrink } else { Verb::Grow };
     let profile = catalog::profile(content);
     match profile.support(verb) {
-        Support::Tools(_) => {
+        Support::Tools(steps) => {
+            for step in steps {
+                step.validate_size_args(geometry.new_bytes)
+                    .map_err(|error| Refusal::GeometryUnknown {
+                        why: format!(
+                            "the filesystem target size cannot be passed exactly: {error}"
+                        ),
+                    })?;
+            }
             for program in profile.required_programs(verb) {
                 if !tools
                     .iter()
@@ -249,6 +257,19 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(end) => end,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    if let Some(refusal) = super::resume::filesystem_exceeds_current(snapshot, current) {
+        return Decision::Refuse(refusal);
+    }
+    if new_end == old_end && super::resume::enter_content_resume(snapshot, resize, free == 0) {
+        let geometry = FsGeometry {
+            number,
+            start_lba: start,
+            old_bytes: current,
+            new_bytes: current,
+            sector,
+        };
+        return super::resume::grow_remaining(snapshot, resize, identity, geometry, "online: ");
+    }
     let shrink = new_end < old_end;
     if new_end == old_end {
         if resize.size.as_ref() == Some(&SizeSpec::Grow) {
@@ -259,6 +280,9 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
                       fill the filesystem with `resize <mountpoint> --fs-only`)"
                         .to_owned(),
             });
+        }
+        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+            return decision;
         }
         return Decision::Unchanged {
             note: format!("partition #{number} is already {current} bytes — nothing to do"),
@@ -311,6 +335,18 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(bytes) => bytes,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    let size_step = if shrink {
+        catalog::online_shrink(partition.content)
+    } else {
+        catalog::online_grow(partition.content).step()
+    };
+    if let Some(step) = size_step
+        && let Err(error) = step.validate_size_args(bytes)
+    {
+        return Decision::Refuse(Refusal::GeometryUnknown {
+            why: format!("the filesystem target size cannot be passed exactly: {error}"),
+        });
+    }
     let start_bytes = lba_bytes(start, sector).ok_or_else(|| Refusal::GeometryUnknown {
         why: "the partition start overflows the byte offset".to_owned(),
     });
@@ -347,7 +383,10 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         },
         Vec::new(),
     );
-    let fs_region = match super::super::super::region_of_span(start_bytes, bytes) {
+    // 收缩工具启动前内核仍是旧分区长度；只有 grow 的内容步骤排在 BLKPG 之后，
+    // 其授权区间才使用新长度。
+    let device_len = if shrink { current } else { bytes };
+    let fs_region = match super::super::super::region_of_span(start_bytes, device_len) {
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -382,7 +421,7 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
     } else {
         vec![table_step, refresh, filesystem_step]
     };
-    let plan = match Plan::write(steps, identity, snapshot.stamp) {
+    let plan = match super::write_plan(snapshot, steps, identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -536,7 +575,7 @@ pub(super) fn fs_offline(snapshot: &FilesystemSnapshot) -> Decision {
     );
     command_fs::finish(
         snapshot,
-        Plan::write(vec![step], identity, snapshot.stamp),
+        command_fs::write_plan(snapshot, vec![step], identity, snapshot.stamp),
         format!(
             "resized the filesystem on partition #{} (verify with: diskedit layout {})",
             partition.number, snapshot.target.display
@@ -616,6 +655,13 @@ pub(super) fn filesystem_online(
             });
         }
     }
+    if let Some(step) = catalog::online_grow(content).step()
+        && let Err(error) = step.validate_size_args(selected.bytes)
+    {
+        return Decision::Refuse(Refusal::GeometryUnknown {
+            why: format!("the filesystem target size cannot be passed exactly: {error}"),
+        });
+    }
     if let Some((program, _)) = snapshot.tools.iter().find(|(_, available)| !available) {
         return Decision::Refuse(Refusal::ToolMissing { program: *program });
     }
@@ -645,7 +691,7 @@ pub(super) fn filesystem_online(
     );
     command_fs::finish(
         snapshot,
-        Plan::write(vec![step], identity, snapshot.stamp),
+        command_fs::write_plan(snapshot, vec![step], identity, snapshot.stamp),
         format!("resized the filesystem on partition #{number} through its mounted volume"),
     )
 }
@@ -683,6 +729,8 @@ mod tests {
                 bytes: 4096,
                 content,
             }],
+            damage: None,
+            stamp_regions: Vec::new(),
         });
         FilesystemSnapshot {
             target: TargetFacts {
@@ -692,6 +740,7 @@ mod tests {
                 kind: TargetKind::File,
                 sector_size: 512,
                 identity: Some(Fingerprint::strong([0x11; 32])),
+                is_partition_node: Some(false),
             },
             view,
             record: RecordState {

@@ -7,11 +7,82 @@
 
 use std::path::Path;
 
+use syn::visit::Visit;
+
 mod support;
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("读 {} 失败: {error}", path.display()))
+}
+
+#[derive(Default)]
+struct CallNames {
+    names: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for CallNames {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func
+            && let Some(last) = path.path.segments.last()
+        {
+            self.names.push(last.ident.to_string());
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.names.push(call.method.to_string());
+        syn::visit::visit_expr_method_call(self, call);
+    }
+}
+
+fn method_calls(file: &syn::File, ty: &str, method: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in &file.items {
+        let syn::Item::Impl(item) = item else {
+            continue;
+        };
+        let syn::Type::Path(self_ty) = &*item.self_ty else {
+            continue;
+        };
+        if !self_ty
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == ty)
+        {
+            continue;
+        }
+        for member in &item.items {
+            let syn::ImplItem::Fn(function) = member else {
+                continue;
+            };
+            if function.sig.ident != method {
+                continue;
+            }
+            let mut visitor = CallNames::default();
+            visitor.visit_block(&function.block);
+            names.extend(visitor.names);
+        }
+    }
+    names
+}
+
+fn free_function_calls(file: &syn::File, function: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in &file.items {
+        let syn::Item::Fn(item) = item else {
+            continue;
+        };
+        if item.sig.ident != function {
+            continue;
+        }
+        let mut visitor = CallNames::default();
+        visitor.visit_block(&item.block);
+        names.extend(visitor.names);
+    }
+    names
 }
 
 /// 来宾随父进程死亡被信号带走；句柄销毁时先终止再回收，不留下孤儿进程。
@@ -28,14 +99,38 @@ fn guest_is_reaped_on_drop_and_bound_to_parent_death() {
     );
     assert!(text.contains("SIGKILL"), "死亡信号必须是 SIGKILL");
 
-    // terminate 先 kill 再 wait：顺序写在同一块里，wait 排在 kill 之后。
-    let kill = text
-        .find("self.child.kill()")
-        .expect("terminate 必须先 kill");
-    let wait = text
-        .find("self.child.wait()")
-        .expect("kill 之后必须 wait 回收");
+    // terminate 委托进程组终止 helper，然后才 wait；不能只找已经不存在的
+    // `self.child.kill()` 字面量，也不能把等待提前。
+    let syntax = syn::parse_file(&text).expect("qemu.rs 应可解析");
+    let terminate = method_calls(&syntax, "Guest", "terminate");
+    let kill = terminate
+        .iter()
+        .position(|call| call == "kill_process_group")
+        .unwrap_or_else(|| panic!("terminate 必须调用进程组终止 helper：{terminate:?}"));
+    let wait = terminate
+        .iter()
+        .position(|call| call == "wait")
+        .unwrap_or_else(|| panic!("terminate 必须 wait 回收：{terminate:?}"));
     assert!(kill < wait, "必须先终止再回收，不能先 wait 挂起");
+
+    let helper = free_function_calls(&syntax, "kill_process_group");
+    let group_kill = helper
+        .iter()
+        .position(|call| call == "kill")
+        .expect("helper 必须向进程组发 SIGKILL");
+    assert!(
+        helper[group_kill..]
+            .iter()
+            .filter(|call| *call == "kill")
+            .count()
+            >= 2,
+        "helper 还必须对直接子进程 kill 兜底：{helper:?}"
+    );
+    let compact: String = text.split_whitespace().collect();
+    assert!(
+        compact.contains("libc::kill(-pid,libc::SIGKILL)"),
+        "必须向本次 spawn 子进程所在进程组发 SIGKILL，而不是只终止直接子进程"
+    );
 
     // Drop 委托 terminate：句柄离开作用域即回收，不依赖调用方记得收尾。
     let drop_impl = text

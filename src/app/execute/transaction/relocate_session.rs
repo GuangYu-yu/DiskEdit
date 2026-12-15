@@ -9,15 +9,22 @@ use std::path::PathBuf;
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{
-    self, Frame, FrameKind, HEADER_LEN, MAX_PAYLOAD_BYTES, RecordBody, length_generation,
+    self, Frame, FrameKind, Preimage, RecordBody, RelocationSpec, length_generation,
 };
 use diskedit_core::region::Region;
 
 use super::{Commit, LOCK_FILE, Mint, preimage};
 use crate::app::execute::token::SessionId;
-use crate::app::execute::{ExecError, Recorded};
+use crate::app::execute::{ExecError, Recorded, TargetDurable};
 use crate::app::observe::records::{RECORD_FILE, hex16};
-use crate::platform::{Platform, StateLock};
+use crate::platform::{Platform, StateLock, TargetHandle};
+
+/// 超过这个帧数后，在下一次编码前压实。
+///
+/// 续跑只需要首条意图、最新表原像与最新进度；较早的进度帧不参与恢复判定。
+/// 32 帧把完整记录重写的字节量和状态盘写入放大限制在有界范围内，最新游标
+/// 仍随记录保留。
+const MAX_CHECKPOINT_FRAMES: usize = 32;
 
 /// 可续跑游标：已写块数与已写前缀摘要。
 type ResumePoint = (u64, [u8; 16]);
@@ -36,10 +43,10 @@ pub(crate) struct Session<'a> {
     session: SessionId,
     minted: Vec<u64>,
     table_registered: bool,
+    /// 接手记录中的表原像；首次运行或尚无原像时为空。
+    resumed_preimages: Vec<Preimage>,
     /// 本次接手了盘上既有记录（意图/进度/原像任一帧）；新记录为假。
     adopted: bool,
-    /// 记录文件里头部之后的字节数；追加帧据此判断是否需要压实。
-    payload_len: usize,
 }
 
 impl<'a> Session<'a> {
@@ -64,20 +71,24 @@ impl<'a> Session<'a> {
             .lock_state(&directory.join(LOCK_FILE))
             .map_err(|error| (ExecError::from(error), false))?;
         let file = directory.join(RECORD_FILE);
-        let total_bytes = spec_total_bytes(spec).ok_or_else(|| {
+        let decoded_spec = RelocationSpec::decode(spec).ok_or_else(|| {
             (
-                ExecError::Record("the relocation geometry carries no target size".to_owned()),
+                ExecError::Record("the relocation intent cannot be decoded".to_owned()),
                 false,
             )
         })?;
+        let total_bytes = decoded_spec.disk_len;
+        decoded_spec
+            .checked_geometry(decoded_spec.sector_size, total_bytes)
+            .map_err(|error| (ExecError::Record(error.to_string()), false))?;
 
         let existing = crate::app::observe::records::read_bytes(platform, &file)
             .map_err(|error| (ExecError::from(error), false))?;
         if let Some(bytes) = existing.filter(|bytes| !bytes.is_empty()) {
-            // 残尾与长度字段损坏在字节上不可区分（见 D-TAIL）；这里按追加中断
-            // 处理。本会话只接收已由判定层确认可续跑的搬移记录——能否续跑由
+            // 旧追加格式的残尾与长度字段损坏在字节上不可区分（见 D-TAIL）；这里
+            // 按可续跑残尾处理。本会话只接收已由判定层确认可续跑的搬移记录——能否续跑由
             // `observe::new::prior_from_decoded` / `record::recover` 用
-            // `record::tail_is_resumable` 拦截；搬移块重写幂等，故此处直接从
+            // `record::torn_tail_is_resumable` 拦截；搬移块重写幂等，故此处直接从
             // 最后完整帧续跑。
             let decoded = record::decode_prefix(&bytes).map_err(|error| {
                 (
@@ -153,24 +164,16 @@ impl<'a> Session<'a> {
                 .frames
                 .iter()
                 .any(|frame| frame.kind == FrameKind::Preimage);
-            // 续跑保留盘上记录的载荷前缀：长度代次以记录写下时为准。
+            // 长度代次以盘上记录为准。残尾不进入内存帧序列，下一次完整记录写入
+            // 会以编码后的字节替换整个文件。
+            let resumed_preimages = decoded
+                .frames
+                .iter()
+                .filter(|frame| frame.is_restorable_preimage())
+                .flat_map(|frame| frame.regions.iter().cloned())
+                .collect();
             let body = decoded.body;
             let frames = decoded.frames;
-            let payload_len = if decoded.trailing > 0 {
-                // 丢掉残尾后再追加，避免新帧接在半帧之后。
-                let encoded = record::encode(&body, &frames).map_err(|error| {
-                    (
-                        ExecError::Record(format!("the record cannot be rewritten: {error}")),
-                        false,
-                    )
-                })?;
-                platform
-                    .write_record(&file, &encoded)
-                    .map_err(|error| (ExecError::from(error), false))?;
-                encoded.len() - HEADER_LEN
-            } else {
-                bytes.len() - HEADER_LEN
-            };
             return Ok((
                 Self {
                     platform,
@@ -182,8 +185,8 @@ impl<'a> Session<'a> {
                     session: SessionId::next(),
                     minted: Vec::new(),
                     table_registered,
+                    resumed_preimages,
                     adopted: true,
-                    payload_len,
                 },
                 resume,
             ));
@@ -223,8 +226,8 @@ impl<'a> Session<'a> {
                 session: SessionId::next(),
                 minted: Vec::new(),
                 table_registered: false,
+                resumed_preimages: Vec::new(),
                 adopted: false,
-                payload_len: encoded.len() - HEADER_LEN,
             },
             None,
         ))
@@ -258,24 +261,30 @@ impl<'a> Session<'a> {
         self.table_registered
     }
 
+    /// 本会话接手了可用于核对当前表字节的非空原像。
+    pub(crate) fn has_resumed_table_preimage(&self) -> bool {
+        !self.resumed_preimages.is_empty()
+    }
+
     /// 本次是否接手了盘上既有记录。
     ///
     /// 判据只看"记录是否存在"，不看帧种类：`prepare` 在写前闸之前就落下意图帧，
-    /// 首块写入之后才追加进度帧，因此只有意图帧的记录同样不能证明目标未被写。
+    /// 首块写入之后才写入进度帧，因此只有意图帧的记录同样不能证明目标未被写。
     pub(crate) fn adopted(&self) -> bool {
         self.adopted
     }
 
-    /// 追加一条进度帧：块游标与已写前缀摘要。
+    /// 写入一条进度帧：块游标与已写前缀摘要。
     pub(crate) fn checkpoint(
         &mut self,
+        _durable: &TargetDurable,
         cursor: u64,
         digest: [u8; 16],
     ) -> Result<(), (ExecError, bool)> {
         let mut intent = Vec::with_capacity(24);
         intent.extend_from_slice(&cursor.to_le_bytes());
         intent.extend_from_slice(&digest);
-        self.append(Frame {
+        self.record_frame(Frame {
             seq: 0,
             kind: FrameKind::Progress,
             completed: true,
@@ -304,16 +313,28 @@ impl<'a> Session<'a> {
                 .map(|(region, before, after)| preimage(*region, before, after))
                 .collect(),
         };
-        self.append(frame)?;
+        self.record_frame(frame)?;
         self.table_registered = true;
         Ok(())
     }
 
-    /// 追加提交帧、落盘并删除记录。
+    /// 表段重放前核对 prepare 时已存在的原像与当前目标字节。
+    pub(crate) fn verify_resumed_table(
+        &self,
+        handle: &dyn TargetHandle,
+        segments: &[(Region, Vec<u8>, Vec<u8>)],
+    ) -> Result<(), ExecError> {
+        if self.resumed_preimages.is_empty() {
+            return Ok(());
+        }
+        super::verify_table_preimages(handle, &self.resumed_preimages, segments)
+    }
+
+    /// 写入提交帧、落盘并删除记录。
     ///
     /// 返回三态而不是布尔：终态帧是否落盘、记录是否清理是两件事，调用方据此
     /// 决定报告哪一种"已写"。
-    pub(crate) fn commit(&mut self) -> Commit {
+    pub(crate) fn commit(&mut self, _durable: &TargetDurable) -> Commit {
         let frame = Frame {
             seq: 0,
             kind: FrameKind::Committed,
@@ -322,7 +343,7 @@ impl<'a> Session<'a> {
             intent: Vec::new(),
             regions: Vec::new(),
         };
-        if let Err((error, _)) = self.append(frame) {
+        if let Err((error, _)) = self.record_frame(frame) {
             return Commit::Unfinished(error);
         }
         match self.platform.remove_record(&self.file) {
@@ -331,61 +352,63 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn append(&mut self, mut frame: Frame) -> Result<(), (ExecError, bool)> {
-        // 序号由追加点统一给出；压实会重排已有帧，调用点预先算出的序号不作数。
-        frame.seq = u32::try_from(self.frames.len()).map_err(|_| {
-            (
-                ExecError::Record("record has too many frames".to_owned()),
-                false,
-            )
-        })?;
-        let mut encoded = self.encoded(&frame)?;
-        if self.payload_len + encoded.len() > MAX_PAYLOAD_BYTES as usize {
-            self.compact()?;
-            frame.seq = u32::try_from(self.frames.len()).map_err(|_| {
-                (
-                    ExecError::Record("record has too many frames".to_owned()),
+    /// 接入新帧并写入完整记录；帧数超过主动阈值或载荷超限时压实进度帧。
+    fn record_frame(&mut self, frame: Frame) -> Result<(), (ExecError, bool)> {
+        let mut frames = frames_for_encoding(&self.frames, frame)?;
+        let encoded = match record::encode(&self.body, &frames) {
+            Ok(encoded) => encoded,
+            Err(record::RecordError::PayloadTooLarge(_)) => {
+                frames = compact_frames(&frames);
+                record::encode(&self.body, &frames).map_err(|error| {
+                    (
+                        ExecError::Record(format!("the record cannot be compacted: {error}")),
+                        false,
+                    )
+                })?
+            }
+            Err(error) => {
+                return Err((
+                    ExecError::Record(format!("the record cannot be encoded: {error}")),
                     false,
-                )
-            })?;
-            encoded = self.encoded(&frame)?;
-        }
-        self.platform
-            .append_record(&self.file, &encoded)
-            .map_err(|error| (ExecError::from(error), false))?;
-        self.payload_len += encoded.len();
-        self.frames.push(frame);
-        Ok(())
-    }
-
-    fn encoded(&self, frame: &Frame) -> Result<Vec<u8>, (ExecError, bool)> {
-        record::encode_frame(frame).map_err(|error| {
-            (
-                ExecError::Record(format!("the record cannot be encoded: {error}")),
-                false,
-            )
-        })
-    }
-
-    /// 把记录压回"意图 + 最新原像 + 最新进度"，再继续追加。
-    ///
-    /// 头部只认证前缀，重写前缀即可丢掉不再需要的中间进度帧；保留最新进度是
-    /// 为了续跑游标不倒退，保留原像是为了表区仍可回滚。
-    fn compact(&mut self) -> Result<(), (ExecError, bool)> {
-        let kept = compact_frames(&self.frames);
-        let encoded = record::encode(&self.body, &kept).map_err(|error| {
-            (
-                ExecError::Record(format!("the record cannot be compacted: {error}")),
-                false,
-            )
-        })?;
+                ));
+            }
+        };
         self.platform
             .write_record(&self.file, &encoded)
             .map_err(|error| (ExecError::from(error), false))?;
-        self.payload_len = encoded.len() - HEADER_LEN;
-        self.frames = kept;
+        self.frames = frames;
         Ok(())
     }
+}
+
+/// 新帧使用序列中的下一个序号，并经过唯一的连续性与终态检查。
+fn push_next(frames: &mut Vec<Frame>, mut frame: Frame) -> Result<(), (ExecError, bool)> {
+    frame.seq = u32::try_from(frames.len()).map_err(|_| {
+        (
+            ExecError::Record("record has too many frames".to_owned()),
+            false,
+        )
+    })?;
+    record::push_frame(frames, frame).map_err(|error| {
+        (
+            ExecError::Record(format!("the record frame sequence is invalid: {error}")),
+            false,
+        )
+    })
+}
+
+/// 已有帧超过主动阈值时先压实，再接入唯一的新帧。
+fn frames_for_encoding(
+    existing: &[Frame],
+    new_frame: Frame,
+) -> Result<Vec<Frame>, (ExecError, bool)> {
+    let mut frames = if existing.len() > MAX_CHECKPOINT_FRAMES {
+        compact_frames(existing)
+    } else {
+        existing.to_vec()
+    };
+    push_next(&mut frames, new_frame)?;
+    Ok(frames)
 }
 
 /// 压实后的帧集合：保留首帧意图、最新原像帧与最新进度帧，并重排序号。
@@ -411,8 +434,13 @@ fn compact_frames(frames: &[Frame]) -> Vec<Frame> {
     {
         kept.push(progress.clone());
     }
+    // 终态必须留在末尾，使后续 push 的终态检查拒绝任何新帧。
+    if let Some(terminal) = frames.last().filter(|frame| frame.kind.is_terminal()) {
+        kept.push(terminal.clone());
+    }
     for (seq, frame) in kept.iter_mut().enumerate() {
-        frame.seq = u32::try_from(seq).unwrap_or(u32::MAX);
+        // 上面的筛选至多保留四帧，序号不可能溢出 u32。
+        frame.seq = u32::try_from(seq).expect("compaction keeps at most four frames");
     }
     kept
 }
@@ -423,11 +451,6 @@ fn progress_of(intent: &[u8]) -> (u64, [u8; 16]) {
     let mut digest = [0u8; 16];
     digest.copy_from_slice(&intent[8..24]);
     (u64::from_le_bytes(cursor), digest)
-}
-
-/// 搬移意图帧几何快照中的目标总字节数。
-pub(super) fn spec_total_bytes(spec: &[u8]) -> Option<u64> {
-    diskedit_core::record::RelocationSpec::decode(spec).map(|spec| spec.disk_len)
 }
 
 #[cfg(test)]
@@ -461,5 +484,61 @@ mod tests {
         );
         let sequences: Vec<u32> = kept.iter().map(|frame| frame.seq).collect();
         assert_eq!(sequences, vec![0, 1, 2], "序号必须重新连续");
+    }
+
+    #[test]
+    fn proactive_compaction_bounds_progress_frames_and_preserves_the_last_cursor() {
+        let body = RecordBody {
+            target: Fingerprint::strong([0x6d; 32]),
+            length_generation: 1,
+            plan_digest: [0x71; 32],
+        };
+        let mut frames = vec![frame(0, FrameKind::Intent)];
+        for cursor in 0..40u64 {
+            let mut progress = frame(0, FrameKind::Progress);
+            progress.completed = true;
+            progress.irreversible = true;
+            progress.intent = cursor.to_le_bytes().to_vec();
+            progress.intent.extend([0x5a; 16]);
+            push_next(&mut frames, progress).expect("连续进度帧可接入");
+        }
+        assert!(frames.len() > MAX_CHECKPOINT_FRAMES);
+
+        let mut next = frame(0, FrameKind::Progress);
+        next.completed = true;
+        next.irreversible = true;
+        next.intent = 40u64.to_le_bytes().to_vec();
+        next.intent.extend([0x5b; 16]);
+        let mut compacted = frames_for_encoding(&frames, next).expect("接入新进度并压实");
+        assert!(compacted.len() <= 3, "意图、可选原像与最新进度至多三帧");
+        for (index, frame) in compacted.iter().enumerate() {
+            assert_eq!(frame.seq, index as u32, "压实后序号必须连续");
+        }
+        let progress = compacted
+            .iter()
+            .rev()
+            .find(|frame| frame.kind == FrameKind::Progress)
+            .expect("最新进度必须保留");
+        assert_eq!(progress_of(&progress.intent).0, 40);
+
+        push_next(&mut compacted, frame(0, FrameKind::Committed)).expect("提交帧可接入末尾");
+        let encoded = record::encode(&body, &compacted).expect("压实后的记录可编码");
+        let decoded = record::decode(&encoded).expect("压实后的记录可完整解码");
+        assert_eq!(decoded.frames.len(), compacted.len());
+        for (index, frame) in decoded.frames.iter().enumerate() {
+            assert_eq!(frame.seq, index as u32, "解码后的帧序号必须连续");
+        }
+        assert_eq!(
+            decoded.frames.last().map(|frame| frame.kind),
+            Some(FrameKind::Committed),
+            "终态帧仍必须位于末尾"
+        );
+        let progress = decoded
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| frame.kind == FrameKind::Progress)
+            .expect("解码后仍保留最新进度");
+        assert_eq!(progress_of(&progress.intent).0, 40);
     }
 }

@@ -38,12 +38,10 @@ pub(super) fn set_property(
             ExecError::InvalidPlan(
                 "this content kind and request form have no attribute tool".to_owned(),
             ),
-            true,
+            false,
         )
     })?;
-    run_checked(platform, program, &args)
-        .map(|_| ())
-        .map_err(|(error, _)| (error, true))?;
+    run_checked(platform, program, &args).map(|_| ())?;
     if property == ContentProperty::Label {
         verify_label(platform, device, content, value)?;
         return Ok(());
@@ -721,6 +719,25 @@ mod tests {
             "拒绝发生在写入前，外部程序不得被调用：{:?}",
             probe.calls()
         );
+    }
+
+    #[test]
+    fn a_missing_write_template_is_not_marked_as_started_or_written() {
+        // readback 存在但请求形态没有写模板：失败仍发生在任何工具启动之前。
+        let probe = crate::platform::testing::FakePlatform::with_replies(Vec::new());
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Uuid,
+            &PropertyValue::Generate,
+            ContentKind::Swap,
+            None,
+        );
+        let Err((ExecError::InvalidPlan(_), touched)) = result else {
+            panic!("swap 生成 UUID 写模板缺失应按计划错误拒绝：{result:?}");
+        };
+        assert!(!touched, "没有启动工具就不得标记已写");
+        assert!(probe.calls().is_empty());
     }
 
     #[test]

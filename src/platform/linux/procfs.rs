@@ -1,9 +1,10 @@
-//! `/proc` 里的挂载与交换事实：转义还原、挂载记录与命名空间枚举。
+//! `/proc` 里的分区、挂载与交换事实：严格记录解析、转义还原与命名空间枚举。
 //!
 //! 本模块只解析 `/proc` 文本，不决定"占用"或"挂载点"的业务结论；调用方按需要的
 //! 事实各自组织答案。
 
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::platform::{PlatformError, PlatformResult};
@@ -14,16 +15,45 @@ pub(super) type MountEntry = ((u64, u64), PathBuf);
 /// 一个挂载命名空间的记录集。
 pub(super) type NamespaceMounts = (Option<u32>, Vec<MountEntry>);
 
-/// 两条挂载/交换记录的来源路径是否指向同一对象。
+/// `/proc` 来源与调用方实际路径是否指向同一对象。
 ///
-/// 两边都先按 `/proc` 八进制转义还原，再各自 canonicalize；解析不到时回退到
-/// 还原后的字面路径。来源比较只保留这一份口径，不在别处另写一套转义或归一化。
-pub(super) fn mount_source_eq(left: &str, right: &str) -> bool {
-    fn resolve(text: &str) -> PathBuf {
-        let raw = PathBuf::from(unescape_mount(text));
-        std::fs::canonicalize(&raw).unwrap_or(raw)
+/// `left` 必须是直接从 `/proc` 记录取出的原始来源文本，本函数只按八进制转义还原
+/// 一次；调用方不得预先还原。`right` 是调用方提供的实际路径，按原字符串使用，不再
+/// 解码——真实文件名里的字面 `\040` 不能被第二次解码成空格。
+///
+/// 绝对路径来源必须成功 `stat`：普通文件比较 `(dev, ino)`，块设备比较 `st_rdev`；
+/// 任一侧无法确认时返回错误，不能退回字面路径后宣布两者不同。`proc`、`tmpfs` 等
+/// 非路径内核来源没有可与本地目标比较的文件身份，对本地设备目标返回不匹配；它们
+/// 不承载这里检查的镜像或块设备。
+pub(super) fn mount_source_eq(left: &str, right: impl AsRef<Path>) -> PlatformResult<bool> {
+    let left = unescape_mount(left);
+    let left_path = Path::new(&left);
+    if !left_path.is_absolute() {
+        return Ok(false);
     }
-    resolve(left) == resolve(right)
+    let left_metadata =
+        std::fs::metadata(left_path).map_err(|error| PlatformError::io(left_path, error))?;
+    let right_path = right.as_ref();
+    let right_metadata =
+        std::fs::metadata(right_path).map_err(|error| PlatformError::io(right_path, error))?;
+    let left_block = left_metadata.file_type().is_block_device();
+    let right_block = right_metadata.file_type().is_block_device();
+    if left_block != right_block {
+        return Ok(false);
+    }
+    if left_block {
+        use std::os::unix::fs::MetadataExt;
+        Ok(left_metadata.rdev() == right_metadata.rdev())
+    } else {
+        use std::os::unix::fs::MetadataExt;
+        Ok(left_metadata.dev() == right_metadata.dev()
+            && left_metadata.ino() == right_metadata.ino())
+    }
+}
+
+/// 来源是否是需要文件系统身份比较的绝对路径。
+pub(super) fn is_path_source(text: &str) -> bool {
+    Path::new(&unescape_mount(text)).is_absolute()
 }
 
 /// `/proc/self/mounts` 把空格、制表、换行与反斜杠写成八进制转义。
@@ -51,30 +81,177 @@ pub(super) fn unescape_mount(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 一个挂载命名空间里的挂载记录：设备号与挂载点。
+/// `/proc/mounts` 的一条记录：未反转义的来源与已还原的挂载点。
+pub(super) type MountSource = (String, PathBuf);
+
+fn invalid_record(path: &Path, line: usize, why: impl AsRef<str>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} contains an invalid record at line {}: {}",
+            path.display(),
+            line,
+            why.as_ref()
+        ),
+    )
+}
+
+fn significant_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines().enumerate().filter_map(|(index, line)| {
+        let trimmed = line.trim();
+        (!trimmed.is_empty() && !trimmed.starts_with('#')).then_some((index + 1, line))
+    })
+}
+
+/// `/proc/partitions` 中一条仍注册的块设备记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProcPartition {
+    pub(super) major: u32,
+    pub(super) minor: u32,
+    pub(super) name: String,
+}
+
+/// 严格读取 `/proc/partitions`。
+///
+/// 表头之外的每条记录必须恰有 major、minor、块数与名字四列。读取、表头或任一
+/// 记录损坏都使整张表不可用；调用方不能把这种失败当成没有分区记录。
+pub(super) fn read_partitions(path: &Path) -> io::Result<Vec<ProcPartition>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| (index + 1, line));
+    let Some((header_line, header)) = lines.next() else {
+        return Err(invalid_record(path, 1, "missing the partitions header"));
+    };
+    let header: Vec<&str> = header.split_whitespace().collect();
+    if header != ["major", "minor", "#blocks", "name"] {
+        return Err(invalid_record(
+            path,
+            header_line,
+            "expected the major minor #blocks name header",
+        ));
+    }
+
+    let mut partitions = Vec::new();
+    for (line_number, line) in lines {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 4 {
+            return Err(invalid_record(
+                path,
+                line_number,
+                "expected major, minor, block count and name fields",
+            ));
+        }
+        let invalid_number = || invalid_record(path, line_number, "invalid device number or size");
+        let major = fields[0].parse::<u32>().map_err(|_| invalid_number())?;
+        let minor = fields[1].parse::<u32>().map_err(|_| invalid_number())?;
+        fields[2].parse::<u64>().map_err(|_| invalid_number())?;
+        partitions.push(ProcPartition {
+            major,
+            minor,
+            name: fields[3].to_owned(),
+        });
+    }
+    Ok(partitions)
+}
+
+/// 一个挂载命名空间里的 mountinfo 记录：设备号与挂载点。
+///
+/// 空行与注释行不是挂载记录；其余行字段不足或设备号非法都是无法判定，
+/// 不能跳过之后把可能存在的挂载当成不存在。
 pub(super) fn read_mountinfo(path: &Path) -> io::Result<Vec<MountEntry>> {
     let text = std::fs::read_to_string(path)?;
     let mut entries = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(_id) = fields.next() else { continue };
-        let Some(_parent) = fields.next() else {
-            continue;
-        };
-        let Some(dev) = fields.next() else { continue };
-        let Some((major, minor)) = dev.split_once(':') else {
-            continue;
+    for (line_number, line) in significant_lines(&text) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 {
+            return Err(invalid_record(
+                path,
+                line_number,
+                "fewer than the six required mountinfo fields",
+            ));
+        }
+        if fields[0].parse::<u64>().is_err() || fields[1].parse::<u64>().is_err() {
+            return Err(invalid_record(
+                path,
+                line_number,
+                "invalid mount or parent ID",
+            ));
+        }
+        let Some((major, minor)) = fields[2].split_once(':') else {
+            return Err(invalid_record(path, line_number, "device number lacks ':'"));
         };
         let (Ok(major), Ok(minor)) = (major.parse::<u64>(), minor.parse::<u64>()) else {
-            continue;
+            return Err(invalid_record(
+                path,
+                line_number,
+                "invalid major/minor number",
+            ));
         };
-        let Some(_root) = fields.next() else { continue };
-        let Some(mount_point) = fields.next() else {
-            continue;
-        };
-        entries.push(((major, minor), PathBuf::from(unescape_mount(mount_point))));
+        entries.push(((major, minor), PathBuf::from(unescape_mount(fields[4]))));
     }
     Ok(entries)
+}
+
+/// 读取 `/proc/mounts` 的来源与挂载点；关键字段损坏时按读取失败处理。
+pub(super) fn read_mounts(path: &Path) -> io::Result<Vec<MountSource>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut entries = Vec::new();
+    for (line_number, line) in significant_lines(&text) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6
+            || fields[4].parse::<u32>().is_err()
+            || fields[5].parse::<u32>().is_err()
+        {
+            return Err(invalid_record(
+                path,
+                line_number,
+                "expected source, mount point, filesystem, options, dump and pass fields",
+            ));
+        }
+        entries.push((
+            fields[0].to_owned(),
+            PathBuf::from(unescape_mount(fields[1])),
+        ));
+    }
+    Ok(entries)
+}
+
+/// 读取 `/proc/swaps` 的来源字段，保留 procfs 转义，文件系统访问前用
+/// [`unescape_mount`] 还原。表头之外的每条记录必须有完整五列和合法计数。
+pub(super) fn read_swap_sources(path: &Path) -> io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut lines = significant_lines(&text);
+    let Some((header_line, header)) = lines.next() else {
+        return Err(invalid_record(path, 1, "missing the swaps header"));
+    };
+    if header.split_whitespace().next() != Some("Filename") {
+        return Err(invalid_record(
+            path,
+            header_line,
+            "missing the Filename header",
+        ));
+    }
+    let mut sources = Vec::new();
+    for (line_number, line) in lines {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 5
+            || !Path::new(&unescape_mount(fields[0])).is_absolute()
+            || fields[2].parse::<u64>().is_err()
+            || fields[3].parse::<u64>().is_err()
+            || fields[4].parse::<i64>().is_err()
+        {
+            return Err(invalid_record(
+                path,
+                line_number,
+                "expected an absolute filename, type, size, used and priority",
+            ));
+        }
+        sources.push(fields[0].to_owned());
+    }
+    Ok(sources)
 }
 
 /// 本命名空间的 `/proc/self/mountinfo`。
@@ -93,12 +270,32 @@ pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
     other_mountinfo_at(Path::new("/proc"), std::process::id())
 }
 
-/// 枚举 `proc_root` 下的进程；测试用临时目录注入退出态与不可读的 mountinfo。
-fn other_mountinfo_at(proc_root: &Path, self_pid: u32) -> PlatformResult<Vec<NamespaceMounts>> {
+/// 枚举 `proc_root` 下属于其他挂载命名空间的进程。
+///
+/// 只跳过 `self_pid` 不够：同一命名空间里的其他进程会读到与 `/proc/self/mountinfo`
+/// 相同的记录，若当成 other 就会把本命名空间的挂载误报成 Elsewhere。测试用临时
+/// proc 根中的普通文件及其硬链接表示相同的 ns 身份。
+pub(super) fn other_mountinfo_at(
+    proc_root: &Path,
+    self_pid: u32,
+) -> PlatformResult<Vec<NamespaceMounts>> {
+    let self_directory = proc_root.join("self");
+    let self_ns_path = self_directory.join("ns/mnt");
+    let self_ns = mount_namespace_identity(&self_ns_path).map_err(|error| {
+        PlatformError::io(
+            &self_ns_path,
+            io::Error::new(
+                error.kind(),
+                format!("cannot identify the self mount namespace: {error}"),
+            ),
+        )
+    })?;
+    ensure_complete_process_enumeration(&self_directory.join("status"), &proc_root.join("mounts"))?;
     let entries =
         std::fs::read_dir(proc_root).map_err(|error| PlatformError::io(proc_root, error))?;
     let mut found = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| PlatformError::io(proc_root, error))?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -109,6 +306,15 @@ fn other_mountinfo_at(proc_root: &Path, self_pid: u32) -> PlatformResult<Vec<Nam
             continue;
         }
         let directory = proc_root.join(&name);
+        let ns_path = directory.join("ns/mnt");
+        let namespace = match mount_namespace_identity(&ns_path) {
+            Ok(identity) => identity,
+            Err(_) if process_exited(&directory) => continue,
+            Err(error) => return Err(PlatformError::io(&ns_path, error)),
+        };
+        if namespace == self_ns {
+            continue;
+        }
         let path = directory.join("mountinfo");
         match read_mountinfo(&path) {
             Ok(entries) => found.push((Some(pid), entries)),
@@ -117,6 +323,200 @@ fn other_mountinfo_at(proc_root: &Path, self_pid: u32) -> PlatformResult<Vec<Nam
         }
     }
     Ok(found)
+}
+
+/// `CAP_SYS_PTRACE` 在 Linux capability 位掩码中的编号。
+const CAP_SYS_PTRACE: u32 = 19;
+
+/// 当前 `/proc` 挂载给出的进程可见性策略。
+#[derive(Debug, PartialEq, Eq)]
+struct ProcVisibility {
+    /// proc(5) 规定未指定 `hidepid=` 时默认为 0。
+    hidepid: u8,
+    /// `gid=GROUP` 中的授权组；未给出时没有组豁免。
+    authorized_gid: Option<u32>,
+}
+
+/// 证明当前调用不会因 `hidepid>0` 漏掉其他用户的进程。
+///
+/// `hidepid=0/off`（包括挂载行未写该选项的默认情形）不需要 capability、授权组或
+/// status 中的凭据字段。`hidepid=1/noaccess`、`2/invisible`、`4/ptraceable` 时，
+/// 只有挂载选项 `gid=GROUP` 与有效 Gid 或 `Groups:` 补充组之一相符，或者有效
+/// capability 集合含 `CAP_SYS_PTRACE`，才能继续声称当前 PID 命名空间内的进程枚举
+/// 完整。这里只使用各模式共同需要的可读性证明，不声称理解它们不同的可见性规则。
+/// Uid/Gid 为 0 本身不是证明：容器或用户命名空间中的 root 也可能没有该 capability。
+///
+/// 无法读取 mounts、没有唯一 proc 挂载行、hidepid 模式未知/重复，或 gid 冲突时
+/// 一律拒绝。hidepid>0 且没有匹配授权组时，CapEff 缺失或不可解析也按不能证明
+/// 处理。预检通过后，真实的 `ns/mnt`/`mountinfo` 读取失败仍按活进程错误上抛。
+fn ensure_complete_process_enumeration(
+    status_path: &Path,
+    mounts_path: &Path,
+) -> PlatformResult<()> {
+    let policy = proc_visibility(mounts_path)?;
+    if policy.hidepid == 0 {
+        return Ok(());
+    }
+
+    let status = std::fs::read_to_string(status_path)
+        .map_err(|error| PlatformError::io(status_path, error))?;
+    let effective_gid = effective_gid_from_status(&status);
+    let groups = supplementary_gids_from_status(&status);
+    let group_authorized = policy.authorized_gid.is_some_and(|authorized| {
+        effective_gid == Some(authorized) || groups.contains(&authorized)
+    });
+    if group_authorized {
+        return Ok(());
+    }
+
+    let capabilities = effective_capabilities_from_status(&status).ok_or_else(|| {
+        PlatformError::parse(format!(
+            "{} lacks a parseable CapEff field; hidepid={} requires CAP_SYS_PTRACE or the \
+             authorized gid {}, so complete PID enumeration cannot be proven",
+            status_path.display(),
+            policy.hidepid,
+            policy
+                .authorized_gid
+                .map_or_else(|| "<none>".to_owned(), |gid| gid.to_string())
+        ))
+    })?;
+    if capabilities & (1u64 << CAP_SYS_PTRACE) != 0 {
+        return Ok(());
+    }
+
+    Err(PlatformError::parse(format!(
+        "neither the effective/supplementary gids nor CAP_SYS_PTRACE authorize reading all \
+         other users' process mount namespaces under /proc hidepid={}; the absence of mounts \
+         in other namespaces cannot be proven",
+        policy.hidepid
+    )))
+}
+
+/// 读取唯一的 `/proc` proc 挂载行并解析可见性选项。
+fn proc_visibility(mounts_path: &Path) -> PlatformResult<ProcVisibility> {
+    let mounts = std::fs::read_to_string(mounts_path)
+        .map_err(|error| PlatformError::io(mounts_path, error))?;
+    let mut lines = mounts.lines().filter(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.len() >= 4 && fields[1] == "/proc" && fields[2] == "proc"
+    });
+    let line = lines.next().ok_or_else(|| {
+        PlatformError::parse(format!(
+            "{} has no /proc proc mount line; cannot prove PID enumeration visibility",
+            mounts_path.display()
+        ))
+    })?;
+    if lines.next().is_some() {
+        return Err(PlatformError::parse(format!(
+            "{} has multiple /proc proc mount lines; cannot prove which hidepid/gid policy \
+             applies",
+            mounts_path.display()
+        )));
+    }
+
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let mut hidepid = None;
+    let mut authorized_gid = None;
+    for option in fields[3].split(',') {
+        if option == "hidepid" {
+            return Err(PlatformError::parse(format!(
+                "{} has a valueless hidepid option for /proc",
+                mounts_path.display()
+            )));
+        }
+        if let Some(value) = option.strip_prefix("hidepid=") {
+            // Linux v6.18 的 fs/proc/inode.c 与 include/linux/proc_fs.h：
+            // 0=off、1=noaccess、2=invisible、4=ptraceable。这里只映射挂载选项，
+            // 不把这些名称解释成各不相同的进程可见性保证。
+            let named = match value {
+                "off" => Some(0),
+                "noaccess" => Some(1),
+                "invisible" => Some(2),
+                "ptraceable" => Some(4),
+                _ => None,
+            };
+            let mode = named.or_else(|| {
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|mode| matches!(mode, 0 | 1 | 2 | 4))
+            });
+            let Some(mode) = mode else {
+                return Err(PlatformError::parse(format!(
+                    "{} has unsupported hidepid option {value:?}; cannot prove complete PID \
+                     enumeration",
+                    mounts_path.display()
+                )));
+            };
+            if hidepid.replace(mode).is_some() {
+                return Err(PlatformError::parse(format!(
+                    "{} has repeated hidepid options for /proc; cannot prove which visibility \
+                     policy applies",
+                    mounts_path.display()
+                )));
+            }
+        }
+        if let Some(value) = option.strip_prefix("gid=") {
+            let gid = value.parse::<u32>().map_err(|_| {
+                PlatformError::parse(format!(
+                    "{} has invalid proc authorized gid {value:?}",
+                    mounts_path.display()
+                ))
+            })?;
+            if authorized_gid.is_some_and(|previous| previous != gid) {
+                return Err(PlatformError::parse(format!(
+                    "{} has conflicting proc gid options; cannot prove which group is \
+                     authorized",
+                    mounts_path.display()
+                )));
+            }
+            authorized_gid = Some(gid);
+        }
+    }
+    Ok(ProcVisibility {
+        // proc(5): hidepid 未指定时默认为 0。
+        hidepid: hidepid.unwrap_or(0),
+        authorized_gid,
+    })
+}
+
+/// 取 `/proc/self/status` 中 `Gid:` 四个值的第二项（effective）；
+/// 顺序为 real、effective、saved、filesystem。
+fn effective_gid_from_status(status: &str) -> Option<u32> {
+    status_field(status, "Gid:")?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u32>()
+        .ok()
+}
+
+/// `Groups:` 列出补充组；缺失或含非法数字时按“没有可用的补充组证明”处理，
+/// 后续仍可由 egid 或 CapEff 授权，否则不会放行。
+fn supplementary_gids_from_status(status: &str) -> Vec<u32> {
+    status_field(status, "Groups:")
+        .into_iter()
+        .flat_map(|line| line.split_whitespace())
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default()
+}
+
+/// `CapEff:` 是十六进制 capability 位掩码。
+fn effective_capabilities_from_status(status: &str) -> Option<u64> {
+    u64::from_str_radix(status_field(status, "CapEff:")?.trim(), 16).ok()
+}
+
+fn status_field<'a>(status: &'a str, label: &str) -> Option<&'a str> {
+    status.lines().find_map(|line| line.strip_prefix(label))
+}
+
+/// `/proc/<pid>/ns/mnt` 是 nsfs 符号链接；`metadata` 跟随链接取得命名空间对象的
+/// `(dev, ino)`，不能用会读到符号链接自身的 `symlink_metadata`。
+fn mount_namespace_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// `/proc/<pid>` 已不存在，或进程已是僵尸/退出态。
@@ -150,11 +550,277 @@ mod tests {
     use super::*;
     use crate::platform::linux::testutil::temporary_root;
 
+    fn install_self_namespace(proc_root: &Path) -> PathBuf {
+        let ns = proc_root.join("self/ns/mnt");
+        std::fs::create_dir_all(ns.parent().expect("ns 父目录")).expect("self ns 目录可建");
+        std::fs::write(&ns, b"self namespace").expect("self ns 身份文件可写");
+        let self_directory = ns.parent().and_then(Path::parent).expect("self 目录");
+        std::fs::write(
+            self_directory.join("status"),
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+        )
+        .expect("self status 可写");
+        std::fs::write(
+            proc_root.join("mounts"),
+            "proc /proc proc rw,nosuid,nodev,noexec,hidepid=0 0 0\n",
+        )
+        .expect("proc mounts 可写");
+        ns
+    }
+
+    fn link_namespace(source: &Path, directory: &Path) {
+        let ns = directory.join("ns/mnt");
+        std::fs::create_dir_all(ns.parent().expect("ns 父目录")).expect("进程 ns 目录可建");
+        std::fs::hard_link(source, ns).expect("同一 namespace 用同一 inode 表示");
+    }
+
+    fn write_status(root: &Path, uid: u32, gid: u32, groups: &str, cap_eff: &str) -> PathBuf {
+        let status = root.join("status");
+        std::fs::write(
+            &status,
+            format!(
+                "Name:\tdiskedit\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nGroups:\t{groups}\nCapEff:\t{cap_eff}\n"
+            ),
+        )
+        .expect("status 可写");
+        status
+    }
+
+    fn write_proc_mounts(root: &Path, options: &str) -> PathBuf {
+        let mounts = root.join("mounts");
+        std::fs::write(
+            &mounts,
+            format!("proc /proc proc rw,nosuid,nodev,noexec,{options} 0 0\n"),
+        )
+        .expect("proc mounts 可写");
+        mounts
+    }
+
+    #[test]
+    fn omitted_hidepid_defaults_to_zero_and_needs_no_status_evidence() {
+        let root = temporary_root("procfs-hidepid-default0");
+        let missing_status = root.join("does-not-exist/status");
+        let mounts = root.join("mounts");
+        std::fs::write(&mounts, "proc /proc proc rw 0 0\n").expect("默认挂载行可写");
+        assert_eq!(
+            proc_visibility(&mounts).expect("挂载策略可读"),
+            ProcVisibility {
+                hidepid: 0,
+                authorized_gid: None,
+            }
+        );
+        ensure_complete_process_enumeration(&missing_status, &mounts)
+            .expect("proc(5) 默认 hidepid=0，不需要读取 status 或 capability");
+
+        let mounts = write_proc_mounts(&root, "hidepid=0,gid=1000");
+        ensure_complete_process_enumeration(&missing_status, &mounts)
+            .expect("显式 hidepid=0 同样不需要组/capability 证明");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn hidepid_numbers_and_names_share_the_authorization_boundary() {
+        let root = temporary_root("procfs-hidepid-aliases");
+        let missing_status = root.join("missing/status");
+        let modes = [
+            ("0", 0),
+            ("00", 0),
+            ("off", 0),
+            ("1", 1),
+            ("noaccess", 1),
+            ("2", 2),
+            ("invisible", 2),
+            ("4", 4),
+            ("04", 4),
+            ("ptraceable", 4),
+        ];
+
+        for (option, mode) in modes {
+            let mounts = write_proc_mounts(&root, &format!("hidepid={option}"));
+            assert_eq!(
+                proc_visibility(&mounts).expect("已知数字与名称").hidepid,
+                mode,
+                "hidepid={option}"
+            );
+            if mode == 0 {
+                ensure_complete_process_enumeration(&missing_status, &mounts)
+                    .expect("off 不需要读取授权凭据");
+            } else {
+                let unprivileged = write_status(&root, 1000, 1000, "1000", "0");
+                let error = ensure_complete_process_enumeration(&unprivileged, &mounts)
+                    .expect_err("无 gid/capability 时非 off 模式不能证明完整枚举");
+                assert!(
+                    error.to_string().contains(&format!("hidepid={mode}")),
+                    "hidepid={option} 必须按模式 {mode} 授权，而不是按 off 放行：{error}"
+                );
+            }
+
+            let authorized_gid = write_status(&root, 1000, 2000, "3000", "0");
+            let mounts = write_proc_mounts(&root, &format!("hidepid={option},gid=2000,gid=2000"));
+            ensure_complete_process_enumeration(&authorized_gid, &mounts)
+                .expect("匹配的有效 Gid 可授权全部非 off 模式");
+
+            let authorized_cap = write_status(&root, 1000, 1000, "1000", "0000000000080000");
+            let mounts = write_proc_mounts(&root, &format!("hidepid={option},gid=9999"));
+            ensure_complete_process_enumeration(&authorized_cap, &mounts)
+                .expect("CAP_SYS_PTRACE 可授权全部非 off 模式");
+        }
+
+        let authorized_cap = write_status(&root, 1000, 1000, "1000", "0000000000080000");
+        for unknown in ["3", "5", "0x1", "OFF", "no_access", "ptraceable=1"] {
+            let mounts = write_proc_mounts(&root, &format!("hidepid={unknown}"));
+            assert!(
+                proc_visibility(&mounts).is_err(),
+                "未知值 {unknown:?} 必须拒绝"
+            );
+            assert!(
+                ensure_complete_process_enumeration(&authorized_cap, &mounts).is_err(),
+                "未知值 {unknown:?} 不能因已有授权而被忽略"
+            );
+        }
+
+        for options in [
+            "hidepid=off,hidepid=ptraceable",
+            "hidepid=2,hidepid=invisible",
+            "gid=1,gid=2",
+        ] {
+            let mounts = write_proc_mounts(&root, options);
+            assert!(
+                ensure_complete_process_enumeration(&authorized_cap, &mounts).is_err(),
+                "重复 hidepid 或冲突 gid 必须拒绝：{options}"
+            );
+        }
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn authorized_proc_gid_matches_both_effective_gid_and_supplementary_groups() {
+        let root = temporary_root("procfs-hidepid-gid");
+        let status = write_status(&root, 1000, 2000, "3000 4000", "0");
+
+        // 授权组是有效 Gid。
+        let mounts = write_proc_mounts(&root, "hidepid=1,gid=2000");
+        ensure_complete_process_enumeration(&status, &mounts)
+            .expect("egid 等于 gid=GROUP 时按 hidepid=0 行为放行");
+
+        // 授权组也可以来自 Groups: 补充组；两种情况都不依赖 CapEff。
+        let mounts = write_proc_mounts(&root, "hidepid=2,gid=3000");
+        ensure_complete_process_enumeration(&status, &mounts)
+            .expect("Groups 包含 gid=GROUP 时放行");
+
+        let mounts = write_proc_mounts(&root, "hidepid=2,gid=9999");
+        let error = ensure_complete_process_enumeration(&status, &mounts)
+            .expect_err("egid/Groups 均不匹配且 CapEff=0 时必须拒绝");
+        assert!(error.to_string().contains("CAP_SYS_PTRACE"), "{error}");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn cap_sys_ptrace_bit_authorizes_hidepid_but_other_capability_bits_do_not() {
+        const PTRACE: &str = "0000000000080000"; // 1 << 19
+        let root = temporary_root("procfs-hidepid-cap");
+        let status = write_status(&root, 0, 0, "0", PTRACE);
+        assert_eq!(
+            effective_capabilities_from_status(
+                &std::fs::read_to_string(&status).expect("status 可读")
+            ),
+            Some(1 << CAP_SYS_PTRACE)
+        );
+
+        for mode in [1, 2] {
+            let mounts = write_proc_mounts(&root, &format!("hidepid={mode},gid=9999"));
+            ensure_complete_process_enumeration(&status, &mounts)
+                .expect("CapEff 的 CAP_SYS_PTRACE 位可独立授权，不要求 uid/gid=0");
+        }
+
+        let without_ptrace = write_status(&root, 0, 0, "0", "0000000000040000"); // 1 << 18
+        let mounts = write_proc_mounts(&root, "hidepid=2");
+        assert!(
+            ensure_complete_process_enumeration(&without_ptrace, &mounts).is_err(),
+            "其它 capability 位不能冒充 CAP_SYS_PTRACE"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn root_without_cap_sys_ptrace_is_not_assumed_to_enumerate_every_pid() {
+        let root = temporary_root("procfs-hidepid-root-cap");
+        let mounts = write_proc_mounts(&root, "hidepid=2");
+        let status = write_status(&root, 0, 0, "0", "0");
+        let error = ensure_complete_process_enumeration(&status, &mounts)
+            .expect_err("uid=gid=0 不能替代 capability 证明");
+        assert!(error.to_string().contains("CAP_SYS_PTRACE"), "{error}");
+
+        let missing = root.join("missing-cap.status");
+        std::fs::write(&missing, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t0\n")
+            .expect("缺少 CapEff 的 status 可写");
+        assert!(
+            ensure_complete_process_enumeration(&missing, &mounts).is_err(),
+            "CapEff 缺失时不能证明 root 完整枚举"
+        );
+
+        let invalid = write_status(&root, 0, 0, "0", "not-hex");
+        assert!(
+            ensure_complete_process_enumeration(&invalid, &mounts).is_err(),
+            "CapEff 不可解析时不能当成无限制 root"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn ambiguous_or_unknown_proc_visibility_remains_an_error() {
+        let root = temporary_root("procfs-hidepid-conflicts");
+        let status = write_status(&root, 1000, 1000, "1000", "0000000000080000");
+
+        let unknown = write_proc_mounts(&root, "hidepid=3");
+        assert!(proc_visibility(&unknown).is_err(), "未知模式必须拒绝");
+
+        let repeated = write_proc_mounts(&root, "hidepid=0,hidepid=2");
+        assert!(proc_visibility(&repeated).is_err(), "重复模式必须拒绝");
+
+        let multiple = root.join("multiple-mounts");
+        std::fs::write(
+            &multiple,
+            "proc /proc proc rw,hidepid=0 0 0\nproc /proc proc rw,hidepid=2 0 0\n",
+        )
+        .expect("多个 proc 挂载行可写");
+        assert!(
+            ensure_complete_process_enumeration(&status, &multiple).is_err(),
+            "多个 /proc 挂载行不能任选其一"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn hidepid_unknown_turns_other_namespace_enumeration_into_an_error() {
+        let root = temporary_root("procfs-hidepid-at");
+        let proc_root = root.join("proc");
+        install_self_namespace(&proc_root);
+        std::fs::write(
+            proc_root.join("self/status"),
+            "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("非 root status 可写");
+        std::fs::write(
+            proc_root.join("mounts"),
+            "proc /proc proc rw,hidepid=2 0 0\n",
+        )
+        .expect("hidepid=2 可写");
+        let error = other_mountinfo_at(&proc_root, 1)
+            .expect_err("受限枚举不能返回空 other 列表冒充无其他 namespace");
+        assert!(error.to_string().contains("hidepid=2"), "{error}");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
     #[test]
     fn an_unreadable_live_process_is_an_error_but_an_exited_one_is_skipped() {
         let root = temporary_root("procfs-enumerate");
         let proc_root = root.join("proc");
+        install_self_namespace(&proc_root);
         let live = proc_root.join("243");
+        let live_ns = live.join("ns/mnt");
+        std::fs::create_dir_all(live_ns.parent().expect("ns 父目录")).expect("ns 目录可建");
+        std::fs::write(live_ns, b"another namespace").expect("不同 ns 身份可写");
         std::fs::create_dir_all(live.join("mountinfo")).expect("不可读 mountinfo 可建");
         std::fs::write(
             live.join("stat"),
@@ -173,6 +839,99 @@ mod tests {
             other_mountinfo_at(&proc_root, 1)
                 .expect("退出进程应跳过")
                 .is_empty()
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    fn write_mountinfo(directory: &Path, mount_point: &str) {
+        std::fs::write(
+            directory.join("mountinfo"),
+            format!("36 35 8:1 / /{mount_point} rw - ext4 /dev/sda1 rw\n"),
+        )
+        .expect("mountinfo 可写");
+    }
+
+    #[test]
+    fn same_mount_namespace_processes_are_not_reported_as_other() {
+        let root = temporary_root("procfs-same-ns");
+        let proc_root = root.join("proc");
+        let self_ns = install_self_namespace(&proc_root);
+        for pid in [101, 202] {
+            let process = proc_root.join(pid.to_string());
+            link_namespace(&self_ns, &process);
+            write_mountinfo(&process, "same");
+        }
+        assert!(
+            other_mountinfo_at(&proc_root, 1)
+                .expect("同 ns 扫描应成功")
+                .is_empty(),
+            "同一 mnt namespace 的其他 pid 不得产生 other 事实"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_process_in_another_mount_namespace_is_reported_with_its_pid() {
+        let root = temporary_root("procfs-other-ns");
+        let proc_root = root.join("proc");
+        let self_ns = install_self_namespace(&proc_root);
+        let same = proc_root.join("101");
+        link_namespace(&self_ns, &same);
+        write_mountinfo(&same, "same");
+
+        let other = proc_root.join("4242");
+        let other_ns = other.join("ns/mnt");
+        std::fs::create_dir_all(other_ns.parent().expect("ns 父目录")).expect("ns 目录可建");
+        std::fs::write(other_ns, b"other namespace").expect("不同 inode 的 ns 可写");
+        write_mountinfo(&other, "other");
+
+        let found = other_mountinfo_at(&proc_root, 1).expect("不同 ns 应可枚举");
+        assert_eq!(found.len(), 1, "同 ns 进程必须先被排除：{found:?}");
+        assert_eq!(found[0].0, Some(4242));
+        assert_eq!(found[0].1.len(), 1);
+        assert_eq!(found[0].1[0].1, PathBuf::from("/other"));
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_unreadable_mount_namespace_is_an_error_for_a_live_process() {
+        let root = temporary_root("procfs-ns-error");
+        let proc_root = root.join("proc");
+        install_self_namespace(&proc_root);
+        let live = proc_root.join("243");
+        std::fs::create_dir_all(live.join("ns")).expect("保留缺失的 ns/mnt");
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) R 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("存活状态可写");
+        let error = other_mountinfo_at(&proc_root, 1)
+            .expect_err("存活进程无法证明 namespace 时不能静默跳过");
+        assert!(error.to_string().contains("ns/mnt"), "{error}");
+
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) Z 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("僵尸状态可写");
+        assert!(
+            other_mountinfo_at(&proc_root, 1)
+                .expect("僵尸进程的 ns 读取竞态可跳过")
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_unreadable_self_namespace_is_an_error() {
+        let root = temporary_root("procfs-self-ns-error");
+        let proc_root = root.join("proc");
+        std::fs::create_dir_all(proc_root.join("self/ns")).expect("self ns 目录可建");
+        let error = other_mountinfo_at(&proc_root, 1)
+            .expect_err("self namespace 无法读取时不能退化为只看 self mountinfo");
+        assert!(
+            error.to_string().contains("self mount namespace"),
+            "{error}"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
@@ -215,25 +974,154 @@ mod tests {
     }
 
     #[test]
-    fn mount_source_eq_decodes_escape_slash_and_canonicalizes_both_sides() {
-        let root = temporary_root("m6");
-        let target = root.join("diskedit m6.img");
+    fn malformed_mountinfo_is_an_error_and_blank_or_comment_lines_are_ignored() {
+        let root = temporary_root("procfs-bad-line");
+        let path = root.join("mountinfo");
+        std::fs::write(
+            &path,
+            "\n# not a mount record\n36 35 0:32 / / rw - proc proc rw\n",
+        )
+        .expect("合法 mountinfo 可写");
+        let entries = read_mountinfo(&path).expect("空行与注释不应误判");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, (0, 32));
+
+        std::fs::write(&path, "36 35 not-a-device / / rw - proc proc rw\n")
+            .expect("坏设备号记录可写");
+        let error = read_mountinfo(&path).expect_err("非法设备号不能静默跳过");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::write(&path, "36 35 0:32\n").expect("短记录可写");
+        assert!(read_mountinfo(&path).is_err(), "字段不足必须报错");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn partitions_are_parsed_as_kernel_membership_records_without_host_assertions() {
+        let root = temporary_root("procfs-partitions");
+        let path = root.join("partitions");
+        std::fs::write(
+            &path,
+            "major minor  #blocks  name\n\n   8        0  1000000 sda\n   8        1   500000 sda1\n 259        7        0 nvme0n1p7\n",
+        )
+        .expect("临时 partitions 可写");
+        let records = read_partitions(&path).expect("合法记录可解析");
+        assert_eq!(
+            records,
+            vec![
+                ProcPartition {
+                    major: 8,
+                    minor: 0,
+                    name: "sda".to_owned(),
+                },
+                ProcPartition {
+                    major: 8,
+                    minor: 1,
+                    name: "sda1".to_owned(),
+                },
+                ProcPartition {
+                    major: 259,
+                    minor: 7,
+                    name: "nvme0n1p7".to_owned(),
+                },
+            ]
+        );
+
+        std::fs::write(&path, "major minor #blocks name\n").expect("空分区表可写");
+        assert!(
+            read_partitions(&path)
+                .expect("只有合法表头是空成员集")
+                .is_empty()
+        );
+
+        for contents in [
+            "",
+            "major minor #blocks name\n8 0 1000 sda\n8 1 bad sda1\n",
+            "major minor #blocks name\n8 1 1000\n",
+            "major minor #blocks name\n8:1 1000 sda1\n",
+            "major minor #blocks name\n8 1 1000 sda1 extra\n",
+            "wrong header\n8 1 1000 sda1\n",
+        ] {
+            std::fs::write(&path, contents).expect("写入畸形 partitions");
+            assert!(
+                read_partitions(&path).is_err(),
+                "缺失表头、短行、额外列或非法数字必须失败：{contents:?}"
+            );
+        }
+        assert!(read_partitions(&root.join("missing")).is_err());
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn malformed_swap_record_is_an_error() {
+        let root = temporary_root("procfs-swaps");
+        let path = root.join("swaps");
+        std::fs::write(
+            &path,
+            "Filename Type Size Used Priority\n/dev/sda1 partition 1024 0 -2\n",
+        )
+        .expect("交换表可写");
+        assert_eq!(read_swap_sources(&path).expect("合法记录")[0], "/dev/sda1");
+        std::fs::write(
+            &path,
+            "Filename Type Size Used Priority\n/dev/sda1 partition nope 0 -2\n",
+        )
+        .expect("坏记录可写");
+        assert!(read_swap_sources(&path).is_err());
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn mount_source_eq_uses_file_identity_and_reports_unstatable_paths() {
+        let root = temporary_root("mount-source");
+        let target = root.join("diskedit mount source.img");
         std::fs::write(&target, b"x").expect("镜像可写");
         let target_text = target.to_string_lossy().into_owned();
         let escaped = target_text.replace(' ', "\\040");
-        let with_slash = format!("{target_text}/");
         assert!(
-            mount_source_eq(&escaped, &target_text),
+            mount_source_eq(&escaped, &target_text).expect("两个来源都可 stat"),
             "八进制转义还原后两侧应判同一对象"
         );
+
+        let hard_link = root.join("hard-link.img");
+        std::fs::hard_link(&target, &hard_link).expect("临时文件系统支持硬链接");
+        let renamed = root.join("renamed.img");
+        std::fs::rename(&hard_link, &renamed).expect("硬链接可改名");
         assert!(
-            mount_source_eq(&target_text, &with_slash),
-            "尾斜杠不改变对象归属"
+            mount_source_eq(&escaped, &renamed).expect("别名可 stat"),
+            "硬链接与改名后的同一 inode 必须匹配"
         );
+
+        let other = root.join("other.img");
+        std::fs::write(&other, b"y").expect("另一文件可写");
         assert!(
-            !mount_source_eq(&escaped, "/dev/does/not/match"),
+            !mount_source_eq(&escaped, &other).expect("两个对象可 stat"),
             "不同对象必须判不同"
         );
+        let missing = root.join("missing.img");
+        assert!(
+            mount_source_eq(&missing.to_string_lossy(), &target_text,).is_err(),
+            "来源无法 stat 时不能退回字面路径并返回 false"
+        );
+
+        // 实际文件名含字面反斜杠序列。proc 原文必须把反斜杠自身转义为 \134；
+        // right 是实际路径，不能再把其中的 \040 解码成空格。
+        let literal = root.join(r"literal\040name.img");
+        std::fs::write(&literal, b"literal").expect("含字面转义序列的镜像可写");
+        let decoded = root.join("literal name.img");
+        std::fs::write(&decoded, b"decoded").expect("解码后的另一路径可写");
+        let literal_text = literal.to_string_lossy().into_owned();
+        let raw_literal = literal_text.replace('\\', "\\134");
+        assert!(
+            mount_source_eq(&raw_literal, &literal_text).expect("字面反斜杠路径可 stat"),
+            "原始来源只解码一次，right 必须按实际 OS 字符串使用"
+        );
+        assert!(
+            !mount_source_eq(&raw_literal, &decoded).expect("两个不同对象都可 stat"),
+            "不能把实际路径中的 \\040 二次解码后匹配到另一文件"
+        );
+
+        assert!(!is_path_source("proc"), "非路径内核来源不参与文件身份比较");
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

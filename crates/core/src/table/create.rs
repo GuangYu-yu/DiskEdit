@@ -231,12 +231,14 @@ pub fn gpt_content(
     disk_guid: Guid,
 ) -> Result<GptContent, TableError> {
     let layout = gpt_layout(total_bytes, sector_size)?;
+    let sector_len = usize::try_from(sector_size)
+        .map_err(|_| TableError::InvalidGeometry("sector size does not fit usize"))?;
     let entries = vec![empty_entry(); DEFAULT_ENTRY_COUNT as usize];
     let array = serialize_entries(
         &entries,
         DEFAULT_ENTRY_COUNT,
         DEFAULT_ENTRY_SIZE,
-        sector_size as usize,
+        sector_len,
     )?;
     let logical = DEFAULT_ENTRY_COUNT as usize * DEFAULT_ENTRY_SIZE as usize;
 
@@ -254,7 +256,7 @@ pub fn gpt_content(
         // serialize 会按实际数组重算，这里的占位值不会被写出。
         entry_array_crc32: 0,
     };
-    let primary_header = base.serialize(sector_size as usize, &array[..logical])?;
+    let primary_header = base.serialize(sector_len, &array[..logical])?;
 
     let backup = GptHeader {
         primary_lba: layout.last_lba,
@@ -262,7 +264,7 @@ pub fn gpt_content(
         partition_entry_lba: layout.backup_array_lba,
         ..base
     };
-    let backup_header = backup.serialize(sector_size as usize, &array[..logical])?;
+    let backup_header = backup.serialize(sector_len, &array[..logical])?;
 
     Ok(GptContent {
         layout,
@@ -295,6 +297,7 @@ fn empty_entry() -> PartitionEntry {
         ending_lba: 0,
         attributes: 0,
         name: PartitionName::EMPTY,
+        tail: Vec::new(),
     }
 }
 

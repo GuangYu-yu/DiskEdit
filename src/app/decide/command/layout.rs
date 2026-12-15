@@ -35,8 +35,7 @@ fn build(snapshot: &Snapshot) -> Result<LayoutReport, Refusal> {
         }
     };
     let partitions: Vec<LayoutPartition> = partition_views.iter().map(layout_partition).collect();
-    // GPT 头保留字节损伤：表可用，但在诊断里标 damaged 提示头部被越界写过。
-    let damaged = matches!(&snapshot.table, TableView::Gpt(view) if view.reserved_damaged);
+    let damaged = table_damaged(&snapshot.table);
     Ok(LayoutReport {
         label,
         damaged,
@@ -48,6 +47,17 @@ fn build(snapshot: &Snapshot) -> Result<LayoutReport, Refusal> {
     })
 }
 
+fn table_damaged(view: &TableView) -> bool {
+    match view {
+        // 头保留字节与条目几何问题都只降级为诊断标志，不丢弃分区列表。
+        TableView::Gpt(view) => {
+            view.reserved_damaged || view.needs_repair || view.write_blocker().is_some()
+        }
+        TableView::Mbr(view) => view.damage.is_some(),
+        TableView::None | TableView::Damaged { .. } => false,
+    }
+}
+
 fn layout_partition(partition: &PartitionView) -> LayoutPartition {
     LayoutPartition {
         number: partition.number,
@@ -57,5 +67,22 @@ fn layout_partition(partition: &PartitionView) -> LayoutPartition {
         type_text: partition.type_text.clone(),
         content: partition.content,
         name: partition.name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::observe::table::MbrView;
+
+    #[test]
+    fn mbr_geometry_damage_sets_the_existing_damaged_flag() {
+        let view = TableView::Mbr(MbrView {
+            sector_size: 512,
+            partitions: Vec::new(),
+            damage: Some("MBR entries 1 and 2 overlap".to_owned()),
+            stamp_regions: Vec::new(),
+        });
+        assert!(table_damaged(&view));
     }
 }

@@ -1,8 +1,8 @@
 //! 外部程序身份。
 //!
-//! 这里只记录"要做这件事需要哪个程序"，不记录可执行名、路径、参数拼装或调用
-//! 方式。程序表按执行顺序摆放，是档案表的一部分，不是第二份能力清单；平台实现
-//! 负责把身份映射到具体可执行文件。
+//! 这里记录"要做这件事需要哪个程序"，以及 LVM 位置参数的类别与安全校验；
+//! 不记录可执行名、受信路径、通用参数拼装或调用方式。程序表按执行顺序摆放，
+//! 是档案表的一部分，不是第二份能力清单；平台负责把身份映射到具体可执行文件。
 //!
 //! [`Program`] 是不透明句柄：外部只能从 core 的档案或 [`Program::from_kind`]
 //! 取得身份，无法直接构造。身份的种类由公开的 [`ProgramKind`] 表达，供平台做
@@ -22,6 +22,52 @@ pub enum Access {
     WritesExternalState,
 }
 
+/// LVM 命令在 `--` 之后的位置参数类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LvmPositional {
+    /// 绝对路径或以 `dev/` 开头的设备路径。
+    Device,
+    /// 不含选项前缀与控制字符的 VG/LV 名称或路径。
+    Volume,
+}
+
+/// LVM 参数模板与运行时值的分隔、目标缺失或位置值不安全。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LvmArgumentError {
+    /// 缺少 `--`，无法区分静态选项与外部提供的目标。
+    MissingSeparator,
+    /// `--` 后没有显式目标。
+    MissingTarget,
+    /// 该程序没有登记 LVM 位置参数类别。
+    NotLvm,
+    /// 卷名不安全。
+    UnsafeVolume(String),
+    /// 设备路径不安全。
+    InvalidDevice(String),
+}
+
+impl std::fmt::Display for LvmArgumentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSeparator => {
+                f.write_str("refusing to run LVM without an end-of-options separator")
+            }
+            Self::MissingTarget => f.write_str("refusing to run LVM without its explicit target"),
+            Self::NotLvm => f.write_str("program has no LVM positional-argument description"),
+            Self::UnsafeVolume(value) => write!(
+                f,
+                "LVM report field volume argument is not a safe volume name: {value:?} — refusing to pass it to the tool"
+            ),
+            Self::InvalidDevice(value) => write!(
+                f,
+                "LVM report field device argument is not an absolute device path: {value:?} — refusing to pass it to the tool"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LvmArgumentError {}
+
 /// 同一程序以相同参数重跑是否必然得到相同字节。
 ///
 /// 建卷与重建 swap 会写入当前时间、随机 UUID 等，重跑得到不同字节；检查、扩缩与
@@ -36,7 +82,7 @@ pub enum Determinism {
 
 /// 程序身份声明表：一行一个身份，由这一张表派生种类枚举、句柄常量、全集与计数。
 ///
-/// 新增程序只在 [`declare_programs!`] 的调用处加一行；枚举变体、`Program` 常量、
+/// 新增程序只在 `declare_programs!` 的调用处加一行；枚举变体、`Program` 常量、
 /// `ALL` 与 `COUNT` 都从这一行生成，不允许在别处另抄一份。
 macro_rules! declare_programs {
     ($($name:ident),+ $(,)?) => {
@@ -124,6 +170,16 @@ declare_programs! {
     Blkid,
 }
 
+impl LvmPositional {
+    /// 外部报告字段或命令位置值是否符合这一类参数的语法。
+    pub fn value_is_valid(self, value: &str) -> bool {
+        match self {
+            Self::Device => valid_device(value),
+            Self::Volume => valid_identifier(value),
+        }
+    }
+}
+
 impl Program {
     /// 身份种类。
     pub const fn kind(self) -> ProgramKind {
@@ -149,6 +205,91 @@ impl Program {
     pub const fn determinism(self) -> Determinism {
         self.0.determinism()
     }
+
+    /// LVM 程序在 `--` 之后接收设备路径还是卷名；其他程序返回 `None`。
+    pub const fn lvm_positional(self) -> Option<LvmPositional> {
+        match self.0 {
+            ProgramKind::Pvs | ProgramKind::Pvresize | ProgramKind::Lvextend => {
+                Some(LvmPositional::Device)
+            }
+            ProgramKind::Lvs | ProgramKind::Vgs => Some(LvmPositional::Volume),
+            ProgramKind::E2fsck
+            | ProgramKind::Resize2fs
+            | ProgramKind::Dumpe2fs
+            | ProgramKind::Mke2fs
+            | ProgramKind::Tune2fs
+            | ProgramKind::Ntfsresize
+            | ProgramKind::Ntfsfix
+            | ProgramKind::Ntfslabel
+            | ProgramKind::FsckF2fs
+            | ProgramKind::ResizeF2fs
+            | ProgramKind::XfsGrowfs
+            | ProgramKind::XfsRepair
+            | ProgramKind::XfsAdmin
+            | ProgramKind::Btrfs
+            | ProgramKind::Btrfstune
+            | ProgramKind::Fatresize
+            | ProgramKind::Fatlabel
+            | ProgramKind::FsckVfat
+            | ProgramKind::Exfatlabel
+            | ProgramKind::FsckExfat
+            | ProgramKind::Mkswap
+            | ProgramKind::Swaplabel
+            | ProgramKind::MkfsVfat
+            | ProgramKind::MkfsExfat
+            | ProgramKind::MkfsNtfs
+            | ProgramKind::MkfsXfs
+            | ProgramKind::MkfsBtrfs
+            | ProgramKind::MkfsF2fs
+            | ProgramKind::Mount
+            | ProgramKind::Umount
+            | ProgramKind::Losetup
+            | ProgramKind::Sfdisk
+            | ProgramKind::Partx
+            | ProgramKind::Blkid => None,
+        }
+    }
+
+    /// 校验 LVM 静态选项之后的外部目标，防止选项注入与非设备值进入工具 argv。
+    pub fn validate_lvm_arguments(self, args: &[String]) -> Result<(), LvmArgumentError> {
+        let Some(kind) = self.lvm_positional() else {
+            return Err(LvmArgumentError::NotLvm);
+        };
+        let separator = args
+            .iter()
+            .position(|argument| argument == "--")
+            .ok_or(LvmArgumentError::MissingSeparator)?;
+        let positional = &args[separator + 1..];
+        if positional.is_empty() {
+            return Err(LvmArgumentError::MissingTarget);
+        }
+        for value in positional {
+            let valid = match kind {
+                LvmPositional::Device => valid_device(value),
+                LvmPositional::Volume => valid_identifier(value),
+            };
+            if !valid {
+                return Err(match kind {
+                    LvmPositional::Device => LvmArgumentError::InvalidDevice(value.clone()),
+                    LvmPositional::Volume => LvmArgumentError::UnsafeVolume(value.clone()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.trim().is_empty()
+        && !value.trim_start().starts_with('-')
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_device(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    valid_identifier(value)
+        && path.file_name().is_some()
+        && (path.is_absolute() || value.starts_with("dev/"))
 }
 
 impl ProgramKind {
@@ -292,6 +433,39 @@ mod tests {
     #[test]
     fn every_program_identity_is_registered() {
         assert_eq!(Program::ALL.len(), Program::COUNT);
+    }
+
+    #[test]
+    fn lvm_positional_kind_and_argument_validation_follow_program_identity() {
+        for program in [Program::Pvs, Program::Pvresize, Program::Lvextend] {
+            assert_eq!(program.lvm_positional(), Some(LvmPositional::Device));
+        }
+        for program in [Program::Lvs, Program::Vgs] {
+            assert_eq!(program.lvm_positional(), Some(LvmPositional::Volume));
+        }
+        assert_eq!(Program::Mkswap.lvm_positional(), None);
+
+        let valid = vec!["--".to_owned(), "/dev/sda3".to_owned()];
+        Program::Pvresize
+            .validate_lvm_arguments(&valid)
+            .expect("设备路径应通过");
+        let injected = vec!["--".to_owned(), "--setphysicalvolumesize".to_owned()];
+        assert!(matches!(
+            Program::Pvresize.validate_lvm_arguments(&injected),
+            Err(LvmArgumentError::InvalidDevice(_))
+        ));
+        assert_eq!(
+            Program::Lvs.validate_lvm_arguments(&["vg".to_owned()]),
+            Err(LvmArgumentError::MissingSeparator)
+        );
+        assert_eq!(
+            Program::Lvs.validate_lvm_arguments(&["--".to_owned()]),
+            Err(LvmArgumentError::MissingTarget)
+        );
+        assert_eq!(
+            Program::Mkswap.validate_lvm_arguments(&valid),
+            Err(LvmArgumentError::NotLvm)
+        );
     }
 
     #[test]

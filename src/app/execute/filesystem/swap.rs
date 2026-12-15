@@ -26,13 +26,14 @@ pub(crate) fn preflight_swap(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<(), ExecError> {
-    let Some(step) = plan
-        .steps()
-        .iter()
-        .find(|step| matches!(step.kind, StepKind::RebuildSwap { .. }))
+    let Some(index) = super::super::at_most_one_step(plan, "swap rebuild", |kind| {
+        matches!(kind, StepKind::RebuildSwap { .. })
+    })
+    .map_err(|(error, _)| error)?
     else {
         return Ok(());
     };
+    let step = &plan.steps()[index];
     let StepKind::RebuildSwap { start_bytes, .. } = &step.kind else {
         unreachable!("按 RebuildSwap 选出");
     };
@@ -127,12 +128,10 @@ pub(super) fn rebuild(
     device: &Path,
 ) -> Result<(), (ExecError, bool)> {
     let identity =
-        read_swap_identity(platform, target, start_bytes).map_err(|error| (error, true))?;
+        read_swap_identity(platform, target, start_bytes).map_err(|error| (error, false))?;
     let mut args = swap_invocation(&identity);
     args.push(device.display().to_string());
-    run_checked(platform, SWAP_REBUILD_STEP.program, &args)
-        .map(|_| ())
-        .map_err(|(error, _)| (error, true))
+    run_checked(platform, SWAP_REBUILD_STEP.program, &args).map(|_| ())
 }
 
 #[cfg(test)]

@@ -141,14 +141,53 @@ pub struct RecordsReport {
     pub records: Vec<RecordEntry>,
     pub scanned: Option<PathBuf>,
     pub complete: bool,
+    /// 条目读取失败的首要原因；目录遍历不完整本身不填写它。
+    pub error: Option<String>,
+}
+
+/// 一条记录在列表中的结构状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordEntryState {
+    /// 字节可读且记录结构可解码；可续跑残尾仍在此列，摘要另有说明。
+    Valid,
+    /// 字节可读，但记录结构损坏或无法解码。
+    Damaged,
+    /// 记录格式属于其它版本，或记录声明的目标与当前目标不符。
+    Foreign,
+    /// 目录项存在，但内容读不出来或读取时已消失。
+    Unreadable,
+    /// 路径上不是普通记录文件。
+    NotRecoveryFile,
+}
+
+impl RecordEntryState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Damaged => "damaged",
+            Self::Foreign => "foreign",
+            Self::Unreadable => "unreadable",
+            Self::NotRecoveryFile => "not_a_recovery_file",
+        }
+    }
+
+    /// 不是可正常消费的有效记录；具体原因由 `state` 区分。
+    pub const fn damaged(self) -> bool {
+        !matches!(self, Self::Valid)
+    }
 }
 
 /// 一条记录的摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordEntry {
-    pub id: String,
+    /// 字节可读时为记录字节的 SHA-256 前缀；读取失败时为 `None`。
+    pub id: Option<String>,
     pub path: PathBuf,
-    pub bytes: u64,
+    /// 成功读取的字节数；读取失败时为 `None`，不把未知伪装成 0。
+    pub bytes: Option<u64>,
+    pub state: RecordEntryState,
+    /// 非有效记录为 true；损坏、外来、不可读与非普通文件由 `state` 细分。
+    pub damaged: bool,
     pub decoded: String,
 }
 

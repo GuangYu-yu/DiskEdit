@@ -10,18 +10,23 @@ use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 
 use super::super::plan::model::PartitionGeometry;
-use super::super::plan::step::{StepKind, span_sectors};
-use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::super::plan::step::{StepKind, sectors_exact, span_sectors};
+use super::super::{
+    Decision, GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Refusal, Step,
+    WriteContext,
+};
 
 mod filesystem;
 mod pv;
 mod relocation;
+mod resume;
 mod table;
 
 pub use filesystem::decide_filesystem;
 pub use table::decide;
 
-fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
+/// 与表形态直接相关的拒绝；任何 resize 分支都不得在它之前进入在线/PV 执行判定。
+fn table_admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     if snapshot.is_partition_node {
         return Some(Refusal::PartitionNodeTarget {
             command: "resize".to_owned(),
@@ -33,13 +38,32 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         TableView::Damaged { why, .. } => {
             return Some(Refusal::TableDamaged { why: why.clone() });
         }
-        TableView::Gpt(_) | TableView::Mbr(_) => {}
+        TableView::Gpt(_) | TableView::Mbr(_) => {
+            if let Some(why) = snapshot.view.write_blocker() {
+                return Some(Refusal::TableDamaged { why });
+            }
+        }
     }
-    crate::app::decide::admission::usage::admit_usage(
+    None
+}
+
+fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
+    if let Some(refusal) = table_admission(snapshot) {
+        return Some(refusal);
+    }
+    if let Some(block) = crate::app::decide::admission::usage::admit_usage(
         &snapshot.occupancy,
         snapshot.partition_usage.as_ref(),
-    )
-    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
+    ) {
+        return Some(block.into_refusal());
+    }
+    if let Err(block) = crate::app::decide::admission::usage::admit_table_partition_usage_set(
+        &snapshot.table_partitions,
+        None,
+    ) {
+        return Some(block.into_refusal());
+    }
+    None
 }
 
 fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
@@ -49,7 +73,7 @@ fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
     }
 }
 
-/// 计划的最终准入：搬迁分区占用、几何与待续跑记录。
+/// 计划的最终准入：搬迁分区占用与待续跑记录；几何已在构造时绑定。
 ///
 /// 正式路径与 dry-run 共用这一份判据；dry-run 只是不返回执行决策，不会因为
 /// 预览而少检查一项。
@@ -76,13 +100,120 @@ pub(super) fn admit_plan(snapshot: &ResizeSnapshot, plan: Plan) -> Result<Plan, 
             return Err(refusal);
         }
     }
-    let geometry = geometry_snapshot(snapshot, &plan)?;
-    let plan = plan
-        .with_occupancy(occupancy_snapshot(snapshot))
-        .with_geometry(geometry);
-    crate::app::decide::admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
-        record_path(snapshot)
+    Ok(plan)
+}
+
+fn write_snapshot(
+    snapshot: &ResizeSnapshot,
+    digest: [u8; 32],
+) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
+    let regions = crate::app::observe::new::stamp_regions(
+        snapshot.target.bytes,
+        snapshot.target.sector_size,
+        &snapshot.view,
+    )
+    .map_err(|error| Refusal::GeometryUnknown {
+        why: error.to_string(),
     })?;
+    Ok(diskedit_core::table::TableSnapshot::from_digest(
+        digest, regions,
+    ))
+}
+
+/// 把完整现场快照绑定到 resize 写计划；必须在计划构造时调用。
+pub(super) fn write_plan(
+    snapshot: &ResizeSnapshot,
+    steps: Vec<Step>,
+    identity: crate::app::decide::WriteIdentity,
+    stamp: [u8; 32],
+) -> Result<Plan, Refusal> {
+    write_plan_with_geometry(snapshot, steps, identity, stamp, false)
+}
+
+/// `table_satisfied` 只用于内容步骤续跑：当前表本身就是请求目标，
+/// 首个内容阶段不得再按“计划前旧几何”要求表摘要和旧分区长度。
+fn write_content_resume_plan(
+    snapshot: &ResizeSnapshot,
+    steps: Vec<Step>,
+    identity: crate::app::decide::WriteIdentity,
+    stamp: [u8; 32],
+) -> Result<Plan, Refusal> {
+    write_plan_with_geometry(snapshot, steps, identity, stamp, true)
+}
+
+fn write_plan_with_geometry(
+    snapshot: &ResizeSnapshot,
+    steps: Vec<Step>,
+    identity: crate::app::decide::WriteIdentity,
+    stamp: [u8; 32],
+    table_satisfied: bool,
+) -> Result<Plan, Refusal> {
+    let geometry = geometry_snapshot_for_steps(snapshot, &steps)?;
+    let planned_sector = snapshot
+        .view
+        .sector_size()
+        .unwrap_or(snapshot.target.sector_size);
+    let geometry = if table_satisfied {
+        GeometryExpectation::TableAlreadySatisfied(planned_sector, geometry)
+    } else if snapshot.view.partitions().is_empty() && snapshot.whole_content.is_some() {
+        GeometryExpectation::NotApplicable
+    } else {
+        GeometryExpectation::Compare(planned_sector, geometry)
+    };
+    let context = WriteContext::new(
+        write_snapshot(snapshot, stamp)?,
+        occupancy_snapshot(snapshot, &steps)?,
+        geometry,
+    );
+    // 阶段摘要只由当前 steps 与身份计算；完整计划里的内容步骤子序列和续跑时
+    // `grow_remaining` 生成的单步都经过这里，不使用任何记录值覆盖。
+    let stage_digest =
+        crate::app::decide::plan::digest::stage_request_digest(identity.inner(), &steps);
+    let original_digest = if table_satisfied
+        && matches!(snapshot.prior, crate::app::observe::PriorState::Present(_))
+    {
+        if resume::table_preimage_needs_replay(&snapshot.prior) {
+            return Err(Refusal::RecoveryRefused {
+                why: "the table write still has an uncommitted preimage; run `diskedit replay` \
+                      to finish and clear the table transaction, then rerun this resize to \
+                      continue the filesystem or PV stage"
+                    .to_owned(),
+            });
+        }
+        // `grow_remaining` 已先把终态与不可读记录交给 `prior_admission`；走到
+        // 这里的 Present 是 pending。缺少附件、附件不符或目标不符都不得回退到
+        // “记录体恰好等于当前单步摘要”的普通准入——旧记录同样必须拒绝。
+        Some(
+            resume::prior_content_authorization(
+                &snapshot.prior,
+                &steps,
+                identity.inner(),
+                stage_digest,
+            )
+            .ok_or_else(|| Refusal::RecordConflict {
+                path: record_path(snapshot),
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut plan = match original_digest {
+        Some(original) => {
+            Plan::write_stage_resume(steps, identity, context, original, stage_digest)?
+        }
+        None => Plan::write(steps, identity, context)?,
+    };
+    let resumed = crate::app::decide::admit_prior_plan_with_stage(
+        &snapshot.prior,
+        plan.request_digest(),
+        snapshot.target.identity,
+        plan.record_original_digest(),
+        plan.stage_resume_digest(),
+        || record_path(snapshot),
+    )?;
+    if resumed {
+        plan.mark_resumed_scene();
+    }
     Ok(plan)
 }
 
@@ -95,11 +226,22 @@ fn record_path(snapshot: &ResizeSnapshot) -> String {
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
 }
 
+pub(super) fn existing_record_blocks_noop(snapshot: &ResizeSnapshot) -> Option<Decision> {
+    crate::app::decide::existing_record_blocks_noop(
+        &snapshot.prior,
+        snapshot.target.identity,
+        || record_path(snapshot),
+    )
+}
+
 /// 本次观察得到的占用现场。
 ///
 /// 整目标占用按目标形态记录；设备形态下所选分区的挂载、swap 与分区设备占用一并
 /// 带上，执行层据此逐项重探比对。镜像 PV 的收尾允许 dm 持有的 loop，故用 `TargetLvm`。
-fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
+fn occupancy_snapshot(
+    snapshot: &ResizeSnapshot,
+    steps: &[Step],
+) -> Result<OccupancySnapshot, Refusal> {
     let selected = snapshot.selected.as_ref();
     let is_pv = selected.is_some_and(|partition| partition.content == ContentKind::Lvm2Pv);
     let scope = if is_pv && !snapshot.target.kind.is_block_device() {
@@ -108,12 +250,28 @@ fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
         OccupancyScope::Target
     };
     let partition = snapshot.partition_usage.as_ref().cloned();
-    OccupancySnapshot {
+    let writes_table = steps
+        .iter()
+        .any(|step| matches!(step.kind, StepKind::WriteTable { .. }));
+    // 表写的执行期重探覆盖完整全集；纯内容续跑只需要原有搬迁分区列表。
+    let extra_partitions = if writes_table {
+        match &snapshot.table_partitions {
+            crate::app::observe::Probe::Known(partitions) => partitions.clone(),
+            crate::app::observe::Probe::Unknown { why } => {
+                return Err(Refusal::OccupancyUnknown {
+                    why: format!("the target's partition usage is incomplete: {why}"),
+                });
+            }
+        }
+    } else {
+        snapshot.relocation_usage.clone()
+    };
+    Ok(OccupancySnapshot {
         scope,
         occupancy: snapshot.occupancy.clone(),
         partition,
-        extra_partitions: snapshot.relocation_usage.clone(),
-    }
+        extra_partitions,
+    })
 }
 
 /// 本次观察得到的受影响分区几何：所选分区，以及计划要搬移/复制的内容源。
@@ -121,9 +279,9 @@ fn occupancy_snapshot(snapshot: &ResizeSnapshot) -> OccupancySnapshot {
 /// 执行层重读分区表后逐个核对起点与长度；任一不符说明表已被外部改动，写表会让
 /// 计划里的新几何覆盖掉别人的改动，因此拒绝。选中的分区或计划声明的数据区间
 /// 换不出一个完整几何时，核对凭据不存在，按拒绝处理而不是跳过核对。
-fn geometry_snapshot(
+fn geometry_snapshot_for_steps(
     snapshot: &ResizeSnapshot,
-    plan: &Plan,
+    steps: &[Step],
 ) -> Result<Vec<PartitionGeometry>, Refusal> {
     let sector = snapshot.target.sector_size;
     if sector == 0 {
@@ -144,17 +302,28 @@ fn geometry_snapshot(
             sectors,
         });
     }
-    for step in plan.steps() {
+    for step in steps {
         let geometry = match &step.kind {
             StepKind::MovePartition {
                 partition,
                 source_lba,
                 ..
-            } => Some((
-                *partition,
-                *source_lba,
-                step.regions.first().map(|region| region.len() / sector),
-            )),
+            } => {
+                let sectors = step
+                    .regions
+                    .first()
+                    .map(|region| {
+                        sectors_exact(region.len(), sector).map_err(|error| {
+                            Refusal::GeometryUnknown {
+                                why: format!(
+                                    "the move region for partition {partition} is not sector-aligned: {error}"
+                                ),
+                            }
+                        })
+                    })
+                    .transpose()?;
+                Some((*partition, *source_lba, sectors))
+            }
             StepKind::CopyPartition {
                 source,
                 source_lba,

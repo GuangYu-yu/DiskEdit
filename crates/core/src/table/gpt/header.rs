@@ -1,6 +1,7 @@
 //! GPT 头：固定字段的解析与序列化，CRC 覆盖 `header_size` 字节。
 
 use super::super::{GPT_MIN_HEADER_SIZE, Guid, TableError, crc32};
+use super::entries::validate_write_shape;
 use super::write::array_crc;
 
 const SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -73,7 +74,7 @@ impl GptHeader {
     /// 序列化为 `sector_len` 字节的整扇区，保留区清零，CRC 按 `header_size` 计算。
     ///
     /// `entry_array` 是条目数组的逻辑载荷（`count * entry_size` 字节）。条目数组 CRC
-    /// 在这里按实际字节重算，不再信任 `self.entry_array_crc32`——调用方无须、也不得
+    /// 在这里按实际字节重算并写入 `entry_array_crc32`——调用方无须、也不得
     /// 各自重算，避免头内 CRC 与写出的数组脱节。
     pub fn serialize(&self, sector_len: usize, entry_array: &[u8]) -> Result<Vec<u8>, TableError> {
         if (self.header_size as usize) < GPT_MIN_HEADER_SIZE as usize
@@ -81,6 +82,10 @@ impl GptHeader {
         {
             return Err(TableError::InvalidHeaderSize(self.header_size));
         }
+        validate_write_shape(
+            self.number_of_partition_entries,
+            self.size_of_partition_entry,
+        )?;
         // 头声明的条目数与数组载荷必须一致：写出前就拒绝自相矛盾的头，
         // 而不是让落盘的 CRC 覆盖一段与条目数不符的字节。
         let expected = (self.number_of_partition_entries as usize)
@@ -137,6 +142,7 @@ fn write_u64(buffer: &mut [u8], offset: usize, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::MAX_ENTRIES;
 
     fn entry_array() -> Vec<u8> {
         vec![0u8; 128 * 128]
@@ -185,6 +191,31 @@ mod tests {
             Err(TableError::InvalidGeometry(
                 "entry array length does not match the partition entry count"
             ))
+        );
+    }
+
+    #[test]
+    fn serialize_rejects_inconsistent_shape_before_writing() {
+        let mut non_multiple = sample();
+        non_multiple.size_of_partition_entry = 130;
+        let array = vec![0u8; 128 * 130];
+        assert_eq!(
+            non_multiple.serialize(512, &array),
+            Err(TableError::InvalidEntrySize(130))
+        );
+
+        let mut too_many = sample();
+        too_many.number_of_partition_entries = MAX_ENTRIES + 1;
+        assert!(matches!(
+            too_many.serialize(512, &[]),
+            Err(TableError::TooManyEntries { .. })
+        ));
+
+        let mut bad_header = sample();
+        bad_header.header_size = GPT_MIN_HEADER_SIZE - 1;
+        assert_eq!(
+            bad_header.serialize(512, &entry_array()),
+            Err(TableError::InvalidHeaderSize(bad_header.header_size))
         );
     }
 

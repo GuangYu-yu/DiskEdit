@@ -6,12 +6,14 @@
 
 use std::path::Path;
 
+use diskedit_core::write::WriteRequest;
+
 use super::digest::{Digest, digest, read_region};
 use super::transaction::RecordSession;
 use super::{ExecError, Outcome, WriteChannel, failure};
 use crate::app::decide::plan::step::TableSegment;
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
-use crate::platform::Platform;
+use crate::platform::{Platform, TargetHandle};
 
 /// 读原像与摘要时分段大小。
 const CHUNK: usize = 1 << 20;
@@ -36,19 +38,12 @@ pub(super) fn execute_plan(
     target: &Path,
     plan: &ConfirmedPlan,
     refresh: bool,
-    online_check: Option<&dyn Fn() -> Result<(), ExecError>>,
+    online_check: Option<&OnlineCheck<'_>>,
 ) -> Result<Option<String>, (ExecError, bool)> {
-    let (step_index, step) = plan
-        .steps()
-        .iter()
-        .enumerate()
-        .find(|(_, step)| matches!(step.kind, StepKind::WriteTable { .. }))
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the plan has no table write step".to_owned()),
-                false,
-            )
-        })?;
+    let step_index = super::single_step_index(plan, "table write", |kind| {
+        matches!(kind, StepKind::WriteTable { .. })
+    })?;
+    let step = &plan.steps()[step_index];
     let (segment_size, intent, segments) = table_parts(step)?;
     match super::filesystem::ensure_block_capability(platform, target) {
         Ok(()) => {}
@@ -74,34 +69,58 @@ pub(super) fn execute_plan(
             false,
         ));
     }
-    let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
+    let mut session = RecordSession::prepare_for_plan(platform, plan, handle.len())
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的意图帧与原像，而这只说明本次要写什么。
     let continued = session.resumed();
-    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
-    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
-    let fail = |error: ExecError| (error, continued);
+    // 登记前只有续跑记录能说明目标可能已动；`register_tagged` 返回后，即使本次
+    // 一个目标字节都没写，盘上也可能已经留下未终结记录，必须按待恢复归档。
+    let record_left = std::cell::Cell::new(continued);
+    let fail = |error: ExecError| (error, record_left.get());
     // 在线复合路径注入的挂载/身份复核：排在会话与续跑判定之后，盘上有续跑记录时
     // 复核失败按续跑归档，不得报"目标未改"；离线表计划没有这一步。
     if let Some(check) = online_check {
-        check().map_err(fail)?;
+        check(handle.as_ref()).map_err(fail)?;
     }
-    // 持锁后的唯一重验：身份取自句柄，摘要与占用取自已打开的目标。
-    let pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
-        .map_err(fail)?;
-
+    let resumed_preimage = session.has_resumed_table_preimage();
+    let mut gate = super::preflight::table_before_preimage_gate(
+        platform,
+        target,
+        plan,
+        handle.as_ref(),
+        Some(segment_size),
+        super::preflight::TablePreimageCheck {
+            resumed_preimage,
+            baseline: None,
+            data_regions: &[],
+        },
+    )
+    .map_err(fail)?;
+    let verified = gate.take_table_preimage();
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
-        let bytes = read_region(handle.as_mut(), segment.region, CHUNK).map_err(fail)?;
+        let bytes = match &verified {
+            Some(snapshot) => snapshot.segment(segment.region).map(|bytes| bytes.to_vec()),
+            None => read_region(handle.as_mut(), segment.region, CHUNK),
+        }
+        .map_err(fail)?;
         registered.push((segment.region, bytes, segment.bytes.clone()));
     }
+    let registration = session.register_tagged(plan.request_digest(), intent, &registered);
+    // Ok 自然已留记录；Err 也可能发生在记录已部分/全部落盘之后，无法据此证明
+    // 盘上没有残留，因此两种返回都置真。这里不表示目标表字节已写。
+    record_left.set(true);
+    registration.map_err(fail)?;
     session
-        .register_tagged(plan.request_digest(), intent, &registered)
+        .verify_resumed_table(handle.as_ref(), &registered)
         .map_err(fail)?;
 
     let step_number = u64::try_from(step_index).expect("步骤号可表示");
     let token = session.token(step_number, &step.regions).map_err(fail)?;
+    // 原像与意图帧已经落盘；真正写第一笔表字节之前再核身份与占用。
+    let pass = super::preflight::table_before_write_gate(platform, target, plan, handle.as_ref())
+        .map_err(fail)?;
     let mut channel = WriteChannel::new(
         handle.as_mut(),
         &pass,
@@ -112,8 +131,8 @@ pub(super) fn execute_plan(
         &step.regions,
     )
     .map_err(fail)?;
-    // 写阶段：续跑记录说明目标上可能已有上一次运行写下的半张表，`wrote` 的初值
-    // 因此取 `continued`，此后本会话每写成一笔再置真。
+    // 写阶段：`wrote` 只累计目标写及其不确定性；`record_left` 另行保证登记后的
+    // 记录残留也进入 NeedsRecovery，二者不能互相替代。
     let mut wrote = continued;
     for segment in segments {
         channel
@@ -124,11 +143,12 @@ pub(super) fn execute_plan(
             })?;
         wrote = true;
     }
-    channel.barrier().map_err(|error| (error, wrote))?;
-    super::postcondition::verify(&channel).map_err(|error| (error, wrote))?;
+    let durable = channel.finish().map_err(|error| (error, wrote))?;
     drop(channel);
 
-    session.commit().into_exec(wrote)?;
+    session
+        .commit(&durable)
+        .into_exec(wrote || record_left.get())?;
     // 记录已提交；内核视图同步失败属于"持久状态已达成但视图未同步"。
     if !refresh {
         return Ok(None);
@@ -165,50 +185,74 @@ fn execute_via_carrier(
             false,
         ));
     }
-    let mut session = RecordSession::prepare(platform, plan.identity(), handle.len())
+    let mut session = RecordSession::prepare_for_plan(platform, plan, handle.len())
         .map_err(|error| (error, false))?;
-    // 与离线路径同一口径：续跑记录说明上一次运行可能已经动过目标字节。
+    // 与离线路径同一口径：登记返回后还要把本次可能留下的未终结记录计入。
     let continued = session.resumed();
-    let fail = |error: ExecError| (error, continued);
-    // 载体写的是同一块盘的字节：交出去之前同样过写前重验闸。
-    let _pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(segment_size))
-        .map_err(fail)?;
+    let record_left = std::cell::Cell::new(continued);
+    let fail = |error: ExecError| (error, record_left.get());
+    let resumed_preimage = session.has_resumed_table_preimage();
+    let mut gate = super::preflight::table_before_preimage_gate(
+        platform,
+        target,
+        plan,
+        handle.as_ref(),
+        Some(segment_size),
+        super::preflight::TablePreimageCheck {
+            resumed_preimage,
+            baseline: None,
+            data_regions: &[],
+        },
+    )
+    .map_err(fail)?;
+    let verified = gate.take_table_preimage();
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
-        let bytes = read_region(handle.as_mut(), segment.region, CHUNK).map_err(fail)?;
+        let bytes = match &verified {
+            Some(snapshot) => snapshot.segment(segment.region).map(|bytes| bytes.to_vec()),
+            None => read_region(handle.as_mut(), segment.region, CHUNK),
+        }
+        .map_err(fail)?;
         registered.push((segment.region, bytes, segment.bytes.clone()));
     }
+    let registration = session.register_tagged(plan.request_digest(), intent, &registered);
+    record_left.set(true);
+    registration.map_err(fail)?;
     session
-        .register_tagged(plan.request_digest(), intent, &registered)
+        .verify_resumed_table(handle.as_ref(), &registered)
+        .map_err(fail)?;
+    // 载体写的是同一块盘的字节：交出前再核身份与占用；快照已在原像前复核。
+    let _pass = super::preflight::table_before_write_gate(platform, target, plan, handle.as_ref())
         .map_err(fail)?;
 
-    let writes: Vec<crate::platform::CarrierWrite> = segments
+    let writes: Vec<WriteRequest> = segments
         .iter()
-        .map(|segment| crate::platform::CarrierWrite {
-            offset: segment.region.start(),
-            bytes: segment.bytes.clone(),
-        })
-        .collect();
-    let request = crate::platform::DiskWriteRequest {
-        disk: target.to_path_buf(),
-        sector_size: segment_size,
+        .map(|segment| WriteRequest::from_region_bytes(segment.region, segment.bytes.clone()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?;
+    let request = crate::platform::DiskWriteRequest::new(
+        target.to_path_buf(),
+        segment_size,
         writes,
-    };
+        handle.len(),
+        plan.identity(),
+    )
+    .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?;
     if let Err(error) = carrier.write_disk(&request) {
         return Err((ExecError::from(error), true));
     }
+    let durable = super::write::barrier_target(handle.as_mut()).map_err(|error| (error, true))?;
     // 来宾报成功不等于字节落到宿主目标：按已写分段逐区间回读，失败按已写待恢复。
     let expected: Vec<(diskedit_core::region::Region, Digest)> = segments
         .iter()
         .map(|segment| (segment.region, digest(&segment.bytes)))
         .collect();
     super::write::verify_digests(handle.as_ref(), &expected).map_err(|error| (error, true))?;
-    session.commit().into_exec(true)?;
+    session.commit(&durable).into_exec(true)?;
     match handle.refresh_partitions() {
-        Ok(()) => Ok(Some(
-            "the table is committed through the VM carrier; the host kernel view was refreshed"
-                .to_owned(),
-        )),
+        // `Some` 在 resize 复合阶段表示“内核未同步，不得继续内容工具”；
+        // 成功的载体写表不能返回提示性 Some 而被误当成这个停止信号。
+        Ok(()) => Ok(None),
         Err(error) => Ok(Some(format!(
             "the table is committed through the VM carrier but the host kernel view did not refresh: {error}"
         ))),
@@ -217,6 +261,7 @@ fn execute_via_carrier(
 
 /// 表写步骤的三元组：扇区大小、意图标签与分段；写前摘要由统一闸自行取用。
 type TableWrite<'a> = (u64, &'static [u8], &'a [TableSegment]);
+type OnlineCheck<'a> = dyn Fn(&dyn TargetHandle) -> Result<(), ExecError> + 'a;
 
 fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
     match &step.kind {

@@ -1,47 +1,100 @@
 //! 执行层唯一的写前重验闸。
 //!
 //! 判定几何、占用与表摘要都取自锁前快照；从判定到真正写目标字节之间目标可能被
-//! 外部改动。表与搬迁阶段无条件调用 `gate`；文件系统、LVM 与在线扩缩阶段仅在它
-//! 是计划的首个写目标步骤时调用，由这份计划决定其写入顺序。各执行入口都没有阶段
-//! 之前的那一次闸，各阶段在自己的路径上、记录会话建好之后过闸：
+//! 外部改动。每个会写目标字节的阶段都在自己的记录会话建好之后过闸：
 //!
-//! `gate` 是 `pub(super)` 私有项，按纯代码记号引用。
+//! - `Phase::TableAndData`：身份、占用与旧分区偏移；调用点另行决定是否复核
+//!   计划表摘要/几何。表原像登记后的写前闸只重核身份与占用；
+//! - `Phase::ContentAfterTable`：身份与占用；表摘要与几何属于表前阶段。
+//!   镜像分区按当前表重新定位后复核内容；
+//! - `Phase::Recovery`：身份与占用；记录长度代次、写入区间与前像由记录链核对。
 //!
-//! - 身份：从已打开的句柄取设备/文件标识，与计划身份比较，不再按路径 `stat`；
-//! - 占用：按计划记录的探测范围重探整盘与受影响分区，`Unknown` 或与快照不符即拒绝；
-//! - 表摘要：重读计划取样的表区字节重算摘要，与计划携带的摘要逐字节比较；
-//! - 几何：resize/relocate 重读分区表，核对受影响分区的起点与长度。
-//!
-//! 任一项不成立都返回结构化 [`ExecError`]，调用方在尚未写过目标字节的位置归档。
+//! 身份取自打开的句柄：设备事实身份必须得到强匹配；受控声明身份只在现场给不出
+//! 可比对身份时继续有效，一旦给出强观测仍须匹配。任一项不成立都返回结构化
+//! [`ExecError`]，调用方在尚未写过本阶段目标字节的位置归档。
 
 use std::path::Path;
 
-use diskedit_core::evidence::{Generation, Observation, Source};
-use diskedit_core::fingerprint::Fingerprint;
+use diskedit_core::fingerprint::{Fingerprint, Strength};
 
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
 use crate::app::decide::admission::usage::UsageReading;
-use crate::app::decide::{Access, OccupancyScope, Step};
-use crate::app::observe::new::stamp_of;
+use crate::app::decide::{GeometryExpectation, OccupancyScope, StepKind};
 use crate::app::observe::table;
 use crate::app::observe::{PartitionUsageFacts, Probe};
 use crate::platform::{Occupancy, Platform, PlatformError, TargetHandle};
 
 /// 写前重验通过后铸造的凭据。
 ///
-/// 只有 `gate`（本模块私有重验入口）能铸造；字段私有，类型不实现 `Clone` 与 `Copy`。写通道开启必须
-/// 收下它，证明这次写入走过持锁后的身份、占用、摘要与几何复核。身份与计划摘要
-/// 由闸从已确认计划取出，通道不另外接受调用方传入的同名参数。
+/// 只有本模块的闸入口能铸造；字段私有，类型不实现 `Clone` 与 `Copy`。写通道开启必须
+/// 收下它，证明这次写入走过身份与占用复核。身份由闸从已确认计划取出，通道另外
+/// 核对它与记录绑定身份一致。
 pub struct GatePass {
     identity: Fingerprint,
+    /// 首次表窗口去掉本计划数据目标区间后的摘要，供长数据阶段后的表前复核。
+    table_stamp_baseline: Option<[u8; 32]>,
+    /// 首次完整核对时读回的表区，供紧接着的原像登记直接切取。
+    table_preimage: Option<TablePreimage>,
+}
+
+/// 与摘要区间一一对应的一批表区字节。
+///
+/// 对外可命名，使禁止构造 `GatePass` 的编译契约只检查字段私有性；字段与构造
+/// 入口仍只在执行模块内可见。
+#[doc(hidden)]
+pub struct TablePreimage {
+    regions: Vec<diskedit_core::region::Region>,
+    bytes: Vec<Vec<u8>>,
+}
+
+impl TablePreimage {
+    /// 取一个完整写段的旧字节；写段必须被某个已核对区间完整覆盖。
+    pub fn segment(&self, region: diskedit_core::region::Region) -> Result<&[u8], ExecError> {
+        for (window, bytes) in self.regions.iter().zip(&self.bytes) {
+            if !window.contains_region(region) {
+                continue;
+            }
+            let start = usize::try_from(region.start() - window.start()).map_err(|_| {
+                ExecError::InvalidPlan("a table region offset does not fit this host".to_owned())
+            })?;
+            let len = usize::try_from(region.len()).map_err(|_| {
+                ExecError::InvalidPlan("a table region length does not fit this host".to_owned())
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                ExecError::InvalidPlan("a table region range overflows this host".to_owned())
+            })?;
+            return bytes.get(start..end).ok_or_else(|| {
+                ExecError::InvalidPlan("a table segment exceeds its observed region".to_owned())
+            });
+        }
+        Err(ExecError::InvalidPlan(format!(
+            "table segment {}..{} is outside the verified snapshot regions",
+            region.start(),
+            region.end()
+        )))
+    }
 }
 
 impl GatePass {
-    fn issue(plan: &ConfirmedPlan) -> Self {
+    fn issue(
+        plan: &ConfirmedPlan,
+        table_stamp_baseline: Option<[u8; 32]>,
+        table_preimage: Option<TablePreimage>,
+    ) -> Self {
         Self {
             identity: plan.identity(),
+            table_stamp_baseline,
+            table_preimage,
         }
+    }
+
+    pub(super) fn table_stamp_baseline(&self) -> Option<[u8; 32]> {
+        self.table_stamp_baseline
+    }
+
+    pub(super) fn take_table_preimage(&mut self) -> Option<TablePreimage> {
+        self.table_preimage.take()
     }
 
     /// 闸复核过的目标身份。
@@ -56,52 +109,291 @@ impl GatePass {
     pub(crate) fn for_test() -> Self {
         Self {
             identity: Fingerprint::strong([0x42; 32]),
+            table_stamp_baseline: None,
+            table_preimage: None,
         }
     }
 }
 
 /// 写前重验的统一入口。
 ///
-/// 调用点必须是本次执行里"即将写目标字节"的那一步之前；`sector_size` 是计划
-/// 换算表区摘要所用的逻辑块大小，`None` 时从句柄的内核事实解析。
+/// 调用点必须是本次执行里"即将写目标字节"的那一步之前；分区几何的观察与
+/// 字节换算只使用计划采集时保存的逻辑扇区。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// 表或数据仍使用计划前的表与偏移。
+    TableAndData,
+    /// 表已由本计划提交，后续 FS/LVM/在线阶段使用新边界。
+    ContentAfterTable,
+    /// 记录链授权的恢复写入：核对身份与占用，表摘要和几何不属于此阶段。
+    Recovery,
+}
+
+/// 表提交之后的内容步骤使用新边界；收缩等表前步骤仍按计划采集时的表与偏移核对。
+pub(super) fn phase_for_step(plan: &ConfirmedPlan, step_index: usize) -> Phase {
+    let table_committed = plan.steps().iter().enumerate().any(|(index, step)| {
+        index < step_index && matches!(step.kind, crate::app::decide::StepKind::WriteTable { .. })
+    });
+    if table_committed {
+        Phase::ContentAfterTable
+    } else {
+        Phase::TableAndData
+    }
+}
+
+/// 恢复写入的写前闸：只核对句柄身份与计划记录的占用快照。
+pub(super) fn recovery_gate(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+) -> Result<GatePass, ExecError> {
+    gate(platform, target, plan, handle, None, Phase::Recovery)
+}
+
 pub(super) fn gate(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
     handle: &dyn TargetHandle,
-    sector_size: Option<u64>,
+    _sector_size: Option<u64>,
+    phase: Phase,
 ) -> Result<GatePass, ExecError> {
-    verify_identity(plan, handle)?;
-    verify_occupancy(platform, target, plan)?;
-    verify_stamp(plan, handle, sector_size)?;
-    verify_geometry(plan, handle, sector_size)?;
-    Ok(GatePass::issue(plan))
+    gate_for_step_inner(platform, target, plan, None, handle, _sector_size, phase)
 }
 
-/// 计划里首个写目标字节的步骤号。
+/// 内容步骤闸：除统一身份/占用外，表后扩容还核对当前表与内核的新几何。
 ///
-/// 快照类判据（摘要与几何）只在这一步之前有意义：复合计划（例如先写表再扩
-/// 文件系统）后续步骤看到的是计划自己刚写下的表，不能拿它和计划前的快照再比。
-pub(super) fn first_target_write(steps: &[Step]) -> Option<usize> {
-    steps
-        .iter()
-        .position(|step| step.access() == Access::WritesTarget)
+/// `step_index` 必须是正在执行的 FS/PV 步骤，不能用计划里任意一个内容步骤代替。
+pub(super) fn gate_for_step(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    step_index: usize,
+    handle: &dyn TargetHandle,
+    _sector_size: Option<u64>,
+    phase: Phase,
+) -> Result<GatePass, ExecError> {
+    gate_for_step_inner(
+        platform,
+        target,
+        plan,
+        Some(step_index),
+        handle,
+        _sector_size,
+        phase,
+    )
+}
+
+fn gate_for_step_inner(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    step_index: Option<usize>,
+    handle: &dyn TargetHandle,
+    _sector_size: Option<u64>,
+    phase: Phase,
+) -> Result<GatePass, ExecError> {
+    let table = (phase == Phase::TableAndData).then_some(PlanTableCheck {
+        baseline: None,
+        data_regions: &[],
+    });
+    gate_inner(
+        platform,
+        plan,
+        GateSubject {
+            target,
+            handle,
+            step_index,
+        },
+        phase,
+        table,
+    )
+}
+
+/// 表前闸的快照复核选项。
+pub(super) struct TablePreimageCheck<'a> {
+    /// 记录中已有原像：旧 stamp/几何可能已被上一轮写后像取代。
+    pub resumed_preimage: bool,
+    /// 首次完整复核时保存的掩码基线；`None` 表示直接核对计划完整 stamp。
+    pub baseline: Option<[u8; 32]>,
+    /// 本计划数据阶段会改写的目标区间；表段本身始终不被掩码。
+    pub data_regions: &'a [diskedit_core::region::Region],
+}
+
+/// 读表区当前字节作为原像之前的表阶段闸。
+///
+/// 新事务核对计划旧 stamp 与几何。接手已有表原像时，当前表可能是完整后像或撕裂
+/// 形态，旧 stamp/几何不再成立；具体字节由记录原像与 [`super::transaction`] 的
+/// 续跑核对授权，这里仍复核身份与占用。
+pub(super) fn table_before_preimage_gate(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+    _sector_size: Option<u64>,
+    check: TablePreimageCheck<'_>,
+) -> Result<GatePass, ExecError> {
+    let table = (!check.resumed_preimage).then_some(PlanTableCheck {
+        baseline: check.baseline,
+        data_regions: check.data_regions,
+    });
+    gate_inner(
+        platform,
+        plan,
+        GateSubject {
+            target,
+            handle,
+            step_index: None,
+        },
+        Phase::TableAndData,
+        table,
+    )
+}
+
+/// 原像登记后、写表前只重核身份与占用；表快照已在登记前核过，或由续跑原像授权。
+pub(super) fn table_before_write_gate(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+) -> Result<GatePass, ExecError> {
+    gate_inner(
+        platform,
+        plan,
+        GateSubject {
+            target,
+            handle,
+            step_index: None,
+        },
+        Phase::TableAndData,
+        None,
+    )
+}
+
+struct GateSubject<'a> {
+    target: &'a Path,
+    handle: &'a dyn TargetHandle,
+    step_index: Option<usize>,
+}
+
+/// 表/数据阶段需要执行的计划表复核。
+struct PlanTableCheck<'a> {
+    baseline: Option<[u8; 32]>,
+    data_regions: &'a [diskedit_core::region::Region],
+}
+
+fn gate_inner(
+    platform: &dyn Platform,
+    plan: &ConfirmedPlan,
+    subject: GateSubject<'_>,
+    phase: Phase,
+    table: Option<PlanTableCheck<'_>>,
+) -> Result<GatePass, ExecError> {
+    let GateSubject {
+        target,
+        handle,
+        step_index,
+    } = subject;
+    verify_identity(plan, handle)?;
+    verify_occupancy(platform, target, plan, handle, phase)?;
+    let mut table_stamp_baseline = None;
+    let mut table_preimage = None;
+    if let Some(check) = table {
+        let context = plan.context().ok_or_else(|| {
+            ExecError::InvalidPlan("a target-writing plan carries no write-time context".to_owned())
+        })?;
+        if !matches!(
+            context.geometry(),
+            GeometryExpectation::TableAlreadySatisfied(..)
+        ) {
+            let expected = expected_stamp(context.stamp())?;
+            let holes = stamp_holes(plan, check.data_regions);
+            let current = read_stamp_bytes(handle, expected.regions())?;
+            let (full, masked) = stamp_digests(expected.regions(), &current, &holes);
+            match check.baseline {
+                Some(baseline) if masked != baseline => {
+                    return Err(ExecError::IdentityChanged(
+                        "the partition table changed during data relocation".to_owned(),
+                    ));
+                }
+                None if full != expected.digest() => {
+                    return Err(ExecError::IdentityChanged(
+                        "the target bytes changed after the plan was made".to_owned(),
+                    ));
+                }
+                None => {
+                    table_preimage = Some(TablePreimage {
+                        regions: expected.regions().to_vec(),
+                        bytes: current,
+                    });
+                }
+                Some(_) => {}
+            }
+            table_stamp_baseline = Some(masked);
+        }
+        verify_geometry(context.geometry(), handle)?;
+        if matches!(
+            context.geometry(),
+            GeometryExpectation::TableAlreadySatisfied(..)
+        ) {
+            if let Some(index) = step_index {
+                let expected = content_geometry(plan, index)?;
+                verify_content_after_table(
+                    platform,
+                    target,
+                    plan,
+                    handle,
+                    &expected,
+                    planned_sector_size(plan)?,
+                )?;
+            } else {
+                verify_kernel_content_view(platform, target, plan)?;
+            }
+        } else if let Some(index) = step_index {
+            let expected = content_geometry(plan, index)?;
+            verify_online_grow_kernel_view(platform, plan, &expected)?;
+        }
+    } else if phase == Phase::ContentAfterTable {
+        if plan.context().is_none() {
+            return Err(ExecError::InvalidPlan(
+                "a content phase carries no occupancy snapshot".to_owned(),
+            ));
+        }
+        if let Some(index) = step_index {
+            let geometry = content_geometry(plan, index)?;
+            verify_content_after_table(
+                platform,
+                target,
+                plan,
+                handle,
+                &geometry,
+                planned_sector_size(plan)?,
+            )?;
+        }
+    }
+    Ok(GatePass::issue(plan, table_stamp_baseline, table_preimage))
 }
 
 /// 句柄自证身份必须与计划身份相符。
 ///
-/// 观测能自证设备事实时按事实比对；观测自证不了（或平台给不出句柄身份）时，只有
-/// 受控声明身份接受，其余按目标已变拒绝。
-fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<(), ExecError> {
+/// `Attested` 计划要求句柄给出强身份，`NotSupported`、`Unusable` 与 `None` 一律
+/// 拒绝。`Declared` 计划沿用 [`Fingerprint::accepts`]：这些不可比观测表示现场仍
+/// 无法自证，受控声明名可以继续作为记录与占用命名空间；一旦给出强观测，仍须与
+/// 声明来源及字节完全匹配。这里比较的是句柄给出的实际指纹，不比较来源标签。
+pub(super) fn verify_identity(
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+) -> Result<(), ExecError> {
     let planned = plan.identity();
+    let declared = planned.is_declared();
     let observed = match handle.identity() {
-        Ok(observed) => observed,
-        // 平台拿不到句柄身份时显式报不支持；计划是受控声明身份时按同一目标放行。
+        Ok(observed) => Some(observed),
+        Err(PlatformError::NotSupported(_)) if declared => None,
         Err(PlatformError::NotSupported(why)) => {
-            if planned.accepts(None) {
-                return Ok(());
-            }
-            return Err(ExecError::Unsupported(why));
+            return Err(ExecError::IdentityChanged(format!(
+                "the open handle cannot attest the target identity: {why}"
+            )));
         }
         Err(error) => {
             return Err(ExecError::IdentityChanged(format!(
@@ -109,22 +401,31 @@ fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<()
             )));
         }
     };
-    // 执行期的重探代次必须不早于判定所用观测；早于下限的读数按"目标已变"处理。
-    let floor = plan.identity_generation();
-    let attested = Observation::known(
-        observed,
-        Source::new("target.handle"),
-        Generation::new(floor.get().saturating_add(1)),
-    )
-    .require_generation(floor);
-    let Observation::Known {
-        value: observed, ..
-    } = attested
-    else {
-        return Err(ExecError::IdentityChanged(
-            "the handle identity predates the observation the plan was made on".to_owned(),
-        ));
+    let Some(observed) = observed else {
+        return if planned.accepts(None) {
+            Ok(())
+        } else {
+            Err(ExecError::IdentityChanged(
+                "the open handle gives no comparable target identity; the write is refused"
+                    .to_owned(),
+            ))
+        };
     };
+    if observed.strength() != Strength::Strong && !declared {
+        return Err(ExecError::IdentityChanged(
+            "the open handle gives no comparable target identity; the write is refused".to_owned(),
+        ));
+    }
+    if observed.strength() != Strength::Strong {
+        // 不可比指纹不参与强身份匹配；`accepts` 对它与 `None` 的处理相同，
+        // 均只允许受控声明身份。
+        if planned.accepts(Some(observed)) {
+            return Ok(());
+        }
+        return Err(ExecError::IdentityChanged(
+            "the open handle gives no comparable target identity; the write is refused".to_owned(),
+        ));
+    }
     if planned.accepts(Some(observed)) {
         return Ok(());
     }
@@ -133,62 +434,195 @@ fn verify_identity(plan: &ConfirmedPlan, handle: &dyn TargetHandle) -> Result<()
     ))
 }
 
-/// 计划携带的表摘要必须与此刻的表区字节一致。
-///
-/// 判定层的写计划在构造期就带上摘要，执行端不再从步骤里找第二份摘要。
-/// 不带摘要只允许两类计划：只读/外部状态计划（不写目标字节）与以记录链为凭据
-/// 的恢复写计划（`Plan::recover_write`）；其余写目标却缺摘要的计划按无效计划拒绝。
-fn verify_stamp(
+fn expected_stamp(
+    stamp: &crate::app::decide::plan::TableStamp,
+) -> Result<&diskedit_core::table::TableSnapshot, ExecError> {
+    match stamp {
+        crate::app::decide::plan::TableStamp::Sampled(stamp) => Ok(stamp),
+        crate::app::decide::plan::TableStamp::Unavailable(why) => Err(ExecError::InvalidPlan(
+            format!("a plan that writes table/data regions has no usable table stamp: {why}"),
+        )),
+    }
+}
+
+/// 数据目标中真正可能改变 stamp 窗口的部分；所有表写段始终排除在掩码之外。
+fn stamp_holes(
     plan: &ConfirmedPlan,
+    data_regions: &[diskedit_core::region::Region],
+) -> Vec<diskedit_core::region::Region> {
+    use diskedit_core::region::RegionSet;
+
+    let table_regions = plan
+        .steps()
+        .iter()
+        .filter_map(|step| {
+            if let crate::app::decide::StepKind::WriteTable { segments, .. } = &step.kind {
+                Some(segments)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .map(|segment| segment.region);
+    let data = RegionSet::from_regions(data_regions.iter().copied());
+    let table = RegionSet::from_regions(table_regions);
+    data.difference(&table).iter().collect()
+}
+
+/// 按计划携带的区间各读一次，保持观察时的区间边界与摘要顺序。
+fn read_stamp_bytes(
     handle: &dyn TargetHandle,
-    sector_size: Option<u64>,
-) -> Result<(), ExecError> {
-    let Some(expected) = plan.stamp() else {
-        if plan
-            .steps()
-            .iter()
-            .all(|step| !step.access().writes_target_bytes())
-        {
-            return Ok(());
+    regions: &[diskedit_core::region::Region],
+) -> Result<Vec<Vec<u8>>, ExecError> {
+    regions
+        .iter()
+        .map(|region| {
+            read_stamp_part(handle, region.start(), region.len()).map_err(|error| {
+                ExecError::IdentityChanged(format!(
+                    "the partition table cannot be read at {}..{}: {error}",
+                    region.start(),
+                    region.end()
+                ))
+            })
+        })
+        .collect()
+}
+
+/// 同时给出完整摘要与排除数据目标后的摘要。
+fn stamp_digests(
+    regions: &[diskedit_core::region::Region],
+    bytes_by_region: &[Vec<u8>],
+    holes: &[diskedit_core::region::Region],
+) -> ([u8; 32], [u8; 32]) {
+    use diskedit_core::table::stamp::table_stamp;
+
+    let full_refs: Vec<&[u8]> = bytes_by_region.iter().map(Vec::as_slice).collect();
+    let full = table_stamp(&full_refs);
+
+    let mut masked_parts = Vec::new();
+    for (window, bytes) in regions.iter().zip(bytes_by_region) {
+        let mut cursor = window.start();
+        for hole in holes {
+            if hole.end() <= cursor || hole.start() >= window.end() {
+                continue;
+            }
+            let start = cursor.max(hole.start());
+            let end = window.end().min(hole.end());
+            if cursor < start {
+                push_stamp_fragment(&mut masked_parts, window, bytes, cursor, start);
+            }
+            cursor = cursor.max(end);
         }
-        return Err(ExecError::InvalidPlan(
-            "a plan that writes the target carries no table stamp".to_owned(),
-        ));
-    };
-    let sector_size = sector_size
-        .or_else(|| handle.resolved_sector_size())
-        .ok_or_else(|| {
-            ExecError::IdentityChanged("the target no longer reports a sector size".to_owned())
-        })?;
-    let current = stamp_of(handle, handle.len(), sector_size).map_err(|error| {
-        ExecError::IdentityChanged(format!("the partition table cannot be read: {error}"))
+        if cursor < window.end() {
+            push_stamp_fragment(&mut masked_parts, window, bytes, cursor, window.end());
+        }
+    }
+    let masked_refs: Vec<&[u8]> = masked_parts.iter().map(Vec::as_slice).collect();
+    (full, table_stamp(&masked_refs))
+}
+
+fn push_stamp_fragment(
+    parts: &mut Vec<Vec<u8>>,
+    window: &diskedit_core::region::Region,
+    bytes: &[u8],
+    start: u64,
+    end: u64,
+) {
+    let from = usize::try_from(start - window.start()).expect("窗口偏移适合 usize");
+    let to = usize::try_from(end - window.start()).expect("窗口偏移适合 usize");
+    parts.push(bytes[from..to].to_vec());
+}
+
+fn read_stamp_part(handle: &dyn TargetHandle, offset: u64, len: u64) -> Result<Vec<u8>, ExecError> {
+    let len = usize::try_from(len).map_err(|_| {
+        ExecError::InvalidPlan("a table stamp window does not fit this host".to_owned())
     })?;
-    if current != expected {
-        return Err(ExecError::IdentityChanged(
-            "the target bytes changed after the plan was made".to_owned(),
+    let mut bytes = vec![0u8; len];
+    let mut filled = 0;
+    while filled < len {
+        let read = handle
+            .read_at(offset + filled as u64, &mut bytes[filled..])
+            .map_err(ExecError::from)?;
+        if read == 0 {
+            return Err(ExecError::Io(format!(
+                "table stamp read ended early at {}",
+                offset + filled as u64
+            )));
+        }
+        filled += read;
+    }
+    Ok(bytes)
+}
+
+/// 表后内容阶段沿用计划口径；建表等没有旧几何列表的计划可由表步取得同一值。
+fn planned_sector_size(plan: &ConfirmedPlan) -> Result<u64, ExecError> {
+    if let Some(context) = plan.context()
+        && let GeometryExpectation::Compare(sector, _)
+        | GeometryExpectation::TableAlreadySatisfied(sector, _) = context.geometry()
+    {
+        if *sector == 0 {
+            return Err(ExecError::InvalidPlan(
+                "the planned geometry has no logical sector size".to_owned(),
+            ));
+        }
+        return Ok(*sector);
+    }
+    plan.steps()
+        .iter()
+        .find_map(|step| {
+            if let StepKind::WriteTable { segment_size, .. } = &step.kind
+                && *segment_size != 0
+            {
+                Some(*segment_size)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            ExecError::InvalidPlan(
+                "the content phase has no planned logical sector size".to_owned(),
+            )
+        })
+}
+
+fn observe_planned_table(
+    handle: &dyn TargetHandle,
+    planned_sector: u64,
+) -> Result<crate::app::observe::table::TableView, ExecError> {
+    if planned_sector == 0 {
+        return Err(ExecError::InvalidPlan(
+            "the planned table has no logical sector size".to_owned(),
         ));
     }
-    Ok(())
+    let view = table::observe(handle, Some(planned_sector), handle.sector_size())?;
+    let observed = view.sector_size().ok_or_else(|| {
+        ExecError::IdentityChanged("the current table does not expose its sector size".to_owned())
+    })?;
+    if observed != planned_sector {
+        return Err(ExecError::IdentityChanged(format!(
+            "the partition table is read with {observed}-byte sectors, not the planned \
+             {planned_sector}-byte geometry"
+        )));
+    }
+    Ok(view)
 }
 
 /// 重读分区表，逐个核对计划记录的受影响分区起点与长度。
 fn verify_geometry(
-    plan: &ConfirmedPlan,
+    expectation: &GeometryExpectation,
     handle: &dyn TargetHandle,
-    sector_size: Option<u64>,
 ) -> Result<(), ExecError> {
-    if plan.geometry().is_empty() {
-        return Ok(());
-    }
-    let view = table::observe(handle, None, handle.sector_size())?;
-    let sector_size = view
-        .sector_size()
-        .or(sector_size)
-        .or_else(|| handle.resolved_sector_size())
-        .ok_or_else(|| {
-            ExecError::IdentityChanged("the target no longer reports a sector size".to_owned())
-        })?;
-    for expected in plan.geometry() {
+    let (planned_sector, expected_geometry) = match expectation {
+        GeometryExpectation::Compare(sector_size, geometry)
+        | GeometryExpectation::TableAlreadySatisfied(sector_size, geometry) => {
+            (*sector_size, geometry)
+        }
+        // 新表没有旧表项可比；不要求当前表为 `None`，整表摘要已覆盖任何外部改动。
+        GeometryExpectation::NewTable | GeometryExpectation::NotApplicable => return Ok(()),
+    };
+    let view = observe_planned_table(handle, planned_sector)?;
+    let sector_size = planned_sector;
+    for expected in expected_geometry {
         let found = view.find(expected.number).ok_or_else(|| {
             ExecError::IdentityChanged(format!(
                 "partition {} is no longer in the partition table",
@@ -209,6 +643,178 @@ fn verify_geometry(
     Ok(())
 }
 
+fn content_geometry(
+    plan: &ConfirmedPlan,
+    index: usize,
+) -> Result<crate::app::decide::plan::step::ContentGeometry, ExecError> {
+    let step = plan.steps().get(index).ok_or_else(|| {
+        ExecError::InvalidPlan("the content step index is outside the plan".to_owned())
+    })?;
+    step.content_geometry()
+        .ok_or_else(|| {
+            ExecError::InvalidPlan("the gated step is not an FS/PV content step".to_owned())
+        })?
+        .map_err(ExecError::InvalidPlan)
+}
+
+/// 表已提交后的内容阶段：按当前步骤自己的区间重定位，并证明所需内核视图。
+///
+/// 独立 mkfs/set 若与表写组合，只要求当前表仍给出同一起点和已声明的完整区域；
+/// 它们不要求该区域等于“新分区终点”。扩容、swap 重建与 LVM grow 则要求区域
+/// 等于步骤声明的新长度。收缩不会进入这个阶段，因此不会拿新表几何误套旧设备。
+fn verify_content_after_table(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+    expected: &crate::app::decide::plan::step::ContentGeometry,
+    planned_sector: u64,
+) -> Result<(), ExecError> {
+    let view = observe_planned_table(handle, planned_sector)?;
+    let found = view.find(expected.partition).ok_or_else(|| {
+        ExecError::IdentityChanged(format!(
+            "partition #{} is no longer in the current table before the content phase",
+            expected.partition
+        ))
+    })?;
+    if found.base_bytes != expected.start || found.bytes != expected.len {
+        return Err(ExecError::IdentityChanged(format!(
+            "partition #{} current table geometry {}+{} does not match the authorized content range {}+{}; \
+             no filesystem/PV tool was started",
+            expected.partition, found.base_bytes, found.bytes, expected.start, expected.len
+        )));
+    }
+    if !expected.grows_into_table {
+        return Ok(());
+    }
+    let online = plan.steps().iter().find_map(|step| step.kind.online_disk());
+    let needs_kernel = online.is_some()
+        || platform.path_kind(target) == crate::platform::TargetKind::BlockDevice
+        || plan.steps().iter().any(|step| {
+            matches!(
+                step.kind,
+                crate::app::decide::StepKind::RefreshKernelView { .. }
+            )
+        });
+    if !needs_kernel {
+        return Ok(());
+    }
+    verify_kernel_partition_now(
+        platform,
+        online.unwrap_or(target),
+        expected.partition,
+        expected.start,
+        expected.len,
+    )
+}
+
+/// 独立在线 fs-only 没有 WriteTable，也使用 `Compare` 几何；表可能已经由别的
+/// 事务提交，因此不能因计划里没有表写就跳过内核新长度复核。只约束在线 grow，
+/// 在线 shrink 与其他内容仍走各自的既有顺序和几何规则。
+fn verify_online_grow_kernel_view(
+    platform: &dyn Platform,
+    plan: &ConfirmedPlan,
+    expected: &crate::app::decide::plan::step::ContentGeometry,
+) -> Result<(), ExecError> {
+    if !expected.grows_into_table {
+        return Ok(());
+    }
+    let Some(disk) = plan.steps().iter().find_map(|step| step.kind.online_disk()) else {
+        return Ok(());
+    };
+    verify_kernel_partition_now(
+        platform,
+        disk,
+        expected.partition,
+        expected.start,
+        expected.len,
+    )
+}
+
+/// 严格读取一个内核子分区的当前字节起点与长度。
+///
+/// 在线 `BLKPG` 返回后与 FS/PV 写前闸共用这一入口；`Err`、缺节点和几何不符
+/// 都不能折叠成“已同步”。错误文案明确内容工具尚未启动。
+pub(super) fn verify_kernel_partition_now<P: crate::platform::MountControl + ?Sized>(
+    platform: &P,
+    disk: &Path,
+    partition: u32,
+    start: u64,
+    len: u64,
+) -> Result<(), ExecError> {
+    let observed = platform
+        .kernel_partition(disk, partition)
+        .map_err(|error| {
+            ExecError::KernelUnsynced(kernel_geometry_mismatch(
+                partition,
+                format!("the kernel partition cannot be re-read: {error}"),
+            ))
+        })?;
+    match observed {
+        Some((observed_start, observed_len)) if observed_start == start && observed_len == len => {
+            Ok(())
+        }
+        _ => Err(ExecError::KernelUnsynced(kernel_geometry_mismatch(
+            partition,
+            "the kernel still exposes stale geometry".to_owned(),
+        ))),
+    }
+}
+
+/// 所有内核几何错误共用的中性事实。这里不能声称本表或上一轮表已提交：
+/// 独立 fs-only 也会经过同一读取与比较，表后上下文只能由归档外层补充。
+fn kernel_geometry_mismatch(partition: u32, detail: String) -> String {
+    format!(
+        "the current table and kernel geometry disagree for partition #{partition}: {detail}; \
+         no filesystem/PV tool was started; synchronize the kernel partition view and rerun"
+    )
+}
+
+/// 内容-only 续跑在启动 FS/PV 前再证明一次内核视图；离线镜像没有内核分区节点。
+fn verify_kernel_content_view(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+) -> Result<(), ExecError> {
+    let online = plan.steps().iter().find_map(|step| step.kind.online_disk());
+    if online.is_none() && platform.path_kind(target) != crate::platform::TargetKind::BlockDevice {
+        return Ok(());
+    }
+    let (sector_size, expected) = match plan.context().map(|context| context.geometry()) {
+        Some(GeometryExpectation::TableAlreadySatisfied(sector_size, geometry)) => {
+            (*sector_size, geometry)
+        }
+        _ => return Ok(()),
+    };
+    for partition in expected {
+        let disk = online.unwrap_or(target);
+        let observed = platform
+            .kernel_partition(disk, partition.number)
+            .map_err(|error| {
+                ExecError::KernelUnsynced(kernel_geometry_mismatch(
+                    partition.number,
+                    format!("the kernel partition cannot be re-read: {error}"),
+                ))
+            })?;
+        let sectors = partition.sectors;
+        let expected_bytes = sectors.checked_mul(sector_size).ok_or_else(|| {
+            ExecError::InvalidPlan("the planned kernel partition length overflows".to_owned())
+        })?;
+        match observed {
+            Some((start, len))
+                if start == partition.start_lba.saturating_mul(sector_size)
+                    && len == expected_bytes => {}
+            _ => {
+                return Err(ExecError::KernelUnsynced(kernel_geometry_mismatch(
+                    partition.number,
+                    "the kernel still exposes stale geometry".to_owned(),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 按计划记录的探测范围重探占用，任何 `Unknown` 或与快照不符都拒绝。
 ///
 /// 与判定层同一套三态语义：`Unknown` 不能当作空闲；只有重探结论与快照逐项相等
@@ -217,10 +823,22 @@ pub(super) fn verify_occupancy(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+    phase: Phase,
 ) -> Result<(), ExecError> {
-    let Some(snapshot) = plan.occupancy() else {
-        return Ok(());
+    let Some(context) = plan.context() else {
+        return Err(ExecError::InvalidPlan(
+            "a target-writing plan carries no occupancy snapshot".to_owned(),
+        ));
     };
+    let snapshot = context.occupancy();
+    let online_plan = plan.steps().iter().any(|step| {
+        matches!(
+            step.kind,
+            crate::app::decide::StepKind::GrowFilesystemOnline { .. }
+                | crate::app::decide::StepKind::ShrinkFilesystemOnline { .. }
+        )
+    });
     let observed = reprobe(platform, target, snapshot.scope.clone()).map_err(|error| {
         ExecError::IdentityChanged(format!("the target's usage could not be probed: {error}"))
     })?;
@@ -231,6 +849,10 @@ pub(super) fn verify_occupancy(
                 "the target's usage is unknown: {why}"
             )));
         }
+        // 在线计划本来就作用于已挂载分区；挂载点与分区身份由 `verify_online`
+        // 单独核对。这里要求整目标占用与计划时完全相同，新增持有者仍会被下面的
+        // 相等比较拒绝。
+        UsageReading::Occupied(_) | UsageReading::MultiDeviceMember(_) if online_plan => {}
         UsageReading::Occupied(_) | UsageReading::MultiDeviceMember(_) => {
             return Err(ExecError::IdentityChanged(format!(
                 "the target's usage changed after planning: {}, now {}",
@@ -247,10 +869,10 @@ pub(super) fn verify_occupancy(
         )));
     }
     if let Some(partition) = &snapshot.partition {
-        verify_partition_occupancy(platform, target, partition)?;
+        verify_partition_occupancy(platform, target, plan, handle, partition, phase)?;
     }
     for partition in &snapshot.extra_partitions {
-        verify_partition_occupancy(platform, target, partition)?;
+        verify_partition_occupancy(platform, target, plan, handle, partition, phase)?;
     }
     Ok(())
 }
@@ -258,17 +880,29 @@ pub(super) fn verify_occupancy(
 fn verify_partition_occupancy(
     platform: &dyn Platform,
     target: &Path,
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
     partition: &PartitionUsageFacts,
+    phase: Phase,
 ) -> Result<(), ExecError> {
     match partition {
-        // 镜像分区没有设备节点：按计划记录的偏移重读内容，口径与观测期一致。
+        // 镜像分区没有设备节点。表提交后按当前表重新定位，旧偏移只用于表/数据阶段。
         PartitionUsageFacts::ImageContent {
             number,
             offset,
             occupancy: planned,
         } => {
+            let offset = if phase == Phase::ContentAfterTable {
+                relocated_partition_offset(handle, planned_sector_size(plan)?, *number)?.ok_or_else(|| {
+                    ExecError::IdentityChanged(format!(
+                        "partition #{number} cannot be relocated in the current table for the content phase"
+                    ))
+                })?
+            } else {
+                *offset
+            };
             let occupancy = Probe::from_result(
-                platform.content_occupancy_at(target, *offset),
+                platform.content_occupancy_at(target, offset),
                 "the partition content usage",
             );
             if occupancy_is_unknown(&occupancy) {
@@ -276,10 +910,66 @@ fn verify_partition_occupancy(
                     "partition #{number} content usage is unknown before the write"
                 )));
             }
-            if occupancy != *planned {
+            if phase == Phase::ContentAfterTable {
+                // 新表改变偏移是本计划的结果；内容必须仍明确空闲，不能与旧偏移的
+                // 探测值做相等比较。
+                if !probe_is_idle(&occupancy) {
+                    return Err(ExecError::IdentityChanged(format!(
+                        "partition #{number} content is not idle before the content-phase write"
+                    )));
+                }
+            } else if occupancy != *planned {
                 return Err(ExecError::IdentityChanged(format!(
                     "partition #{number} content usage changed after planning"
                 )));
+            }
+            Ok(())
+        }
+        // 节点缺失时不打开设备节点；挂载与 swap 仍按同一口径复核。
+        PartitionUsageFacts::DeviceNodeAbsent {
+            number,
+            mount: planned_mount,
+            swap_active: planned_swap,
+        } => {
+            let mount = Probe::from_result(
+                platform.partition_mount(target, *number),
+                "the partition mount state",
+            );
+            let swap_active = Probe::from_result(
+                platform.swap_active(target, *number),
+                "the partition swap state",
+            );
+            if is_unknown(&mount) || is_unknown(&swap_active) {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} usage is unknown before the write"
+                )));
+            }
+            if mount != *planned_mount {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} mount changed after planning"
+                )));
+            }
+            if swap_active != *planned_swap {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} swap usage changed after planning"
+                )));
+            }
+            match platform.partition_device(target, *number) {
+                Ok(device) => {
+                    let occupancy =
+                        Probe::from_result(platform.occupancy(&device), "the partition usage");
+                    if occupancy_is_unknown(&occupancy) || !probe_is_idle(&occupancy) {
+                        return Err(ExecError::IdentityChanged(format!(
+                            "partition #{number} device node appeared and is not idle before the write"
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == Some(std::io::ErrorKind::NotFound) => {}
+                Err(error) => {
+                    return Err(ExecError::IdentityChanged(format!(
+                        "partition #{number} device node could not be relocated before the write: {error}"
+                    )));
+                }
             }
             Ok(())
         }
@@ -319,7 +1009,15 @@ fn verify_partition_occupancy(
                     "partition #{number} swap usage changed after planning"
                 )));
             }
-            if occupancy != *planned_occupancy {
+            if phase == Phase::ContentAfterTable {
+                if !probe_is_idle(&occupancy)
+                    && !same_non_idle_occupancy(&occupancy, planned_occupancy)
+                {
+                    return Err(ExecError::IdentityChanged(format!(
+                        "partition #{number} usage is not compatible with the planned content phase"
+                    )));
+                }
+            } else if occupancy != *planned_occupancy {
                 return Err(ExecError::IdentityChanged(format!(
                     "partition #{number} usage changed after planning"
                 )));
@@ -327,6 +1025,24 @@ fn verify_partition_occupancy(
             Ok(())
         }
     }
+}
+
+/// 表提交后按编号重读当前分区起点；找不到分区或表不可读都按无法重定位拒绝。
+fn relocated_partition_offset(
+    handle: &dyn TargetHandle,
+    planned_sector: u64,
+    number: u32,
+) -> Result<Option<u64>, ExecError> {
+    let view = observe_planned_table(handle, planned_sector)?;
+    Ok(view.find(number).map(|partition| partition.base_bytes))
+}
+
+fn probe_is_idle(probe: &Probe<Occupancy>) -> bool {
+    matches!(probe, Probe::Known(occupancy) if matches!(UsageReading::of(occupancy), UsageReading::Idle))
+}
+
+fn same_non_idle_occupancy(current: &Probe<Occupancy>, planned: &Probe<Occupancy>) -> bool {
+    current == planned && !probe_is_idle(current)
 }
 
 fn is_unknown<T>(probe: &Probe<T>) -> bool {
@@ -370,5 +1086,137 @@ fn usage_summary(occupancy: &Occupancy) -> String {
             format!("multi-device btrfs member ({evidence})")
         }
         UsageReading::Unknown(why) => format!("unknown ({why})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::decide::plan::step::Step;
+    use crate::app::decide::{
+        GeometryExpectation, OccupancyScope, StepKind, WriteContext, confirm,
+    };
+    use crate::platform::TargetIo;
+    use crate::platform::testing::FakePlatform;
+    use diskedit_core::evidence::{Observation, Source};
+
+    fn confirmed_plan(identity: Fingerprint) -> ConfirmedPlan {
+        let region = diskedit_core::region::Region::sized(0, 512).expect("表区");
+        let step = Step::new(
+            StepKind::WriteTable {
+                intent: crate::app::decide::TableWriteIntent::Edit,
+                format: crate::app::observe::TableFormat::Mbr,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: vec![crate::app::decide::plan::step::TableSegment {
+                    region,
+                    bytes: vec![0; 512],
+                }],
+            },
+            vec![region],
+        );
+        let snapshot = diskedit_core::table::TableSnapshot::from_digest(
+            [0; 32],
+            vec![diskedit_core::region::Region::sized(0, 512).expect("表区")],
+        );
+        let context = WriteContext::new(
+            snapshot,
+            crate::app::decide::OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::NotApplicable,
+        );
+        let identity = if identity.is_declared() {
+            crate::app::decide::WriteIdentity::Declared(
+                crate::app::decide::DeclaredIdentity::from_declared(identity)
+                    .expect("受控声明身份"),
+            )
+        } else {
+            crate::app::decide::WriteIdentity::Attested(
+                identity.try_strong().expect("设备事实强身份"),
+            )
+        };
+        let plan =
+            crate::app::decide::Plan::write(vec![step], identity, context).expect("计划可构造");
+        let current = Observation::known(identity.inner(), Source::new("test"));
+        confirm(plan, true, &current).expect("确认成立")
+    }
+
+    #[test]
+    fn masked_stamp_ignores_data_changes_but_not_table_changes() {
+        use crate::platform::TargetIo;
+
+        let bytes: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+        let platform = FakePlatform::with_target(bytes);
+        let target_bytes = platform.target.clone().expect("目标字节");
+        let handle = platform.open_target(Path::new("memory")).expect("句柄");
+        let holes = [diskedit_core::region::Region::sized(1024, 512).expect("数据目标")];
+        let regions = diskedit_core::region::RegionSet::from_regions([
+            diskedit_core::region::Region::sized(0, 2048).expect("首窗口"),
+            diskedit_core::region::Region::sized(2048, 2048).expect("尾窗口"),
+        ])
+        .iter()
+        .collect::<Vec<_>>();
+        let read =
+            |handle: &dyn TargetHandle| read_stamp_bytes(handle, &regions).expect("表区应可读取");
+
+        let bytes0 = read(handle.as_ref());
+        let (full0, masked0) = stamp_digests(&regions, &bytes0, &holes);
+        target_bytes.lock().unwrap()[1100] ^= 0xFF;
+        let bytes1 = read(handle.as_ref());
+        let (full1, masked1) = stamp_digests(&regions, &bytes1, &holes);
+        assert_ne!(full1, full0, "完整 stamp 必须看见数据窗口内变化");
+        assert_eq!(masked1, masked0, "数据目标必须从后续表快照比较中排除");
+
+        target_bytes.lock().unwrap()[7] ^= 0xFF;
+        let bytes2 = read(handle.as_ref());
+        let (full2, masked2) = stamp_digests(&regions, &bytes2, &holes);
+        assert_ne!(full2, full1);
+        assert_ne!(masked2, masked1, "LBA0 表字节不得被数据掩码覆盖");
+    }
+
+    #[test]
+    fn a_declared_plan_accepts_missing_and_unusable_handle_identity() {
+        let plan = confirmed_plan(Fingerprint::declared("lab-disk"));
+        for observed in [None, Some(Fingerprint::unusable([0; 32]))] {
+            let mut platform = FakePlatform::with_target(vec![0; 4096]);
+            platform.handle_identity = observed;
+            let handle = platform
+                .open_target(Path::new("memory"))
+                .expect("内存目标句柄");
+            verify_identity(&plan, handle.as_ref())
+                .expect("声明身份只在现场给不出可比对身份时受控放行");
+        }
+    }
+
+    #[test]
+    fn a_declared_plan_still_requires_a_matching_strong_observation() {
+        let plan = confirmed_plan(Fingerprint::declared("lab-disk"));
+        let mut platform = FakePlatform::with_target(vec![0; 4096]);
+        platform.handle_identity = Some(Fingerprint::strong([0x21; 32]));
+        let handle = platform
+            .open_target(Path::new("memory"))
+            .expect("内存目标句柄");
+        let error =
+            verify_identity(&plan, handle.as_ref()).expect_err("设备事实强身份不能与声明来源互认");
+        assert!(matches!(error, ExecError::IdentityChanged(_)));
+    }
+
+    #[test]
+    fn an_attested_plan_is_refused_when_the_handle_gives_no_strong_identity() {
+        let plan = confirmed_plan(Fingerprint::strong([0x21; 32]));
+        for observed in [None, Some(Fingerprint::unusable([0x21; 32]))] {
+            let mut platform = FakePlatform::with_target(vec![0; 4096]);
+            platform.handle_identity = observed;
+            let handle = platform
+                .open_target(Path::new("memory"))
+                .expect("内存目标句柄");
+            let error = verify_identity(&plan, handle.as_ref())
+                .expect_err("Attested 计划在 NotSupported/Unusable 下必须拒绝");
+            assert!(matches!(error, ExecError::IdentityChanged(_)));
+        }
     }
 }

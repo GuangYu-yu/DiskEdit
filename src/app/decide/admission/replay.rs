@@ -1,8 +1,7 @@
 //! `replay` 的判定：补完已搬移作业的表区写入。
 //!
-//! 与 `undo` 同一条恢复通路；差别只在三处：数据区步骤不再触发拒绝（表区补完
-//! 语义），执行器写的是记录里的写后字节而不是原像，缺记录的文案说"nothing to
-//! replay"。
+//! 与 `undo` 同一条恢复通路；差别只在三处：数据区步骤按表区补完语义放行，
+//! 执行器写的是记录里的写后字节而不是原像，缺记录的文案说"nothing to replay"。
 
 use crate::app::observe::{Command, RecoverMode, RecoverSnapshot, Request};
 

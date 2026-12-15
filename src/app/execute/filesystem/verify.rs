@@ -10,6 +10,9 @@ use diskedit_core::fs::{
     ContentKind, FsKind, ProbeTarget, Program, SizeParse, SizeReadback, catalog,
 };
 
+use crate::app::observe::content::{
+    ext_geometry, leading_field, ntfs_cluster_size, ntfs_current_size, xfs_geometry,
+};
 use crate::platform::{Platform, ToolOutcome, ToolRun, ToolRunner};
 
 /// 尺寸核对的方向：扩容要求到得了目标，收缩要求不超过目标。
@@ -121,20 +124,6 @@ pub(super) fn run_outcome(
     }
 }
 
-/// 从文件系统尺寸探针的输出读块数与块大小。
-pub(super) fn ext_geometry(stdout: &str) -> Option<(u64, u64)> {
-    let mut count = None;
-    let mut size = None;
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("Block count:") {
-            count = rest.split_whitespace().next().and_then(|t| t.parse().ok());
-        } else if let Some(rest) = line.strip_prefix("Block size:") {
-            size = rest.split_whitespace().next().and_then(|t| t.parse().ok());
-        }
-    }
-    count.zip(size)
-}
-
 /// 回读核对：文件系统必须长到目标字节数（按块的整数倍对齐）。
 pub(super) fn verify_ext_size(run: &ToolRun, expected: u64) -> Result<(), ExecError> {
     let (count, size) = ext_geometry(&run.stdout).ok_or_else(|| {
@@ -169,26 +158,6 @@ pub(super) fn verify_xfs_size(run: &ToolRun, expected: u64) -> Result<(), ExecEr
     Ok(())
 }
 
-pub(super) fn xfs_geometry(text: &str) -> Option<(u64, u64)> {
-    text.lines().find_map(|line| {
-        let mut tokens = line.split_whitespace();
-        if tokens.next()? != "data" {
-            return None;
-        }
-        let mut blocks = None;
-        let mut block_size = None;
-        for token in tokens {
-            if let Some(value) = token.strip_prefix("blocks=") {
-                blocks = value.trim_end_matches(',').parse().ok();
-            }
-            if let Some(value) = token.strip_prefix("bsize=") {
-                block_size = value.trim_end_matches(',').parse().ok();
-            }
-        }
-        Some((blocks?, block_size?))
-    })
-}
-
 /// btrfs 超级块里的 `total_bytes` 与 `sectorsize`：前者是文件系统总尺寸、后者是放置单元。
 /// 扩容要求 `total_bytes` 落在 `[expected - sectorsize, expected]` 内；收缩只要求不大于
 /// `expected`（内核可能缩到比请求更小的可用尺寸）。解析失败不猜默认值。
@@ -218,19 +187,6 @@ pub(super) fn verify_btrfs_size(
         )));
     }
     Ok(())
-}
-
-/// `dump-super` 输出的行首字段：只接受行首的 `name` 加空白再加十进制数。
-/// 不带行首锚定会同时命中 `dev_item.total_bytes` 与备份超级块的同名字段。
-pub(super) fn leading_field(text: &str, name: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let rest = line.strip_prefix(name)?;
-        let first = rest.chars().next()?;
-        if !first.is_ascii_whitespace() {
-            return None;
-        }
-        rest.split_whitespace().next()?.parse().ok()
-    })
 }
 
 /// NTFS 的对称回读：只读卷信息探针的 `Current volume size` 必须到位。
@@ -274,25 +230,6 @@ pub(super) fn verify_ntfs_size(
         )));
     }
     Ok(())
-}
-
-/// 卷信息探针的 `Current volume size: <bytes> bytes (...)` 行取值。
-pub(super) fn ntfs_current_size(text: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("Current volume size:")?;
-        rest.split_whitespace().next()?.parse().ok()
-    })
-}
-
-/// 卷信息探针的 `Cluster size : <bytes> bytes` 行取值；缺失时不猜默认值。
-pub(super) fn ntfs_cluster_size(text: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let (name, rest) = line.trim().split_once(':')?;
-        if name.trim() != "Cluster size" {
-            return None;
-        }
-        rest.split_whitespace().next()?.parse().ok()
-    })
 }
 
 #[cfg(test)]

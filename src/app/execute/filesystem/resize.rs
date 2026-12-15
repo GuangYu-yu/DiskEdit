@@ -29,6 +29,7 @@ pub(super) fn step_args(
     let device = device.display().to_string();
     let mount = mount_point.map(|path| path.display().to_string());
     step.expand(Some(&device), mount.as_deref(), bytes)
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
         .ok_or_else(|| {
             ExecError::InvalidPlan(
                 "this step's arguments are supplied by a dedicated executor, not the resize path"
@@ -247,6 +248,16 @@ pub(super) fn run_while_mounted(
         remove_empty_directory_best_effort(platform, &mount_point);
     }
     if let Some(error) = failure {
+        let error = match unmount_error {
+            Some(unmount) => ExecError::WithContext {
+                primary: Box::new(error),
+                context: format!(
+                    "additionally unmount failed: {unmount}; the mount point was retained at {}",
+                    mount_point.display()
+                ),
+            },
+            None => error,
+        };
         return Err((error, touched));
     }
     if let Some(error) = unmount_error {
@@ -385,7 +396,7 @@ mod tests {
 
     #[test]
     fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
-        let temp = PathBuf::from("target/fixtures/r14-mount-fail");
+        let temp = PathBuf::from("target/fixtures/mount-fail");
         let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run()]);
         assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None).is_err());
         assert!(
@@ -395,8 +406,22 @@ mod tests {
     }
 
     #[test]
+    fn a_step_failure_keeps_the_primary_error_and_appends_unmount_failure() {
+        let temp = PathBuf::from("target/fixtures/mount-and-step-fail");
+        let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run(), fail_run()]);
+        let steps = [Step::caller(Program::from_kind(ProgramKind::Resize2fs))];
+        let (error, _touched) =
+            run_while_mounted(&fake, Path::new("fixture-disk"), &steps, 0, None)
+                .expect_err("步骤与卸载都失败");
+        let message = error.to_string();
+        assert!(message.contains("device busy"), "保留步骤错误：{message}");
+        assert!(message.contains("additionally unmount failed"), "{message}");
+        assert!(message.contains("mount point was retained"), "{message}");
+    }
+
+    #[test]
     fn unmount_success_removes_the_mount_temp_dir() {
-        let temp = PathBuf::from("target/fixtures/r14-mount-ok");
+        let temp = PathBuf::from("target/fixtures/mount-ok");
         let fake = Probe::with_temp_dir(temp.clone(), vec![ok_run(), ok_run()]);
         assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None).is_ok());
         assert_eq!(fake.removed(), vec![temp]);

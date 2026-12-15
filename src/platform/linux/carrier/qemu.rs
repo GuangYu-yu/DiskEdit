@@ -1,7 +1,7 @@
 //! QEMU 启动：把目标作为 virtio-blk 交给来宾，第二个串口承载协议帧。
 //!
 //! 目标以继承的文件描述符进入虚拟机（`-add-fd` + `/dev/fdset`）；宿主已持有的
-//! 句柄在会话期间不再写目标。逻辑扇区尺寸只接受 512 或 4096，其他几何在启动前
+//! 句柄在会话期间保持只读。逻辑扇区尺寸只接受 512 或 4096，其他几何在启动前
 //! 拒绝，避免来宾看到与宿主不同的块尺寸。
 //!
 //! 内核控制台与协议各占一个串口：控制台写到 stderr 供诊断，协议独占 stdio。
@@ -26,6 +26,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 一台已启动的来宾。
 pub struct Guest {
     child: Child,
+    terminated: bool,
     stdin: Option<std::process::ChildStdin>,
     stdout: Option<std::io::BufReader<std::process::ChildStdout>>,
 }
@@ -77,9 +78,14 @@ impl Guest {
                 "carrier block device fd was not opened with O_DIRECT",
             ));
         }
-        // SAFETY: pre_exec 只做 fcntl/prctl 两个 async-signal-safe 调用。
+        // SAFETY: pre_exec 只做 setpgid/fcntl/prctl 三个 async-signal-safe 调用。
         unsafe {
             command.pre_exec(move || {
+                // 直接派生的 QEMU 成为新进程组首，PGID 等于其 PID；终止时只向
+                // 这个组发信号。自行 setsid 脱离组的后代不在这层覆盖范围内。
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -94,13 +100,14 @@ impl Guest {
         let stdout = child.stdout.take();
         // 会话用 poll 给每帧读写设截止时间；管道必须非阻塞，等待才能被截止时间打断。
         if let Err(error) = make_nonblocking(&stdin, &stdout) {
-            drop(child.kill());
+            kill_process_group(&mut child);
             drop(child.wait());
             return Err(PlatformError::io(Path::new(protocol::CHANNEL), error));
         }
         let stdout = stdout.map(std::io::BufReader::new);
         Ok(Self {
             child,
+            terminated: false,
             stdin,
             stdout,
         })
@@ -134,9 +141,22 @@ impl Guest {
     }
 
     pub fn terminate(&mut self) {
-        drop(self.child.kill());
+        if self.terminated {
+            return;
+        }
+        kill_process_group(&mut self.child);
         drop(self.child.wait());
+        self.terminated = true;
     }
+}
+
+/// 子进程在 `exec` 前已把自己置为组首；负 PID 只命中这个组，不会命中宿主组。
+/// 随后仍对直接子进程执行 kill：组已退出或信号竞态不影响这条兜底。
+fn kill_process_group(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: pid 来自本次成功 spawn 的直接子进程；0 与负数均未传入。
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    drop(child.kill());
 }
 
 impl Drop for Guest {

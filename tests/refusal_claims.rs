@@ -67,6 +67,7 @@ fn entry(number: u8, start: u64, end: u64, defined: bool) -> PartitionEntry {
         ending_lba: end,
         attributes: 0,
         name: PartitionName::EMPTY,
+        tail: Vec::new(),
     }
 }
 

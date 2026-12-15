@@ -102,7 +102,7 @@ impl Preimage {
     /// 原像与写后字节必须与区间长度、摘要彼此自洽。
     ///
     /// 这是记录内一段区间是否可回放/可完成的唯一判据：编码、解码与两层恢复
-    /// 都引用它，任何一层都不再各写一份长度与摘要比较。
+    /// 都引用它，长度与摘要比较集中在这一处。
     pub fn verify(&self) -> Result<(), FrameError> {
         if !self.data.is_empty() && self.data.len() as u64 != self.len {
             return Err(FrameError::PreimageLengthMismatch);
@@ -135,7 +135,7 @@ impl Frame {
     ///
     /// 只有原像帧、且该步不是不可逆步骤时，区间里的字节才是可写回的表区原像；
     /// 不可逆帧（格式化、数据搬移）即使带区间也不参与回滚。判定层、执行层与
-    /// `release` 的区间计数共用这一条判据，不再各写一份帧类型与标记清单。
+    /// `release` 的区间计数共用这一条判据，帧类型与标记组合只在这里定义。
     pub const fn is_restorable_preimage(&self) -> bool {
         matches!(self.kind, FrameKind::Preimage) && !self.irreversible
     }

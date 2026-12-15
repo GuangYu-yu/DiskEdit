@@ -90,7 +90,7 @@ fn artifact(value: &Value, name: &str, root: &Path) -> PlatformResult<PathBuf> {
     let relative = field(entry, "path")?;
     let path = inside(root, relative, name)?;
     let declared = hex32(field(entry, "sha256")?, &format!("manifest.{name}.sha256"))?;
-    // 只打开一次：canonicalize 之后到取摘要之间不再有换文件的窗口。
+    // 只打开一次：canonicalize 与摘要读取使用同一个打开的句柄，路径替换不影响所读文件。
     let mut handle = fs::File::open(&path).map_err(|error| PlatformError::io(&path, error))?;
     let actual = digest_handle(&mut handle, &path)?;
     if declared != actual {

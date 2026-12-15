@@ -2,12 +2,11 @@
 //!
 //! 用户可见文案是英文；混入中文标点或全角字符会让脚本化调用与逐字对照失效。
 
-use std::process::Command;
-
 mod fixtures;
+mod support;
 
 fn run(argv: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    support::process::diskedit("ascii-output")
         .args(argv)
         .output()
         .unwrap_or_else(|error| panic!("运行 diskedit {argv:?} 失败: {error}"))

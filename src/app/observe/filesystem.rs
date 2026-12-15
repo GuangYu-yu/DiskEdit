@@ -6,14 +6,15 @@
 use diskedit_core::fs::{ContentKind, MOUNT_STEP, MountNeed, Program, UMOUNT_STEP, Verb, catalog};
 
 use crate::platform::{
-    MountControl, MountFacts, Occupancy, OccupancyProbe, RecordStore, TargetIo, ToolRunner,
+    MountControl, MountFacts, Occupancy, OccupancyProbe, RecordStore, TargetIo, TargetKind,
+    ToolRunner,
 };
 
 use super::new::{PriorState, prior_state, stamp_of};
 use super::records::RecordState;
 use super::snapshot::{
     CaptureError, PartitionUsageFacts, TargetFacts, capture_affected_partition, open_path,
-    open_target, record_state,
+    open_target, opened_partition_node, record_state,
 };
 use super::table::{self, PartitionView, TableView};
 use super::{Command, PartitionSelector, Request};
@@ -46,7 +47,7 @@ pub struct FilesystemSnapshot {
     pub partition_usage: Option<PartitionUsageFacts>,
     /// 挂载点形态的挂载事实；分区形态为 `None`。
     pub mount: Option<MountFacts>,
-    /// 计划期整张分区表的摘要；执行端在首个写步骤前重算并比对。
+    /// 计划期整张分区表的摘要；执行端在首个写步骤前按表视图区间重算并比对。
     pub stamp: [u8; 32],
 }
 
@@ -71,10 +72,10 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
         })?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
-    let is_partition_node = platform.is_partition_node(&target.path);
+    let is_partition_node = opened_partition_node(&target)?;
     let prior = prior_state(&record);
     let sector_size = handle.sector_size().unwrap_or(target.sector_size);
-    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size)?;
+    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size, &view)?;
     let selector = selector_of(request.command());
     let selected = selector
         .and_then(|selector| resolve(&view, selector))
@@ -161,6 +162,13 @@ fn capture_mounted<
     };
     let target = open_disk(platform, &disk, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
+    if handle.kind() == TargetKind::BlockDevice {
+        platform
+            .verify_online_mount_device(&facts, handle.block_device_number())
+            .map_err(|error| CaptureError::Unreadable {
+                why: error.to_string(),
+            })?;
+    }
     let view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
         .map_err(|error| CaptureError::Unreadable {
             why: error.to_string(),
@@ -169,7 +177,7 @@ fn capture_mounted<
     let prior = prior_state(&record);
     let selected = view.find(number).map(PartitionFacts::from);
     let sector_size = handle.sector_size().unwrap_or(target.sector_size);
-    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size)?;
+    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size, &view)?;
     let tools = selected
         .as_ref()
         .map_or_else(Vec::new, |partition| {
@@ -179,7 +187,7 @@ fn capture_mounted<
         .map(|program| (program, platform.tool_available(program)))
         .collect();
     // 在线形态：目标就是用户已挂载的挂载点，占用闸由在线前置处理；仍如实探测整盘
-    // 占用，读不到就是 `Unknown`，不再硬编码成空闲。
+    // 占用，读不到就是 `Unknown`，空闲只由明确的探测结果给出。
     let occupancy = platform.occupancy(&target.path)?;
     Ok(FilesystemSnapshot {
         target,
@@ -229,7 +237,7 @@ fn resolve(view: &TableView, selector: PartitionSelector) -> Option<&PartitionVi
 fn selector_of(command: &Command) -> Option<PartitionSelector> {
     match command {
         Command::Mkfs { partition, .. } => *partition,
-        Command::Delete { partition } | Command::Check { partition } => Some(*partition),
+        Command::Delete { partition } | Command::Check { partition, .. } => Some(*partition),
         Command::Resize(resize) => resize.partition,
         Command::Layout { .. }
         | Command::RecordsList { .. }

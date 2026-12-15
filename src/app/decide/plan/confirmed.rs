@@ -2,11 +2,10 @@
 //!
 //! 只有 [`confirm`] 能产出 [`ConfirmedPlan`]；执行层只接受该类型。
 
-use diskedit_core::evidence::{Generation, Observation, Source};
+use diskedit_core::evidence::Observation;
 use diskedit_core::fingerprint::Fingerprint;
 
-use super::super::OccupancySnapshot;
-use super::model::{PartitionGeometry, Plan};
+use super::model::{ExecutionShape, Plan, WriteContext};
 use super::refusal::Refusal;
 use super::step::Step;
 
@@ -17,13 +16,16 @@ use super::step::Step;
 pub struct ConfirmedPlan {
     steps: Vec<Step>,
     request: [u8; 32],
+    /// 跨阶段续跑时记录体允许出现的原完整计划摘要；`None` 表示普通完整计划。
+    record_original: Option<[u8; 32]>,
+    /// 本计划所属完整操作的请求摘要；普通计划等于 `request`，续跑时为原值。
+    full_request: [u8; 32],
+    /// 已核对的阶段附件摘要；与 `record_original` 同时存在。
+    stage_resume: Option<[u8; 32]>,
     identity: Fingerprint,
-    /// 确认时身份观测的来源与代次；执行层据此判断重验观测是否落在同一序列上。
-    identity_source: Source,
-    identity_generation: Generation,
-    occupancy: Option<OccupancySnapshot>,
-    stamp: Option<[u8; 32]>,
-    geometry: Vec<PartitionGeometry>,
+    shape: ExecutionShape,
+    context: Option<WriteContext>,
+    resumed_scene: bool,
 }
 
 impl ConfirmedPlan {
@@ -36,33 +38,84 @@ impl ConfirmedPlan {
         self.request
     }
 
+    /// 记录体允许的摘要集合：当前步骤摘要，以及经判定层核对的原完整计划摘要。
+    ///
+    /// 执行层只在复用已有记录时接受其中任一值；新记录体仍使用 [`Self::request_digest`]，
+    /// 不会把原完整摘要写成当前剩余步骤的摘要。
+    pub(crate) fn accepted_record_digests(&self) -> Vec<[u8; 32]> {
+        let mut digests = vec![self.request];
+        if let Some(original) = self.record_original
+            && original != self.request
+        {
+            digests.push(original);
+        }
+        digests
+    }
+
+    /// 经判定层授权的原完整计划摘要；普通计划为 `None`。
+    pub(crate) fn record_original_digest(&self) -> Option<[u8; 32]> {
+        self.record_original
+    }
+
+    /// 当前剩余步骤经判定层核对的阶段摘要；普通计划为 `None`。
+    pub(crate) fn stage_resume_digest(&self) -> Option<[u8; 32]> {
+        self.stage_resume
+    }
+
+    /// 某个内容阶段步骤子序列的请求摘要，并把它编码进既有 intent 字节。
+    ///
+    /// 完整 resize 计划的记录体仍绑定完整摘要；其 FS/PV 意图帧从第一次建立起就
+    /// 携带该单个步骤的摘要，供表提交后的剩余阶段核对。步骤下标由执行器的唯一
+    /// 内容步骤检查给出。
+    pub(crate) fn bound_stage_intent(&self, step_index: usize, base: &[u8]) -> Vec<u8> {
+        let step = &self.steps[step_index];
+        let digest = super::digest::stage_request_digest(self.identity, std::slice::from_ref(step));
+        if let Some(resume) = self.stage_resume {
+            debug_assert_eq!(
+                resume, digest,
+                "resume stage digest must bind the same step"
+            );
+        }
+        let old_bytes =
+            if let crate::app::decide::StepKind::LvmGrowChain { old_bytes, .. } = &step.kind {
+                *old_bytes
+            } else {
+                0
+            };
+        crate::app::recovery::bind_stage_intent_parts(base, digest, self.full_request, old_bytes)
+    }
+
     pub fn identity(&self) -> Fingerprint {
         self.identity
     }
 
-    /// 确认时身份观测的来源；执行层重验时核对来源语义。
-    pub fn identity_source(&self) -> Source {
-        self.identity_source
+    /// 判定层留下的写前现场；记录链恢复计划可只带占用现场。
+    pub fn context(&self) -> Option<&WriteContext> {
+        self.context.as_ref()
     }
 
-    /// 确认时身份观测的代次；执行期重探所得代次不得早于它。
-    pub fn identity_generation(&self) -> Generation {
-        self.identity_generation
+    pub(crate) fn shape(&self) -> ExecutionShape {
+        self.shape
     }
 
-    /// 判定层留下的占用现场；`None` 表示这份计划不涉及占用比对。
-    pub fn occupancy(&self) -> Option<&OccupancySnapshot> {
-        self.occupancy.as_ref()
+    pub(crate) fn resumed_scene(&self) -> bool {
+        self.resumed_scene
     }
 
-    /// 计划期的整表摘要；`None` 表示这份计划不要求比对表内容。
-    pub fn stamp(&self) -> Option<[u8; 32]> {
-        self.stamp
-    }
-
-    /// 计划期受影响分区的几何；空表示没有可核对的分区表几何。
-    pub fn geometry(&self) -> &[PartitionGeometry] {
-        &self.geometry
+    /// 执行器守卫测试的输入；生产确认值只能由 [`confirm`] 产出。
+    #[cfg(test)]
+    pub(crate) fn for_test(shape: ExecutionShape, steps: Vec<Step>) -> Self {
+        Self {
+            steps,
+            request: [0; 32],
+            record_original: None,
+            full_request: [0; 32],
+            stage_resume: None,
+            identity: Fingerprint::strong([0x42; 32]),
+            shape,
+            context: None,
+            resumed_scene: false,
+        }
     }
 }
 
@@ -81,12 +134,8 @@ pub fn confirm(
     let planned = plan.identity().ok_or_else(|| Refusal::IdentityUnprovable {
         why: "a read-only plan cannot be confirmed as a write plan".to_owned(),
     })?;
-    let (observed, source, generation) = match current {
-        Observation::Known {
-            value,
-            source,
-            generation,
-        } => (*value, *source, *generation),
+    let observed = match current {
+        Observation::Known { value, .. } => *value,
         Observation::Unknown { why } => {
             return Err(Refusal::IdentityUnprovable { why: why.clone() });
         }
@@ -97,14 +146,18 @@ pub fn confirm(
     if !planned.matches(observed) {
         return Err(Refusal::IdentityChanged);
     }
+    let request = plan.request_digest();
+    let record_original = plan.record_original_digest();
+    let resumed_scene = plan.resumed_scene();
     Ok(ConfirmedPlan {
         steps: plan.steps().to_vec(),
-        request: plan.request_digest(),
+        request,
+        record_original,
+        full_request: record_original.unwrap_or(request),
+        stage_resume: plan.stage_resume_digest(),
         identity: planned,
-        identity_source: source,
-        identity_generation: generation,
-        occupancy: plan.occupancy().cloned(),
-        stamp: plan.stamp(),
-        geometry: plan.geometry().to_vec(),
+        shape: plan.shape(),
+        context: plan.context().cloned(),
+        resumed_scene,
     })
 }

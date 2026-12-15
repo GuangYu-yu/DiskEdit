@@ -66,8 +66,8 @@ const MONOLINGUAL: &[(&str, &str)] = &[(
     "策略说明：兜底与拒绝政策的论证，面向维护者，不是双语用户指南",
 )];
 
-fn docsgen() -> std::process::Command {
-    std::process::Command::new(env!("CARGO_BIN_EXE_docsgen"))
+fn docsgen() -> support::process::IsolatedCommand {
+    support::process::docsgen()
 }
 
 fn generated_files() -> Vec<(String, String)> {

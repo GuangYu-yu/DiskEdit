@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use diskedit::app::decide::{Plan, PropertyValue, Step, StepKind};
+use diskedit::app::decide::{Plan, PropertyValue, Refusal, Step, StepKind};
 use diskedit::app::observe::{ContentProperty, RecoverMode, TableFormat};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
@@ -297,20 +297,87 @@ fn every_step_kind_covers_the_enum_bidirectionally() {
 
 /// 计划是否要求声明区间必须与 `Access::writes_target_bytes` 完全一致。
 ///
-/// 期望值取自 `Access`，实测值来自 `Plan::write`；plan.rs 若再长出第二份变体
-/// 清单，两者就会在这里分叉。
+/// 期望值取自 `Access`；写目标种类实测 `Plan::write` 的精确拒绝，只读与外部
+/// 状态种类走各自的合法构造口。plan.rs 若再长出第二份变体清单，两者会在这里分叉。
 #[test]
 fn plan_region_requirement_follows_access_writes_target_bytes() {
     let identity = Fingerprint::strong([0x5a; 32])
         .try_strong()
         .expect("强身份");
+    let region = diskedit_core::region::Region::sized(0, 512).expect("表区间");
+    let table = || {
+        Step::new(
+            StepKind::WriteTable {
+                format: TableFormat::Gpt,
+                intent: diskedit::app::decide::TableWriteIntent::Edit,
+                segment_size: 512,
+                stamp: [0; 32],
+                segments: vec![diskedit::app::decide::plan::step::TableSegment {
+                    region,
+                    bytes: vec![0; 512],
+                }],
+            },
+            vec![region],
+        )
+    };
     for kind in every_step_kind() {
         let expects_regions = kind.access().writes_target_bytes();
-        let accepted =
-            Plan::write(vec![Step::new(kind.clone(), Vec::new())], identity, [0; 32]).is_ok();
-        assert_eq!(
-            accepted, !expects_regions,
-            "{kind:?} 的区间要求与 Access 判断不一致"
+        let step = Step::new(kind.clone(), Vec::new());
+        if !expects_regions {
+            match kind.access() {
+                diskedit::app::decide::Access::ReadOnly => {
+                    assert_eq!(Plan::read_only(vec![step]).steps().len(), 1);
+                }
+                diskedit::app::decide::Access::WritesExternalState => {
+                    let is_kernel_view = matches!(kind, StepKind::RefreshKernelView { .. });
+                    let steps = if is_kernel_view {
+                        vec![
+                            table(),
+                            step,
+                            Step::new(
+                                StepKind::LvmGrowChain {
+                                    partition: 1,
+                                    start_bytes: 0,
+                                    old_bytes: 0,
+                                    new_bytes: 512,
+                                    grow_lv: false,
+                                    lv: None,
+                                },
+                                vec![region],
+                            ),
+                        ]
+                    } else {
+                        vec![step]
+                    };
+                    let result = if matches!(kind, StepKind::RecoverRecords { .. }) {
+                        Plan::recover_write(steps, identity)
+                    } else {
+                        Plan::write(steps, identity, support::write_context::for_stamp([0; 32]))
+                    };
+                    result.unwrap_or_else(|error| {
+                        panic!("{kind:?} 的合法外部状态 shape 被拒绝：{error:?}")
+                    });
+                }
+                diskedit::app::decide::Access::WritesTarget => unreachable!(),
+            }
+            continue;
+        }
+
+        // 每个写目标种类都先进入自身合法的最小 shape；只有受测步骤的 regions
+        // 留空，避免 Move/Copy 先因缺表或别的 shape 错误而没有走到区间守卫。
+        let mut steps = vec![step];
+        if matches!(
+            kind,
+            StepKind::CopyPartition { .. } | StepKind::MovePartition { .. }
+        ) {
+            // 合法搬迁次序是数据先写、表后提交；只有受测数据步的 regions 为空。
+            steps.push(table());
+        }
+        let error = Plan::write(steps, identity, support::write_context::for_stamp([0; 32]))
+            .expect_err("写目标步骤没有声明区间必须拒绝");
+        assert!(
+            matches!(error, Refusal::PlanWriteStepWithoutRegion),
+            "{kind:?} 应精确死于 PlanWriteStepWithoutRegion，实际为 {error:?}"
         );
     }
 }

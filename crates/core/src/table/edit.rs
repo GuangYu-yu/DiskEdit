@@ -8,19 +8,17 @@ use std::fmt;
 
 use crate::region::Region;
 use crate::table::create::Segment;
-use crate::table::gpt::entries::{PartitionEntry, PartitionName, serialize_entries};
+use crate::table::gpt::entries::{
+    PartitionEntry, PartitionName, occupies_range, serialize_entries,
+};
 use crate::table::gpt::header::GptHeader;
 use crate::table::gpt::parse::{GptArrayLayout, GptCopyKind, validate_layout};
 use crate::table::mbr::primary::{
     MBR_ENTRY_BASE, MBR_ENTRY_BYTES, MBR_SIGNATURE_OFFSET, MbrEntry, TYPE_EXTENDED,
     TYPE_EXTENDED_LBA, TYPE_EXTENDED_LINUX, TYPE_PROTECTIVE,
 };
-use crate::table::{Guid, PRIMARY_HEADER_LBA, TableError};
+use crate::table::{Guid, MAX_ENTRIES, PRIMARY_HEADER_LBA, TableError};
 
-/// 新 GPT 条目的默认类型：Linux filesystem data。
-pub const LINUX_FS_TYPE_GUID: Guid = Guid([
-    0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
-]);
 /// EFI System Partition 的类型 GUID。
 pub const ESP_TYPE_GUID: Guid = Guid([
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
@@ -29,8 +27,6 @@ pub const ESP_TYPE_GUID: Guid = Guid([
 pub const BASIC_DATA_TYPE_GUID: Guid = Guid([
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
 ]);
-/// 新 MBR 条目的默认类型字节：Linux。
-pub const LINUX_MBR_TYPE: u8 = 0x83;
 
 /// MBR 的 StartLBA / SizeInLBA 能表示的最大 LBA。
 pub const MBR_LBA_MAX: u64 = u32::MAX as u64;
@@ -186,7 +182,7 @@ impl std::error::Error for EditError {}
 /// GPT 属性旗标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GptFlag {
-    /// ESP 类型 GUID 的开关。
+    /// ESP 类型选择；类型只随请求中显式给出的 GUID 修改。
     Esp,
     /// Legacy BIOS Bootable 属性位。
     Legacy,
@@ -208,12 +204,7 @@ impl GptFlag {
         }
     }
 
-    /// 该旗标改的是类型 GUID 还是属性位。
-    pub const fn switches_type(self) -> bool {
-        matches!(self, Self::Esp)
-    }
-
-    /// 属性位；ESP 走类型 GUID，不占属性位。
+    /// 属性位；ESP 没有对应的 GPT 属性位，类型只能随显式类型选择修改。
     pub const fn attribute_bit(self) -> u64 {
         match self {
             Self::Esp => 0,
@@ -269,13 +260,9 @@ impl GptTable {
         Ok(sectors - 1)
     }
 
-    /// 已定义条目的区间，按条目顺序。
+    /// 需要避开的条目区间，按条目顺序；含零类型槽里的残留 LBA。
     pub fn used_ranges(&self) -> Vec<(u64, u64)> {
-        self.entries
-            .iter()
-            .filter(|entry| !entry.partition_type_guid.is_zero())
-            .map(|entry| (entry.starting_lba, entry.ending_lba))
-            .collect()
+        self.entries.iter().filter_map(occupies_range).collect()
     }
 
     /// 已定义分区号（1 起），按条目顺序。
@@ -284,7 +271,9 @@ impl GptTable {
             .iter()
             .enumerate()
             .filter(|(_, entry)| !entry.partition_type_guid.is_zero())
-            .map(|(index, _)| u32::try_from(index + 1).unwrap_or(u32::MAX))
+            .map(|(index, _)| {
+                u32::try_from(index + 1).expect("GPT entries are bounded by MAX_ENTRIES")
+            })
             .collect()
     }
 
@@ -295,7 +284,9 @@ impl GptTable {
             .enumerate()
             .filter(|(_, entry)| !entry.partition_type_guid.is_zero())
             .max_by_key(|(_, entry)| entry.ending_lba)
-            .map(|(index, _)| u32::try_from(index + 1).unwrap_or(u32::MAX))
+            .map(|(index, _)| {
+                u32::try_from(index + 1).expect("GPT entries are bounded by MAX_ENTRIES")
+            })
     }
 
     /// 1 起的已定义分区号 → 0 起的条目下标。
@@ -359,7 +350,7 @@ impl GptTable {
                     .filter(|index| *index < self.entries.len())
                     .ok_or(EditError::SlotOutOfRange {
                         number,
-                        max: u32::try_from(self.entries.len()).unwrap_or(u32::MAX),
+                        max: MAX_ENTRIES,
                     })?;
                 if !self.entries[index].partition_type_guid.is_zero() {
                     return Err(EditError::SlotOccupied(number));
@@ -379,6 +370,8 @@ impl GptTable {
         let count = self.header.number_of_partition_entries;
         let entry_size = self.header.size_of_partition_entry;
         let sector = self.sector_size;
+        let sector_len = usize::try_from(sector)
+            .map_err(|_| TableError::InvalidGeometry("sector size does not fit usize"))?;
         let last_lba = self.last_lba()?;
         let layout = GptArrayLayout::for_table(&self.header, last_lba, sector)?;
         let primary_array_lba = layout.primary_array_lba;
@@ -386,7 +379,7 @@ impl GptTable {
         let logical = (count as usize)
             .checked_mul(entry_size as usize)
             .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
-        let array = serialize_entries(entries, count, entry_size, sector as usize)?;
+        let array = serialize_entries(entries, count, entry_size, sector_len)?;
         let payload = &array[..logical];
         let primary = GptHeader {
             primary_lba: PRIMARY_HEADER_LBA,
@@ -406,8 +399,8 @@ impl GptTable {
         // 写路径与解析侧共用同一个校验入口：将要写出的两份副本都必须先过这一关。
         validate_layout(&primary, entries, last_lba, sector, GptCopyKind::Primary)?;
         validate_layout(&backup, entries, last_lba, sector, GptCopyKind::Backup)?;
-        let primary_header = primary.serialize(sector as usize, payload)?;
-        let backup_header = backup.serialize(sector as usize, payload)?;
+        let primary_header = primary.serialize(sector_len, payload)?;
+        let backup_header = backup.serialize(sector_len, payload)?;
         Ok(vec![
             Segment {
                 region: region(backup_array_lba * sector, array.len() as u64)?,
@@ -449,6 +442,7 @@ pub fn new_entry(
         ending_lba: end,
         attributes: 0,
         name: PartitionName::from_str_lossy(name),
+        tail: Vec::new(),
     }
 }
 
@@ -597,27 +591,23 @@ fn push_gap(free: &mut Vec<(u64, u64)>, start: u64, end: u64, unit: u64) {
     }
 }
 
-/// 把一条 GPT 条目改成目标旗标；`fallback` 只在关闭 ESP 时取用。
+/// 修改一条 GPT 条目的属性位；只有显式给出的类型选择才会改写类型 GUID。
 pub fn apply_gpt_flag(
     entry: &mut PartitionEntry,
     flag: GptFlag,
     on: bool,
-    fallback: Option<Guid>,
+    type_guid: Option<Guid>,
 ) -> Result<(), EditError> {
-    if flag.switches_type() {
-        if on {
-            entry.partition_type_guid = ESP_TYPE_GUID;
-            return Ok(());
+    if let Some(type_guid) = type_guid {
+        if type_guid.is_zero() {
+            return Err(EditError::ZeroTypeGuid);
         }
-        if entry.partition_type_guid == ESP_TYPE_GUID {
-            let fallback = fallback.ok_or(EditError::UnusableTable(
-                "the ESP type fallback was not resolved while planning",
-            ))?;
-            entry.partition_type_guid = fallback;
-        }
-        return Ok(());
+        entry.partition_type_guid = type_guid;
     }
     let bit = flag.attribute_bit();
+    if bit == 0 {
+        return Ok(());
+    }
     if on {
         entry.attributes |= bit;
     } else {
@@ -665,23 +655,17 @@ pub fn add_mbr(
             limit: MBR_LBA_MAX,
         });
     }
+    reject_mbr_geometry(lba0, total_lba)?;
     let mut out = lba0.to_vec();
     let mut first_empty = None;
     for index in 0..4usize {
         let record = mbr_record(&out, index)?;
-        if record.part_type != 0 && record.size_lba == 0 {
-            return Err(EditError::UnusableTable(
-                "an existing MBR entry has a type byte but zero sectors; `delete` clears it",
-            ));
-        }
         if record.is_empty() {
             first_empty.get_or_insert(index);
-            continue;
         }
-        let used_start = u64::from(record.start_lba);
-        let used_end = used_start
-            .saturating_add(u64::from(record.size_lba))
-            .saturating_sub(1);
+        let Some((used_start, used_end)) = record.occupied_range(Some(total_lba)) else {
+            continue;
+        };
         if !(end < used_start || start > used_end) {
             return Err(EditError::Overlaps {
                 start,
@@ -809,6 +793,7 @@ pub fn resize_mbr(
             limit: MBR_LBA_MAX,
         });
     }
+    reject_mbr_geometry(lba0, total_lba)?;
     // 邻接自守（与 add_mbr 同判据）：其余槽位任一与新区间重叠即拒绝，且必须挡在
     // 返回新 LBA0 之前——决定层在写盘前只凭这里的结果放行。
     for other in 0..4usize {
@@ -816,13 +801,9 @@ pub fn resize_mbr(
             continue;
         }
         let record = mbr_record(lba0, other)?;
-        if record.is_empty() || record.size_lba == 0 {
+        let Some((used_start, used_end)) = record.occupied_range(Some(total_lba)) else {
             continue;
-        }
-        let used_start = u64::from(record.start_lba);
-        let used_end = used_start
-            .saturating_add(u64::from(record.size_lba))
-            .saturating_sub(1);
+        };
         if !(end < used_start || start > used_end) {
             return Err(EditError::Overlaps {
                 start,
@@ -859,25 +840,60 @@ pub fn set_mbr_hidden(lba0: &[u8], number: u32, on: bool) -> Result<Option<Vec<u
     Ok(Some(out))
 }
 
-/// MBR 主分区记录的占用区间；扩展容器按到盘尾计算。
+/// MBR 主分区记录的重叠避让视图，返回闭区间。
+///
+/// 这是 `add`/`resize` 的空闲计算与最终重叠闸使用的集合，不是“在用记录末端”
+/// 或表损伤判定视图。类型 0 残留与容器相交的部分仍在集合内；完全位于容器外
+/// 的残留不产生区间。扩展链的全部 EBR 与逻辑项都由 `walk_extended` 限制在
+/// 容器的半开区间 `[start, start + size)` 内，因此无需把扩展容器之后的盘尾
+/// 一并划为已用。
 pub fn mbr_used_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, EditError> {
+    reject_mbr_geometry(lba0, total_lba)?;
     let mut used = Vec::new();
     for index in 0..4usize {
         let record = mbr_record(lba0, index)?;
-        if record.is_empty() {
-            continue;
+        if let Some(range) = record.occupied_range(Some(total_lba)) {
+            used.push(range);
         }
-        let start = u64::from(record.start_lba);
-        let end = if MBR_CONTAINER_TYPES.contains(&record.part_type) {
-            total_lba.saturating_sub(1)
-        } else {
-            start
-                .saturating_add(u64::from(record.size_lba))
-                .saturating_sub(1)
-        };
-        used.push((start, end));
     }
     Ok(used)
+}
+
+/// MBR 在用记录的末端核对视图，返回闭区间。
+///
+/// 与 [`mbr_used_ranges`] 分开：类型 0 残留即使声明了很大的 LBA 范围，也不
+/// 能进入 `last_usable` 的损伤核对；其盘内部分只在重叠避让视图中保留。
+/// 在用记录的越界仍由 [`crate::table::mbr::primary::validate_entries`] 严格拒绝。
+pub fn mbr_live_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, EditError> {
+    reject_mbr_geometry(lba0, total_lba)?;
+    let mut live = Vec::new();
+    for index in 0..4usize {
+        let record = mbr_record(lba0, index)?;
+        if let Some(range) = record.live_range(Some(total_lba)) {
+            live.push(range);
+        }
+    }
+    Ok(live)
+}
+
+/// 写准入与占用读取共用的主 MBR 几何闸；解析层的纯 `parse` 仍只负责字节解码。
+fn reject_mbr_geometry(lba0: &[u8], total_lba: u64) -> Result<(), EditError> {
+    let mut entries = [MbrEntry::default(); 4];
+    for (index, entry) in entries.iter_mut().enumerate() {
+        *entry = mbr_record(lba0, index)?;
+    }
+    crate::table::mbr::primary::validate_entries(&entries, Some(total_lba)).map_err(|error| {
+        let why = if matches!(error, TableError::MbrInvalidEntry { .. }) {
+            "an MBR entry has a zero length or an overflowing LBA range"
+        } else if matches!(error, TableError::MbrBeyondContainer { .. }) {
+            "an MBR entry extends beyond the container"
+        } else if matches!(error, TableError::MbrOverlappingEntries { .. }) {
+            "two MBR entry ranges overlap; refusing to edit the table"
+        } else {
+            "the MBR entry geometry is invalid"
+        };
+        EditError::UnusableTable(why)
+    })
 }
 
 /// MBR 的 `:last`：末端最靠后的主分区，扩展容器除外。
@@ -935,7 +951,7 @@ fn require_live_mbr(lba0: &[u8], number: u32, index: usize) -> Result<u8, EditEr
     }
     if record.size_lba == 0 {
         return Err(EditError::UnusableTable(
-            "the entry has a type byte but zero sectors; `delete` clears it",
+            "the entry has a type byte but zero sectors; repair the damaged MBR geometry or clear the slot with external partitioning tools",
         ));
     }
     Ok(record.part_type)
@@ -1004,6 +1020,176 @@ mod tests {
     }
 
     #[test]
+    fn an_extended_container_does_not_reserve_the_space_after_its_declared_end() {
+        let lba0 = mbr_bytes(&[(0x0F, 100, 100)]);
+        assert_eq!(mbr_used_ranges(&lba0, 1024), Ok(vec![(100, 199)]));
+
+        let (added, number) = add_mbr(&lba0, Some(2), 300, 300, 0x83, 1024)
+            .expect("容器声明结束后的 LBA300 应可新增主分区");
+        assert_eq!(number, 2);
+        assert_eq!(mbr_record(&added, 1).expect("新记录").start_lba, 300);
+
+        let error = add_mbr(&lba0, Some(2), 150, 160, 0x83, 1024)
+            .expect_err("容器内部仍必须被最终重叠闸拒绝");
+        assert!(matches!(
+            error,
+            EditError::Overlaps {
+                existing_start: 100,
+                existing_end: 199,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn crossing_empty_residue_blocks_only_its_in_container_part() {
+        let lba0 = mbr_bytes(&[(0, 1000, 100)]);
+        assert_eq!(
+            mbr_used_ranges(&lba0, 1024),
+            Ok(vec![(1000, 1023)]),
+            "越界空槽的盘内部分仍须参与落位避让"
+        );
+        assert_eq!(mbr_live_ranges(&lba0, 1024), Ok(vec![]));
+
+        assert!(matches!(
+            add_mbr(&lba0, Some(2), 1000, 1009, 0x83, 1024),
+            Err(EditError::Overlaps {
+                start: 1000,
+                end: 1009,
+                existing_start: 1000,
+                existing_end: 1023,
+            })
+        ));
+        let (added, number) =
+            add_mbr(&lba0, Some(2), 990, 999, 0x83, 1024).expect("完全位于残留之前的请求应可新增");
+        assert_eq!(number, 2);
+        assert_eq!(mbr_record(&added, 1).expect("新槽").start_lba, 990);
+
+        let lba0 = mbr_bytes(&[(0x83, 990, 5), (0, 1000, 100)]);
+        assert_eq!(
+            mbr_used_ranges(&lba0, 1024),
+            Ok(vec![(990, 994), (1000, 1023)])
+        );
+        assert_eq!(mbr_live_ranges(&lba0, 1024), Ok(vec![(990, 994)]));
+        assert!(matches!(
+            resize_mbr(&lba0, 1, 990, 1009, 1024),
+            Err(EditError::Overlaps {
+                existing_start: 1000,
+                existing_end: 1023,
+                ..
+            })
+        ));
+        let resized = resize_mbr(&lba0, 1, 990, 999, 1024).expect("扩到残留起点前一个扇区应成功");
+        let resized = mbr_record(&resized, 0).expect("改后记录");
+        assert_eq!(resized.start_lba, 990);
+        assert_eq!(resized.size_lba, 10);
+    }
+
+    #[test]
+    fn crossing_empty_residue_overlapping_a_live_entry_makes_the_table_unusable() {
+        let lba0 = mbr_bytes(&[(0x83, 990, 5), (0, 992, 100)]);
+        assert!(matches!(
+            mbr_used_ranges(&lba0, 1024),
+            Err(EditError::UnusableTable(why))
+                if why.contains("two MBR entry ranges overlap")
+        ));
+        assert!(matches!(
+            mbr_live_ranges(&lba0, 1024),
+            Err(EditError::UnusableTable(why))
+                if why.contains("two MBR entry ranges overlap")
+        ));
+        assert!(matches!(
+            add_mbr(&lba0, Some(3), 100, 109, 0x83, 1024),
+            Err(EditError::UnusableTable(_))
+        ));
+        assert!(matches!(
+            resize_mbr(&lba0, 1, 990, 994, 1024),
+            Err(EditError::UnusableTable(_))
+        ));
+    }
+
+    #[test]
+    fn completely_out_of_container_empty_residue_is_ignored_by_add_resize_and_ranges() {
+        let mut entries = [
+            (0x83u8, 100u32, 20u32),
+            (0, 5000, 100),
+            (0, 0, 0),
+            (0, 0, 0),
+        ];
+        let lba0 = mbr_bytes(&entries);
+        assert_eq!(
+            mbr_used_ranges(&lba0, 1024),
+            Ok(vec![(100, 119)]),
+            "越界 type=0 残留不得进入 resize 的 last-usable/空闲计算"
+        );
+
+        let (added, number) =
+            add_mbr(&lba0, Some(3), 300, 310, 0x83, 1024).expect("越界空槽不应阻止其他槽位新增");
+        assert_eq!(number, 3);
+        assert_eq!(mbr_record(&added, 2).expect("新槽").start_lba, 300);
+
+        let resized =
+            resize_mbr(&lba0, 1, 100, 199, 1024).expect("越界空槽不得作为现有分区扩容的邻居");
+        assert_eq!(mbr_record(&resized, 0).expect("改后记录").size_lba, 100);
+
+        entries[1] = (0x83, 5000, 100);
+        let live_outside = mbr_bytes(&entries);
+        assert!(
+            matches!(
+                mbr_used_ranges(&live_outside, 1024),
+                Err(EditError::UnusableTable(_))
+            ),
+            "在用类型越界仍必须严格拒绝"
+        );
+    }
+
+    #[test]
+    fn in_container_empty_residue_still_blocks_add_and_resize() {
+        let lba0 = mbr_bytes(&[(0x83, 100, 20), (0, 130, 10)]);
+        assert_eq!(
+            mbr_used_ranges(&lba0, 1024),
+            Ok(vec![(100, 119), (130, 139)])
+        );
+
+        assert!(matches!(
+            add_mbr(&lba0, Some(3), 135, 145, 0x83, 1024),
+            Err(EditError::Overlaps {
+                existing_start: 130,
+                existing_end: 139,
+                ..
+            })
+        ));
+        assert!(matches!(
+            resize_mbr(&lba0, 1, 100, 135, 1024),
+            Err(EditError::Overlaps {
+                existing_start: 130,
+                existing_end: 139,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_primary_partition_after_an_extended_container_can_grow_right() {
+        let lba0 = mbr_bytes(&[(0x0F, 100, 100), (0x83, 300, 20)]);
+        let resized =
+            resize_mbr(&lba0, 2, 300, 400, 1024).expect("主分区可以向容器声明终点之后的空闲区扩展");
+        let record = mbr_record(&resized, 1).expect("调整后的记录");
+        assert_eq!(record.start_lba, 300);
+        assert_eq!(record.size_lba, 101);
+
+        let error = resize_mbr(&lba0, 2, 150, 160, 1024).expect_err("把主分区移入扩展容器仍须拒绝");
+        assert!(matches!(
+            error,
+            EditError::Overlaps {
+                existing_start: 100,
+                existing_end: 199,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn first_fit_picks_the_first_aligned_gap() {
         let used = [(2048, 4095)];
         let placed = first_fit(&used, 34, 8189, 2048, 1024).expect("应找到空洞");
@@ -1049,6 +1235,21 @@ mod tests {
             total_bytes: 1001 * 512,
         };
         assert_eq!(table.add_slot(None, 900, 950), Ok(1));
+        table.entries[1] = PartitionEntry {
+            starting_lba: 500,
+            ending_lba: 510,
+            ..PartitionEntry::EMPTY
+        };
+        assert_eq!(
+            table.add_slot(None, 505, 508),
+            Err(EditError::Overlaps {
+                start: 505,
+                end: 508,
+                existing_start: 500,
+                existing_end: 510
+            })
+        );
+        table.entries[1] = PartitionEntry::EMPTY;
         // 容器缩到 800 个扇区后末 LBA 为 799，备份数组从 767 起，可用末端收到 766。
         table.total_bytes = 800 * 512;
         assert_eq!(
@@ -1082,6 +1283,45 @@ mod tests {
             add_mbr(&out, None, 3000, 3500, 0x83, 8192),
             Err(EditError::Overlaps { .. })
         ));
+    }
+
+    #[test]
+    fn mbr_add_and_resize_avoid_residual_type_zero_ranges() {
+        let lba0 = mbr_bytes(&[(0x83, 2048, 1024), (0, 5000, 100)]);
+        assert!(matches!(
+            add_mbr(&lba0, None, 4900, 5050, 0x83, 8192),
+            Err(EditError::Overlaps {
+                existing_start: 5000,
+                existing_end: 5099,
+                ..
+            })
+        ));
+
+        let resize_source = mbr_bytes(&[(0x83, 2048, 1024), (0x83, 4096, 100), (0, 5000, 100)]);
+        assert!(matches!(
+            resize_mbr(&resize_source, 2, 4096, 5050, 8192),
+            Err(EditError::Overlaps { .. })
+        ));
+    }
+
+    #[test]
+    fn mbr_add_rejects_overlapping_existing_geometry_before_writing() {
+        let lba0 = mbr_bytes(&[(0x83, 2048, 1024), (0x83, 3000, 1024)]);
+        assert!(matches!(
+            add_mbr(&lba0, None, 6000, 6100, 0x83, 8192),
+            Err(EditError::UnusableTable(_))
+        ));
+    }
+
+    #[test]
+    fn zero_length_mbr_error_does_not_promise_an_inapplicable_delete() {
+        let lba0 = mbr_bytes(&[(0x83, 2048, 0)]);
+        let error = set_mbr_type(&lba0, 1, 0x83).expect_err("零长度坏槽不得进入属性修改");
+        let EditError::UnusableTable(why) = error else {
+            panic!("应给出不可编辑几何错误：{error:?}");
+        };
+        assert!(!why.contains("`delete` clears it"), "{why}");
+        assert!(why.contains("external partitioning tools"), "{why}");
     }
 
     #[test]
@@ -1126,5 +1366,32 @@ mod tests {
         let with_boot = set_mbr_boot(&lba0, 2, true).expect("应可置位");
         assert_eq!(with_boot[MBR_ENTRY_BASE], 0);
         assert_eq!(with_boot[MBR_ENTRY_BASE + 16], 0x80);
+    }
+
+    #[test]
+    fn esp_flag_has_no_attribute_effect_and_only_an_explicit_type_changes_it() {
+        let original = PartitionEntry {
+            partition_type_guid: Guid([0x11; 16]),
+            unique_partition_guid: Guid([0x22; 16]),
+            starting_lba: 2048,
+            ending_lba: 3071,
+            attributes: 0xABCD,
+            name: PartitionName::EMPTY,
+            tail: vec![0x77; 16],
+        };
+        for on in [true, false] {
+            let mut unchanged = original.clone();
+            apply_gpt_flag(&mut unchanged, GptFlag::Esp, on, None).expect("ESP 无属性位");
+            assert_eq!(unchanged, original);
+        }
+
+        let esp = Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").expect("ESP GUID");
+        let mut typed = original.clone();
+        apply_gpt_flag(&mut typed, GptFlag::Esp, true, Some(esp)).expect("显式类型可写");
+        assert_eq!(typed.partition_type_guid, esp);
+        assert_eq!(typed.attributes, original.attributes);
+        assert_eq!(typed.unique_partition_guid, original.unique_partition_guid);
+        assert_eq!(typed.name, original.name);
+        assert_eq!(typed.tail, original.tail);
     }
 }

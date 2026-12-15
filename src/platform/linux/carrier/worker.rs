@@ -10,6 +10,7 @@ use std::path::Path;
 use diskedit_core::fs::{
     ContentKind, FsKind, MOUNT_STEP, ProbeTarget, UMOUNT_STEP, online_grow, profile,
 };
+use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 use serde_json::Value;
 
 use crate::platform::{Platform, TargetIo, host, remove_empty_directory_best_effort};
@@ -149,37 +150,42 @@ pub fn run() -> u8 {
     }
 }
 
-/// 按绝对偏移逐段落盘，随后屏障并让来宾重读分区表。
+/// 按绝对偏移逐段落盘，屏障并逐段回读，最后让来宾重读分区表。
 fn write_segments(
     handle: &mut dyn crate::platform::TargetHandle,
-    writes: &[protocol::DiskWrite],
+    writes: &[WriteRequest],
 ) -> Reply {
+    let sector_size = handle.sector_size().unwrap_or(512);
+    if let Err(error) = validate_batch(writes, DiskLength::Known(handle.len()), Some(sector_size)) {
+        return Reply::Failed(error.to_string());
+    }
     for write in writes {
-        let end = write.offset.checked_add(write.bytes.len() as u64);
-        if end.is_none_or(|end| end > handle.len()) {
-            return Reply::Failed(format!(
-                "write at offset {} of {} bytes ends past the guest target length {}",
-                write.offset,
-                write.bytes.len(),
-                handle.len()
-            ));
-        }
-        match handle.write_at(write.offset, &write.bytes) {
-            Ok(written) if written == write.bytes.len() => {}
+        let bytes = write.bytes();
+        match handle.write_at(write.offset(), bytes) {
+            Ok(written) if written == bytes.len() => {}
             Ok(written) => {
                 return Reply::Failed(format!(
                     "short write at offset {}: {written} of {} bytes",
-                    write.offset,
-                    write.bytes.len()
+                    write.offset(),
+                    bytes.len()
                 ));
             }
             Err(error) => {
-                return Reply::Failed(format!("write at offset {} failed: {error}", write.offset));
+                return Reply::Failed(format!(
+                    "write at offset {} failed: {error}",
+                    write.offset()
+                ));
             }
         }
     }
     if let Err(error) = handle.barrier() {
         return Reply::Failed(format!("flush failed: {error}"));
+    }
+    for write in writes {
+        match read_back_matches(handle, write) {
+            Ok(()) => {}
+            Err(cause) => return Reply::Failed(cause),
+        }
     }
     if let Err(error) = handle.refresh_partitions() {
         return Reply::Failed(format!(
@@ -190,6 +196,38 @@ fn write_segments(
         blocks: None,
         block_size: None,
     })
+}
+
+/// 读满一段并与请求字节逐项比较；短读与读错误都按回读失败返回。
+fn read_back_matches(
+    handle: &dyn crate::platform::TargetHandle,
+    write: &WriteRequest,
+) -> Result<(), String> {
+    let expected = write.bytes();
+    let mut actual = vec![0u8; expected.len()];
+    let mut filled = 0usize;
+    while filled < actual.len() {
+        let offset = write.offset() + filled as u64;
+        let read = handle
+            .read_at(offset, &mut actual[filled..])
+            .map_err(|error| format!("read-back at offset {} failed: {error}", write.offset()))?;
+        if read == 0 {
+            return Err(format!(
+                "read-back ended early at offset {offset}: {} of {} bytes read",
+                filled,
+                expected.len()
+            ));
+        }
+        filled += read;
+    }
+    if actual != expected {
+        return Err(format!(
+            "readback mismatch at offset {} for {} bytes",
+            write.offset(),
+            expected.len()
+        ));
+    }
+    Ok(())
 }
 
 /// 在来宾里把分区上的文件系统撑满分区；先挂载，工具运行后回读，再卸载。
@@ -237,11 +275,12 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
     };
     let invocation = step.expand(Some(&device_text), Some(&mount_text), request.bytes);
     let reply = match invocation {
-        None => Reply::Failed(format!(
+        Err(error) => Reply::Failed(format!("invalid resize target: {error}")),
+        Ok(None) => Reply::Failed(format!(
             "{} has no online grow argument form",
             request.filesystem.as_str()
         )),
-        Some(args) => match platform.run(step.program, &args, crate::platform::TOOL_DEADLINE) {
+        Ok(Some(args)) => match platform.run(step.program, &args, crate::platform::TOOL_DEADLINE) {
             Ok(run) if run.succeeded() => {
                 if request.filesystem == FsKind::Ext {
                     match read_ext_geometry(platform, &device_text, request.bytes) {
@@ -267,24 +306,50 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
 
     // 临时挂载点只在卸载成功后回收：卸载失败、被信号终止或出错都保留目录，
     // 避免文件系统仍挂着时删掉挂载点而留下残留。
-    match platform.run(
+    let unmount = platform.run(
         UMOUNT_STEP.program,
-        &[mount_text],
+        std::slice::from_ref(&mount_text),
         crate::platform::TOOL_DEADLINE,
-    ) {
+    );
+    let unmount_error = match unmount {
         Ok(run) if crate::platform::execution::may_remove_after_umount(&run) => {
             remove_empty_directory_best_effort(platform, &mount);
+            None
         }
-        Ok(run) => {
-            return Reply::Failed(format!(
-                "umount {}: {}",
-                run.outcome_text(),
-                run.stderr.trim()
-            ));
-        }
-        Err(error) => return Reply::Failed(error.to_string()),
+        Ok(run) => Some(format!(
+            "umount {}: {}",
+            run.outcome_text(),
+            run.stderr.trim()
+        )),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(unmount_error) = unmount_error {
+        return Reply::Failed(unmount_failure(&reply, &unmount_error, &mount_text));
     }
     reply
+}
+
+/// 卸载失败不能抹掉 FS 步骤已经成功这一事实。
+fn unmount_failure(reply: &Reply, unmount_error: &str, mount_text: &str) -> String {
+    let prefix = match reply {
+        Reply::Applied(report) if report.blocks.is_some() => {
+            "the filesystem grow step succeeded and its size readback completed, but unmount \
+             failed; the mount point is retained"
+        }
+        Reply::Applied(_) => {
+            "the filesystem was grown according to the tool exit status (no size readback was \
+             performed), but unmount failed; the mount point is retained"
+        }
+        Reply::Failed(_) => {
+            "the filesystem grow step did not complete successfully; unmount also failed and \
+             the mount point is retained"
+        }
+    };
+    let step_error = match reply {
+        Reply::Failed(cause) => format!("; grow result: {cause}"),
+        Reply::Applied(_) => String::new(),
+    };
+    format!("{prefix}: {unmount_error}{step_error}; mount point: {mount_text}")
 }
 
 /// 回读 ext 的块几何；没长到目标字节数时按失败报告。
@@ -368,9 +433,10 @@ mod tests {
     use super::*;
     use crate::platform::{PlatformResult, TargetKind};
 
-    /// 固定长度的来宾目标；只用于验证按段写入的区间上界。
+    /// 来宾写路径的内存目标。
     struct Memory {
         bytes: Vec<u8>,
+        corrupt_readback: bool,
     }
 
     impl crate::platform::TargetHandle for Memory {
@@ -403,6 +469,9 @@ mod tests {
             let end = (start + buf.len()).min(self.bytes.len());
             let n = end - start;
             buf[..n].copy_from_slice(&self.bytes[start..end]);
+            if self.corrupt_readback && n > 0 {
+                buf[0] ^= 0xff;
+            }
             Ok(n)
         }
 
@@ -426,37 +495,91 @@ mod tests {
         }
     }
 
+    fn request(offset: u64, len: usize) -> WriteRequest {
+        WriteRequest::new(offset, vec![0x01; len]).expect("非空写请求")
+    }
+
+    #[test]
+    fn unmount_failure_keeps_the_successful_grow_fact_visible() {
+        let reply = Reply::Applied(crate::platform::OnlineReport {
+            blocks: None,
+            block_size: None,
+        });
+        let message = super::unmount_failure(&reply, "device busy", "/mnt/diskedit");
+        assert!(message.contains("filesystem was grown according to the tool exit status"));
+        assert!(message.contains("no size readback was performed"));
+        assert!(message.contains("unmount failed"));
+        assert!(message.contains("/mnt/diskedit"));
+
+        let verified = Reply::Applied(crate::platform::OnlineReport {
+            blocks: Some(100),
+            block_size: Some(4096),
+        });
+        let message = super::unmount_failure(&verified, "device busy", "/mnt/diskedit");
+        assert!(message.contains("size readback completed"), "{message}");
+        assert!(!message.contains("no size readback"), "{message}");
+    }
+
     #[test]
     fn a_write_segment_past_the_guest_target_is_refused() {
         let mut target = Memory {
             bytes: vec![0u8; 4096],
+            corrupt_readback: false,
         };
-        let past = [protocol::DiskWrite {
-            offset: 4096,
-            bytes: vec![0x01],
-        }];
+        let past = [request(4096, 1)];
         assert!(matches!(
             write_segments(&mut target, &past),
             Reply::Failed(_)
         ));
 
-        let overflow = [protocol::DiskWrite {
-            offset: u64::MAX,
-            bytes: vec![0x01, 0x02],
-        }];
+        let overflow = [request(u64::MAX, 2)];
         assert!(matches!(
             write_segments(&mut target, &overflow),
             Reply::Failed(_)
         ));
 
-        let inside = [protocol::DiskWrite {
-            offset: 0,
-            bytes: vec![0x03],
-        }];
+        let inside = [request(0, 512)];
         assert!(matches!(
             write_segments(&mut target, &inside),
             Reply::Applied(_)
         ));
-        assert_eq!(target.bytes[0], 0x03);
+        assert_eq!(target.bytes[0], 0x01);
+    }
+
+    #[test]
+    fn an_out_of_bounds_batch_is_refused_before_any_segment_is_written() {
+        let mut target = Memory {
+            bytes: vec![0u8; 4096],
+            corrupt_readback: false,
+        };
+        let writes = [request(0, 512), request(4096, 512)];
+        let reply = write_segments(&mut target, &writes);
+        assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
+        assert_eq!(target.bytes, vec![0u8; 4096], "整批校验必须先于首笔写入");
+    }
+
+    #[test]
+    fn an_overlapping_batch_is_refused_before_any_segment_is_written() {
+        let mut target = Memory {
+            bytes: vec![0u8; 4096],
+            corrupt_readback: false,
+        };
+        let writes = [request(0, 512), request(256, 512)];
+        let reply = write_segments(&mut target, &writes);
+        assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
+        assert_eq!(target.bytes, vec![0u8; 4096], "重叠批次也必须先整体拒绝");
+    }
+
+    #[test]
+    fn a_read_back_mismatch_is_reported_as_failed() {
+        let mut target = Memory {
+            bytes: vec![0u8; 4096],
+            corrupt_readback: true,
+        };
+        let reply = write_segments(&mut target, &[request(0, 512)]);
+        let Reply::Failed(cause) = reply else {
+            panic!("回读不符必须从来宾写出口返回 Failed");
+        };
+        assert!(cause.contains("readback mismatch"), "{cause}");
     }
 }

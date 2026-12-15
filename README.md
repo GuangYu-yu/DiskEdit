@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 - **GPT/MBR are handled in-process.** Table parsing and commit do not go through libparted or sfdisk. A GPT commit writes the backup entry array, backup header, primary entry array and primary header in that order, syncing after each step, so an interruption at any point leaves at least one self-consistent copy and CRC tells the copies apart. When partitions of a block device are mounted, the kernel re-read cannot succeed; that path writes the table with `sfdisk --no-reread` and syncs the kernel with `partx -u`.
 - **Filesystems go through their own tools.** mkfs, fsck, resize, label and UUID are run against an offset loop device (`losetup`), so each filesystem is edited by its official implementation.
 - **Long jobs are resumable.** A partition relocation, grow or mkfs interrupted midway continues from its recovery record when the same command is re-run. `records show` and `records list` report the scene, `undo` rolls the recorded writes back, `release` drops the scene.
-- **Machine-readable output.** `layout --json` and `records list|verify` print JSON.
+- **Machine-readable output.** `layout --json`, `check --json` and the JSON reports from `records list|verify` are machine-readable; `records show` uses text.
 
 ## Requirements
 
@@ -43,7 +43,7 @@ The binary is `target/release/DiskEdit`.
 ```bash
 truncate -s 8G disk.img
 DiskEdit new disk.img --table gpt --yes
-DiskEdit add disk.img 4G --yes
+DiskEdit add disk.img 4G --type-guid 0FC63DAF-8483-4772-8E79-3D69D8477DE4 --yes
 sudo DiskEdit mkfs disk.img:1 ext4 --yes
 DiskEdit layout disk.img --json | jq .
 ```
@@ -52,13 +52,15 @@ More examples, as printed by `DiskEdit help`:
 
 ```bash
 DiskEdit layout /dev/sdb --json
-DiskEdit add /dev/sdb 10G --dry-run
+DiskEdit add /dev/sdb 10G --type-guid 0FC63DAF-8483-4772-8E79-3D69D8477DE4 --dry-run
 DiskEdit resize /dev/sdb:1 +2G --yes
 DiskEdit resize disk.img grow --allow-move --chunk 4 --yes
 DiskEdit undo /dev/sdb --yes
 ```
 
 `<TARGET>` is an image path or a block device; `:N` addresses partition N (1-based) and `:last` the last partition a command can act on. `DiskEdit help <CMD>` prints the full help for one command.
+
+Target parsing is lexical and does not probe whether a path exists. A Windows drive-letter colon belongs to the path, so `C:1` and `C:last` are drive-relative paths, not selectors; on a drive-prefixed argument only a later colon can introduce one. Write `./C:1` to select partition 1 of an image literally named `C`. An empty suffix, or a suffix containing non-ASCII digits or any non-digit character, leaves the whole argument as the literal path (so `+1` is not a partition number). A suffix consisting only of ASCII digits — including `0`, leading zeros and values above `u32::MAX` — enters number parsing: `0` and overflow are usage errors, while leading zeros are accepted as their numeric value. `last` is the only named selector. An empty path before a numeric or `last` selector is a usage error; the entirely empty `TARGET` (no colon suffix) is instead left to target opening and fails at that stage with exit 3. A real file whose name looks like `disk.img:1` does not override this grammar.
 
 `SIZE` accepts an absolute value (`10G`), an increment (`+2G`), a percentage (`+10%`) or the keyword `grow`. Sizes use 1024-based units, and a size that does not land on a sector boundary is truncated (and the truncation reported).
 
@@ -79,7 +81,7 @@ The target is edited in place; no new whole-disk copy is made. A relayout is a s
   ```
 
 - **`--delete`.** `DiskEdit delete disk.img:2 --yes` removes the entry and leaves the following partitions where they are; the hole is reclaimed with the recipe above. A partition the command does not name keeps both its data and its position.
-- **Extra empty partition.** `DiskEdit add disk.img <SIZE> --yes` appends an entry; `resize` never creates one.
+- **Extra empty partition.** `DiskEdit add disk.img <SIZE> --type-guid GUID|0xNN --yes` appends an entry with the explicit GPT GUID or MBR type byte; there is no default type, and `resize` never creates one.
 - **Preview.** `--dry-run` prints the ranges, the filesystem step and any relocation plan, writes nothing and does not require `--yes`.
 - **Start alignment and the NTFS boot sector.** Whenever `move` — or a resize that relocates the partition — shifts an NTFS partition to a new start LBA, the hidden-sectors field at offset 0x1c of its VBR is rewritten to the new LBA, with a warning when the start no longer fits the 32-bit field. `resize` keeps the start where it is; `move :1 --start align` places the partition on the next 1 MiB boundary. A neighbour in the way is refused as a range overlap rather than relocated; MBR partitions cannot be moved at all.
 - **No force switch.** A shrink is refused before any table write when the filesystem cannot report a size below the request (the ext pre-check asks `resize2fs -P` for the minimum).
@@ -89,7 +91,7 @@ The target is edited in place; no new whole-disk copy is made. A relayout is a s
 
 Identification (`layout`): ext, xfs, btrfs, f2fs, ntfs, vfat, exfat, swap, squashfs, erofs, hfsplus, apfs, lvm2_pv, luks, bitlocker, bcachefs, jfs, reiserfs, udf; anything else is `unknown`. The last six are identified only — none of their `mkfs`/`check`/`resize` steps is wired (bcachefs may span several devices, so its member list is not read either). The per-family capability for each command is in the [capability matrix](docs/en/capability-matrix.md).
 
-- `check` runs a read-only consistency check for the types the catalogue wires (`e2fsck -n`, `ntfsfix -n`, `xfs_repair -n`, `btrfs check`, `fsck.vfat -n`, `fsck.exfat -n`); a non-zero tool exit is a failed check, exit 3. f2fs has no read-only checker, so `check` on f2fs is refused as unsupported, exit 6.
+- `check` runs a read-only consistency check for the types the catalogue wires (`e2fsck -n`, `ntfsfix -n`, `xfs_repair -n`, `btrfs check`, `fsck.vfat -n`, `fsck.exfat -n`). A completed check that reports problems returns 3; a tool that exits without recognizable problem evidence and cannot form a conclusion also returns 3, while termination by signal, timeout or wait failure returns 3 without a certified conclusion. f2fs has no read-only checker, so `check` on f2fs is refused as unsupported, exit 6.
 - `resize` grows or shrinks a GPT or MBR primary partition from a size expression (`+2G`, `-500M`, `10G`, `grow`); a shrink runs the filesystem step offline first. MBR covers partitions 1..4 — extended containers and logical partitions are out of scope. `resize --dry-run` prints the plan and writes nothing. `resize --fs-only` only grows the filesystem (offline into its partition, or online through a mountpoint), except the online btrfs form, which can also shrink. If the filesystem cannot shrink, the table is left alone.
 - `mkfs` refuses an LVM PV; use `pvcreate(8)` / `wipefs(8)`.
 - `ntfs` UUID can only be regenerated (`ntfslabel --new-serial`), not set; that serial is not the Windows volume UUID.
@@ -99,7 +101,7 @@ Identification (`layout`): ext, xfs, btrfs, f2fs, ntfs, vfat, exfat, swap, squas
 
 ## Output and exit codes
 
-`layout --json` and `records list|verify` always print one JSON document on stdout; a failure adds an `error` string and leaves undetermined fields `null`. Nothing is printed on stdout before the document is complete, so a consumer can always parse it.
+`layout --json` and `check --json` print one JSON document on stdout whenever the command reaches report/tool execution, including a check that returns 3 or 6 after forming a result; target-opening and other observation failures happen before that report exists and are reported on stderr only. `records list` and `records verify` need no `--json` option and print JSON whenever a record report is formed; a refusal before report construction uses stderr, and `records show` is text-only. A partial record scan that found entries prints its JSON report before an incomplete traversal or entry-read failure exits 4, while root/open failures and request refusals before report construction still use stderr. Nothing is printed on stdout before a document is complete.
 
 | Code | Meaning |
 |---|---|

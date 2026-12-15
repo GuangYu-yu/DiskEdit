@@ -72,18 +72,21 @@ pub fn hash_region(
     let mut remaining = region.len();
     let mut buffer = vec![0u8; chunk.max(1)];
     while remaining > 0 {
-        let take = remaining.min(buffer.len() as u64) as usize;
+        let take = remaining.min(buffer.len() as u64);
+        let take_usize = usize::try_from(take).map_err(|_| {
+            ExecError::InvalidPlan("a digest chunk does not fit this platform".to_owned())
+        })?;
         let read = target
-            .read_at(offset, &mut buffer[..take])
+            .read_at(offset, &mut buffer[..take_usize])
             .map_err(ExecError::from)?;
-        if read != take {
+        if read != take_usize {
             return Err(ExecError::Io(format!(
-                "read of region ended early: expected {take} bytes, got {read} bytes"
+                "read of region ended early: expected {take_usize} bytes, got {read} bytes"
             )));
         }
-        hasher.update(&buffer[..take]);
-        offset += take as u64;
-        remaining -= take as u64;
+        hasher.update(&buffer[..take_usize]);
+        offset += take;
+        remaining -= take;
     }
     Ok(hasher.finish())
 }

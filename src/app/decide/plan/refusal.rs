@@ -24,6 +24,29 @@ pub enum Refusal {
     PlanDuplicateStep,
     /// 写目标字节的步骤没有声明区间，计划说不清要写到哪里。
     PlanWriteStepWithoutRegion,
+    /// 步骤次序违反该种类的持久化依赖；`before` 是必须先执行的步骤，`after` 是被提前的步骤。
+    PlanStepOrder {
+        before: &'static str,
+        after: &'static str,
+    },
+    /// 同一表写步骤内的写段相交，或段字节数与声明区间长度不一致。
+    PlanInvalidTableSegments { why: String },
+    /// 一份计划里有多个数据搬移/复制步骤；每条记录只携带一个数据源与进度游标。
+    PlanMultipleDataSteps,
+    /// 一份计划里有多个表写步骤；执行器只提交一张整表。
+    PlanMultipleTableSteps,
+    /// 一份计划里有多个内核视图同步步骤；执行器只按一个分区的新几何同步。
+    PlanMultipleKernelSteps,
+    /// 一份计划里有多个文件系统/内容动作；执行器只执行其中第一个。
+    PlanMultipleFilesystemSteps,
+    /// 一份计划里有多个恢复记录动作；恢复模式与记录选择只能有一个。
+    PlanMultipleRecoverySteps,
+    /// 多个数据步骤声明的目标区间相交。
+    PlanDataTargetOverlap { first: String, second: String },
+    /// 数据搬移与文件系统/PV 收缩同现：收缩必须先于表提交，而搬移只在扩容链中成立。
+    PlanRelocationWithShrink,
+    /// 步骤之间缺少必需的伴随步骤，或混有分派器不会执行的执行器类别。
+    PlanIncompatibleSteps { why: String },
     /// 占用状态未知，不能证明目标空闲。
     OccupancyUnknown { why: String },
     /// 目标被占用。
@@ -74,6 +97,8 @@ pub enum Refusal {
     PlatformCannotRunTools { why: String },
     /// 参数取值超出允许范围。
     ArgumentOutOfRange { what: String },
+    /// 新建分区没有显式给出类型；工具不提供默认类型。
+    PartitionTypeRequired { command: &'static str },
     /// 目标是块设备上的分区节点，写命令只接受整盘或镜像。
     PartitionNodeTarget { command: String, target: String },
     /// 目标容量装不下要新建的表。
@@ -82,11 +107,13 @@ pub enum Refusal {
     TableOccupied { probe: String, regions: String },
     /// 保护 MBR 的 SizeInLBA 比两个合法取值都大，拒绝自动修复。
     PmbrInconsistent { why: String },
-    /// 记录文件存在但无法解码。
-    RecordUnreadable { path: String },
-    /// 记录结构损坏：截断、校验不符或格式不认。
+    /// 记录文件存在但无法读取或解码。
+    RecordUnreadable { path: String, why: String },
+    /// 记录不可用，且现场给不出可命名的文件路径（例如目标身份无法建立）。
+    RecordUnavailable { why: String },
+    /// DREC 记录结构损坏：截断、校验不符或帧/载荷不符合本格式。
     RecordDamaged { why: String },
-    /// 记录属于另一个目标。
+    /// 记录属于另一个目标，或使用非 DREC 的外来格式。
     RecordForeign { why: String },
     /// 目标上有一条针对别的工作的未收尾记录。
     RecordConflict { path: String },
@@ -113,6 +140,28 @@ impl Refusal {
             Self::PlanDuplicateStep => "regenerate the plan without repeating a step",
             Self::PlanWriteStepWithoutRegion => {
                 "regenerate the plan with the region each target-write step covers"
+            }
+            Self::PlanStepOrder { .. } => {
+                "regenerate the plan in the order required by its filesystem, table and kernel stages"
+            }
+            Self::PlanInvalidTableSegments { .. } => {
+                "regenerate the table write with disjoint segments whose bytes match their regions"
+            }
+            Self::PlanMultipleDataSteps => {
+                "move or copy one partition at a time, then rerun the command"
+            }
+            Self::PlanMultipleTableSteps
+            | Self::PlanMultipleKernelSteps
+            | Self::PlanMultipleFilesystemSteps
+            | Self::PlanMultipleRecoverySteps => "regenerate the plan with one action of that kind",
+            Self::PlanDataTargetOverlap { .. } => {
+                "regenerate the plan with non-overlapping data destinations"
+            }
+            Self::PlanRelocationWithShrink => {
+                "shrink without relocation, or move the blocking partition first and rerun the grow"
+            }
+            Self::PlanIncompatibleSteps { .. } => {
+                "regenerate the plan through one command so its stages belong to the same execution path"
             }
             Self::OccupancyUnknown { .. } => {
                 "unmount or release the usage first, then inspect the usage source and retry"
@@ -179,6 +228,9 @@ impl Refusal {
             Self::ArgumentOutOfRange { .. } => {
                 "fix the argument according to the valid range in the help"
             }
+            Self::PartitionTypeRequired { .. } => {
+                "rerun add with --type-guid GUID for GPT or --type-guid 0xNN for MBR"
+            }
             Self::PartitionNodeTarget { .. } => {
                 "point the command at the whole disk or the image, not at a partition node"
             }
@@ -191,8 +243,8 @@ impl Refusal {
             Self::PmbrInconsistent { .. } => {
                 "inspect the protective MBR on the owning host; automatic repair is refused"
             }
-            Self::RecordUnreadable { .. } => {
-                "inspect the record file; recover or remove it before writing again"
+            Self::RecordUnreadable { .. } | Self::RecordUnavailable { .. } => {
+                "inspect the record site; recover or remove it before writing again"
             }
             Self::RecordDamaged { .. } | Self::RecordForeign { .. } => {
                 "keep the record file for manual inspection; nothing may write to this target until then"
@@ -201,7 +253,8 @@ impl Refusal {
                 "finish or abandon the existing record with `diskedit undo`, `diskedit replay` or `diskedit release` before starting a different plan"
             }
             Self::RecoveryRefused { .. } => {
-                "inspect the record with `diskedit records show`, then choose `diskedit replay` or `diskedit release`"
+                "follow the specific recovery guidance in the error; use `diskedit records show` \
+                 first when a record is present, and do not replay or release a record that is absent"
             }
             Self::TableEdit { .. } => {
                 "inspect the current table and adjust the request so the edit can be placed"
@@ -234,6 +287,42 @@ impl Refusal {
                 "a step that writes target bytes declares no region, so the plan cannot say where it writes"
                     .to_owned()
             }
+            Self::PlanStepOrder { before, after } => format!(
+                "plan step order is invalid: {before} must precede {after}"
+            ),
+            Self::PlanInvalidTableSegments { why } => {
+                format!("the table write segments are invalid: {why}")
+            }
+            Self::PlanMultipleDataSteps => {
+                "the plan carries more than one move/copy data step; each recovery record carries one data source and cursor"
+                    .to_owned()
+            }
+            Self::PlanMultipleTableSteps => {
+                "the plan carries more than one table write step; only the first would be committed"
+                    .to_owned()
+            }
+            Self::PlanMultipleKernelSteps => {
+                "the plan carries more than one kernel view step; only the first would be applied"
+                    .to_owned()
+            }
+            Self::PlanMultipleFilesystemSteps => {
+                "the plan carries more than one filesystem/content action; only the first would be executed"
+                    .to_owned()
+            }
+            Self::PlanMultipleRecoverySteps => {
+                "the plan carries more than one record recovery action; only the first mode would be used"
+                    .to_owned()
+            }
+            Self::PlanDataTargetOverlap { first, second } => format!(
+                "data step destinations overlap: {first} and {second}"
+            ),
+            Self::PlanRelocationWithShrink => {
+                "the plan both relocates data and shrinks a filesystem or PV; relocation belongs to the grow chain"
+                    .to_owned()
+            }
+            Self::PlanIncompatibleSteps { why } => {
+                format!("the plan mixes steps that one execution path cannot run together: {why}")
+            },
             Self::OccupancyUnknown { why } => format!("usage of the target is unknown: {why}"),
             Self::Occupied { evidence } => format!("the target is in use: {evidence}"),
             Self::FactUnknown { what } => format!("a required fact is unknown: {what}"),
@@ -279,6 +368,9 @@ impl Refusal {
                 format!("this platform cannot run external tools: {why}")
             }
             Self::ArgumentOutOfRange { what } => format!("argument out of range: {what}"),
+            Self::PartitionTypeRequired { command } => format!(
+                "{command} requires an explicit partition type: --type-guid GUID for GPT or --type-guid 0xNN for MBR"
+            ),
             Self::PartitionNodeTarget { command, target } => {
                 format!("{command} does not write a partition node: {target}")
             }
@@ -289,16 +381,15 @@ impl Refusal {
             Self::PmbrInconsistent { why } => {
                 format!("the protective MBR is inconsistent: {why}")
             }
-            Self::RecordUnreadable { path } => {
-                format!("the record file {path} cannot be decoded")
+            Self::RecordUnreadable { path, why } => {
+                format!("the record file {path} cannot be decoded: {why}")
             }
+            Self::RecordUnavailable { why } => format!("the record is unavailable: {why}"),
             Self::RecordDamaged { why } | Self::RecordForeign { why } => why.clone(),
             Self::RecordConflict { path } => {
                 format!("{path} holds an unfinished record for a different plan")
             }
-            Self::RecoveryRefused { why } => {
-                format!("the recovery record cannot be finished here: {why}")
-            }
+            Self::RecoveryRefused { why } => why.clone(),
             Self::TableEdit { why } => format!("the table cannot take this change: {why}"),
             Self::LvmFailed { why } => format!("the LVM chain cannot proceed: {why}"),
         }

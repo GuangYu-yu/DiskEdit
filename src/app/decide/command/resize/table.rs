@@ -3,7 +3,7 @@
 //! 纯文件系统判定在 [`super::filesystem`]，在线 PV/LV 在 [`super::pv`]，
 //! 搬迁几何在 [`super::relocation`]。
 
-use super::{admission, beyond_table, finish, refuse, refuse_selector, unusable};
+use super::{admission, beyond_table, finish, refuse, refuse_selector, table_admission, unusable};
 
 use diskedit_core::fs::{ContentKind, MoveRepair, Support, Verb, catalog};
 use diskedit_core::table::create::Segment;
@@ -18,7 +18,7 @@ use crate::app::observe::{
 
 use super::super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor, span_bytes};
 use super::super::super::report_value::{Report, ResizePreview};
-use super::super::super::{Decision, MIB, Plan, Refusal};
+use super::super::super::{Decision, MIB, Refusal};
 
 use super::filesystem::{FsGeometry, filesystem_step, online};
 use super::pv::{pv_chain_step, pv_online};
@@ -33,6 +33,11 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     }
     if matches!(snapshot.view, TableView::None) {
         return superfloppy(snapshot, resize);
+    }
+    // 表损伤与写阻断必须先于在线/PV 分支判定：块设备的内核全集补采不会把
+    // MBR damage 自动变成 Unknown，不能让在线路径绕过普通 admission 的表闸。
+    if let Some(refusal) = table_admission(snapshot) {
+        return Decision::Refuse(refusal);
     }
     if let Some(refusal) = online_precondition(snapshot) {
         return Decision::Refuse(refusal);
@@ -166,11 +171,26 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             why: "the requested end lands before the partition start".to_owned(),
         });
     }
+    // 表终点已经达到时，不能先落入 `Unchanged`：表后可能还差 FS/PV。
+    // 是否进入剩余阶段由 `enter_content_resume` 判定；无记录的裸 `grow` 除外，
+    // 它在终点未扩大时仍按无空间可扩拒绝。
+    if let Some(refusal) = super::resume::filesystem_exceeds_current(snapshot, current) {
+        return Decision::Refuse(refusal);
+    }
+    if new_end == old_end && super::resume::enter_content_resume(snapshot, resize, free == 0) {
+        let geometry = FsGeometry {
+            number,
+            start_lba: start,
+            old_bytes: current,
+            new_bytes: current,
+            sector,
+        };
+        return super::resume::grow_remaining(snapshot, resize, identity, geometry, "");
+    }
     let grow = new_end > old_end;
     let shrink = new_end < old_end;
-
-    // `grow` 请求无空间可扩不是"原样重跑"：顶到 last usable 与右侧被占是两种拒绝，
-    // 退出码 3。显式 SIZE/--end 等于现状才是空操作。
+    // 裸 `grow` 无空间且没有 pending/可判定的剩余内容：保持原有两种拒绝。
+    // 显式 SIZE/--end 等于现状才是空操作。
     if resize.size.as_ref() == Some(&SizeSpec::Grow) && !grow && !shrink {
         let why = if old_end >= last_usable {
             format!("partition already ends at last_usable_lba {last_usable} — nothing to grow")
@@ -247,7 +267,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         new_bytes,
         sector,
     };
-    // btrfs 的收缩由执行器临时挂载完成，判定层不再要求先挂载；执行器在挂载前
+    // btrfs 的收缩由执行器临时挂载完成，判定层接受未挂载目标；执行器在挂载前
     // 核对多设备成员占用，把"成员不能单独缩"按不支持拒绝。档案标注需要下限探针
     // 的族（ext、ntfs、btrfs）在离线采集阶段取到最小尺寸：目标小于最小值即拒绝，
     // 探针本身失败按"最小值未知"拒绝，两者都发生在任何写盘之前。layout、dry-run
@@ -308,6 +328,9 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     };
 
     if !grow && !shrink && !resize.dry_run {
+        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+            return decision;
+        }
         return Decision::Unchanged {
             note: format!("partition #{number} already ends at LBA {old_end} — nothing to resize"),
         };
@@ -345,7 +368,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             steps.push(step.clone());
         }
     }
-    let plan = match Plan::write(steps, identity, snapshot.stamp) {
+    let plan = match super::write_plan(snapshot, steps, identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -407,27 +430,38 @@ impl Resizable {
     /// 表的可用末端。
     ///
     /// GPT 侧取自 `GptArrayLayout`：可用区间同时受头声明与当前容器约束，这是
-    /// 它唯一的推导处。解析出的占用末端越过它，说明表自身矛盾；按表损坏拒绝，
-    /// 不把越界折成 0、也不当成空闲。下游只拿到已核对的末端，不再各自复核。
+    /// 它唯一的推导处。在用记录末端越过它，说明表自身矛盾；按表损坏拒绝，
+    /// 不把越界折成 0、也不当成空闲。MBR 的类型 0 残留不属于在用记录，不能
+    /// 用其声明末端制造损伤；它的盘内部分只在 [`Self::used_ranges`] 的重叠
+    /// 避让视图中保留。下游只拿到已核对的末端，复核集中在这里。
     pub(super) fn last_usable(&self) -> Result<u64, Refusal> {
-        let last = match self {
+        let (last, live) = match self {
             Self::Gpt(table) => {
-                table
+                let last = table
                     .array_layout()
                     .map_err(|error| Refusal::TableDamaged {
                         why: error.to_string(),
                     })?
-                    .last_usable_lba
+                    .last_usable_lba;
+                (last, table.used_ranges())
             }
-            Self::Mbr { total_lba, .. } => {
-                total_lba
+            Self::Mbr {
+                lba0, total_lba, ..
+            } => {
+                let last = total_lba
                     .checked_sub(1)
                     .ok_or_else(|| Refusal::GeometryUnknown {
                         why: "the MBR total sector count is zero".to_owned(),
-                    })?
+                    })?;
+                let live = edit::mbr_live_ranges(lba0, *total_lba).map_err(|error| {
+                    Refusal::TableDamaged {
+                        why: error.to_string(),
+                    }
+                })?;
+                (last, live)
             }
         };
-        if let Some((_, end)) = self.used_ranges().into_iter().find(|&(_, end)| end > last) {
+        if let Some((_, end)) = live.into_iter().find(|&(_, end)| end > last) {
             return Err(Refusal::TableDamaged {
                 why: format!(
                     "a blocking partition ends at LBA {end}, past the last usable LBA {last}"
@@ -824,7 +858,7 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
         },
         vec![region],
     );
-    let plan = match Plan::write(vec![step], identity, snapshot.stamp) {
+    let plan = match super::write_plan(snapshot, vec![step], identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -912,22 +946,35 @@ pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> 
     // 下面两条成因的文案写明被占用的分区号；选中分区读不到时不在这里判断，
     // 交给调用方按既有的"分区缺失/无表"拒绝路径。
     let number = selected.map(|partition| partition.number)?;
-    crate::app::decide::admission::usage::admit_whole_occupancy(
+    if let Some(block) = crate::app::decide::admission::usage::admit_whole_occupancy(
         "writing this target",
         &snapshot.occupancy,
-    )
-    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)?;
+    ) {
+        return Some(block.into_refusal());
+    }
+    // 选中号由下面的在线专项规则或随后的离线 admission 判定；这里只给它保留
+    // 既有例外。内核表外分区、其他挂载/swap/holders 与全集 Unknown 一律在此拒绝。
+    if let Err(block) = crate::app::decide::admission::usage::admit_table_partition_usage_set(
+        &snapshot.table_partitions,
+        Some(number),
+    ) {
+        return Some(block.into_refusal());
+    }
     match usage {
         Some(usage) => {
             // 在线路径允许本命名空间里的挂载点（它就是用户给出的目标）；其他挂载形态、
             // swap 与未知都拒绝。
-            if let Some(mount) = usage.mount() {
-                crate::app::decide::admission::usage::admit_partition_mount(number, mount, true)
-                    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)?;
+            if let Some(mount) = usage.mount()
+                && let Some(block) =
+                    crate::app::decide::admission::usage::admit_partition_mount(number, mount, true)
+            {
+                return Some(block.into_refusal());
             }
-            if let Some(swap_active) = usage.swap_active() {
-                crate::app::decide::admission::usage::admit_partition_swap(number, swap_active)
-                    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)?;
+            if let Some(swap_active) = usage.swap_active()
+                && let Some(block) =
+                    crate::app::decide::admission::usage::admit_partition_swap(number, swap_active)
+            {
+                return Some(block.into_refusal());
             }
         }
         // 镜像形态没有分区设备；设备形态必须带上分区级事实，缺了就是未知。
@@ -964,17 +1011,201 @@ mod tests {
     }
 
     #[test]
-    fn mbr_used_range_past_last_usable_is_table_damaged() {
-        // 占用末端 4096 越过 last usable 3000：表自身矛盾，按表损坏拒绝。
+    fn mbr_resize_uses_4k_total_lba_and_plan_sector_size() {
+        let sector_size = 4096u64;
+        let total_lba = 2048u64;
+        let mut lba0 = vec![0u8; 512];
+        lba0[446 + 4] = 0x83;
+        lba0[446 + 8..446 + 12].copy_from_slice(&34u32.to_le_bytes());
+        lba0[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        let partition = crate::app::observe::table::PartitionView {
+            number: 1,
+            first_lba: 34,
+            last_lba: 133,
+            type_text: "0x83".to_owned(),
+            name: String::new(),
+            base_bytes: 34 * sector_size,
+            bytes: 100 * sector_size,
+            content: ContentKind::Unknown,
+        };
+        let view = TableView::Mbr(crate::app::observe::table::MbrView {
+            sector_size,
+            partitions: vec![partition.clone()],
+            damage: None,
+            stamp_regions: Vec::new(),
+        });
+        let snapshot = crate::app::observe::ResizeSnapshot {
+            target: crate::app::observe::TargetFacts {
+                display: "disk.img".to_owned(),
+                path: std::path::PathBuf::from("disk.img"),
+                bytes: total_lba * sector_size,
+                kind: crate::platform::TargetKind::File,
+                sector_size,
+                identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
+                is_partition_node: Some(false),
+            },
+            occupancy: crate::platform::Occupancy::Idle,
+            record: crate::app::observe::records::RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            prior: crate::app::observe::PriorState::Absent,
+            view,
+            facts: Some(TableFacts::Mbr {
+                lba0: lba0.clone(),
+                total_lba,
+            }),
+            whole_content: None,
+            stamp: [0; 32],
+            is_partition_node: false,
+            selector: Some(PartitionSelector::Number(1)),
+            selected: Some(partition),
+            tools: Vec::new(),
+            lvm: None,
+            online: None,
+            kernel_partition: None,
+            content_size: None,
+            partition_usage: None,
+            table_partitions: crate::app::observe::Probe::Known(Vec::new()),
+            relocation_usage: Vec::new(),
+            min_bytes: None,
+        };
+        let request = Request::new(
+            crate::app::observe::TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
+            Command::Resize(ResizeRequest {
+                partition: Some(PartitionSelector::Number(1)),
+                size: None,
+                end: None,
+                grow_to_end: true,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs: true,
+                fs_only: false,
+                dry_run: false,
+            }),
+        );
+        let decision = decide(&snapshot, &request);
+        let crate::app::decide::Decision::Execute { plan, .. } = decision else {
+            panic!("4K resize 应生成写计划：{decision:?}");
+        };
+        let table_steps: Vec<_> = plan
+            .steps()
+            .iter()
+            .filter_map(|step| match &step.kind {
+                crate::app::decide::StepKind::WriteTable {
+                    segment_size,
+                    segments,
+                    ..
+                } => Some((segment_size, segments)),
+                crate::app::decide::StepKind::Inspect
+                | crate::app::decide::StepKind::Check { .. }
+                | crate::app::decide::StepKind::ListRecords
+                | crate::app::decide::StepKind::VerifyRecord { .. }
+                | crate::app::decide::StepKind::ScanRecords
+                | crate::app::decide::StepKind::SetProperty { .. }
+                | crate::app::decide::StepKind::MakeFilesystem { .. }
+                | crate::app::decide::StepKind::GrowFilesystem { .. }
+                | crate::app::decide::StepKind::ShrinkFilesystem { .. }
+                | crate::app::decide::StepKind::RebuildSwap { .. }
+                | crate::app::decide::StepKind::GrowFilesystemOnline { .. }
+                | crate::app::decide::StepKind::ShrinkFilesystemOnline { .. }
+                | crate::app::decide::StepKind::LvmPvShrink { .. }
+                | crate::app::decide::StepKind::LvmGrowChain { .. }
+                | crate::app::decide::StepKind::CopyPartition { .. }
+                | crate::app::decide::StepKind::MovePartition { .. }
+                | crate::app::decide::StepKind::RefreshKernelView { .. }
+                | crate::app::decide::StepKind::RecoverRecords { .. } => None,
+            })
+            .collect();
+        assert_eq!(table_steps.len(), 1);
+        let (plan_sector, segments) = table_steps[0];
+        assert_eq!(plan_sector, &4096);
+        let record = &segments[0].bytes[446 + 8..446 + 16];
+        assert_eq!(&record[..4], &34u32.to_le_bytes());
+        assert_eq!(&record[4..], &(total_lba as u32 - 34).to_le_bytes());
+    }
+
+    #[test]
+    fn mbr_live_range_past_last_usable_is_table_damaged() {
+        // 在用记录声明到 LBA4096，越过 3001 扇区容器：按表损坏严格拒绝。
+        let mut lba0 = vec![0u8; 512];
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        lba0[446 + 4] = 0x83;
+        lba0[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        lba0[446 + 12..446 + 16].copy_from_slice(&2049u32.to_le_bytes());
         let table = Resizable::Mbr {
-            lba0: Vec::new(),
+            lba0,
             total_lba: 3001,
-            used: vec![(2048u64, 4096u64)],
+            used: Vec::new(),
         };
         assert!(matches!(
             table.last_usable(),
             Err(Refusal::TableDamaged { .. })
         ));
+    }
+
+    #[test]
+    fn mbr_last_usable_ignores_crossing_empty_residue_but_free_space_does_not() {
+        let mut lba0 = vec![0u8; 512];
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        lba0[446 + 4] = 0x83;
+        lba0[446 + 8..446 + 12].copy_from_slice(&990u32.to_le_bytes());
+        lba0[446 + 12..446 + 16].copy_from_slice(&5u32.to_le_bytes());
+        lba0[462 + 8..462 + 12].copy_from_slice(&1000u32.to_le_bytes());
+        lba0[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+
+        let table = mbr_resizable(&lba0, 1024).expect("越界空槽不应损伤 MBR");
+        assert_eq!(table.used_ranges(), vec![(990, 994), (1000, 1023)]);
+        assert_eq!(table.last_usable().expect("末端不看空槽声明"), 1023);
+        assert_eq!(free_right(&table.used_ranges(), 994, 1023), 5);
+    }
+
+    #[test]
+    fn mbr_resizable_rejects_a_crossing_residue_overlapping_the_live_entry() {
+        let mut lba0 = vec![0u8; 512];
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        lba0[446 + 4] = 0x83;
+        lba0[446 + 8..446 + 12].copy_from_slice(&990u32.to_le_bytes());
+        lba0[446 + 12..446 + 16].copy_from_slice(&5u32.to_le_bytes());
+        lba0[462 + 8..462 + 12].copy_from_slice(&992u32.to_le_bytes());
+        lba0[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+
+        assert!(matches!(
+            mbr_resizable(&lba0, 1024),
+            Err(Refusal::TableDamaged { why })
+                if why.contains("two MBR entry ranges overlap")
+        ));
+    }
+
+    #[test]
+    fn mbr_resizable_ignores_completely_out_of_container_empty_residue_for_last_usable() {
+        let mut lba0 = vec![0u8; 512];
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        // 槽 1：正常在用分区；槽 2：类型 0，但声明 LBA 5000..5099，越过 3001 的容器。
+        lba0[446 + 4] = 0x83;
+        lba0[446 + 8..446 + 12].copy_from_slice(&100u32.to_le_bytes());
+        lba0[446 + 12..446 + 16].copy_from_slice(&20u32.to_le_bytes());
+        lba0[462 + 8..462 + 12].copy_from_slice(&5000u32.to_le_bytes());
+        lba0[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+
+        let table = mbr_resizable(&lba0, 3001).expect("越界空槽不应损伤 MBR");
+        assert_eq!(table.used_ranges(), vec![(100, 119)]);
+        assert_eq!(
+            table.last_usable().expect("last usable 不应被残留压低"),
+            3000
+        );
     }
 
     #[test]

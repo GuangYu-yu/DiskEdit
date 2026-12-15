@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use diskedit_core::fs::FsKind;
+use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 use serde_json::{Value, json};
 
 use crate::platform::{OnlineReport, PlatformError, PlatformResult};
@@ -272,10 +273,10 @@ pub fn online_grow(id: u64, sid: &str, partition: u32, filesystem: FsKind, bytes
 }
 
 /// 整盘离线写入帧：每段是绝对偏移与十六进制字节。
-pub fn write_disk(id: u64, sid: &str, writes: &[(u64, &[u8])]) -> Value {
+pub fn write_disk(id: u64, sid: &str, writes: &[WriteRequest]) -> Value {
     let chunks: Vec<Value> = writes
         .iter()
-        .map(|(offset, bytes)| json!({ "offset": offset, "bytes": hex_encode(bytes) }))
+        .map(|write| json!({ "offset": write.offset(), "bytes": hex_encode(write.bytes()) }))
         .collect();
     json!({
         "v": VERSION,
@@ -286,17 +287,11 @@ pub fn write_disk(id: u64, sid: &str, writes: &[(u64, &[u8])]) -> Value {
     })
 }
 
-/// 解出的整盘写入段。
-pub struct DiskWrite {
-    pub offset: u64,
-    pub bytes: Vec<u8>,
-}
-
 pub fn decode_write_disk(
     frame: &Value,
     sid: &str,
     disk_size: u64,
-) -> PlatformResult<(u64, Vec<DiskWrite>)> {
+) -> PlatformResult<(u64, Vec<WriteRequest>)> {
     if frame.get("sid").and_then(Value::as_str) != Some(sid) {
         return Err(PlatformError::parse("a request carries a wrong session id"));
     }
@@ -320,19 +315,15 @@ pub fn decode_write_disk(
             .ok_or_else(|| PlatformError::parse("a write segment has no bytes"))?;
         let bytes = hex_decode(text)
             .ok_or_else(|| PlatformError::parse("a write segment is not hexadecimal"))?;
-        let past_end = offset
-            .checked_add(bytes.len() as u64)
-            .is_none_or(|end| end > disk_size);
-        if past_end {
-            return Err(PlatformError::parse(format!(
-                "a write segment at {offset} ends past the declared disk size {disk_size}"
-            )));
-        }
-        writes.push(DiskWrite { offset, bytes });
+        let request = WriteRequest::new(offset, bytes)
+            .map_err(|error| PlatformError::parse(error.to_string()))?;
+        writes.push(request);
     }
     if writes.is_empty() {
         return Err(PlatformError::parse("a write request has no bytes"));
     }
+    validate_batch(&writes, DiskLength::Known(disk_size), None)
+        .map_err(|error| PlatformError::parse(error.to_string()))?;
     Ok((id, writes))
 }
 
@@ -545,32 +536,39 @@ mod tests {
         assert!(error.to_string().contains("block_size"), "{error}");
     }
 
+    fn request(offset: u64, bytes: &[u8]) -> WriteRequest {
+        WriteRequest::new(offset, bytes.to_vec()).expect("非空写请求")
+    }
+
     #[test]
     fn write_disk_round_trips_absolute_segments() {
         let frame = write_disk(
             7,
             "sid",
-            &[(512, &[0xde, 0xad, 0xbe, 0xef]), (4096, &[0x01])],
+            &[
+                request(512, &[0xde, 0xad, 0xbe, 0xef]),
+                request(4096, &[0x01]),
+            ],
         );
         let (id, writes) = decode_write_disk(&frame, "sid", 8192).expect("帧可解");
         assert_eq!(id, 7);
         assert_eq!(writes.len(), 2);
-        assert_eq!(writes[0].offset, 512);
-        assert_eq!(writes[0].bytes, vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_eq!(writes[1].offset, 4096);
-        assert_eq!(writes[1].bytes, vec![0x01]);
+        assert_eq!(writes[0].offset(), 512);
+        assert_eq!(writes[0].bytes(), [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(writes[1].offset(), 4096);
+        assert_eq!(writes[1].bytes(), [0x01]);
     }
 
     #[test]
     fn write_disk_rejects_a_foreign_session_or_bad_hex() {
-        let frame = write_disk(1, "sid", &[(0, &[0x00])]);
+        let frame = write_disk(1, "sid", &[request(0, &[0x00])]);
         assert!(decode_write_disk(&frame, "other", 4096).is_err());
 
-        let mut bad = write_disk(1, "sid", &[(0, &[0x00])]);
+        let mut bad = write_disk(1, "sid", &[request(0, &[0x00])]);
         bad["writes"][0]["bytes"] = json!("0g");
         assert!(decode_write_disk(&bad, "sid", 4096).is_err());
 
-        let mut odd = write_disk(1, "sid", &[(0, &[0x00])]);
+        let mut odd = write_disk(1, "sid", &[request(0, &[0x00])]);
         odd["writes"][0]["bytes"] = json!("abc");
         assert!(decode_write_disk(&odd, "sid", 4096).is_err());
 
@@ -579,10 +577,16 @@ mod tests {
     }
 
     #[test]
+    fn write_disk_rejects_overlapping_segments() {
+        let overlapping = write_disk(1, "sid", &[request(0, &[0x00; 4]), request(2, &[0x01; 4])]);
+        assert!(decode_write_disk(&overlapping, "sid", 4096).is_err());
+    }
+
+    #[test]
     fn write_disk_rejects_a_segment_past_the_declared_disk() {
-        let past = write_disk(1, "sid", &[(4096, &[0x01])]);
+        let past = write_disk(1, "sid", &[request(4096, &[0x01])]);
         assert!(decode_write_disk(&past, "sid", 4096).is_err());
-        let overflow = write_disk(1, "sid", &[(u64::MAX, &[0x01])]);
+        let overflow = write_disk(1, "sid", &[request(u64::MAX, &[0x01])]);
         assert!(decode_write_disk(&overflow, "sid", 4096).is_err());
     }
 }

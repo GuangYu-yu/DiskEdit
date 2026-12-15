@@ -10,7 +10,7 @@ const OFFSET_ATTRIBUTES: usize = 48;
 const OFFSET_NAME: usize = 56;
 
 /// 一条 GPT 分区条目。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionEntry {
     pub partition_type_guid: Guid,
     pub unique_partition_guid: Guid,
@@ -18,6 +18,8 @@ pub struct PartitionEntry {
     pub ending_lba: u64,
     pub attributes: u64,
     pub name: PartitionName,
+    /// 128 字节固定布局之后的原始字节；新建条目为空，按零写出。
+    pub tail: Vec<u8>,
 }
 
 impl PartitionEntry {
@@ -29,6 +31,7 @@ impl PartitionEntry {
         ending_lba: 0,
         attributes: 0,
         name: PartitionName::EMPTY,
+        tail: Vec::new(),
     };
 }
 
@@ -86,7 +89,7 @@ impl std::fmt::Debug for PartitionName {
     }
 }
 
-/// 解析一条 128 字节条目。
+/// 解析一条条目；`raw` 是该条目的完整 stride，固定布局之后的字节原样保留。
 pub fn parse_entry(raw: &[u8]) -> Result<PartitionEntry, TableError> {
     if raw.len() < ENTRY_MIN_BYTES {
         return Err(TableError::BufferTooSmall {
@@ -103,16 +106,20 @@ pub fn parse_entry(raw: &[u8]) -> Result<PartitionEntry, TableError> {
         ending_lba: read_u64(raw, OFFSET_END),
         attributes: read_u64(raw, OFFSET_ATTRIBUTES),
         name: PartitionName::from_bytes(name),
+        tail: raw[ENTRY_MIN_BYTES..].to_vec(),
     })
 }
 
-/// 解析条目数组：`count` 条、每条 `entry_size` 字节，只读前 128 字节。
+/// 解析条目数组：`count` 条、每条 `entry_size` 字节。
+///
+/// 这里只检查读取所需的最小形状；128 倍数由写准入与观察层分别处理，避免无法
+/// 识别步长的镜像在只读路径整体消失。
 pub fn parse_entries(
     raw: &[u8],
     count: u32,
     entry_size: u32,
 ) -> Result<Vec<PartitionEntry>, TableError> {
-    validate_shape(count, entry_size)?;
+    validate_read_shape(count, entry_size)?;
     let needed =
         (count as usize)
             .checked_mul(entry_size as usize)
@@ -129,7 +136,7 @@ pub fn parse_entries(
     (0..count as usize)
         .map(|index| {
             let offset = index * entry_size as usize;
-            parse_entry(&raw[offset..offset + ENTRY_MIN_BYTES])
+            parse_entry(&raw[offset..offset + entry_size as usize])
         })
         .collect()
 }
@@ -153,18 +160,30 @@ pub fn serialize_entries(
     entry_size: u32,
     sector_size: usize,
 ) -> Result<Vec<u8>, TableError> {
-    validate_shape(count, entry_size)?;
+    validate_write_shape(count, entry_size)?;
+    if sector_size == 0 {
+        return Err(TableError::InvalidGeometry("sector size is zero"));
+    }
     if entries.len() != count as usize {
         return Err(TableError::InvalidGeometry(
             "entry count does not match array length",
         ));
     }
-    let logical = count as usize * entry_size as usize;
-    let padded = logical.div_ceil(sector_size) * sector_size;
+    let logical = (count as usize)
+        .checked_mul(entry_size as usize)
+        .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
+    let padded = logical
+        .checked_add(sector_size - 1)
+        .map(|end| end / sector_size * sector_size)
+        .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
     let mut raw = vec![0u8; padded];
     for (index, entry) in entries.iter().enumerate() {
         let offset = index * entry_size as usize;
-        raw[offset..offset + ENTRY_MIN_BYTES].copy_from_slice(&write_entry(entry));
+        let tail = offset + ENTRY_MIN_BYTES;
+        raw[offset..tail].copy_from_slice(&write_entry(entry));
+        let end = offset + entry_size as usize;
+        let retained = entry.tail.len().min(end - tail);
+        raw[tail..tail + retained].copy_from_slice(&entry.tail[..retained]);
     }
     Ok(raw)
 }
@@ -243,7 +262,7 @@ pub fn validate_entries(
     Ok(())
 }
 
-fn validate_shape(count: u32, entry_size: u32) -> Result<(), TableError> {
+fn validate_read_shape(count: u32, entry_size: u32) -> Result<(), TableError> {
     if entry_size < ENTRY_MIN_BYTES as u32 {
         return Err(TableError::InvalidEntrySize(entry_size));
     }
@@ -252,6 +271,15 @@ fn validate_shape(count: u32, entry_size: u32) -> Result<(), TableError> {
             count,
             max: MAX_ENTRIES,
         });
+    }
+    Ok(())
+}
+
+/// 写盘形状：UEFI 条目大小至少 128 字节且为 128 的倍数。
+pub(crate) fn validate_write_shape(count: u32, entry_size: u32) -> Result<(), TableError> {
+    validate_read_shape(count, entry_size)?;
+    if !entry_size.is_multiple_of(ENTRY_MIN_BYTES as u32) {
+        return Err(TableError::InvalidEntrySize(entry_size));
     }
     Ok(())
 }
@@ -276,6 +304,7 @@ mod tests {
             ending_lba: end,
             attributes: 4,
             name: PartitionName::from_str_lossy("root"),
+            tail: Vec::new(),
         }
     }
 
@@ -287,6 +316,7 @@ mod tests {
             ending_lba: 0,
             attributes: 0,
             name: PartitionName::EMPTY,
+            tail: Vec::new(),
         }
     }
 
@@ -418,8 +448,8 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_entry_size_reads_each_entry_at_its_stride() {
-        // entry_size = 256：第二条从 256 起，尾部 128 字节不属于任何条目。
+    fn a_wide_entry_size_reads_and_preserves_each_stride_tail() {
+        // entry_size = 256：第二条从 256 起，128..256 的尾部按原字节保留。
         let mut raw = vec![0u8; 2 * 256];
         raw[0..16].copy_from_slice(&[1; 16]);
         raw[32..40].copy_from_slice(&34u64.to_le_bytes());
@@ -427,14 +457,41 @@ mod tests {
         raw[256..272].copy_from_slice(&[2; 16]);
         raw[256 + 32..256 + 40].copy_from_slice(&50u64.to_le_bytes());
         raw[256 + 40..256 + 48].copy_from_slice(&60u64.to_le_bytes());
-        // 尾部塞垃圾，证明它不参与解析。
         raw[200] = 0xFF;
-        raw[456] = 0xFF;
+        raw[456] = 0xA5;
         let parsed = parse_entries(&raw, 2, 256).expect("宽条目应可解析");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].starting_lba, 34);
+        assert_eq!(parsed[0].tail[72], 0xFF);
         assert_eq!(parsed[1].starting_lba, 50);
         assert_eq!(parsed[1].ending_lba, 60);
+        assert_eq!(parsed[1].tail[72], 0xA5);
+
+        let serialized = serialize_entries(&parsed, 2, 256, 512).expect("宽条目应可写");
+        assert_eq!(&serialized[..2 * 256], &raw[..2 * 256]);
+        let mut changed = parsed.clone();
+        changed[0].tail[0] ^= 1;
+        assert_ne!(parsed, changed, "主备条目比较包含保留尾部");
+    }
+
+    #[test]
+    fn a_non_multiple_entry_stride_is_readable_but_not_writable() {
+        let raw = vec![0u8; 2 * 130];
+        let parsed = parse_entries(&raw, 2, 130).expect("只读按原 stride 解码");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].tail.len(), 2);
+        assert_eq!(
+            serialize_entries(&parsed, 2, 130, 512),
+            Err(TableError::InvalidEntrySize(130))
+        );
+    }
+
+    #[test]
+    fn zero_sector_size_is_refused_before_allocation() {
+        assert_eq!(
+            serialize_entries(&[PartitionEntry::EMPTY], 1, 128, 0),
+            Err(TableError::InvalidGeometry("sector size is zero"))
+        );
     }
 
     #[test]

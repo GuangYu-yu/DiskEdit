@@ -22,7 +22,7 @@ pub use gpt::parse::{GptCopy, GptEvidence, GptState, HeaderIssue};
 pub use mbr::extended::walk_extended;
 pub use mbr::primary::{Mbr, MbrEntry};
 pub use relocate::{ChunkSpan, Layout, Resume, layout, relocation_overlaps, resume};
-pub use stamp::table_stamp;
+pub use stamp::{TableSnapshot, table_stamp};
 
 /// GPT 头固定字段的字节数。
 pub const GPT_MIN_HEADER_SIZE: u32 = 92;

@@ -2,14 +2,13 @@
 //! MBR 类型往返，以及 `new` 只探测它真正会覆盖的扇区。
 
 mod fixtures;
+mod support;
 
 use std::path::Path;
-use std::process::Command;
 
 fn run(argv: &[&str]) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let output = support::process::diskedit("layout-branches")
         .args(argv)
-        .env("XDG_STATE_HOME", "target/fixtures/branches/state")
         .output()
         .unwrap_or_else(|error| panic!("运行 {argv:?} 失败: {error}"));
     (
@@ -31,6 +30,20 @@ fn copy_from(name: &str, directory: &str, fixture: &str) -> String {
     let image = base.join("disk.img");
     std::fs::copy(Path::new(directory).join(fixture), &image).expect("夹具可复制");
     image.to_string_lossy().into_owned()
+}
+
+fn mbr_image(name: &str, total_lba: usize, entries: &[(u8, u32, u32)]) -> String {
+    let image = copy(name, "blank.img");
+    let mut bytes = vec![0u8; total_lba * 512];
+    for (index, &(kind, start, sectors)) in entries.iter().enumerate() {
+        let offset = 446 + index * 16;
+        bytes[offset + 4] = kind;
+        bytes[offset + 8..offset + 12].copy_from_slice(&start.to_le_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(&sectors.to_le_bytes());
+    }
+    bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+    std::fs::write(&image, bytes).expect("写入精确容量的 MBR 镜像");
+    image
 }
 
 #[test]
@@ -71,7 +84,14 @@ fn json_keys_follow_the_label_branch() {
     let gpt = copy("keys-gpt", "blank.img");
     let (code, _stdout, stderr) = run(&["new", &gpt, "--yes"]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, _stdout, stderr) = run(&["add", &gpt, "1M", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "add",
+        &gpt,
+        "1M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 0, "{stderr}");
     let (code, gpt_json, stderr) = run(&["layout", &gpt, "--json"]);
     assert_eq!(code, 0, "{stderr}");
@@ -81,7 +101,7 @@ fn json_keys_follow_the_label_branch() {
     let mbr = copy("keys-mbr", "blank.img");
     let (code, _stdout, stderr) = run(&["new", &mbr, "--table", "mbr", "--yes"]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, _stdout, stderr) = run(&["add", &mbr, "1M", "--yes"]);
+    let (code, _stdout, stderr) = run(&["add", &mbr, "1M", "--type-guid", "0x83", "--yes"]);
     assert_eq!(code, 0, "{stderr}");
     let (code, mbr_json, stderr) = run(&["layout", &mbr, "--json"]);
     assert_eq!(code, 0, "{stderr}");
@@ -108,7 +128,7 @@ fn new_msdos_over_gpt_is_recognized_as_msdos() {
     let (code, stdout, stderr) = run(&["layout", &image, "--json"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("\"label\":\"mbr\""), "{stdout}");
-    let (code, _stdout, stderr) = run(&["add", &image, "1M", "--yes"]);
+    let (code, _stdout, stderr) = run(&["add", &image, "1M", "--type-guid", "0x83", "--yes"]);
     assert_eq!(code, 0, "新 MBR 上应能立即 add：{stderr}");
 }
 
@@ -149,7 +169,7 @@ fn new_probes_only_the_sectors_it_will_stamp() {
 fn mbr_type_and_flag_round_trip_through_the_cli() {
     let image = copy("mbr-types", "blank.img");
     run(&["new", &image, "--table", "mbr", "--yes"]);
-    run(&["add", &image, "1M", "--yes"]);
+    run(&["add", &image, "1M", "--type-guid", "0x83", "--yes"]);
 
     let (code, _stdout, stderr) = run(&["set", &format!("{image}:1"), "type", "0X07", "--yes"]);
     assert_eq!(code, 0, "大写前缀与前导零必须可解析：{stderr}");
@@ -170,6 +190,200 @@ fn mbr_type_and_flag_round_trip_through_the_cli() {
         std::fs::read(&image).expect("镜像可读")[446] & 0x80 != 0,
         "可引导标志应写入条目首字节"
     );
+}
+
+#[test]
+fn mbr_add_can_use_space_after_the_declared_extended_container() {
+    let image = copy("mbr-after-container", "blank.img");
+    let mut bytes = vec![0u8; 1024 * 512];
+    bytes[446 + 4] = 0x0F;
+    bytes[446 + 8..446 + 12].copy_from_slice(&100u32.to_le_bytes());
+    bytes[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+    bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+    // 容器内放一个合法逻辑项，确保观察到的链完整，而不是借损坏链绕过占用闸。
+    let ebr = 100 * 512;
+    bytes[ebr + 446 + 4] = 0x83;
+    bytes[ebr + 446 + 8..ebr + 446 + 12].copy_from_slice(&20u32.to_le_bytes());
+    bytes[ebr + 446 + 12..ebr + 446 + 16].copy_from_slice(&5u32.to_le_bytes());
+    bytes[ebr + 510..ebr + 512].copy_from_slice(&[0x55, 0xAA]);
+    std::fs::write(&image, bytes).expect("写入 MBR 测试镜像");
+
+    let args = [
+        "add",
+        &image,
+        "512",
+        "--type-guid",
+        "0x83",
+        "--start",
+        "300",
+        "--align",
+        "none",
+        "--part-number",
+        "2",
+        "--dry-run",
+    ];
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "容器声明结束后的 LBA300 应可落位：{stderr}");
+    assert!(stdout.contains("LBA 300..300"), "{stdout}");
+
+    let before = std::fs::read(&image).expect("镜像可读");
+    let mut overlapping = args;
+    overlapping[6] = "150";
+    let (code, _stdout, stderr) = run(&overlapping);
+    assert_eq!(code, 3, "容器内部重叠仍必须拒绝：{stderr}");
+    assert!(stderr.contains("overlaps the partition"), "{stderr}");
+    assert_eq!(std::fs::read(&image).expect("镜像可读"), before);
+}
+
+#[test]
+fn mbr_crossing_empty_residue_blocks_add_and_resize_without_writing() {
+    let add_image = mbr_image("mbr-crossing-add", 1024, &[(0, 1000, 100)]);
+    let before = std::fs::read(&add_image).expect("镜像可读");
+    let (code, _stdout, stderr) = run(&[
+        "add",
+        &add_image,
+        "5120",
+        "--type-guid",
+        "0x83",
+        "--start",
+        "1000",
+        "--align",
+        "none",
+        "--part-number",
+        "2",
+        "--yes",
+    ]);
+    assert_eq!(code, 3, "与残留盘内部分重叠必须拒绝：{stderr}");
+    assert!(stderr.contains("overlaps the partition"), "{stderr}");
+    assert_eq!(std::fs::read(&add_image).expect("镜像可读"), before);
+
+    let (code, stdout, stderr) = run(&[
+        "add",
+        &add_image,
+        "5120",
+        "--type-guid",
+        "0x83",
+        "--start",
+        "990",
+        "--align",
+        "none",
+        "--part-number",
+        "2",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "残留之前的完整空洞应可计划：{stderr}");
+    assert!(stdout.contains("LBA 990..999"), "{stdout}");
+
+    let resize_image = mbr_image(
+        "mbr-crossing-resize",
+        1024,
+        &[(0x83, 990, 5), (0, 1000, 100)],
+    );
+    let before = std::fs::read(&resize_image).expect("镜像可读");
+    let selector = format!("{resize_image}:1");
+    let (code, _stdout, stderr) = run(&[
+        "resize", &selector, "--end", "1009", "--align", "none", "--no-fs", "--yes",
+    ]);
+    assert_eq!(code, 3, "扩容穿过残留盘内部分必须拒绝：{stderr}");
+    assert!(stderr.contains("right side is occupied"), "{stderr}");
+    assert_eq!(std::fs::read(&resize_image).expect("镜像可读"), before);
+
+    let (code, stdout, stderr) = run(&[
+        "resize",
+        &selector,
+        "--end",
+        "999",
+        "--align",
+        "none",
+        "--no-fs",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "扩到残留前一扇区应可计划：{stderr}");
+    assert!(stdout.contains("990..994 -> 990..999"), "{stdout}");
+}
+
+#[test]
+fn mbr_crossing_residue_overlapping_a_live_entry_refuses_without_writing() {
+    let image = mbr_image(
+        "mbr-crossing-overlap",
+        1024,
+        &[(0x83, 990, 5), (0, 992, 100)],
+    );
+    let before = std::fs::read(&image).expect("镜像可读");
+    let selector = format!("{image}:1");
+    let args = [
+        "resize", &selector, "--end", "1009", "--align", "none", "--no-fs",
+    ];
+    let mut dry_run = args.to_vec();
+    dry_run.push("--dry-run");
+    let (code, _stdout, stderr) = run(&dry_run);
+    assert_eq!(code, 3, "重叠残留应阻止 dry-run 计划：{stderr}");
+    assert!(stderr.contains("overlap"), "{stderr}");
+
+    let mut execute = args.to_vec();
+    execute.push("--yes");
+    let (code, _stdout, stderr) = run(&execute);
+    assert_eq!(code, 3, "重叠残留应阻止实际写入：{stderr}");
+    assert!(stderr.contains("overlap"), "{stderr}");
+    assert_eq!(std::fs::read(&image).expect("镜像可读"), before);
+}
+
+#[test]
+fn mbr_in_container_empty_residue_still_blocks_cli_add() {
+    let image = mbr_image(
+        "mbr-in-container-residue",
+        1024,
+        &[(0x83, 100, 20), (0, 130, 10)],
+    );
+    let before = std::fs::read(&image).expect("镜像可读");
+    let (code, _stdout, stderr) = run(&[
+        "add",
+        &image,
+        "5632",
+        "--type-guid",
+        "0x83",
+        "--start",
+        "135",
+        "--align",
+        "none",
+        "--part-number",
+        "3",
+        "--yes",
+    ]);
+    assert_eq!(code, 3, "容器内残留仍必须避让：{stderr}");
+    assert!(stderr.contains("overlaps the partition"), "{stderr}");
+    assert_eq!(std::fs::read(&image).expect("镜像可读"), before);
+}
+
+#[test]
+fn mbr_completely_outside_empty_residue_keeps_last_usable_and_add_available() {
+    let image = mbr_image(
+        "mbr-outside-residue",
+        1024,
+        &[(0x83, 100, 20), (0, 5000, 100)],
+    );
+    let selector = format!("{image}:1");
+    let (code, stdout, stderr) =
+        run(&["resize", &selector, "--grow-to-end", "--no-fs", "--dry-run"]);
+    assert_eq!(code, 0, "完全盘外空槽不得造成表损伤：{stderr}");
+    assert!(stdout.contains("100..119 -> 100..1023"), "{stdout}");
+
+    let (code, stdout, stderr) = run(&[
+        "add",
+        &image,
+        "512",
+        "--type-guid",
+        "0x83",
+        "--start",
+        "300",
+        "--align",
+        "none",
+        "--part-number",
+        "3",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "完全盘外空槽不应阻挡其他槽位：{stderr}");
+    assert!(stdout.contains("LBA 300..300"), "{stdout}");
 }
 
 #[test]

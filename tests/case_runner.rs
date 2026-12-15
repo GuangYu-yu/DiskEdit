@@ -2,19 +2,24 @@
 
 mod cases;
 mod fixtures;
+mod support;
 
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use cases::{CASES, Case};
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 
 fn run(case: &Case) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let mut command = support::process::diskedit(case.name);
+    if case.name == "records list without a target" {
+        std::fs::create_dir_all(command.root().join("xdg/diskedit/images"))
+            .expect("空记录扫描根可建");
+    }
+    let output = command
         .args(case.argv)
         .output()
         .unwrap_or_else(|error| panic!("运行 {} 失败: {error}", case.name));
@@ -29,7 +34,7 @@ fn run(case: &Case) -> (i32, String, String) {
 }
 
 fn run_argv(argv: &[&str]) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+    let output = support::process::diskedit("case-runner")
         .args(argv)
         .output()
         .unwrap_or_else(|error| panic!("运行 {argv:?} 失败: {error}"));
@@ -149,7 +154,14 @@ fn new_refuses_an_inconsistent_protective_mbr_and_keeps_a_canonical_one() {
     let (code, _, stderr) = run_argv(&["new", &canonical, "--yes"]);
     assert_eq!(code, 0, "空白镜像建 GPT 应成功：{stderr}");
     let before = std::fs::read(&canonical).expect("读取镜像");
-    let (code, _, stderr) = run_argv(&["add", &canonical, "1M", "--yes"]);
+    let (code, _, stderr) = run_argv(&[
+        "add",
+        &canonical,
+        "1M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 0, "新增分区应成功：{stderr}");
     let after = std::fs::read(&canonical).expect("读取镜像");
     assert_eq!(&after[..512], &before[..512], "已合规的保护 MBR 不得重写");
@@ -168,7 +180,14 @@ fn add_delete_and_set_rewrite_both_copies() {
     std::fs::copy(std::path::Path::new(fixtures::BASE).join("mbr.img"), &mbr)
         .expect("复制 MBR 夹具");
 
-    let (code, stdout, stderr) = run_argv(&["add", &gpt, "1M", "--yes"]);
+    let (code, stdout, stderr) = run_argv(&[
+        "add",
+        &gpt,
+        "1M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 0, "GPT 新增应成功：{stderr}");
     assert!(stdout.contains("added partition #3"), "{stdout}");
     let (code, stdout, stderr) = run_argv(&["layout", &gpt, "--json"]);
@@ -216,7 +235,7 @@ fn add_delete_and_set_rewrite_both_copies() {
     assert_eq!(code, 0);
     assert!(!stdout.contains("\"num\":3"), "{stdout}");
 
-    let (code, stdout, stderr) = run_argv(&["add", &mbr, "512K", "--yes"]);
+    let (code, stdout, stderr) = run_argv(&["add", &mbr, "512K", "--type-guid", "0x83", "--yes"]);
     assert_eq!(code, 0, "MBR 新增应成功：{stderr}");
     assert!(stdout.contains("added partition #2"), "{stdout}");
     let (code, stdout, _) = run_argv(&["layout", &mbr, "--json"]);
@@ -233,7 +252,14 @@ fn add_delete_and_set_rewrite_both_copies() {
     assert!(stdout.contains("deleted partition #2"), "{stdout}");
 
     let before = std::fs::read(&gpt).expect("读取镜像");
-    let (code, _, _) = run_argv(&["add", &gpt, "4M", "--yes"]);
+    let (code, _, _) = run_argv(&[
+        "add",
+        &gpt,
+        "4M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 3, "放不下的新增应拒绝");
     assert_eq!(
         std::fs::read(&gpt).expect("读取镜像"),
@@ -247,7 +273,16 @@ fn add_delete_and_set_rewrite_both_copies() {
         &explicit,
     )
     .expect("复制 GPT 夹具");
-    let (code, _, stderr) = run_argv(&["add", &explicit, "1M", "--start", "5000", "--yes"]);
+    let (code, _, stderr) = run_argv(&[
+        "add",
+        &explicit,
+        "1M",
+        "--start",
+        "5000",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
     assert_eq!(code, 0, "显式起点应成功：{stderr}");
     let (code, stdout, _) = run_argv(&["layout", &explicit, "--json"]);
     assert_eq!(code, 0);
@@ -260,7 +295,16 @@ fn add_delete_and_set_rewrite_both_copies() {
     )
     .expect("复制 GPT 夹具");
     let (code, _, stderr) = run_argv(&[
-        "add", &aligned, "300K", "--start", "5000", "--align", "mib", "--yes",
+        "add",
+        &aligned,
+        "300K",
+        "--start",
+        "5000",
+        "--align",
+        "mib",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
     ]);
     assert_eq!(code, 0, "对齐起点应成功：{stderr}");
     let (code, stdout, _) = run_argv(&["layout", &aligned, "--json"]);
@@ -764,7 +808,7 @@ fn every_case_matches_its_observable_result() {
 /// 以指定的环境变量运行二进制；用于把记录根目录隔离到夹具内。
 #[cfg(target_os = "linux")]
 fn run_argv_env(argv: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_DiskEdit"));
+    let mut command = support::process::diskedit("case-runner-env");
     command.args(argv);
     for (key, value) in env {
         command.env(key, value);
@@ -913,6 +957,42 @@ fn check_reports_the_reason_it_cannot_act() {
     assert!(stderr.contains("filesystem type unrecognized"), "{stderr}");
 }
 
+#[test]
+fn target_selector_edge_cases_match_the_lexical_contract() {
+    fixtures::prepare();
+    for selector in ["01", "0001"] {
+        let target = format!("target/fixtures/s1/gpt.img:{selector}");
+        let (code, _stdout, stderr) = run_argv(&["check", &target]);
+        assert_eq!(
+            code, 6,
+            "前导零应按数值 1 进入检查判定，而不是字面路径：{stderr}"
+        );
+        assert!(stderr.contains("unsupported"), "{stderr}");
+    }
+
+    for target in [
+        "target/fixtures/s1/gpt.img:0",
+        "target/fixtures/s1/gpt.img:0000",
+        "target/fixtures/s1/gpt.img:4294967296",
+        ":last",
+    ] {
+        let (code, _stdout, stderr) = run_argv(&["layout", target]);
+        assert_eq!(code, 2, "{target} 必须是用法错误：{stderr}");
+    }
+
+    let (code, _stdout, stderr) = run_argv(&["layout", ""]);
+    assert_eq!(code, 3, "完全为空的 TARGET 留到打开阶段：{stderr}");
+    assert!(!stderr.contains("target path is empty"), "{stderr}");
+
+    for target in [
+        "target/fixtures/s1/gpt.img:",
+        "target/fixtures/s1/gpt.img:+1",
+    ] {
+        let (code, _stdout, _stderr) = run_argv(&["layout", target]);
+        assert_eq!(code, 3, "非数字/空后缀按字面路径打开并失败：{target}");
+    }
+}
+
 /// 按 Linux 宿主的同一算式（`file\0` + dev + ino + len 的 SHA-256）取镜像指纹。
 #[cfg(target_os = "linux")]
 fn image_fingerprint(image: &str) -> diskedit_core::fingerprint::Fingerprint {
@@ -1011,6 +1091,7 @@ fn records_show_refuses_a_damaged_or_foreign_record() {
         run_argv_env(&["records", "show", &image], &[("XDG_STATE_HOME", &state)]);
     assert_eq!(code, 3, "非普通记录条目必须拒绝：{stderr}");
     assert!(stderr.contains("cannot be decoded"), "{stderr}");
+    assert!(stderr.contains("not a regular file"), "{stderr}");
 }
 
 #[cfg(target_os = "linux")]
@@ -1028,14 +1109,39 @@ fn a_write_refuses_when_the_record_cannot_be_decoded() {
     drop(std::fs::remove_dir_all(&state));
     let record_dir = record_state_dir(&state, &image);
     std::fs::create_dir_all(&record_dir).expect("记录目录可建");
-    std::fs::write(record_dir.join("record"), vec![0u8; 200]).expect("记录可写");
-
-    let (code, _stdout, stderr) = run_argv_env(
-        &["add", &image, "1M", "--yes"],
-        &[("XDG_STATE_HOME", &state)],
-    );
-    assert_eq!(code, 3, "记录不可解码必须拒绝写入：{stderr}");
-    assert!(stderr.contains("cannot be decoded"), "{stderr}");
+    let record = record_dir.join("record");
+    for (bytes, foreign) in [
+        (vec![0u8; 200], true),
+        (
+            {
+                let mut damaged = vec![0u8; 200];
+                damaged[..4].copy_from_slice(b"DREC");
+                damaged
+            },
+            false,
+        ),
+    ] {
+        std::fs::write(&record, bytes).expect("记录可写");
+        let (code, _stdout, stderr) = run_argv_env(
+            &[
+                "add",
+                &image,
+                "1M",
+                "--yes",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            ],
+            &[("XDG_STATE_HOME", &state)],
+        );
+        assert_eq!(code, 3, "记录不可采用必须拒绝写入：{stderr}");
+        if foreign {
+            assert!(stderr.contains("foreign"), "{stderr}");
+            assert!(!stderr.contains("cannot be decoded"), "{stderr}");
+        } else {
+            assert!(stderr.contains("cannot be decoded"), "{stderr}");
+            assert!(!stderr.contains("foreign"), "{stderr}");
+        }
+    }
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -1085,10 +1191,352 @@ fn resize_allow_move_relocates_the_blocking_partition() {
     );
 }
 #[cfg(target_os = "linux")]
+const SWAP_IMAGE_BYTES: u64 = 8192 * 512;
+#[cfg(target_os = "linux")]
+const SWAP_PARTITION_START: u64 = 2048;
+#[cfg(target_os = "linux")]
+const SWAP_OLD_SECTORS: u64 = 2048;
+#[cfg(target_os = "linux")]
+const SWAP_SATISFIED_SECTORS: u64 = 6144;
+
+/// 每个用例独占 `/tmp` 下的镜像、状态根与子进程临时目录；断言失败也会清理。
+#[cfg(target_os = "linux")]
+struct SwapRecordScene {
+    directory: PathBuf,
+    image: String,
+    state: String,
+    identity: diskedit_core::fingerprint::Fingerprint,
+}
+
+#[cfg(target_os = "linux")]
+impl SwapRecordScene {
+    fn new(label: &str, old_sectors: u32) -> Self {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟")
+            .as_nanos();
+        let directory =
+            PathBuf::from("/tmp").join(format!("diskedit-{label}-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&directory).expect("独占临时目录可建");
+        let image_path = directory.join("swap.img");
+        let state_path = directory.join("state");
+
+        let start = SWAP_PARTITION_START as u32;
+        let sectors = old_sectors;
+        let mut bytes = vec![0u8; SWAP_IMAGE_BYTES as usize];
+        let entry = 446;
+        bytes[entry + 4] = 0x82;
+        bytes[entry + 8..entry + 12].copy_from_slice(&start.to_le_bytes());
+        bytes[entry + 12..entry + 16].copy_from_slice(&sectors.to_le_bytes());
+        bytes[510] = 0x55;
+        bytes[511] = 0xAA;
+        let partition = SWAP_PARTITION_START as usize * 512;
+        bytes[partition + 1024..partition + 1028].copy_from_slice(&1u32.to_le_bytes());
+        bytes[partition + 4086..partition + 4096].copy_from_slice(b"SWAPSPACE2");
+        std::fs::write(&image_path, bytes).expect("swap 镜像可写");
+
+        let image = image_path.to_string_lossy().into_owned();
+        let state = state_path.to_string_lossy().into_owned();
+        let identity = image_fingerprint(&image);
+        Self {
+            directory,
+            image,
+            state,
+            identity,
+        }
+    }
+
+    fn selector(&self) -> String {
+        format!("{}:1", self.image)
+    }
+
+    fn run(&self, argv: &[&str]) -> (i32, String, String) {
+        let temporary = self.directory.to_string_lossy().into_owned();
+        run_argv_env(
+            argv,
+            &[
+                ("XDG_STATE_HOME", self.state.as_str()),
+                ("TMPDIR", temporary.as_str()),
+            ],
+        )
+    }
+
+    fn record_path(&self) -> PathBuf {
+        record_state_dir(&self.state, &self.image).join("record")
+    }
+
+    fn write_record_bytes(&self, bytes: &[u8]) {
+        let path = self.record_path();
+        std::fs::create_dir_all(path.parent().expect("记录父目录")).expect("记录目录可建");
+        std::fs::write(path, bytes).expect("记录可写");
+    }
+
+    fn encode_pending_record(&self, original_digest: [u8; 32], intent: &[u8]) -> Vec<u8> {
+        use diskedit_core::record::{Frame, FrameKind, RecordBody, encode, length_generation};
+
+        let record = encode(
+            &RecordBody {
+                target: self.identity,
+                length_generation: length_generation(SWAP_IMAGE_BYTES),
+                plan_digest: original_digest,
+            },
+            &[Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: true,
+                intent: intent.to_vec(),
+                regions: Vec::new(),
+            }],
+        )
+        .expect("pending 记录可编码");
+        self.write_record_bytes(&record);
+        record
+    }
+
+    /// 用旧表几何生成真实的“写表 + 重建 swap”计划，再把 MBR 推进到请求终点。
+    /// 返回值正是表后不可逆内容步骤首次落盘时的原计划摘要与阶段意图。
+    fn satisfy_table_after_a_real_grow_plan(&self) -> ([u8; 32], [u8; 32], Vec<u8>) {
+        use diskedit::app::decide::plan::digest::stage_request_digest;
+        use diskedit::app::decide::{Decision, StepKind};
+        use diskedit::app::observe::{
+            Command, PartitionSelector, Request, ResizeRequest, SizeSpec, TargetSpec,
+            capture_resize,
+        };
+        use diskedit_core::fs::ContentKind;
+
+        let image_bytes = std::fs::read(&self.image).expect("读取 swap 镜像");
+        let resize = ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size: Some(SizeSpec::Grow),
+            end: None,
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: false,
+            fs_only: false,
+            dry_run: false,
+        };
+        let request = Request::new(
+            TargetSpec::new(self.image.clone(), Some(PartitionSelector::Number(1))),
+            Command::Resize(resize),
+        )
+        .with_confirmation(true);
+        let platform = diskedit::platform::host();
+        let snapshot = capture_resize(&platform, &request).expect("真实只读采集旧表现场");
+        assert_eq!(
+            snapshot.selected.as_ref().map(|p| p.content),
+            Some(ContentKind::Swap),
+            "旧表现场必须识别为 swap"
+        );
+        assert!(matches!(
+            snapshot.prior,
+            diskedit::app::observe::PriorState::Absent
+        ));
+        let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request);
+        let Decision::Execute { plan, .. } = decision else {
+            panic!("真实旧表几何应生成扩容计划：{decision:?}");
+        };
+        assert_eq!(plan.steps().len(), 2, "计划应只有写表与 swap 重建");
+        assert!(
+            matches!(plan.steps()[0].kind, StepKind::WriteTable { .. }),
+            "第一步必须是表提交：{:?}",
+            plan.steps()
+        );
+        let swap_step = plan
+            .steps()
+            .iter()
+            .find(|step| matches!(step.kind, StepKind::RebuildSwap { .. }))
+            .expect("计划含 swap 重建步骤")
+            .clone();
+        let original_digest = plan.request_digest();
+        let stage_digest = stage_request_digest(self.identity, std::slice::from_ref(&swap_step));
+        let intent = diskedit::app::recovery::bind_stage_intent_parts(
+            b"filesystem",
+            stage_digest,
+            original_digest,
+            0,
+        );
+
+        // 只推进 MBR 表项，模拟上一轮已经提交的表阶段；镜像总长度与身份不变。
+        let mut committed = image_bytes;
+        committed[446 + 12..446 + 16]
+            .copy_from_slice(&(SWAP_SATISFIED_SECTORS as u32).to_le_bytes());
+        std::fs::write(&self.image, committed).expect("已提交表几何可写");
+        (original_digest, stage_digest, intent)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SwapRecordScene {
+    fn drop(&mut self) {
+        let _cleanup_result = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn swap_without_a_record_does_not_instruct_replay_of_an_absent_record() {
+    let scene = SwapRecordScene::new("swap-absent-record", SWAP_SATISFIED_SECTORS as u32);
+    let (code, _, stderr) = scene.run(&["resize", &scene.selector(), "--grow-to-end", "--yes"]);
+    assert_eq!(code, 3, "无 prior 的不可验证 swap 应普通拒绝：{stderr}");
+    assert!(
+        stderr.contains("no reliable read-only size") && stderr.contains("swap"),
+        "用例必须确实走到 swap/Unverifiable 无 prior 分支：{stderr}"
+    );
+    assert!(
+        stderr.contains("when a record is present")
+            && stderr.contains("do not replay or release a record that is absent"),
+        "实际 stderr 必须条件化恢复指引：{stderr}"
+    );
+    assert!(
+        stderr.contains("no recovery record is present")
+            && stderr.contains("do not replay or release an absent record"),
+        "缺席记录的具体成因不得被成套恢复指引替代：{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn swap_present_record_guides_record_recovery_for_both_bare_grow_forms() {
+    let scene = SwapRecordScene::new("swap-present-record", SWAP_OLD_SECTORS as u32);
+    let (original, stage, intent) = scene.satisfy_table_after_a_real_grow_plan();
+    let record = scene.encode_pending_record(original, &intent);
+    let decoded = diskedit_core::record::decode(&record).expect("记录必须真实可解码");
+    assert_eq!(decoded.frames.len(), 1);
+    assert!(!decoded.frames[0].completed);
+    assert!(decoded.frames[0].irreversible);
+    let prior = diskedit::app::observe::PriorState::Present(diskedit::app::observe::PriorRecord {
+        target: scene.identity,
+        plan_digest: original,
+        pending: true,
+        intent: Some(intent.clone()),
+        table_preimage: false,
+        create_intent: false,
+        relocation_chunk: None,
+    });
+    diskedit::app::decide::admit_prior_plan_with_stage(
+        &prior,
+        stage,
+        Some(scene.identity),
+        Some(original),
+        Some(stage),
+        || scene.record_path().display().to_string(),
+    )
+    .expect("真实记录必须通过阶段准入，而不是被提前判成冲突");
+    let image_before = std::fs::read(&scene.image).expect("读取拒绝前镜像");
+
+    for grow_to_end in [false, true] {
+        let selector = scene.selector();
+        let argv: &[&str] = if grow_to_end {
+            &["resize", &selector, "--grow-to-end", "--yes"]
+        } else {
+            &["resize", &selector, "grow", "--yes"]
+        };
+        let (code, _, stderr) = scene.run(argv);
+        assert_eq!(
+            code, 3,
+            "grow_to_end={grow_to_end} 的 pending swap 应退出 3：{stderr}"
+        );
+        assert!(
+            stderr.contains("table geometry is satisfied")
+                && stderr.contains("remaining filesystem/PV stage cannot be proven")
+                && stderr.contains("no reliable read-only size")
+                && stderr.contains("swap"),
+            "必须走到表后内容不可验证的 Present 专属分支：{stderr}"
+        );
+        assert!(
+            stderr.contains("diskedit records show")
+                && stderr.contains("diskedit replay")
+                && stderr.contains("diskedit release")
+                && stderr.contains("as applicable"),
+            "必须按 Present 现场给出查看记录及选择性 replay/release 指引：{stderr}"
+        );
+        assert!(
+            !stderr.contains("no recovery record")
+                && !stderr.contains("do not replay or release an absent record"),
+            "不得把在场记录说成缺席：{stderr}"
+        );
+        assert!(
+            !stderr.contains("different plan")
+                && !stderr.contains("the recovery record cannot be finished here"),
+            "合法阶段记录不得被当成计划冲突，也不得退化成内容未知的通用恢复拒绝：{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&scene.image).expect("读取拒绝后镜像"),
+            image_before,
+            "拒绝时不得写目标"
+        );
+        assert_eq!(
+            std::fs::read(scene.record_path()).expect("读取仍保留的记录"),
+            record,
+            "拒绝时不得改动或删除原记录"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn swap_unreadable_record_keeps_the_record_site_guidance() {
+    let scene = SwapRecordScene::new("swap-unreadable-record", SWAP_OLD_SECTORS as u32);
+    let (original, _, intent) = scene.satisfy_table_after_a_real_grow_plan();
+    let valid = scene.encode_pending_record(original, &intent);
+    let image_before = std::fs::read(&scene.image).expect("读取拒绝前镜像");
+
+    let mut bad_header = valid.clone();
+    bad_header[12] ^= 0xFF;
+    let truncated = valid[..valid.len() - 4].to_vec();
+    for (kind, bytes, detail) in [
+        ("header-crc", bad_header, "record header CRC does not match"),
+        (
+            "truncated",
+            truncated,
+            "record is shorter than its declared payload prefix",
+        ),
+    ] {
+        scene.write_record_bytes(&bytes);
+        let (code, _, stderr) = scene.run(&["resize", &scene.selector(), "--grow-to-end", "--yes"]);
+        assert_eq!(code, 3, "{kind} 必须真实拒绝写入：{stderr}");
+        assert!(
+            stderr.contains("the record file") && stderr.contains("cannot be decoded"),
+            "{kind} 必须按记录不可读而不是缺席处理：{stderr}"
+        );
+        assert!(
+            stderr.contains(detail),
+            "{kind} 应保留具体解码成因：{stderr}"
+        );
+        assert!(
+            stderr.contains("inspect the record site")
+                && stderr.contains("recover or remove it before writing again"),
+            "{kind} 必须给出保留现场并人工恢复或移除的指引：{stderr}"
+        );
+        assert!(
+            !stderr.contains("no reliable read-only size")
+                && !stderr.contains("swap was not rebuilt blindly")
+                && !stderr.contains("no recovery record"),
+            "{kind} 应先被不可读记录准入拦下，不冒充内容未知专属文案：{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&scene.image).expect("读取拒绝后镜像"),
+            image_before,
+            "{kind} 拒绝时不得写目标"
+        );
+        assert_eq!(
+            std::fs::read(scene.record_path()).expect("读取损坏记录"),
+            bytes,
+            "{kind} 的原记录必须保留"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests() {
     // 造一个"文件系统即整盘"的现场需要 mke2fs；没有它的宿主跳过（由发版环境验证）。
-    if std::process::Command::new("mke2fs")
+    if support::process::external("mke2fs", "case-runner-mke2fs-probe")
         .arg("-V")
         .output()
         .is_err()
@@ -1101,7 +1549,7 @@ fn superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests() {
     std::fs::File::create(&image)
         .and_then(|file| file.set_len(8 << 20))
         .expect("创建 8 MiB 镜像");
-    let status = std::process::Command::new("mke2fs")
+    let status = support::process::external("mke2fs", "case-runner-mke2fs")
         .args(["-F", "-q", "-t", "ext4", "-b", "1024", &image, "4096"])
         .status()
         .expect("运行 mke2fs");
@@ -1129,41 +1577,88 @@ fn superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests() {
     }
 }
 
-/// sfdisk 在 GPT 上执行 `-A`（激活）会告警并自动进入嵌套 PMBR，把 legacy 启动位写进
-/// 保护 MBR（实测 util-linux 2.39.3：打印 "Activation is unsupported for GPT --
-/// entering nested PMBR."，并在 PMBR 写 0x80 + 0x01/0xFF 两条记录）。本实现不采纳这条
-/// 隐式决定：`set flag boot` 落在 GPT 的 ESP 类型 GUID 上，legacy active 与 GPT 旗标
-/// 分开建模，保护 MBR 保持规范形态。
+/// GPT 的 `boot`/ESP 选择没有独立属性位，也不猜测类型；无需修复时是纯 no-op，
+/// 保护 MBR 与整盘字节都不改变。已有 pending 记录仍由 no-op 记录守卫处理。
 #[cfg(target_os = "linux")]
 #[test]
-fn a_gpt_boot_flag_becomes_the_esp_type_and_leaves_the_protective_mbr_alone() {
+fn a_gpt_boot_flag_preserves_type_and_leaves_the_protective_mbr_alone() {
     fixtures::prepare();
     let directory = "target/fixtures/sa1-015";
     std::fs::create_dir_all(directory).expect("夹具目录可建");
     let image = format!("{directory}/gpt.img");
+    let state = format!("{directory}/boot-noop-state");
+    drop(std::fs::remove_dir_all(&state));
+    std::fs::create_dir_all(&state).expect("隔离状态目录可建");
+    let env = [("XDG_STATE_HOME", state.as_str())];
     std::fs::write(&image, vec![0u8; 8 * 1024 * 1024]).expect("镜像可写");
-    let (code, _, stderr) = run_argv(&["new", &image, "--yes"]);
+    let (code, _, stderr) = run_argv_env(&["new", &image, "--yes"], &env);
     assert_eq!(code, 0, "建 GPT 应成功：{stderr}");
-    let (code, _, stderr) = run_argv(&["add", &image, "1M", "--yes"]);
+    let (code, _, stderr) = run_argv_env(
+        &[
+            "add",
+            &image,
+            "1M",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            "--yes",
+        ],
+        &env,
+    );
     assert_eq!(code, 0, "加分区应成功：{stderr}");
 
+    let record_dir = record_state_dir(&state, &image);
+    let record_file = record_dir.join("record");
+    let target = format!("{image}:1");
+    for state_arg in ["on", "off"] {
+        let before = std::fs::read(&image).expect("读取镜像");
+        let before_sha = format!("{:x}", Sha256::digest(&before));
+        let (code, stdout, stderr) =
+            run_argv_env(&["set", &target, "flag", "boot", state_arg, "--yes"], &env);
+        assert_eq!(code, 0, "GPT boot {state_arg} 应成功：{stderr}");
+        assert!(stdout.contains("unchanged"), "{stdout}");
+        assert!(stdout.contains("type was left unchanged"), "{stdout}");
+        assert!(stdout.contains("no separate attribute bit"), "{stdout}");
+
+        let after = std::fs::read(&image).expect("读取镜像");
+        let after_sha = format!("{:x}", Sha256::digest(&after));
+        assert_eq!(after_sha, before_sha, "boot {state_arg} 不得改写镜像");
+        assert_eq!(&after[..512], &before[..512], "不得写保护 MBR");
+        assert_eq!(after[446], 0x00, "保护 MBR 的启动位必须保持 0");
+        assert_eq!(after[450], 0xEE, "保护 MBR 的类型必须仍是 0xEE");
+        assert!(!record_file.exists(), "no-op 不得创建恢复记录");
+
+        let (code, stdout, _) = run_argv_env(&["layout", &image, "--json"], &env);
+        assert_eq!(code, 0);
+        assert!(
+            stdout.contains("0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
+            "boot 必须保留显式建立的 Linux 类型 GUID：{stdout}"
+        );
+        assert!(
+            !stdout.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
+            "未显式给类型时不得改成 ESP：{stdout}"
+        );
+    }
+
+    std::fs::create_dir_all(&record_dir).expect("pending 记录目录可建");
+    let pending = diskedit_core::record::encode(
+        &record_body(image_fingerprint(&image)),
+        &[diskedit_core::record::Frame {
+            seq: 0,
+            kind: diskedit_core::record::FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: b"write-table".to_vec(),
+            regions: Vec::new(),
+        }],
+    )
+    .expect("pending 记录可编码");
+    std::fs::write(&record_file, pending).expect("pending 记录可写");
     let before = std::fs::read(&image).expect("读取镜像");
-    let (code, stdout, stderr) =
-        run_argv(&["set", &format!("{image}:1"), "flag", "boot", "on", "--yes"]);
-    assert_eq!(code, 0, "GPT boot 旗标应成功：{stderr}");
-    assert!(stdout.contains("flag boot=on"), "{stdout}");
-    let after = std::fs::read(&image).expect("读取镜像");
-
-    assert_eq!(&after[..512], &before[..512], "改 GPT 旗标不得写保护 MBR");
-    assert_eq!(after[446], 0x00, "保护 MBR 的启动位必须保持 0");
-    assert_eq!(after[450], 0xEE, "保护 MBR 的类型必须仍是 0xEE");
-
-    let (code, stdout, _) = run_argv(&["layout", &image, "--json"]);
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
-        "boot 旗标应落到 ESP 类型 GUID：{stdout}"
-    );
+    let (code, _stdout, stderr) =
+        run_argv_env(&["set", &target, "flag", "boot", "on", "--yes"], &env);
+    assert_eq!(code, 3, "pending 记录下 no-op 必须被拦截：{stderr}");
+    assert!(stderr.contains("unfinished record"), "{stderr}");
+    assert_eq!(std::fs::read(&image).expect("读取镜像"), before);
 }
 
 /// 一份带两个分区的 GPT，返回镜像路径与已写入的字节。
@@ -1173,7 +1668,14 @@ fn two_partition_gpt(image: &str) {
     let (code, _, stderr) = run_argv(&["new", image, "--yes"]);
     assert_eq!(code, 0, "建 GPT 应成功：{stderr}");
     for _ in 0..2 {
-        let (code, _, stderr) = run_argv(&["add", image, "4M", "--yes"]);
+        let (code, _, stderr) = run_argv(&[
+            "add",
+            image,
+            "4M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ]);
         assert_eq!(code, 0, "加分区应成功：{stderr}");
     }
 }

@@ -106,6 +106,7 @@ const FACES: &[FaceSpec] = &[
             "record",
             "region",
             "table",
+            "write.rs",
         ],
         owner: "crates/core/src",
         kind: Kind::Mapped,

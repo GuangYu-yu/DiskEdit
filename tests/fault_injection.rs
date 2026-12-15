@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use diskedit::app::decide::plan::model::PartitionGeometry;
 use diskedit::app::decide::plan::step::TableSegment;
-use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
+use diskedit::app::decide::{
+    Decision, GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Step, StepKind,
+    WriteContext, confirm,
+};
 use diskedit::app::execute::filesystem;
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::resize;
@@ -19,40 +22,76 @@ use diskedit::app::execute::table;
 use diskedit::app::execute::{ExecutionState, FailureKind, Outcome};
 use diskedit::app::observe::TableFormat;
 use diskedit::app::observe::records::{RECORD_FILE, hex16};
-use diskedit::app::report::exit::{ENVIRONMENT, PARTIAL, REFUSED, SUCCESS, UNSUPPORTED, exit_of};
+use diskedit::app::report::exit::{
+    ENVIRONMENT, PARTIAL, REFUSED, SUCCESS, UNSUPPORTED, exit_of, exit_of_diagnose,
+};
 use diskedit::platform::{
     LoopBinding, Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry,
     StateLock, TargetHandle, TargetKind, ToolRun,
 };
-use diskedit_core::evidence::{Generation, Observation, Source};
+use diskedit_core::evidence::{Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::fs::FsKind;
+use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind};
 use diskedit_core::record::{Disposition, FrameKind, RecoveryExpectation, decode, recover};
 use diskedit_core::region::Region;
-use diskedit_core::table::stamp::{stamp_regions, table_stamp};
+use diskedit_core::table::TableSnapshot;
+
+mod fixtures;
+mod support;
 
 const SECTOR: u64 = 512;
 const TOTAL: u64 = 16 * SECTOR;
 const IDENTITY: Fingerprint = Fingerprint::strong([0x42; 32]);
+
+#[derive(Clone, Copy)]
+struct WriteCorruption {
+    write: usize,
+    offset: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ReadCorruption {
+    offset: u64,
+    len: usize,
+    occurrence: usize,
+}
 
 /// 一次运行里注入的失败位置（调用序号从 1 起）。
 #[derive(Clone, Copy, Default)]
 struct Faults {
     fail_read: Option<usize>,
     fail_write: Option<usize>,
+    /// 底层写原语先完整写入目标，再返回 Err；用于模拟错误结果无法界定副作用。
+    error_after_side_effect: Option<usize>,
     corrupt_write: Option<usize>,
     fail_barrier: Option<usize>,
     fail_state_write: Option<usize>,
     fail_state_remove: Option<usize>,
+    /// 第 N 次记录写先落盘再返回目录项状态不确定。
+    fail_state_write_after_side_effect: Option<usize>,
+    /// 第 N 次记录删除先生效再返回目录项状态不确定。
+    fail_state_remove_after_side_effect: Option<usize>,
+    /// 第 N 次记录写成功后把目标置为占用，驱动原像登记后的写前闸失败。
+    occupy_after_state_write: Option<usize>,
+    corrupt_target_after_state_write: Option<usize>,
+    /// 指定“记录写调用序号、目标字节偏移”的外部改动。
+    corrupt_target_byte_after_state_write: Option<(usize, usize)>,
+    /// 第 N 次读取前改动指定目标字节；N 从 1 起。
+    corrupt_target_byte_before_read: Option<(usize, usize)>,
+    corrupt_target_before_write: Option<WriteCorruption>,
+    corrupt_target_before_read: Option<ReadCorruption>,
 }
 
 #[derive(Default)]
 struct Counts {
     reads: AtomicUsize,
+    matching_reads: AtomicUsize,
     writes: AtomicUsize,
     barriers: AtomicUsize,
     state_writes: AtomicUsize,
     state_removes: AtomicUsize,
+    tool_runs: AtomicUsize,
+    events: Mutex<Vec<&'static str>>,
 }
 
 struct Lock;
@@ -92,7 +131,21 @@ impl TargetHandle for FaultTarget {
         if self.faults.fail_read == Some(call) {
             return Err(PlatformError::parse("injected read failure"));
         }
-        let bytes = self.bytes.lock().unwrap();
+        if let Some((when, offset)) = self.faults.corrupt_target_byte_before_read
+            && when == call
+        {
+            self.bytes.lock().unwrap()[offset] ^= 0xFF;
+        }
+        let mut bytes = self.bytes.lock().unwrap();
+        if let Some(fault) = self.faults.corrupt_target_before_read
+            && fault.offset == offset
+            && fault.len == buf.len()
+        {
+            let occurrence = self.counts.matching_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if occurrence == fault.occurrence {
+                bytes[offset as usize + 7] ^= 0xFF;
+            }
+        }
         let start = offset as usize;
         if start >= bytes.len() {
             return Ok(0);
@@ -103,19 +156,30 @@ impl TargetHandle for FaultTarget {
     }
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> PlatformResult<usize> {
         let call = self.counts.writes.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.faults.fail_write == Some(call) {
+        let error_after_side_effect = self.faults.error_after_side_effect == Some(call);
+        if self.faults.fail_write == Some(call) && !error_after_side_effect {
             return Err(PlatformError::parse("injected write failure"));
         }
         let mut bytes = self.bytes.lock().unwrap();
+        if let Some(fault) = self.faults.corrupt_target_before_write
+            && fault.write == call
+        {
+            // 本块写入前模拟外部写者改动此前已写且不再覆盖的目标区间。
+            bytes[fault.offset as usize] ^= 0xFF;
+        }
         let start = offset as usize;
         let end = start + buf.len();
         if end > bytes.len() {
             return Err(PlatformError::parse("write past the target"));
         }
+        self.counts.events.lock().unwrap().push("target-write");
         bytes[start..end].copy_from_slice(buf);
         if self.faults.corrupt_write == Some(call) {
             // 写入声称成功，但盘面被外力改掉：回读核对必须发现摘要不符。
             bytes[start] ^= 0xFF;
+        }
+        if error_after_side_effect {
+            return Err(PlatformError::parse("injected post-write error"));
         }
         Ok(buf.len())
     }
@@ -124,6 +188,7 @@ impl TargetHandle for FaultTarget {
         if self.faults.fail_barrier == Some(call) {
             return Err(PlatformError::parse("injected flush failure"));
         }
+        self.counts.events.lock().unwrap().push("target-barrier");
         Ok(())
     }
     fn refresh_partitions(&mut self) -> PlatformResult<()> {
@@ -144,6 +209,15 @@ struct Memory {
     scan_files: Vec<PathBuf>,
     /// 读取记录位置时注入"读不到"（不是"不存在"）。
     read_failure: bool,
+    /// 只让第 N 次记录读取失败；判定层读取为第 1 次，执行会话为第 2 次。
+    fail_record_read_at: Option<usize>,
+    record_reads: AtomicUsize,
+    /// 模拟缺少块设备分区视图能力；仅影响执行前能力门，不影响镜像采集。
+    block_capability_ready: bool,
+    open_failure: bool,
+    tools_available: bool,
+    loop_calls: Mutex<Vec<(u64, u64)>>,
+    loop_ready: bool,
     /// 身份探测读失败：不得折成"没有身份"。
     identity_failure: bool,
     /// 计划与执行之间可改写的目标身份。
@@ -152,6 +226,11 @@ struct Memory {
     occupancy: Mutex<Occupancy>,
     /// 挂载点反查的回报；`None` 表示这台宿主不解析挂载点。
     mount: Mutex<Option<diskedit::platform::MountFacts>>,
+    /// 内核分区视图回报的 (起点, 长度)；`None` 表示宿主读不到内核几何。
+    kernel_geometry: Mutex<Option<(u64, u64)>>,
+    /// 外部工具按序回答；`None` 表示没有配置工具结果。
+    tool_reply: Option<ToolRun>,
+    tool_args: Mutex<Vec<Vec<String>>>,
 }
 
 impl Memory {
@@ -166,16 +245,31 @@ impl Memory {
             strong_identity: true,
             scan_files: Vec::new(),
             read_failure: false,
+            fail_record_read_at: None,
+            record_reads: AtomicUsize::new(0),
+            block_capability_ready: true,
+            open_failure: false,
+            tools_available: false,
+            loop_calls: Mutex::new(Vec::new()),
+            loop_ready: false,
             identity_failure: false,
             identity: Mutex::new(IDENTITY),
             occupancy: Mutex::new(Occupancy::Idle),
             mount: Mutex::new(None),
+            kernel_geometry: Mutex::new(None),
+            tool_reply: None,
+            tool_args: Mutex::new(Vec::new()),
         }
     }
 
     /// 让挂载点反查回报指定的挂载事实；默认回报"本机不解析挂载点"。
     fn set_mount(&self, facts: diskedit::platform::MountFacts) {
         *self.mount.lock().unwrap() = Some(facts);
+    }
+
+    /// 让内核分区查询回报给定的起止范围。
+    fn set_kernel_partition(&self, start: u64, len: u64) {
+        *self.kernel_geometry.lock().unwrap() = Some((start, len));
     }
 
     fn set_identity(&self, identity: Fingerprint) {
@@ -232,17 +326,24 @@ impl diskedit::platform::RecordStore for Memory {
         Some(PathBuf::from("/state"))
     }
 
-    fn is_directory(&self, _path: &Path) -> bool {
-        self.kind == TargetKind::File
+    fn is_directory(&self, path: &Path) -> bool {
+        path != Path::new("memory")
     }
 
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(self.scan_files.clone())
+    fn list_record_entries(
+        &self,
+        _root: &Path,
+        _name: &str,
+    ) -> PlatformResult<diskedit::platform::RecordListing> {
+        Ok(self.scan_files.clone().into())
     }
 
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
-        if self.read_failure {
-            return Err(PlatformError::parse("injected record read failure"));
+        let read = self.record_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.read_failure || self.fail_record_read_at == Some(read) {
+            return Err(PlatformError::parse(format!(
+                "injected record read failure at call {read}"
+            )));
         }
         Ok(match self.files.lock().unwrap().get(path).cloned() {
             Some(bytes) => RecordEntry::Contents(bytes),
@@ -252,36 +353,63 @@ impl diskedit::platform::RecordStore for Memory {
 
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         let call = self.counts.state_writes.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.faults.fail_state_write == Some(call) {
+        let error_after_side_effect = self.faults.fail_state_write_after_side_effect == Some(call);
+        if self.faults.fail_state_write == Some(call) && !error_after_side_effect {
             return Err(PlatformError::parse("injected record write failure"));
         }
+        let event = match decode(bytes) {
+            Ok(decoded) => match decoded.frames.last().map(|frame| frame.kind) {
+                Some(FrameKind::Progress) => "progress-record",
+                Some(FrameKind::Committed) => "commit-record",
+                Some(FrameKind::Intent) => "intent-record",
+                Some(FrameKind::Preimage) => "preimage-record",
+                Some(FrameKind::Aborted) => "abort-record",
+                None => "empty-record",
+            },
+            Err(_) => "undecoded-record",
+        };
+        self.counts.events.lock().unwrap().push(event);
         self.files
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
-        Ok(())
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        let call = self.counts.state_writes.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.faults.fail_state_write == Some(call) {
-            return Err(PlatformError::parse("injected record write failure"));
+        if self.faults.corrupt_target_after_state_write == Some(call) {
+            // 记录已成功落盘，模拟 checkpoint 之后、后续数据块完成之前的外部写者。
+            self.target.lock().unwrap()[7] ^= 0xFF;
         }
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
+        if let Some((when, offset)) = self.faults.corrupt_target_byte_after_state_write
+            && when == call
+        {
+            self.target.lock().unwrap()[offset] ^= 0xFF;
+        }
+        if self.faults.occupy_after_state_write == Some(call) {
+            *self.occupancy.lock().unwrap() = Occupancy::Used {
+                evidence: "injected holder after record registration".to_owned(),
+            };
+        }
+        if error_after_side_effect {
+            return Err(PlatformError::record_state_uncertain(
+                path,
+                "injected record directory sync failure",
+            ));
+        }
         Ok(())
     }
 
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        self.counts.events.lock().unwrap().push("record-remove");
         let call = self.counts.state_removes.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.faults.fail_state_remove == Some(call) {
+        let error_after_side_effect = self.faults.fail_state_remove_after_side_effect == Some(call);
+        if self.faults.fail_state_remove == Some(call) && !error_after_side_effect {
             return Err(PlatformError::parse("injected record remove failure"));
         }
         self.files.lock().unwrap().remove(path);
+        if error_after_side_effect {
+            return Err(PlatformError::record_state_uncertain(
+                path,
+                "injected record directory sync failure",
+            ));
+        }
         Ok(())
     }
 
@@ -302,10 +430,16 @@ impl diskedit::platform::ToolRunner for Memory {
     fn run(
         &self,
         _program: diskedit_core::fs::Program,
-        _args: &[String],
+        args: &[String],
         _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
-        Err(PlatformError::not_supported("no tools"))
+        self.counts.tool_runs.fetch_add(1, Ordering::SeqCst);
+        self.tool_args.lock().unwrap().push(args.to_vec());
+        self.counts.events.lock().unwrap().push("external-tool");
+        self.counts.events.lock().unwrap().push("target-write");
+        self.tool_reply
+            .clone()
+            .ok_or_else(|| PlatformError::not_supported("no tools"))
     }
 
     fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
@@ -313,7 +447,7 @@ impl diskedit::platform::ToolRunner for Memory {
     }
 
     fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
-        false
+        self.tools_available
     }
 
     fn tool_name(&self, _program: diskedit_core::fs::Program) -> &'static str {
@@ -327,6 +461,9 @@ impl diskedit::platform::ToolRunner for Memory {
 
 impl diskedit::platform::TargetIo for Memory {
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        if self.open_failure {
+            return Err(PlatformError::parse("injected target open failure"));
+        }
         Ok(Box::new(FaultTarget {
             bytes: Arc::clone(&self.target),
             faults: Arc::clone(&self.faults),
@@ -338,6 +475,11 @@ impl diskedit::platform::TargetIo for Memory {
     }
 
     fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        if self.open_failure {
+            return Err(PlatformError::parse(
+                "injected read-only target open failure",
+            ));
+        }
         Ok(Box::new(FaultTarget {
             bytes: Arc::clone(&self.target),
             faults: Arc::clone(&self.faults),
@@ -366,8 +508,8 @@ impl diskedit::platform::TargetIo for Memory {
         true
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        Ok(false)
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
@@ -407,7 +549,7 @@ impl diskedit::platform::OccupancyProbe for Memory {
 
 impl diskedit::platform::MountControl for Memory {
     fn filesystem_ready(&self, _path: &Path) -> bool {
-        self.kind == TargetKind::BlockDevice
+        self.kind != TargetKind::BlockDevice || self.block_capability_ready
     }
 
     fn mount_facts(
@@ -420,6 +562,14 @@ impl diskedit::platform::MountControl for Memory {
                 "this host does not resolve mount points",
             )),
         }
+    }
+
+    fn verify_online_mount_device(
+        &self,
+        _facts: &diskedit::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Ok(())
     }
 
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
@@ -443,8 +593,61 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        match *self.kernel_geometry.lock().unwrap() {
+            Some((start, len)) => Ok(Some((start, len))),
+            None => Err(PlatformError::not_supported(
+                "this test host cannot read kernel partition geometry",
+            )),
+        }
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        // 该夹具的块设备镜像只有主分区 1；需要模拟枚举失败的用例另行注入。
+        Ok(vec![1])
+    }
+
+    fn bind_loop(&self, _path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
+        self.loop_calls.lock().unwrap().push((offset, len));
+        if self.loop_ready {
+            Ok(LoopBinding::new(PathBuf::from("/dev/loop-test")))
+        } else {
+            Err(PlatformError::not_supported("no loop"))
+        }
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        if self.loop_ready {
+            Ok(())
+        } else {
+            Err(PlatformError::not_supported(
+                "this test host cannot verify loop backing identity",
+            ))
+        }
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        _partition: u32,
+        _start: u64,
+        _len: u64,
+    ) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported(
+            "this test host cannot verify a partition node's rdev and geometry",
+        ))
     }
 
     /// 假端口模拟一台带分区节点的整盘：分区设备按真实命名规则派生（`memory1`），
@@ -490,29 +693,39 @@ fn initial_bytes() -> Vec<u8> {
     (0..TOTAL).map(|i| (i % 251) as u8 ^ 0x5a).collect()
 }
 
-fn stamp_of(bytes: &[u8]) -> [u8; 32] {
-    let parts: Vec<Vec<u8>> = stamp_regions(TOTAL, SECTOR)
-        .into_iter()
-        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
-        .collect();
-    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    table_stamp(&refs)
+fn stamp_of(bytes: &[u8]) -> TableSnapshot {
+    let region = Region::sized(0, TOTAL).expect("完整测试目标");
+    support::write_context::snapshot(bytes, &[region])
 }
 
-/// 一份左移两扇区的搬移计划，外加一个单扇区的表写入步。
-fn move_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
+/// 一份左移两扇区的搬移/复制计划，外加一个单扇区的表写入步。
+fn relocation_plan(stamp: TableSnapshot, copy: bool) -> diskedit::app::decide::ConfirmedPlan {
     let source = Region::sized(2 * SECTOR, 4 * SECTOR).expect("源区间");
     let destination = Region::sized(0, 4 * SECTOR).expect("目标区间");
-    let data = Step::new(
-        StepKind::MovePartition {
-            partition: 1,
-            source_lba: 2,
-            offset_sectors: -2,
-            chunk: 2 * SECTOR,
-            ntfs_hidden: false,
-        },
-        vec![source, destination],
-    );
+    let (kind, regions) = if copy {
+        (
+            StepKind::CopyPartition {
+                source: 1,
+                source_lba: 2,
+                start_lba: 0,
+                sectors: 4,
+                chunk: 2 * SECTOR,
+            },
+            vec![destination],
+        )
+    } else {
+        (
+            StepKind::MovePartition {
+                partition: 1,
+                source_lba: 2,
+                offset_sectors: -2,
+                chunk: 2 * SECTOR,
+                ntfs_hidden: false,
+            },
+            vec![source, destination],
+        )
+    };
+    let data = Step::new(kind, regions);
 
     let table_region = Region::sized(8 * SECTOR, SECTOR).expect("表区间");
     let table = Step::new(
@@ -520,7 +733,7 @@ fn move_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
-            stamp,
+            stamp: stamp.digest(),
             segments: vec![TableSegment {
                 region: table_region,
                 bytes: vec![0x33; SECTOR as usize],
@@ -532,11 +745,89 @@ fn move_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
     let plan = Plan::write(
         vec![data, table],
         IDENTITY.try_strong().expect("强身份"),
-        stamp,
+        support::write_context::for_stamp(stamp),
     )
     .expect("写计划需要强身份");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
+}
+
+fn move_plan(stamp: TableSnapshot) -> diskedit::app::decide::ConfirmedPlan {
+    relocation_plan(stamp, false)
+}
+
+#[test]
+fn duplicate_table_and_data_steps_are_refused_before_execution_and_leave_the_memory_target_unchanged()
+ {
+    use diskedit::app::decide::Refusal;
+
+    let bytes = initial_bytes();
+    let valid = move_plan(stamp_of(&bytes));
+    let data = valid
+        .steps()
+        .iter()
+        .find(|step| {
+            matches!(
+                step.kind,
+                StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
+            )
+        })
+        .expect("合法搬移计划含数据步")
+        .clone();
+    let table = valid
+        .steps()
+        .iter()
+        .find(|step| matches!(step.kind, StepKind::WriteTable { .. }))
+        .expect("合法搬移计划含表步")
+        .clone();
+
+    let mut different_table = table.clone();
+    let StepKind::WriteTable { segments, .. } = &mut different_table.kind else {
+        unreachable!("表步已按 WriteTable 找到");
+    };
+    segments[0].bytes = vec![0x44; SECTOR as usize];
+
+    let mut different_data = data.clone();
+    let StepKind::MovePartition {
+        source_lba,
+        offset_sectors,
+        ..
+    } = &mut different_data.kind
+    else {
+        unreachable!("数据步已按 MovePartition 找到");
+    };
+    *source_lba = 10;
+    *offset_sectors = -4;
+    different_data.regions = vec![
+        Region::sized(10 * SECTOR, 4 * SECTOR).expect("第二数据步源区间"),
+        Region::sized(6 * SECTOR, 4 * SECTOR).expect("第二数据步目标区间"),
+    ];
+
+    let cases = [
+        (
+            vec![data.clone(), table.clone(), table.clone()],
+            Refusal::PlanDuplicateStep,
+        ),
+        (
+            vec![data.clone(), table.clone(), different_table],
+            Refusal::PlanMultipleTableSteps,
+        ),
+        (vec![data.clone(), data.clone()], Refusal::PlanDuplicateStep),
+        (vec![data, different_data], Refusal::PlanMultipleDataSteps),
+    ];
+    for (steps, expected) in cases {
+        let memory = Memory::new(bytes.clone(), Faults::default());
+        let before = memory.target.lock().unwrap().clone();
+        let refusal = Plan::write(
+            steps,
+            IDENTITY.try_strong().expect("强身份"),
+            support::write_context::for_stamp(stamp_of(&bytes)),
+        )
+        .expect_err("重复或同类多步计划不得通过构造");
+        assert_eq!(refusal, expected);
+        assert_eq!(*memory.target.lock().unwrap(), before);
+        assert!(memory.files.lock().unwrap().is_empty());
+    }
 }
 
 fn run(faults: Faults) -> (Outcome, Memory) {
@@ -556,6 +847,21 @@ fn assert_partial(outcome: &Outcome, what: &str) {
         outcome.reason()
     );
     assert_eq!(exit_of(outcome), PARTIAL, "{what}");
+}
+
+fn assert_target_is_synced_before_progress_events(memory: &Memory) {
+    let events = memory.counts.events.lock().unwrap();
+    let mut unsynced_writes = 0usize;
+    for event in events.iter() {
+        match *event {
+            "target-write" => unsynced_writes += 1,
+            "target-barrier" => unsynced_writes = 0,
+            "progress-record" | "commit-record" | "record-remove" => {
+                assert_eq!(unsynced_writes, 0, "{event} 前存在未同步目标写：{events:?}");
+            }
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -604,6 +910,27 @@ fn a_write_failure_after_the_first_block_reports_partial() {
 }
 
 #[test]
+fn a_first_table_write_error_after_a_side_effect_is_not_reported_unwritten() {
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            error_after_side_effect: Some(1),
+            ..Faults::default()
+        },
+    );
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&outcome, "先改盘再返回 Err");
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert_eq!(exit_of(&outcome), PARTIAL);
+    assert!(
+        memory.target.lock().unwrap()[..SECTOR as usize].contains(&0x11),
+        "故障必须真实产生目标副作用"
+    );
+}
+
+#[test]
 fn a_failed_data_flush_reports_partial() {
     let (outcome, _memory) = run(Faults {
         fail_barrier: Some(1),
@@ -622,13 +949,180 @@ fn data_that_does_not_read_back_reports_partial() {
 }
 
 #[test]
+fn data_changed_after_a_checkpoint_fails_final_verification_before_table_registration() {
+    let (outcome, memory) = run(Faults {
+        // 状态写 1 是意图帧，2 是首块成功回读后的进度帧。
+        corrupt_target_after_state_write: Some(2),
+        ..Faults::default()
+    });
+    assert_partial(&outcome, "checkpoint 后首块被外部改动");
+    let reason = outcome.reason().expect("失败应说明原因");
+    assert!(reason.contains("read-back digest mismatch"), "{reason}");
+    assert!(reason.contains("[0, 1024)"), "{reason}");
+
+    let events = memory.counts.events.lock().unwrap();
+    let progress_frames = events
+        .iter()
+        .filter(|event| **event == "progress-record")
+        .count();
+    assert_eq!(
+        progress_frames, 2,
+        "两块都必须完成分段回读并推进 checkpoint：{events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == "target-barrier")
+            .count(),
+        2,
+        "每个数据块原有一次 barrier，最终全量回读不得增加同步点：{events:?}"
+    );
+    let preimage = events.iter().position(|event| *event == "preimage-record");
+    assert!(preimage.is_none(), "终检必须在表原像登记前失败：{events:?}");
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    drop(events);
+
+    let decoded = decode(&read_record(&memory)).expect("失败后记录必须保留且可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .any(|frame| frame.kind == FrameKind::Progress),
+        "已完成的 checkpoint 应保留：{:?}",
+        decoded.frames
+    );
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Preimage),
+        "最终数据回读失败后不得登记表原像：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
+fn a_non_resumable_copy_rechecks_the_first_block_at_final_verification() {
+    let bytes = initial_bytes();
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            corrupt_target_before_write: Some(WriteCorruption {
+                write: 2,
+                offset: 7,
+            }),
+            ..Faults::default()
+        },
+    );
+    let plan = relocation_plan(stamp_of(&initial_bytes()), true);
+    let outcome = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&outcome, "copy 最终回读发现首块被改动");
+    let reason = outcome.reason().expect("失败应说明原因");
+    assert!(reason.contains("read-back digest mismatch"), "{reason}");
+    assert!(reason.contains("[0, 1024)"), "{reason}");
+
+    let events = memory.counts.events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == "target-barrier")
+            .count(),
+        1,
+        "数据阶段一次收尾 barrier、表阶段未开始：{events:?}"
+    );
+    assert!(!events.contains(&"progress-record"), "{events:?}");
+    assert!(!events.contains(&"preimage-record"), "{events:?}");
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    drop(events);
+
+    let decoded = decode(&read_record(&memory)).expect("copy 失败后记录必须保留");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Preimage),
+        "最终数据回读失败后不得登记表原像：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
 fn a_failed_progress_checkpoint_reports_partial() {
     // 第一次状态写入是意图帧；第二次是数据块的进度帧。
-    let (outcome, _memory) = run(Faults {
+    let (outcome, memory) = run(Faults {
         fail_state_write: Some(2),
         ..Faults::default()
     });
     assert_partial(&outcome, "进度记录落盘失败");
+    assert_target_is_synced_before_progress_events(&memory);
+}
+
+#[test]
+fn progress_and_commit_frames_follow_target_barriers() {
+    let (outcome, memory) = run(Faults::default());
+    assert!(outcome.succeeded(), "{:?}", outcome.reason());
+    assert_target_is_synced_before_progress_events(&memory);
+    let events = memory.counts.events.lock().unwrap();
+    assert!(events.contains(&"progress-record"), "{events:?}");
+    assert!(events.contains(&"commit-record"), "{events:?}");
+    assert!(events.contains(&"record-remove"), "{events:?}");
+}
+
+#[test]
+fn a_barrier_failure_before_a_progress_checkpoint_leaves_no_progress_frame() {
+    let (outcome, memory) = run(Faults {
+        fail_barrier: Some(1),
+        ..Faults::default()
+    });
+    assert_partial(&outcome, "首个数据块同步失败");
+    assert_target_is_synced_before_progress_events(&memory);
+    let events = memory.counts.events.lock().unwrap();
+    assert!(!events.contains(&"progress-record"), "{events:?}");
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    let record = read_record(&memory);
+    let decoded = decode(&record).expect("意图记录应可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Progress),
+        "目标同步失败时不得推进游标：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
+fn a_table_change_after_data_verification_is_refused_before_a_new_preimage() {
+    // 状态写 1 是意图，2、3 是两块进度；在最后进度落盘后改表段。
+    // 数据终检不读表，但登记新原像前的快照复核必须看见这处外部改动。
+    let table_offset = 8 * SECTOR as usize + 7;
+    let (outcome, memory) = run(Faults {
+        corrupt_target_byte_after_state_write: Some((3, table_offset)),
+        ..Faults::default()
+    });
+    assert_partial(&outcome, "长数据阶段后的外部表改动");
+    let reason = outcome.reason().expect("拒绝应说明原因");
+    assert!(
+        reason.contains("partition table changed during data relocation")
+            || reason.contains("target bytes changed after the plan was made"),
+        "{reason}"
+    );
+    let events = memory.counts.events.lock().unwrap();
+    let preimages = events
+        .iter()
+        .filter(|event| **event == "preimage-record")
+        .count();
+    assert_eq!(preimages, 0, "不得把外部改动登记为本次原像：{events:?}");
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    assert_eq!(
+        memory.target.lock().unwrap()[table_offset],
+        initial_bytes()[table_offset] ^ 0xFF,
+        "外部表改动必须真实发生"
+    );
 }
 
 #[test]
@@ -643,9 +1137,9 @@ fn a_failed_table_write_after_the_move_reports_partial() {
 
 #[test]
 fn a_failed_table_flush_reports_partial() {
-    // 第一次刷盘是数据步，第二次是表步。
+    // 两个可续跑数据块各有一道屏障；第 3 道是表步屏障。
     let (outcome, _memory) = run(Faults {
-        fail_barrier: Some(2),
+        fail_barrier: Some(3),
         ..Faults::default()
     });
     assert_partial(&outcome, "表刷盘失败");
@@ -752,7 +1246,7 @@ fn assert_adopted_record_is_not_unwritten(outcome: &Outcome, what: &str) {
 /// 搬移区间必须落在摘要取样窗口（首尾各 1 MiB）之外，否则数据步本身就会改掉
 /// 计划里的表摘要，续跑在写前核对阶段被当成"目标已变"。
 const RESUME_TOTAL: u64 = 8192;
-const RESUME_SOURCE_LBA: u64 = 2048;
+const RESUME_SOURCE_LBA: u64 = 3000;
 
 fn resume_bytes() -> Vec<u8> {
     (0..RESUME_TOTAL * SECTOR)
@@ -760,37 +1254,45 @@ fn resume_bytes() -> Vec<u8> {
         .collect()
 }
 
-fn resume_stamp(bytes: &[u8]) -> [u8; 32] {
-    let parts: Vec<Vec<u8>> = stamp_regions(RESUME_TOTAL * SECTOR, SECTOR)
-        .into_iter()
-        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
-        .collect();
-    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    table_stamp(&refs)
+fn resume_stamp(bytes: &[u8]) -> TableSnapshot {
+    let regions = support::write_context::end_windows(RESUME_TOTAL * SECTOR);
+    support::write_context::snapshot(bytes, &regions)
 }
 
 /// 右移 `offset` 扇区、四个扇区的自重叠搬移，外加 LBA8 的单扇区表写入步。
-fn resume_plan(stamp: [u8; 32]) -> diskedit::app::decide::ConfirmedPlan {
+fn resume_plan(stamp: TableSnapshot) -> diskedit::app::decide::ConfirmedPlan {
     resume_plan_with_offset(stamp, 2)
 }
 
+/// 右移两扇区、每块两扇区的布局按尾到头拷贝，首个目标块对应源区间后半段。
+fn resume_first_destination() -> Region {
+    Region::sized((RESUME_SOURCE_LBA + 4) * SECTOR, 2 * SECTOR).expect("首个目标块")
+}
+
 fn resume_plan_with_offset(
-    stamp: [u8; 32],
+    stamp: TableSnapshot,
     offset_sectors: i64,
 ) -> diskedit::app::decide::ConfirmedPlan {
-    let source = Region::sized(RESUME_SOURCE_LBA * SECTOR, 4 * SECTOR).expect("源区间");
-    let destination = Region::sized(
-        (RESUME_SOURCE_LBA + offset_sectors as u64) * SECTOR,
-        4 * SECTOR,
-    )
-    .expect("目标区间");
+    resume_plan_with_move(stamp, offset_sectors, 4, false)
+}
+
+fn resume_plan_with_move(
+    stamp: TableSnapshot,
+    offset_sectors: i64,
+    sectors: u64,
+    ntfs_hidden: bool,
+) -> diskedit::app::decide::ConfirmedPlan {
+    let source = Region::sized(RESUME_SOURCE_LBA * SECTOR, sectors * SECTOR).expect("源区间");
+    let destination_lba = u64::try_from(i128::from(RESUME_SOURCE_LBA) + i128::from(offset_sectors))
+        .expect("目标 LBA");
+    let destination = Region::sized(destination_lba * SECTOR, sectors * SECTOR).expect("目标区间");
     let data = Step::new(
         StepKind::MovePartition {
             partition: 1,
             source_lba: RESUME_SOURCE_LBA,
             offset_sectors,
             chunk: 2 * SECTOR,
-            ntfs_hidden: false,
+            ntfs_hidden,
         },
         vec![source, destination],
     );
@@ -801,7 +1303,7 @@ fn resume_plan_with_offset(
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
-            stamp,
+            stamp: stamp.digest(),
             segments: vec![TableSegment {
                 region: table_region,
                 bytes: vec![0x33; SECTOR as usize],
@@ -813,10 +1315,10 @@ fn resume_plan_with_offset(
     let plan = Plan::write(
         vec![data, table],
         IDENTITY.try_strong().expect("强身份"),
-        stamp,
+        support::write_context::for_stamp(stamp),
     )
     .expect("写计划需要强身份");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
 }
 
@@ -903,6 +1405,201 @@ fn a_self_overlap_larger_than_the_chunk_resumes_byte_exact() {
     );
 }
 
+fn ntfs_resume_boot_sector(total_sectors: u64) -> Vec<u8> {
+    let mut sector = vec![0u8; SECTOR as usize];
+    sector[3..11].copy_from_slice(b"NTFS    ");
+    sector[0x1c..0x20].copy_from_slice(&(RESUME_SOURCE_LBA as u32).to_le_bytes());
+    sector[0x28..0x30].copy_from_slice(&total_sectors.to_le_bytes());
+    sector[510..512].copy_from_slice(&[0x55, 0xaa]);
+    sector
+}
+
+#[test]
+fn an_ntfs_left_move_resume_reads_the_copied_primary_but_still_checks_an_uncopied_backup() {
+    const SECTORS: u64 = 6;
+    let mut bytes = resume_bytes();
+    let primary_at = (RESUME_SOURCE_LBA * SECTOR) as usize;
+    let backup_lba = RESUME_SOURCE_LBA + SECTORS - 1;
+    let backup_at = (backup_lba * SECTOR) as usize;
+    let boot = ntfs_resume_boot_sector(SECTORS);
+    bytes[primary_at..primary_at + SECTOR as usize].copy_from_slice(&boot);
+    bytes[backup_at..backup_at + SECTOR as usize].copy_from_slice(&boot);
+    let plan = resume_plan_with_move(resume_stamp(&bytes), -2, SECTORS, true);
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            // 三块数据中的第三块首次写失败：cursor=2，primary 已被覆盖，backup 未复制。
+            fail_write: Some(3),
+            ..Faults::default()
+        },
+    );
+    let interrupted = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&interrupted, "第三块数据写失败");
+    let decoded = decode(&read_record(&memory)).expect("记录应可解码");
+    let progress = decoded
+        .frames
+        .iter()
+        .rfind(|frame| frame.kind == FrameKind::Progress)
+        .expect("应有两个 checkpoint");
+    assert_eq!(&progress.intent[..8], &2u64.to_le_bytes());
+
+    // 未复制的 backup 仍须从源 LBA 验签；不能因续跑而跳过它。
+    let bad_backup = resumed_memory(&memory);
+    let bad_at = backup_at + 3;
+    bad_backup.target.lock().unwrap()[bad_at] ^= 0xFF;
+    let writes_before = bad_backup.counts.writes.load(Ordering::SeqCst);
+    let rejected = relocate::run(&bad_backup, Path::new("memory"), &plan);
+    assert_partial(&rejected, "尚未复制的 backup 损坏");
+    assert!(
+        rejected
+            .reason()
+            .is_some_and(|reason| reason.contains("backup boot sector")),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        bad_backup.counts.writes.load(Ordering::SeqCst),
+        writes_before,
+        "backup 验签失败后不得继续写"
+    );
+
+    let resumed = resumed_memory(&memory);
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert!(
+        outcome.succeeded(),
+        "已覆盖 primary 不得再从源地址重读：{outcome:?}"
+    );
+    let disk = resumed.target.lock().unwrap();
+    let primary_dest = ((RESUME_SOURCE_LBA as i64 - 2) * SECTOR as i64) as usize;
+    let backup_dest = ((backup_lba as i64 - 2) * SECTOR as i64) as usize;
+    for at in [primary_dest + 0x1c, backup_dest + 0x1c] {
+        assert_eq!(
+            &disk[at..at + 4],
+            &(RESUME_SOURCE_LBA as u32 - 2).to_le_bytes()
+        );
+    }
+}
+
+fn assert_prefix_mismatch_stops_before_preimage(
+    outcome: &Outcome,
+    memory: &Memory,
+    region: Region,
+) {
+    assert_partial(outcome, "已确认前缀必须在表原像前参与最终回读");
+    let reason = outcome.reason().expect("失败应说明原因");
+    assert!(reason.contains("read-back digest mismatch"), "{reason}");
+    assert!(
+        reason.contains(&format!("[{}, {})", region.start(), region.end())),
+        "应指出被改动的首块：{reason}"
+    );
+
+    let events = memory.counts.events.lock().unwrap();
+    assert!(!events.contains(&"preimage-record"), "{events:?}");
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    drop(events);
+
+    let decoded = decode(&read_record(memory)).expect("失败后记录必须保留且可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Preimage),
+        "最终数据回读失败后不得登记表原像：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
+fn a_resumed_prefix_changed_before_the_next_block_is_rechecked_before_preimage() {
+    let bytes = resume_bytes();
+    let plan = resume_plan(resume_stamp(&bytes));
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            fail_write: Some(2),
+            ..Faults::default()
+        },
+    );
+    let interrupted = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&interrupted, "第二块首次写入失败");
+
+    let first = resume_first_destination();
+    let resumed = resumed_memory_with(
+        &memory,
+        Faults {
+            // 续跑只写第二块；在它写入前改动已通过摘要核对的首个拷贝块。
+            corrupt_target_before_write: Some(WriteCorruption {
+                write: 1,
+                offset: first.start() + 7,
+            }),
+            ..Faults::default()
+        },
+    );
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert_prefix_mismatch_stops_before_preimage(&outcome, &resumed, first);
+    assert_eq!(
+        resumed.counts.barriers.load(Ordering::SeqCst),
+        1,
+        "只有续跑新块的 checkpoint barrier，最终全量回读不增加 barrier"
+    );
+}
+
+#[test]
+fn a_complete_resumed_prefix_is_rechecked_before_preimage_when_no_block_remains() {
+    let bytes = resume_bytes();
+    let plan = resume_plan(resume_stamp(&bytes));
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            // 状态写 1 是意图，2、3 是两块进度，4 是表原像；原像写失败后
+            // 留下两块均已完成、尚无原像的记录。
+            fail_state_write: Some(4),
+            ..Faults::default()
+        },
+    );
+    let interrupted = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&interrupted, "表原像记录写入失败");
+    assert_eq!(memory.counts.state_writes.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        memory
+            .counts
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == "progress-record")
+            .count(),
+        2
+    );
+
+    let first = resume_first_destination();
+    let resumed = resumed_memory_with(
+        &memory,
+        Faults {
+            // 只在首块目标的第二次完整块读取前改动字节：第一次是续跑前缀
+            // 扫描，第二次是循环为空时的最终图像回读。
+            corrupt_target_before_read: Some(ReadCorruption {
+                offset: first.start(),
+                len: usize::try_from(first.len()).expect("测试块长度可表示"),
+                occurrence: 2,
+            }),
+            ..Faults::default()
+        },
+    );
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert_prefix_mismatch_stops_before_preimage(&outcome, &resumed, first);
+    assert_eq!(
+        resumed.counts.matching_reads.load(Ordering::SeqCst),
+        2,
+        "故障窗口必须同时命中前缀扫描与最终回读"
+    );
+    assert_eq!(
+        resumed.counts.barriers.load(Ordering::SeqCst),
+        0,
+        "没有剩余块时终检不得增加数据 barrier"
+    );
+}
+
 #[test]
 fn an_adopted_move_record_is_not_reported_as_unwritten_when_the_rerun_stops_before_writing() {
     // 第一轮在表写时中断：记录里已有块游标与表区原像。把目标与记录搬到没有故障
@@ -952,10 +1649,11 @@ fn an_adopted_table_record_is_not_reported_as_unwritten_when_the_rerun_stops_bef
         },
     );
     let first = table::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&first, "底层写调用失败不能证明首次写入无副作用");
     assert_eq!(
-        first.state(),
-        ExecutionState::Unwritten,
-        "首笔写入失败前目标字节未变：{:?}",
+        first.failure(),
+        Some(FailureKind::NeedsRecovery),
+        "实际：{:?}",
         first.reason()
     );
     assert!(
@@ -1046,13 +1744,8 @@ fn the_table_preimage_is_recorded_before_the_table_write() {
         },
     );
     let table_outcome = table::run(&table_memory, Path::new("memory"), &plan);
-    assert_eq!(
-        table_outcome.state(),
-        ExecutionState::Unwritten,
-        "首次写调用失败时尚未写目标：{:?}",
-        table_outcome.reason()
-    );
-    assert_eq!(exit_of(&table_outcome), ENVIRONMENT);
+    assert_partial(&table_outcome, "首次底层写 Err 仍须待恢复");
+    assert_eq!(exit_of(&table_outcome), PARTIAL);
     assert_eq!(*table_memory.target.lock().unwrap(), bytes);
     let decoded = decode(&read_record(&table_memory)).expect("普通表写记录应可解码");
     let covered = decoded.frames.iter().any(|frame| {
@@ -1065,6 +1758,61 @@ fn the_table_preimage_is_recorded_before_the_table_write() {
     assert!(
         covered,
         "普通表写前必须已落 LBA0 原像：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
+fn a_failure_after_new_preimage_registration_leaves_a_recovery_record() {
+    // 首次执行原本没有任何记录。原像帧成功落盘后、写表前出现新的占用者：
+    // 目标字节确实一个未写，但未终结记录已经留下，必须报待恢复而不是“未写”。
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            occupy_after_state_write: Some(1),
+            ..Faults::default()
+        },
+    );
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+
+    assert_partial(&outcome, "新原像登记后的写前闸失败");
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert_eq!(exit_of(&outcome), 5);
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains("target's usage changed after planning")),
+        "故障必须来自登记后的写前占用闸：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(
+        memory.counts.writes.load(Ordering::SeqCst),
+        0,
+        "闸失败前不得写目标"
+    );
+    assert_eq!(
+        memory.target.lock().unwrap().as_slice(),
+        bytes.as_slice(),
+        "目标字节必须保持不变"
+    );
+    let decoded = decode(&read_record(&memory)).expect("登记后的记录必须保留且可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .any(|frame| frame.kind == FrameKind::Preimage),
+        "记录必须包含刚登记的原像：{:?}",
+        decoded.frames
+    );
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Committed),
+        "不得写提交帧：{:?}",
         decoded.frames
     );
 }
@@ -1149,7 +1897,18 @@ fn a_target_with_an_unsupported_sector_size_is_refused_as_unsupported() {
     // 内核回报 520 字节扇区（不在 512..=65536 的 2 的幂集合内）：全部 LBA 换算失去
     // 依据，写命令必须按能力不支持拒绝（退 6），而不是静默当作 512。
     let memory = Memory::with_sector_size(vec![0u8; 8192], 520, Faults::default());
-    let code = dispatch(&memory, &["diskedit", "add", "memory", "1M", "--yes"]);
+    let code = dispatch(
+        &memory,
+        &[
+            "diskedit",
+            "add",
+            "memory",
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+    );
     assert_eq!(code, UNSUPPORTED, "集合外扇区尺寸应按 unsupported 拒绝");
 }
 
@@ -1174,14 +1933,18 @@ fn a_host_without_a_backend_refuses_with_the_unsupported_code() {
 }
 
 /// 只含一次表写的写计划；表区就是 LBA0。
-fn table_plan(bytes: &[u8]) -> Plan {
+fn table_plan_with_context(
+    bytes: &[u8],
+    occupancy: OccupancySnapshot,
+    geometry: GeometryExpectation,
+) -> Plan {
     let region = Region::sized(0, SECTOR).expect("表区区间可构造");
     let step = Step::new(
         StepKind::WriteTable {
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
-            stamp: stamp_of(bytes),
+            stamp: stamp_of(bytes).digest(),
             segments: vec![TableSegment {
                 region,
                 bytes: vec![0x11u8; SECTOR as usize],
@@ -1192,14 +1955,18 @@ fn table_plan(bytes: &[u8]) -> Plan {
     Plan::write(
         vec![step],
         IDENTITY.try_strong().expect("强身份"),
-        stamp_of(bytes),
+        WriteContext::new(stamp_of(bytes), occupancy, geometry),
     )
     .expect("表计划可构造")
 }
 
+fn table_plan(bytes: &[u8]) -> Plan {
+    table_plan_with_context(bytes, idle_occupancy(), GeometryExpectation::NotApplicable)
+}
+
 /// 只含一次表写的已确认计划；表区就是 LBA0。
 fn table_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(table_plan(bytes), true, &current).expect("计划可确认")
 }
 
@@ -1217,10 +1984,10 @@ fn swap_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let plan = Plan::write(
         vec![step],
         IDENTITY.try_strong().expect("强身份"),
-        stamp_of(bytes),
+        support::write_context::for_stamp(stamp_of(bytes)),
     )
     .expect("swap 计划可构造");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("计划可确认")
 }
 
@@ -1248,6 +2015,361 @@ fn geometry() -> Vec<PartitionGeometry> {
     }]
 }
 
+/// 经真实采集、mkfs 判定和 prior 准入生成计划；返回确认值供 `execute::run` 分派。
+fn admitted_mkfs_plan(memory: &Memory) -> diskedit::app::decide::ConfirmedPlan {
+    use diskedit::app::observe::{
+        Command, PartitionSelector, Request, TargetSpec, capture_filesystem,
+    };
+
+    let request = Request::new(
+        TargetSpec::new("memory", Some(PartitionSelector::Number(1))),
+        Command::Mkfs {
+            partition: Some(PartitionSelector::Number(1)),
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+    )
+    .with_confirmation(true);
+    let snapshot = capture_filesystem(memory, &request).expect("mkfs 现场可采集");
+    let decision = diskedit::app::decide::command::mkfs::decide(&snapshot, &request);
+    let Decision::Execute { plan, .. } = decision else {
+        panic!("mkfs 应生成执行计划：{decision:?}");
+    };
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    confirm(plan, true, &current).expect("计划可确认")
+}
+
+fn install_pending_record(memory: &Memory, digest: [u8; 32]) {
+    let record = diskedit_core::record::encode(
+        &diskedit_core::record::RecordBody {
+            target: IDENTITY,
+            length_generation: diskedit_core::record::length_generation(TOTAL),
+            plan_digest: digest,
+        },
+        &[diskedit_core::record::Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: true,
+            intent: b"filesystem".to_vec(),
+            regions: Vec::new(),
+        }],
+    )
+    .expect("pending 记录可编码");
+    memory.files.lock().unwrap().insert(record_path(), record);
+}
+
+const MBR_4KN_START: u32 = 2048;
+const MBR_4KN_OLD_SECTORS: u32 = 1024;
+const MBR_4KN_NEW_END: u64 = 6143;
+
+fn mbr_4kn_swap_image() -> Vec<u8> {
+    const SECTOR_4K: usize = 4096;
+    let mut bytes = vec![0u8; 8192 * SECTOR_4K];
+    let entry = 446;
+    bytes[entry + 4] = 0x82;
+    bytes[entry + 8..entry + 12].copy_from_slice(&MBR_4KN_START.to_le_bytes());
+    bytes[entry + 12..entry + 16].copy_from_slice(&MBR_4KN_OLD_SECTORS.to_le_bytes());
+    bytes[510] = 0x55;
+    bytes[511] = 0xAA;
+    let partition = MBR_4KN_START as usize * SECTOR_4K;
+    let page = 4096;
+    let info = partition + 1024;
+    bytes[info..info + 4].copy_from_slice(&1u32.to_le_bytes());
+    bytes[info + 4..info + 8].copy_from_slice(&100u32.to_le_bytes());
+    bytes[partition + page - 10..partition + page].copy_from_slice(b"SWAPSPACE2");
+    bytes
+}
+
+fn resize_4kn_request() -> diskedit::app::observe::Request {
+    use diskedit::app::observe::{Command, PartitionSelector, Request, ResizeRequest, TargetSpec};
+    let resize = ResizeRequest {
+        partition: Some(PartitionSelector::Number(1)),
+        size: None,
+        end: Some(MBR_4KN_NEW_END),
+        grow_to_end: false,
+        align: None,
+        allow_move: false,
+        chunk: None,
+        grow_lv: false,
+        lv: None,
+        no_fs: false,
+        fs_only: false,
+        dry_run: false,
+    };
+    Request::new(
+        TargetSpec::new("memory", Some(PartitionSelector::Number(1))),
+        Command::Resize(resize),
+    )
+    .with_confirmation(true)
+    .with_sector_size(Some(4096))
+}
+
+fn admitted_4kn_resize(memory: &Memory) -> diskedit::app::decide::ConfirmedPlan {
+    use diskedit::app::observe::capture_resize;
+    let request = resize_4kn_request();
+    let snapshot = capture_resize(memory, &request).expect("4Kn 现场可采集");
+    assert_eq!(snapshot.target.sector_size, 4096);
+    assert_eq!(
+        snapshot.selected.as_ref().map(|p| p.content),
+        Some(diskedit_core::fs::ContentKind::Swap)
+    );
+    let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request);
+    let Decision::Execute { plan, .. } = decision else {
+        panic!("4Kn swap 扩容应生成计划：{decision:?}");
+    };
+    assert!(matches!(
+        plan.context().expect("写上下文").geometry(),
+        GeometryExpectation::Compare(4096, geometry)
+            if geometry[0].start_lba == u64::from(MBR_4KN_START)
+    ));
+    confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("计划可确认")
+}
+
+#[test]
+fn a_4kn_mbr_grow_relocates_the_content_with_the_planned_sector_size() {
+    let bytes = mbr_4kn_swap_image();
+    let mut memory = Memory::with_sector_size(bytes, 4096, Faults::default());
+    memory.sector = None;
+    memory.tools_available = true;
+    memory.loop_ready = true;
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+    let code = dispatch(
+        &memory,
+        &[
+            "diskedit",
+            "resize",
+            "memory:1",
+            "--end",
+            "6143",
+            "--sector-size",
+            "4096",
+            "--yes",
+        ],
+    );
+    assert_eq!(code, SUCCESS, "真实 CLI 的 4Kn MBR grow 应成功");
+    let new_sectors = MBR_4KN_NEW_END - u64::from(MBR_4KN_START) + 1;
+    let expected_offset = u64::from(MBR_4KN_START) * 4096;
+    let expected_len = new_sectors * 4096;
+    assert_eq!(
+        *memory.loop_calls.lock().unwrap(),
+        vec![(expected_offset, expected_len)],
+        "loop 必须使用 4Kn 表项对应的真实字节区间"
+    );
+    let args = memory.tool_args.lock().unwrap();
+    assert_eq!(args.len(), 1, "只应启动一次 mkswap：{args:?}");
+    assert_eq!(args[0].last().map(String::as_str), Some("/dev/loop-test"));
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_512_sector_geometry_claim_does_not_pass_on_a_4kn_mbr() {
+    let bytes = mbr_4kn_swap_image();
+    let mut memory = Memory::with_sector_size(bytes, 4096, Faults::default());
+    memory.tools_available = true;
+    let planned = admitted_4kn_resize(&memory);
+    let context = planned.context().expect("写上下文");
+    let diskedit::app::decide::plan::TableStamp::Sampled(stamp) = context.stamp() else {
+        panic!("真实 resize 必须有表摘要");
+    };
+    let wrong = Plan::write(
+        planned.steps().to_vec(),
+        IDENTITY.try_strong().expect("强身份"),
+        WriteContext::new(
+            stamp.clone(),
+            context.occupancy().clone(),
+            GeometryExpectation::Compare(
+                512,
+                vec![PartitionGeometry {
+                    number: 1,
+                    start_lba: u64::from(MBR_4KN_START),
+                    sectors: u64::from(MBR_4KN_OLD_SECTORS),
+                }],
+            ),
+        ),
+    )
+    .expect("错误口径本身仍是可构造计划");
+    let plan = confirm(
+        wrong,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("确认只绑定摘要与身份");
+
+    let outcome = diskedit::app::execute::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert!(
+        outcome.reason().is_some_and(|reason| {
+            reason.contains("does not match the authorized content range")
+        }),
+        "MBR LBA 自身不能证明扇区大小；错误口径必须由表后绝对字节区间拦下：{:?}",
+        outcome.reason()
+    );
+    assert!(memory.loop_calls.lock().unwrap().is_empty());
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_512_geometry_cannot_read_a_4kn_gpt_before_the_table_write() {
+    let total = 8192 * 4096;
+    let content = diskedit_core::table::create::gpt_content(
+        total,
+        4096,
+        diskedit_core::table::Guid([0x5A; 16]),
+    )
+    .expect("4Kn GPT 可生成");
+    let mut bytes = vec![0u8; total as usize];
+    for segment in &content.segments {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    let memory = Memory::with_sector_size(bytes.clone(), 4096, Faults::default());
+    let region = Region::sized(0, 512).expect("表区");
+    let step = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            format: TableFormat::Gpt,
+            segment_size: 4096,
+            stamp: [0; 32],
+            segments: vec![TableSegment {
+                region,
+                bytes: vec![0; 512],
+            }],
+        },
+        vec![region],
+    );
+    let context = WriteContext::new(
+        support::write_context::snapshot(&bytes, &[region]),
+        idle_occupancy(),
+        GeometryExpectation::Compare(512, geometry()),
+    );
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), context)
+        .expect("错误口径计划可构造");
+    let plan = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("计划可确认");
+
+    let outcome = diskedit::app::execute::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| { reason.contains("not the planned 512-byte geometry") }),
+        "4Kn GPT 不得按 512 口径被接受：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(memory.counts.writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_accepted_resume_scene_covers_capability_open_and_record_prepare_failures() {
+    for failure in ["capability", "open", "prepare"] {
+        let bytes = mbr_bytes();
+        let mut fresh = Memory::new(bytes.clone(), Faults::default());
+        fresh.tools_available = true;
+        let plan = admitted_mkfs_plan(&fresh);
+        let digest = plan.request_digest();
+
+        let mut resumed = Memory::new(bytes.clone(), Faults::default());
+        resumed.tools_available = true;
+        install_pending_record(&resumed, digest);
+        if failure == "prepare" {
+            resumed.fail_record_read_at = Some(2);
+        }
+        let plan = admitted_mkfs_plan(&resumed);
+        if failure == "capability" {
+            resumed.kind = TargetKind::BlockDevice;
+            resumed.block_capability_ready = false;
+        } else if failure == "open" {
+            resumed.open_failure = true;
+        }
+        let outcome = diskedit::app::execute::run(&resumed, Path::new("memory"), &plan);
+        match failure {
+            "capability" => assert_early_resume_outcome(
+                &outcome,
+                FailureKind::Unsupported,
+                "cannot adjust a block device's partition view",
+            ),
+            "open" => assert_early_resume_outcome(
+                &outcome,
+                FailureKind::FailedBeforeWrite,
+                "injected read-only target open failure",
+            ),
+            "prepare" => assert_early_resume_outcome(
+                &outcome,
+                FailureKind::FailedBeforeWrite,
+                "injected record read failure at call 2",
+            ),
+            _ => unreachable!(),
+        }
+        assert_eq!(resumed.counts.tool_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(*resumed.target.lock().unwrap(), bytes);
+
+        let mut first = Memory::new(bytes.clone(), Faults::default());
+        first.tools_available = true;
+        if failure == "prepare" {
+            first.fail_record_read_at = Some(2);
+        }
+        let first_plan = admitted_mkfs_plan(&first);
+        if failure == "capability" {
+            first.kind = TargetKind::BlockDevice;
+            first.block_capability_ready = false;
+        } else if failure == "open" {
+            first.open_failure = true;
+        }
+        let baseline = diskedit::app::execute::run(&first, Path::new("memory"), &first_plan);
+        assert_eq!(
+            baseline.state(),
+            ExecutionState::Unwritten,
+            "无记录首次故障必须保持 Unwritten：{failure}: {baseline:?}"
+        );
+        let expected = if failure == "capability" {
+            (FailureKind::Unsupported, UNSUPPORTED)
+        } else {
+            (FailureKind::FailedBeforeWrite, ENVIRONMENT)
+        };
+        assert_eq!(baseline.failure(), Some(expected.0));
+        assert_eq!(exit_of(&baseline), expected.1);
+    }
+}
+
+fn assert_early_resume_outcome(outcome: &Outcome, failure: FailureKind, fragment: &str) {
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "已接受 pending 时早期失败不得报 Unwritten：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(outcome.failure(), Some(failure), "原始失败类别必须保留");
+    assert_eq!(exit_of(outcome), PARTIAL, "{outcome:?}");
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains(fragment)),
+        "原始失败原因必须保留：{:?}",
+        outcome.reason()
+    );
+}
+
 fn idle_occupancy() -> OccupancySnapshot {
     OccupancySnapshot {
         scope: OccupancyScope::Target,
@@ -1271,6 +2393,101 @@ fn a_target_that_changed_since_the_plan_is_not_written() {
 }
 
 #[test]
+fn a_complete_table_after_image_resumes_without_the_old_stamp_but_still_verifies_the_record() {
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            // 状态写 1 是意图+原像的新记录，2 是提交帧；让提交帧失败，留下完整后像。
+            fail_state_write: Some(2),
+            ..Faults::default()
+        },
+    );
+    let first = table::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&first, "表已写完但提交帧未落盘");
+    assert_eq!(
+        &memory.target.lock().unwrap()[..SECTOR as usize],
+        &[0x11; SECTOR as usize],
+        "故障前必须已留下完整表后像"
+    );
+
+    let resumed = resumed_memory(&memory);
+    let outcome = table::run(&resumed, Path::new("memory"), &plan);
+    assert!(
+        outcome.succeeded(),
+        "已有原像时不得拿计划旧 stamp 拒绝完整后像：{outcome:?}"
+    );
+    assert!(
+        !resumed.files.lock().unwrap().contains_key(&record_path()),
+        "续跑提交后应清理记录"
+    );
+
+    // 同一后像若不属于记录授权的 before/after，仍须由 verify_resumed_table 拒绝。
+    let foreign = resumed_memory(&memory);
+    foreign.target.lock().unwrap()[7] ^= 0xFF;
+    let rejected = table::run(&foreign, Path::new("memory"), &plan);
+    assert_partial(&rejected, "后像被第三方改动");
+    assert!(
+        rejected
+            .reason()
+            .is_some_and(|reason| reason.contains("changed outside this transaction")),
+        "{rejected:?}"
+    );
+}
+
+#[test]
+fn a_table_change_after_record_preparation_is_refused_before_reading_a_new_preimage() {
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let table_offset = 7usize;
+    let memory = Memory::new(
+        bytes.clone(),
+        Faults {
+            // 首次表窗读取发生在会话准备之后、读表原像与创建记录之前。
+            corrupt_target_byte_before_read: Some((1, table_offset)),
+            ..Faults::default()
+        },
+    );
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::Unwritten,
+        "首次闸在本会话写意图帧之前失败：{outcome:?}"
+    );
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains("changed after the plan was made")),
+        "{outcome:?}"
+    );
+    assert!(
+        !memory.files.lock().unwrap().contains_key(&record_path()),
+        "复核失败不得创建记录或登记原像"
+    );
+    assert_ne!(
+        memory.target.lock().unwrap()[..SECTOR as usize],
+        bytes[..SECTOR as usize]
+    );
+}
+
+#[test]
+fn a_first_table_registration_reuses_the_verified_snapshot_bytes() {
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(bytes, Faults::default());
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+
+    assert!(outcome.succeeded(), "{outcome:?}");
+    assert_eq!(
+        memory.counts.reads.load(Ordering::SeqCst),
+        2,
+        "首次表窗与写后回读各一次；登记原像不得再次读取同一区间"
+    );
+}
+
+#[test]
 fn an_identity_that_changed_since_planning_is_refused_before_writing() {
     // 计划确认后目标被换成另一个对象：句柄自证身份与计划不符，必须按"未写"拒绝。
     let bytes = initial_bytes();
@@ -1287,9 +2504,9 @@ fn an_identity_that_changed_since_planning_is_refused_before_writing() {
 fn usage_that_changed_since_planning_is_refused_before_writing() {
     // 计划期空闲，执行前被挂载：占用快照不再成立，必须拒绝写表。
     let bytes = initial_bytes();
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     let plan = confirm(
-        table_plan(&bytes).with_occupancy(idle_occupancy()),
+        table_plan_with_context(&bytes, idle_occupancy(), GeometryExpectation::NotApplicable),
         true,
         &current,
     )
@@ -1310,9 +2527,17 @@ fn geometry_that_changed_since_planning_is_refused_before_writing() {
     // 因此只有几何一项不成立，拒绝理由必须来自几何而不是摘要。
     let mut bytes = mbr_bytes();
     bytes[446 + 8..446 + 12].copy_from_slice(&9u32.to_le_bytes());
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
-    let plan =
-        confirm(table_plan(&bytes).with_geometry(geometry()), true, &current).expect("计划可确认");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    let plan = confirm(
+        table_plan_with_context(
+            &bytes,
+            idle_occupancy(),
+            GeometryExpectation::Compare(SECTOR, geometry()),
+        ),
+        true,
+        &current,
+    )
+    .expect("计划可确认");
     let memory = Memory::new(bytes.clone(), Faults::default());
     let outcome = table::run(&memory, Path::new("memory"), &plan);
     assert_eq!(outcome.state(), ExecutionState::Unwritten);
@@ -1329,11 +2554,13 @@ fn geometry_that_changed_since_planning_is_refused_before_writing() {
 fn unchanged_evidence_lets_the_table_write_commit() {
     // 身份、占用、摘要与几何都与计划一致时，闸放行，行为与未加闸时相同。
     let bytes = mbr_bytes();
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     let plan = confirm(
-        table_plan(&bytes)
-            .with_occupancy(idle_occupancy())
-            .with_geometry(geometry()),
+        table_plan_with_context(
+            &bytes,
+            idle_occupancy(),
+            GeometryExpectation::Compare(SECTOR, geometry()),
+        ),
         true,
         &current,
     )
@@ -1363,21 +2590,18 @@ fn a_target_smaller_than_one_sector_is_refused_before_writing() {
 }
 
 #[test]
-fn a_plan_without_a_table_write_step_never_touches_the_target() {
+fn a_write_constructor_refuses_a_plan_without_an_executable_step() {
     let step = Step::new(StepKind::Inspect, Vec::new());
-    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), [0; 32])
-        .expect("只读步骤也可装入写计划");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
-    let plan = confirm(plan, true, &current).expect("计划可确认");
-    let memory = Memory::new(initial_bytes(), Faults::default());
-    let outcome = table::run(&memory, Path::new("memory"), &plan);
-    assert_eq!(outcome.state(), ExecutionState::Unwritten);
-    assert_eq!(exit_of(&outcome), REFUSED);
-    assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
-        initial_bytes().as_slice(),
-        "计划不含表写时不得改动目标"
-    );
+    let error = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp([0; 32]),
+    )
+    .expect_err("只读步骤必须使用只读计划构造口");
+    assert!(matches!(
+        error,
+        diskedit::app::decide::Refusal::PlanIncompatibleSteps { .. }
+    ));
 }
 
 #[test]
@@ -1405,7 +2629,7 @@ fn an_identity_that_cannot_be_read_is_not_reported_as_no_identity() {
 fn a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid() {
     // 决策层只会产出变大的 PV 尺寸。执行边界若看到 new < old，计划就自相矛盾：
     // 不能把差值按 0 处理再照常 pvresize，那会静默把 PV 缩小。
-    let region = Region::sized(0, SECTOR).expect("区间可构造");
+    let region = Region::sized(0, 1024 * 1024).expect("区间可构造");
     let step = Step::new(
         StepKind::LvmGrowChain {
             partition: 1,
@@ -1417,9 +2641,13 @@ fn a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid() {
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), [0; 32])
-        .expect("计划可构造");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp([0; 32]),
+    )
+    .expect("计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"));
     let plan = confirm(plan, true, &current).expect("计划可确认");
     let outcome = diskedit::app::execute::lvm::run(
         &diskedit::platform::UnsupportedPlatform,
@@ -1483,6 +2711,229 @@ fn a_commit_that_cannot_clear_its_record_leaves_a_terminal_record() {
 }
 
 #[test]
+fn a_table_barrier_failure_prevents_the_commit_frame_and_cleanup() {
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            fail_barrier: Some(1),
+            ..Faults::default()
+        },
+    );
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&outcome, "表写目标同步失败");
+    let events = memory.counts.events.lock().unwrap();
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    let decoded = decode(&read_record(&memory)).expect("原像记录应保留");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Committed),
+        "目标同步失败时不得写提交帧：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
+fn a_short_file_superfloppy_region_is_rejected_before_any_mkfs_or_outside_write() {
+    let bytes = initial_bytes();
+    // 公开 Plan::write 允许 MakeFilesystem 不携带显式长度；授权区间是唯一边界。
+    let region = Region::sized(0, SECTOR).expect("只授权第一个扇区");
+    let step = Step::new(
+        StepKind::MakeFilesystem {
+            partition: 0,
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+        vec![region],
+    );
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(stamp_of(&bytes)),
+    )
+    .expect("MakeFilesystem 没有显式长度，计划构造仍合法");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    let plan = confirm(plan, true, &current).expect("计划可确认");
+    let mut memory = Memory::new(bytes.clone(), Faults::default());
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+
+    let outcome = filesystem::run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::Unwritten,
+        "本次未写且没有续跑记录：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(diskedit::app::report::exit::exit_of(&outcome), REFUSED);
+    assert!(
+        outcome.reason().is_some_and(
+            |reason| reason.contains("authorizes 512 bytes") && reason.contains("whole file")
+        ),
+        "{:?}",
+        outcome.reason()
+    );
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+    assert!(memory.counts.writes.load(Ordering::SeqCst) == 0);
+    assert_eq!(*memory.target.lock().unwrap(), bytes);
+}
+
+#[test]
+fn mkfs_syncs_erasure_before_the_tool_and_the_device_before_completion() {
+    let bytes = initial_bytes();
+    let region = Region::sized(0, TOTAL).expect("mkfs 区间");
+    let step = Step::new(
+        StepKind::MakeFilesystem {
+            partition: 0,
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+        vec![region],
+    );
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(stamp_of(&bytes)),
+    )
+    .expect("mkfs 计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    let plan = confirm(plan, true, &current).expect("计划可确认");
+    let mut memory = Memory::new(bytes, Faults::default());
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+
+    let outcome = filesystem::run(&memory, Path::new("memory"), &plan);
+
+    assert!(outcome.succeeded(), "{:?}", outcome.reason());
+    let events = memory.counts.events.lock().unwrap();
+    let tool = events
+        .iter()
+        .position(|event| *event == "external-tool")
+        .expect("mkfs 工具应启动");
+    let barriers_before_tool = events[..tool]
+        .iter()
+        .filter(|event| **event == "target-barrier")
+        .count();
+    assert!(barriers_before_tool >= 1, "{events:?}");
+    let last_barrier = events
+        .iter()
+        .rposition(|event| *event == "target-barrier")
+        .expect("工具成功后应同步");
+    let completion = events
+        .iter()
+        .position(|event| *event == "progress-record")
+        .expect("应写完成帧");
+    assert!(last_barrier < completion, "{events:?}");
+}
+
+#[test]
+fn an_external_writer_is_synced_before_completion_and_commit_records() {
+    let mut bytes = initial_bytes();
+    bytes[1036..1052].fill(0);
+    bytes[1052..1056].fill(0);
+    let plan = swap_only_plan(&bytes);
+    let mut memory = Memory::new(bytes, Faults::default());
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+    let outcome = filesystem::run(&memory, Path::new("memory"), &plan);
+    assert!(outcome.succeeded(), "{:?}", outcome.reason());
+    assert_target_is_synced_before_progress_events(&memory);
+    let events = memory.counts.events.lock().unwrap();
+    assert!(events.contains(&"progress-record"), "{events:?}");
+    assert!(events.contains(&"commit-record"), "{events:?}");
+}
+
+#[test]
+fn an_external_writer_barrier_failure_leaves_no_completion_frame() {
+    let mut bytes = initial_bytes();
+    bytes[1036..1052].fill(0);
+    bytes[1052..1056].fill(0);
+    let plan = swap_only_plan(&bytes);
+    let mut memory = Memory::new(
+        bytes,
+        Faults {
+            fail_barrier: Some(1),
+            ..Faults::default()
+        },
+    );
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+    let outcome = filesystem::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&outcome, "外部写入后的目标同步失败");
+    assert_target_is_synced_before_progress_events(&memory);
+    let events = memory.counts.events.lock().unwrap();
+    assert!(!events.contains(&"progress-record"), "{events:?}");
+    assert!(!events.contains(&"commit-record"), "{events:?}");
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+    let decoded = decode(&read_record(&memory)).expect("意图记录应可解码");
+    assert!(
+        decoded.frames.iter().all(|frame| !frame.completed),
+        "目标同步失败时不得写完成帧：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
+fn an_adopted_intent_only_record_still_checks_the_old_stamp_before_preimage() {
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(bytes.clone(), Faults::default());
+    let record = diskedit_core::record::encode(
+        &diskedit_core::record::RecordBody {
+            target: IDENTITY,
+            length_generation: diskedit_core::record::length_generation(TOTAL),
+            plan_digest: plan.request_digest(),
+        },
+        &[diskedit_core::record::Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: b"edit-table".to_vec(),
+            regions: Vec::new(),
+        }],
+    )
+    .expect("记录可编码");
+    let path = record_path();
+    memory.files.lock().unwrap().insert(path, record);
+    memory.target.lock().unwrap()[7] ^= 0xFF;
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&outcome, "intent-only 续跑仍按接手记录归档");
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains("changed after the plan was made")),
+        "{outcome:?}"
+    );
+    let decoded = decode(&read_record(&memory)).expect("原意图记录应保留");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Preimage),
+        "旧 stamp 不符时不得登记新原像"
+    );
+}
+
+#[test]
 fn a_pending_record_for_another_target_is_not_adopted() {
     // 记录目录按身份派生，但记录本身的 `body.target` 仍可能指向别的载体（例如
     // 从另一台机器恢复目录、或记录被替换）。主写路径不得只看"末帧未终结"就接管：
@@ -1535,6 +2986,144 @@ fn a_pending_record_for_another_target_is_not_adopted() {
     );
 }
 
+fn assert_checkpoint_mismatch_stops_before_write(
+    outcome: &Outcome,
+    memory: &Memory,
+    target_before: &[u8],
+    record_before: &[u8],
+    what: &str,
+) {
+    assert_adopted_record_is_not_unwritten(outcome, what);
+    let reason = outcome.reason().expect("失败应说明原因");
+    assert!(
+        reason.contains("changed after the checkpoint") && reason.contains("inspect it manually"),
+        "必须说明检查点后目标变化并要求人工检查：{reason}"
+    );
+    assert_eq!(
+        memory.counts.writes.load(Ordering::SeqCst),
+        0,
+        "拒绝前不得写目标"
+    );
+    assert_eq!(
+        memory.counts.state_writes.load(Ordering::SeqCst),
+        0,
+        "拒绝前不得追加或压实记录"
+    );
+    assert_eq!(
+        memory.counts.tool_runs.load(Ordering::SeqCst),
+        0,
+        "拒绝前不得启动外部工具"
+    );
+    let events = memory.counts.events.lock().unwrap();
+    for event in [
+        "preimage-record",
+        "commit-record",
+        "record-remove",
+        "external-tool",
+    ] {
+        assert!(
+            !events.contains(&event),
+            "{what}: 不得发生 {event}: {events:?}"
+        );
+    }
+    drop(events);
+    assert_eq!(
+        memory.target.lock().unwrap().as_slice(),
+        target_before,
+        "检查点后的外部改动必须原样保留"
+    );
+    assert_eq!(
+        memory
+            .files
+            .lock()
+            .unwrap()
+            .get(&record_path())
+            .map(Vec::as_slice),
+        Some(record_before),
+        "拒绝后原记录必须逐字节保留"
+    );
+    let decoded = decode(record_before).expect("保留的记录必须可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Preimage),
+        "不得登记新的表原像：{:?}",
+        decoded.frames
+    );
+}
+
+fn one_checkpoint_move(offset_sectors: i64) -> (diskedit::app::decide::ConfirmedPlan, Memory, u64) {
+    let bytes = resume_bytes();
+    let plan = resume_plan_with_move(resume_stamp(&bytes), offset_sectors, 4, false);
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            // 第二块首次写失败，只留下首块的进度与摘要。
+            fail_write: Some(2),
+            ..Faults::default()
+        },
+    );
+    let interrupted = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&interrupted, "首块 checkpoint 后中断");
+    let decoded = decode(&read_record(&memory)).expect("中断记录应可解码");
+    let progress = decoded
+        .frames
+        .iter()
+        .find(|frame| frame.kind == FrameKind::Progress)
+        .expect("应有首块 checkpoint");
+    assert_eq!(&progress.intent[..8], &1u64.to_le_bytes());
+
+    let first_source_lba = if offset_sectors > 0 {
+        RESUME_SOURCE_LBA + 2
+    } else {
+        RESUME_SOURCE_LBA
+    };
+    let first_destination_lba =
+        u64::try_from(first_source_lba as i64 + offset_sectors).expect("首个目标 LBA");
+    (plan, memory, first_destination_lba)
+}
+
+#[test]
+fn a_non_overlapping_move_with_a_mismatched_prefix_is_refused_before_any_write() {
+    let (plan, memory, first_destination_lba) = one_checkpoint_move(-4);
+    let resumed = resumed_memory(&memory);
+    let record_before = read_record(&resumed);
+    let changed_at = first_destination_lba * SECTOR + 7;
+    resumed.target.lock().unwrap()[changed_at as usize] ^= 0xFF;
+    let target_before = resumed.target.lock().unwrap().clone();
+
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+
+    assert_checkpoint_mismatch_stops_before_write(
+        &outcome,
+        &resumed,
+        &target_before,
+        &record_before,
+        "非重叠搬移续跑前缀不符",
+    );
+}
+
+#[test]
+fn a_self_overlapping_move_with_a_mismatched_prefix_is_refused_before_any_write() {
+    let (plan, memory, first_destination_lba) = one_checkpoint_move(2);
+    let resumed = resumed_memory(&memory);
+    let record_before = read_record(&resumed);
+    let changed_at = first_destination_lba * SECTOR + 7;
+    resumed.target.lock().unwrap()[changed_at as usize] ^= 0xFF;
+    let target_before = resumed.target.lock().unwrap().clone();
+
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+
+    assert_checkpoint_mismatch_stops_before_write(
+        &outcome,
+        &resumed,
+        &target_before,
+        &record_before,
+        "自重叠搬移续跑前缀不符",
+    );
+}
+
 /// 与生产路径同形的几何快照，用来喂记录。
 fn resume_spec() -> Vec<u8> {
     diskedit_core::record::RelocationSpec {
@@ -1550,15 +3139,12 @@ fn resume_spec() -> Vec<u8> {
 }
 
 #[test]
-fn a_resumed_move_with_a_mismatched_prefix_is_refused_and_reports_recovery() {
-    // 记录声称已拷过一块，但目标前缀与记录摘要不符：拒绝重跑、不写目标字节。
-    // 记录本身仍说明上一次运行可能动过目标，归档只能是待恢复，不能报"未写"。
+fn a_zero_cursor_record_with_a_mismatched_prefix_digest_is_not_a_fresh_start() {
     let bytes = initial_bytes();
-    let stamp = stamp_of(&bytes);
-    let memory = Memory::new(bytes.clone(), Faults::default());
-    let plan = move_plan(stamp);
-    let mut progress = 1u64.to_le_bytes().to_vec();
-    progress.extend_from_slice(&[0u8; 16]);
+    let plan = move_plan(stamp_of(&bytes));
+    let memory = Memory::new(bytes, Faults::default());
+    let mut progress = 0u64.to_le_bytes().to_vec();
+    progress.extend_from_slice(&[0x5a; 16]);
     let record = diskedit_core::record::encode(
         &diskedit_core::record::RecordBody {
             target: IDENTITY,
@@ -1585,24 +3171,18 @@ fn a_resumed_move_with_a_mismatched_prefix_is_refused_and_reports_recovery() {
         ],
     )
     .expect("记录可编码");
-    let path = PathBuf::from("/state")
-        .join("images")
-        .join(hex16(IDENTITY))
-        .join(RECORD_FILE);
-    memory.files.lock().unwrap().insert(path, record);
+    memory.files.lock().unwrap().insert(record_path(), record);
+    let record_before = read_record(&memory);
+    let target_before = memory.target.lock().unwrap().clone();
+
     let outcome = relocate::run(&memory, Path::new("memory"), &plan);
-    assert_adopted_record_is_not_unwritten(&outcome, "续跑前缀不符");
-    assert!(
-        outcome
-            .reason()
-            .is_some_and(|why| why.contains("does not match the record")),
-        "拒绝理由必须指向记录里的已写前缀：{:?}",
-        outcome.reason()
-    );
-    assert_eq!(
-        memory.target.lock().unwrap().as_slice(),
-        bytes.as_slice(),
-        "前缀不符时不得写目标"
+
+    assert_checkpoint_mismatch_stops_before_write(
+        &outcome,
+        &memory,
+        &target_before,
+        &record_before,
+        "游标为零但摘要不符",
     );
 }
 
@@ -1670,10 +3250,10 @@ fn online_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     let plan = Plan::write(
         vec![step],
         IDENTITY.try_strong().expect("强身份"),
-        stamp_of(bytes),
+        support::write_context::for_stamp(stamp_of(bytes)),
     )
     .expect("在线写计划需要强身份");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
 }
 
@@ -1757,6 +3337,141 @@ fn an_adopted_online_record_is_not_reported_as_unwritten_when_the_pre_write_gate
     );
 }
 
+fn mounted_online_memory(bytes: Vec<u8>, faults: Faults) -> Memory {
+    let mut memory = Memory::new(bytes, faults);
+    memory.tools_available = true;
+    memory.set_mount(diskedit::platform::MountFacts::Mounted {
+        mount_point: PathBuf::from("/mnt"),
+        device: PathBuf::from("/dev/sda1"),
+        disk: PathBuf::from("/dev/sda"),
+        partition: 1,
+    });
+    // 与在线扩容计划声明的分区区间一致，使写前几何闸通过。
+    memory.set_kernel_partition(0, TOTAL);
+    memory
+}
+
+#[test]
+fn an_online_intent_write_that_lands_but_reports_uncertain_needs_recovery() {
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+    let memory = mounted_online_memory(
+        bytes.clone(),
+        Faults {
+            fail_state_write_after_side_effect: Some(1),
+            ..Faults::default()
+        },
+    );
+
+    let outcome = filesystem::run_online(&memory, &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert_eq!(exit_of(&outcome), PARTIAL);
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains("final state is uncertain")),
+        "{:?}",
+        outcome.reason()
+    );
+    let record = read_record(&memory);
+    let decoded = decode(&record).expect("落盘的意图记录应可解码");
+    assert_eq!(decoded.frames.len(), 1, "只应写下一条意图帧");
+    assert_eq!(decoded.frames[0].kind, FrameKind::Intent);
+    assert!(decoded.frames[0].irreversible && !decoded.frames[0].completed);
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(*memory.target.lock().unwrap(), bytes);
+}
+
+#[test]
+fn an_online_tool_that_does_not_start_with_a_failed_withdrawal_needs_recovery() {
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+    let memory = mounted_online_memory(
+        bytes.clone(),
+        Faults {
+            fail_state_remove: Some(1),
+            ..Faults::default()
+        },
+    );
+
+    let outcome = filesystem::run_online(&memory, &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert_eq!(exit_of(&outcome), PARTIAL);
+    let reason = outcome.reason().unwrap_or_default();
+    assert!(
+        reason.contains("did not start") && reason.contains("injected record remove failure"),
+        "{reason}"
+    );
+    assert_eq!(*memory.target.lock().unwrap(), bytes, "目标字节不得改变");
+    let record = read_record(&memory);
+    let decoded = decode(&record).expect("未撤回的意图记录应可解码");
+    assert_eq!(decoded.frames.len(), 1);
+    assert_eq!(decoded.frames[0].kind, FrameKind::Intent);
+}
+
+#[test]
+fn an_online_tool_that_does_not_start_after_an_uncertain_removal_needs_recovery() {
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+    let memory = mounted_online_memory(
+        bytes.clone(),
+        Faults {
+            fail_state_remove_after_side_effect: Some(1),
+            ..Faults::default()
+        },
+    );
+
+    let outcome = filesystem::run_online(&memory, &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert_eq!(exit_of(&outcome), PARTIAL);
+    let reason = outcome.reason().unwrap_or_default();
+    assert!(
+        reason.contains("did not start") && reason.contains("final state is uncertain"),
+        "{reason}"
+    );
+    assert!(
+        !memory.files.lock().unwrap().contains_key(&record_path()),
+        "删除已经生效，但返回 Err 不能当成已确认撤回"
+    );
+    assert_eq!(*memory.target.lock().unwrap(), bytes, "目标字节不得改变");
+}
+
+#[test]
+fn an_online_tool_that_does_not_start_after_a_completed_withdrawal_stays_unwritten() {
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+    let memory = mounted_online_memory(bytes.clone(), Faults::default());
+
+    let outcome = filesystem::run_online(&memory, &plan);
+
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
+    assert_eq!(exit_of(&outcome), ENVIRONMENT);
+    assert!(
+        !memory.files.lock().unwrap().contains_key(&record_path()),
+        "撤回成功后记录应被清理"
+    );
+    assert_eq!(*memory.target.lock().unwrap(), bytes, "目标字节不得改变");
+}
+
 /// 复合在线计划：写表、内核视图与在线文件系统三步，次序与判定层一致。
 ///
 /// 扩容先写表再扩文件系统；收缩先缩文件系统再写表（收缩只有 btrfs 有在线形态）。
@@ -1771,7 +3486,7 @@ fn online_table_plan(bytes: &[u8], shrink: bool) -> diskedit::app::decide::Confi
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
-            stamp,
+            stamp: stamp.digest(),
             segments: vec![TableSegment {
                 region: table_region,
                 bytes: vec![0x33; SECTOR as usize],
@@ -1815,18 +3530,21 @@ fn online_table_plan(bytes: &[u8], shrink: bool) -> diskedit::app::decide::Confi
     } else {
         vec![table, refresh, filesystem_step]
     };
-    let plan = Plan::write(steps, IDENTITY.try_strong().expect("强身份"), stamp)
-        .expect("在线写计划需要强身份");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let plan = Plan::write(
+        steps,
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(stamp),
+    )
+    .expect("在线写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
 }
 
 #[test]
 fn an_adopted_record_on_a_compound_online_grow_is_not_refused_when_the_mount_changed() {
     // 复合在线扩容（写表 → 内核视图 → 扩文件系统）的未收尾记录留在盘上时重跑，
-    // 挂载点已指向别的分区：挂载/身份复核随表阶段的记录会话与续跑判定之后执行，
-    // 失败按续跑归档为待恢复（退出码 5）。挪闸之前的早检会在任何会话之前拦下，
-    // 同一事实被归档成"请求被拒"（3），与单步在线路径的钉住口径相反。
+    // 挂载点已指向别的分区：挂载/身份复核位于表阶段的记录会话与续跑判定之后，
+    // 失败按续跑归档为待恢复（退出码 5），而不是未写请求拒绝（3）。
     let bytes = initial_bytes();
     let plan = online_table_plan(&bytes, false);
     let memory = Memory::new(bytes.clone(), Faults::default());
@@ -1870,4 +3588,56 @@ fn an_adopted_record_on_a_compound_online_shrink_is_not_refused_when_the_mount_c
         bytes,
         "写前停下时不得改动目标字节"
     );
+}
+
+#[test]
+fn check_interruption_and_inconclusive_exit_are_unavailable_refusals() {
+    fixtures::prepare();
+    let image = std::fs::read("target/fixtures/s1/ext.img").expect("ext 夹具可读");
+    for outcome in [
+        diskedit::platform::ToolOutcome::Indeterminate(
+            diskedit::platform::IndeterminateReason::TimedOut,
+        ),
+        diskedit::platform::ToolOutcome::Failed(1),
+    ] {
+        let mut memory = Memory::new(image.clone(), Faults::default());
+        memory.tools_available = true;
+        memory.loop_ready = true;
+        memory.tool_reply = Some(ToolRun {
+            outcome: outcome.clone(),
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        let query = diskedit::app::decide::report_value::CheckQuery {
+            program: Program::from_kind(ProgramKind::E2fsck),
+            partition: 1,
+            content: ContentKind::Filesystem(FsKind::Ext),
+            target: diskedit::app::decide::report_value::CheckTarget::ImageRegion {
+                path: PathBuf::from("memory"),
+                offset: 2048 * SECTOR,
+                len: 1024 * SECTOR,
+            },
+        };
+        let result = diskedit::app::execute::diagnose::run(&memory, &query);
+        assert!(
+            matches!(
+                result,
+                diskedit::app::execute::diagnose::DiagnoseResult::CheckUnavailable { .. }
+            ),
+            "工具结局 {outcome:?} 必须是未完成而非确定问题或环境退出：{result:?}"
+        );
+        assert_eq!(exit_of_diagnose(&result), REFUSED, "{outcome:?}");
+        assert_eq!(exit_of_diagnose(&result), 3, "{outcome:?}");
+        let json = diskedit::app::report::json::check(&result);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("检查 JSON 可解析");
+        assert_eq!(value["status"], "check_unavailable");
+        assert_eq!(value["completed"], false);
+        assert!(value["conclusion"].is_null());
+        assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *memory.target.lock().unwrap(),
+            image,
+            "只读检查不得修改目标字节"
+        );
+    }
 }

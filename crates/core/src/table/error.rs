@@ -43,6 +43,20 @@ pub enum TableError {
     OverlappingEntries { first: usize, second: usize },
     /// MBR 引导签名缺失。
     MbrSignatureMissing,
+    /// 主 MBR 记录的长度为零或区间加法溢出。
+    MbrInvalidEntry {
+        index: usize,
+        start_lba: u32,
+        size_lba: u32,
+    },
+    /// 主 MBR 记录越过容器末尾；`end_lba` 是半开区间端点。
+    MbrBeyondContainer {
+        index: usize,
+        end_lba: u64,
+        total_lba: u64,
+    },
+    /// 主 MBR 记录的半开区间两两重叠（1 起的槽位号）。
+    MbrOverlappingEntries { first: usize, second: usize },
     /// 扩展链的起始 EBR 落在 LBA0。
     ExtendedChainStartZero,
     /// 扩展链或其中的记录指向容器 `[base, end)` 之外。
@@ -53,6 +67,10 @@ pub enum TableError {
     ExtendedLinkNotExtended { lba: u64, part_type: u8 },
     /// 扩展链的逻辑分区记录有类型但不声明长度。
     ExtendedEntryZeroLength { lba: u64 },
+    /// 两个逻辑分区的半开 LBA 区间重叠；编号从 5 起。
+    ExtendedLogicalOverlap { first: u32, second: u32 },
+    /// 逻辑分区的半开 LBA 区间覆盖了一个 EBR；逻辑分区编号从 5 起。
+    ExtendedEbrOverlap { ebr_lba: u64, logical: u32 },
     /// 扩展链超过给定上限仍未结束。
     ExtendedChainTooLong { max: usize },
     /// 扩展链出现环或回指自身。
@@ -99,6 +117,25 @@ impl fmt::Display for TableError {
                 write!(f, "entries {first} and {second} overlap")
             }
             Self::MbrSignatureMissing => write!(f, "MBR boot signature is absent"),
+            Self::MbrInvalidEntry {
+                index,
+                start_lba,
+                size_lba,
+            } => write!(
+                f,
+                "MBR entry {index} has invalid start {start_lba} or size {size_lba}"
+            ),
+            Self::MbrBeyondContainer {
+                index,
+                end_lba,
+                total_lba,
+            } => write!(
+                f,
+                "MBR entry {index} ends at LBA {end_lba}, beyond the {total_lba}-sector container"
+            ),
+            Self::MbrOverlappingEntries { first, second } => {
+                write!(f, "MBR entries {first} and {second} overlap")
+            }
             Self::ExtendedChainStartZero => {
                 write!(f, "extended partition chain starts at LBA 0")
             }
@@ -117,6 +154,13 @@ impl fmt::Display for TableError {
             Self::ExtendedEntryZeroLength { lba } => write!(
                 f,
                 "extended entry at LBA {lba} declares a type but no sectors"
+            ),
+            Self::ExtendedLogicalOverlap { first, second } => {
+                write!(f, "logical partitions {first} and {second} overlap")
+            }
+            Self::ExtendedEbrOverlap { ebr_lba, logical } => write!(
+                f,
+                "logical partition {logical} overlaps the EBR sector at LBA {ebr_lba}"
             ),
             Self::ExtendedChainTooLong { max } => {
                 write!(f, "extended partition chain exceeds {max} entries")

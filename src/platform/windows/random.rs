@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::path::Path;
 
 use crate::platform::{PlatformError, PlatformResult};
 
@@ -34,10 +35,12 @@ pub fn bytes(len: usize) -> PlatformResult<Vec<u8>> {
         )
     };
     if status != STATUS_SUCCESS {
-        return Err(PlatformError::Io {
-            path: "BCryptGenRandom".to_owned(),
-            message: io::Error::from_raw_os_error(status).to_string(),
-        });
+        let error = io::Error::from_raw_os_error(status);
+        return Err(PlatformError::io_with_kind(
+            Path::new("BCryptGenRandom"),
+            error.kind(),
+            error,
+        ));
     }
     Ok(buffer)
 }

@@ -14,8 +14,13 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::LOSETUP_STEP;
 
 use super::LinuxPlatform;
-use super::blkdev::{block_identity, block_view_writable};
-use super::procfs::{other_mountinfo, own_mountinfo, unescape_mount};
+use super::blkdev::{
+    KernelPartitionEntry, block_identity, block_view_writable, kernel_partition_entries,
+    kernel_partition_number, partition_below_disk, rdev_sysfs_node, verified_partition_at_rdev,
+};
+use super::procfs::{
+    other_mountinfo, own_mountinfo, read_mounts, read_swap_sources, unescape_mount,
+};
 use super::target::file_fingerprint;
 use super::tools;
 use crate::platform::{
@@ -36,6 +41,14 @@ impl MountControl for LinuxPlatform {
         mount_facts(path)
     }
 
+    fn verify_online_mount_device(
+        &self,
+        facts: &MountFacts,
+        disk_rdev: Option<u64>,
+    ) -> PlatformResult<()> {
+        verify_online_mount_device(facts, disk_rdev)
+    }
+
     fn partition_mount(&self, disk: &Path, partition: u32) -> PlatformResult<PartitionMount> {
         partition_mount(disk, partition)
     }
@@ -53,6 +66,18 @@ impl MountControl for LinuxPlatform {
         expected: Fingerprint,
     ) -> PlatformResult<()> {
         resize_partition_live(disk, partition, start_bytes, len_bytes, expected)
+    }
+
+    fn kernel_partition(&self, disk: &Path, partition: u32) -> PlatformResult<Option<(u64, u64)>> {
+        kernel_partition(disk, partition)
+    }
+
+    fn kernel_partitions(&self, disk: &Path) -> PlatformResult<Vec<u32>> {
+        kernel_partitions_at(
+            Path::new(super::blkdev::SYSFS),
+            Path::new(super::blkdev::PROC_PARTITIONS),
+            disk,
+        )
     }
 
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
@@ -88,25 +113,210 @@ impl MountControl for LinuxPlatform {
         Ok(LoopBinding::new(device))
     }
 
-    fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
-        let name = disk
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
-        let candidate = if name.ends_with(|ch: char| ch.is_ascii_digit()) {
-            disk.with_file_name(format!("{name}p{number}"))
-        } else {
-            disk.with_file_name(format!("{name}{number}"))
-        };
-        if candidate.exists() {
-            Ok(candidate)
-        } else {
-            Err(PlatformError::not_applicable(format!(
-                "partition {number} of {} has no device node",
-                disk.display()
-            )))
-        }
+    fn verify_loop_binding(
+        &self,
+        binding: &LoopBinding,
+        target: &Path,
+        expected_target: Fingerprint,
+        offset: u64,
+        len: u64,
+    ) -> PlatformResult<()> {
+        verify_loop_binding(binding, target, expected_target, offset, len)
     }
+
+    fn open_verified_partition(
+        &self,
+        disk: &Path,
+        expected_disk_rdev: Option<u64>,
+        partition: u32,
+        start: u64,
+        len: u64,
+    ) -> PlatformResult<PathBuf> {
+        open_verified_partition(disk, expected_disk_rdev, partition, start, len)
+    }
+
+    fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+        let candidate = partition_node_path(disk, number)?;
+        std::fs::metadata(&candidate).map_err(|error| PlatformError::io(&candidate, error))?;
+        Ok(candidate)
+    }
+}
+
+/// 校验 loop 的活动映射与已打开节点，而不是只看 losetup 报告的路径。
+fn verify_loop_binding(
+    binding: &LoopBinding,
+    target: &Path,
+    expected_target: Fingerprint,
+    offset: u64,
+    len: u64,
+) -> PlatformResult<()> {
+    let node = binding.device();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(node)
+        .map_err(|error| PlatformError::io(node, error))?;
+    let node_metadata = file
+        .metadata()
+        .map_err(|error| PlatformError::io(node, error))?;
+    if !node_metadata.file_type().is_block_device() {
+        return Err(PlatformError::parse(format!(
+            "{} is not the loop block device that was bound",
+            node.display()
+        )));
+    }
+    let status = super::occupancy::loop_status64(&file, node)
+        .map_err(|error| PlatformError::io(node, error))?
+        .map_err(|()| {
+            PlatformError::parse(format!(
+                "{} is no longer bound to a backing file",
+                node.display()
+            ))
+        })?;
+    let backing_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(target)
+        .map_err(|error| PlatformError::io(target, error))?;
+    let backing = backing_file
+        .metadata()
+        .map_err(|error| PlatformError::io(target, error))?;
+    if !backing.is_file()
+        || !loop_backing_matches(
+            status.lo_device,
+            status.lo_inode,
+            backing.dev(),
+            backing.ino(),
+        )
+        || !expected_target.accepts(Some(file_fingerprint(&backing)))
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is not bound to the authorized target file object {}",
+            node.display(),
+            target.display()
+        )));
+    }
+    verify_loop_range(node, status.lo_offset, status.lo_sizelimit, offset, len)?;
+    // 注意：`lo_rdevice` 属于 backing 来源，不是 loop 节点的 `st_rdev`，不能
+    // 在这里拿它和节点设备号比较。节点自身已由上面的打开句柄 fstat 证明。
+    // 以节点 fd 的 rdev 再定位 sysfs，确认它确实是 loop 整盘而非同名分区。
+    let directory = rdev_sysfs_node(Path::new(super::blkdev::SYSFS), node_metadata.rdev())
+        .map_err(|error| PlatformError::io(node, error))?;
+    if kernel_partition_number(&directory)
+        .map_err(|error| PlatformError::io(&directory, error))?
+        .is_some()
+    {
+        return Err(PlatformError::parse(format!(
+            "{} resolves to a partition, not the bound loop device",
+            node.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 活动映射的 backing 必须与目标文件 fstat 的 `(st_dev, st_ino)` 完全一致。
+fn loop_backing_matches(
+    mapped_dev: u64,
+    mapped_inode: u64,
+    target_dev: u64,
+    target_inode: u64,
+) -> bool {
+    mapped_dev == target_dev && mapped_inode == target_inode
+}
+
+/// loop 的 offset/sizelimit 必须精确等于授权区间；`sizelimit=0` 不表示通配。
+fn verify_loop_range(
+    node: &Path,
+    observed_offset: u64,
+    observed_len: u64,
+    offset: u64,
+    len: u64,
+) -> PlatformResult<()> {
+    if observed_offset == offset && observed_len == len {
+        return Ok(());
+    }
+    Err(PlatformError::parse(format!(
+        "{} maps offset {observed_offset} size {observed_len}, not the authorized offset {offset} size {len}",
+        node.display()
+    )))
+}
+
+/// 打开实际分区节点，以 fd rdev 和 sysfs 几何证明它属于授权 disk/partition。
+fn open_verified_partition(
+    disk: &Path,
+    expected_disk_rdev: Option<u64>,
+    partition: u32,
+    start: u64,
+    len: u64,
+) -> PlatformResult<PathBuf> {
+    let disk_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(disk)
+        .map_err(|error| PlatformError::io(disk, error))?;
+    let disk_metadata = disk_file
+        .metadata()
+        .map_err(|error| PlatformError::io(disk, error))?;
+    if !disk_metadata.file_type().is_block_device()
+        || expected_disk_rdev.is_some_and(|rdev| rdev != disk_metadata.rdev())
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is not the same authorized whole-disk device that passed the write gate",
+            disk.display()
+        )));
+    }
+    if expected_disk_rdev.is_none() {
+        return Err(PlatformError::not_supported(
+            "the opened whole-disk handle provides no rdev; refusing to bind a content partition",
+        ));
+    }
+    let disk_directory = rdev_sysfs_node(Path::new(super::blkdev::SYSFS), disk_metadata.rdev())
+        .map_err(|error| PlatformError::io(disk, error))?;
+    if kernel_partition_number(&disk_directory)
+        .map_err(|error| PlatformError::io(&disk_directory, error))?
+        .is_some()
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is a partition, not the authorized whole disk",
+            disk.display()
+        )));
+    }
+
+    let candidate = partition_node_path(disk, partition)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&candidate)
+        .map_err(|error| PlatformError::io(&candidate, error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| PlatformError::io(&candidate, error))?;
+    if !metadata.file_type().is_block_device() {
+        return Err(PlatformError::parse(format!(
+            "{} is not a block-device partition node",
+            candidate.display()
+        )));
+    }
+    let facts = verified_partition_at_rdev(Path::new(super::blkdev::SYSFS), metadata.rdev())
+        .map_err(|error| PlatformError::io(&candidate, error))?;
+    if facts.number != partition
+        || !partition_below_disk(&disk_directory, &facts)
+        || facts.start_bytes != start
+        || facts.len_bytes != len
+    {
+        return Err(PlatformError::parse(format!(
+            "{} resolves to partition #{} at {}+{}, not authorized #{} at {}+{} on {}",
+            candidate.display(),
+            facts.number,
+            facts.start_bytes,
+            facts.len_bytes,
+            partition,
+            start,
+            len,
+            disk.display()
+        )));
+    }
+    Ok(candidate)
 }
 
 impl Drop for LoopBinding {
@@ -122,17 +332,13 @@ impl Drop for LoopBinding {
 
 /// 把一个路径反查成挂载事实：挂载点必须唯一，挂载源必须是分区，且能映射到单块整盘。
 fn mount_facts(path: &Path) -> PlatformResult<MountFacts> {
-    let mounts = std::fs::read_to_string("/proc/self/mounts")
+    let mounts = read_mounts(Path::new("/proc/self/mounts"))
         .map_err(|error| PlatformError::io(Path::new("/proc/self/mounts"), error))?;
     let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut sources: Vec<String> = mounts
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let source = fields.next()?;
-            let target = fields.next()?;
-            (Path::new(&unescape_mount(target)) == wanted.as_path()).then(|| unescape_mount(source))
-        })
+        .into_iter()
+        .filter(|(_, target)| target == &wanted)
+        .map(|(source, _)| unescape_mount(&source))
         .collect();
     match sources.len() {
         0 => return Ok(MountFacts::NotMounted),
@@ -191,51 +397,365 @@ fn mount_facts(path: &Path) -> PlatformResult<MountFacts> {
     })
 }
 
-/// 目标分区的设备号（major, minor）；设备节点不存在时按"不适用"返回。
+/// 在线挂载的最小设备绑定：mountinfo 的设备号必须等于来源节点当前的 `st_rdev`，
+/// 来源 rdev 还必须是计划分区，且其父目录是已打开整盘的 sysfs 节点。
+fn verify_online_mount_device(facts: &MountFacts, disk_rdev: Option<u64>) -> PlatformResult<()> {
+    let MountFacts::Mounted {
+        mount_point,
+        device,
+        disk: disk_path,
+        partition,
+    } = facts
+    else {
+        return Ok(());
+    };
+    let mount_dev = mountinfo_device(mount_point)?;
+    let source_metadata = std::fs::metadata(device).map_err(|error| {
+        PlatformError::io(
+            device,
+            error_with_context(
+                error,
+                format!(
+                    "cannot stat the online filesystem source {}",
+                    device.display()
+                ),
+            ),
+        )
+    })?;
+    if !source_metadata.file_type().is_block_device() {
+        return Err(PlatformError::parse(format!(
+            "online filesystem source {} is not a block device",
+            device.display()
+        )));
+    }
+    let source_rdev = source_metadata.rdev();
+    ensure_mount_source_dev(mount_dev, source_rdev).map_err(|why| {
+        PlatformError::parse(format!(
+            "mountinfo source mismatch at {} for {}: {why}",
+            mount_point.display(),
+            device.display()
+        ))
+    })?;
+    let disk_rdev = disk_rdev.ok_or_else(|| {
+        PlatformError::parse(format!(
+            "the opened whole disk {} provides no rdev; cannot bind the online mount",
+            disk_path.display()
+        ))
+    })?;
+    verify_sysfs_partition_parent(
+        Path::new(super::blkdev::SYSFS),
+        source_rdev,
+        disk_rdev,
+        *partition,
+    )
+}
+
+fn error_with_context(error: io::Error, context: String) -> io::Error {
+    io::Error::new(error.kind(), format!("{context}: {error}"))
+}
+
+fn ensure_mount_source_dev(mount_dev: (u64, u64), source_rdev: u64) -> Result<(), String> {
+    let source_dev = (
+        u64::from(libc::major(source_rdev)),
+        u64::from(libc::minor(source_rdev)),
+    );
+    if source_dev == mount_dev {
+        return Ok(());
+    }
+    Err(format!(
+        "mountinfo reports {}:{} but the source node is {}:{}; refusing a replaced source node",
+        mount_dev.0, mount_dev.1, source_dev.0, source_dev.1
+    ))
+}
+
+/// 本命名空间中同一点必须恰有一条 mountinfo 记录；重复或缺失都不能任选一条继续。
+fn mountinfo_device(wanted: &Path) -> PlatformResult<(u64, u64)> {
+    unique_mount_device(own_mountinfo()?, wanted)
+}
+
+fn unique_mount_device(
+    entries: Vec<super::procfs::MountEntry>,
+    wanted: &Path,
+) -> PlatformResult<(u64, u64)> {
+    let mut matches = entries
+        .into_iter()
+        .filter(|(_, mount_point)| mount_point == wanted)
+        .map(|(device, _)| device);
+    let Some(device) = matches.next() else {
+        return Err(PlatformError::parse(format!(
+            "mountinfo no longer has a unique record at {}",
+            wanted.display()
+        )));
+    };
+    if matches.next().is_some() {
+        return Err(PlatformError::parse(format!(
+            "mountinfo has multiple records at {}",
+            wanted.display()
+        )));
+    }
+    Ok(device)
+}
+
+/// 来源 rdev 必须对应计划分区，且其父目录必须是已打开整盘 rdev 对应的目录。
+fn verify_sysfs_partition_parent(
+    sysfs: &Path,
+    source_rdev: u64,
+    disk_rdev: u64,
+    partition: u32,
+) -> PlatformResult<()> {
+    let source = rdev_sysfs_node(sysfs, source_rdev).map_err(|error| {
+        PlatformError::io(
+            Path::new(sysfs),
+            error_with_context(error, "cannot resolve the online mount source".to_owned()),
+        )
+    })?;
+    let number = kernel_partition_number(&source).map_err(|error| {
+        PlatformError::io(
+            &source,
+            error_with_context(error, "cannot read the online source partition".to_owned()),
+        )
+    })?;
+    let Some(number) = number else {
+        return Err(PlatformError::parse(format!(
+            "{} is a whole disk, not mounted partition #{partition}",
+            source.display()
+        )));
+    };
+    if number != partition {
+        return Err(PlatformError::parse(format!(
+            "mountinfo source resolves to partition #{number}, not planned #{partition}"
+        )));
+    }
+    let parent = source.parent().ok_or_else(|| {
+        PlatformError::parse(format!(
+            "{} has no parent whole-disk directory",
+            source.display()
+        ))
+    })?;
+    let disk = rdev_sysfs_node(sysfs, disk_rdev).map_err(|error| {
+        PlatformError::io(
+            Path::new(sysfs),
+            error_with_context(error, "cannot resolve the opened whole disk".to_owned()),
+        )
+    })?;
+    if parent != disk {
+        return Err(PlatformError::parse(format!(
+            "mountinfo source {source:?} does not belong to the opened whole disk {disk:?}"
+        )));
+    }
+    if kernel_partition_number(&disk)
+        .map_err(|error| PlatformError::io(&disk, error))?
+        .is_some()
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is a partition, not a whole disk",
+            disk.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 整盘设备节点对应的分区节点路径；名称规则同时覆盖 `sda1` 与 `nvme0n1p1`。
+fn partition_node_path(disk: &Path, number: u32) -> PlatformResult<PathBuf> {
+    let name = disk
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
+    Ok(if name.ends_with(|ch: char| ch.is_ascii_digit()) {
+        disk.with_file_name(format!("{name}p{number}"))
+    } else {
+        disk.with_file_name(format!("{name}{number}"))
+    })
+}
+
+/// 内核 sysfs 中当前分区的起点与长度（字节）；完整扫描后没有该号码才返回 `None`。
+fn kernel_partition(disk: &Path, partition: u32) -> PlatformResult<Option<(u64, u64)>> {
+    let sysfs = Path::new(super::blkdev::SYSFS);
+    let proc_partitions = Path::new(super::blkdev::PROC_PARTITIONS);
+    let directory = kernel_disk_directory(sysfs, disk)?;
+    kernel_partition_in(proc_partitions, &directory, partition)
+}
+
+/// 在已定位整盘目录中读取一个分区的几何；测试可直接注入临时 sysfs/proc 根。
+fn kernel_partition_in(
+    proc_partitions: &Path,
+    directory: &Path,
+    partition: u32,
+) -> PlatformResult<Option<(u64, u64)>> {
+    let children = kernel_partition_directories(proc_partitions, directory)?;
+    let Some(child) = children.into_iter().find(|child| child.number == partition) else {
+        return Ok(None);
+    };
+    let read = |field: &str| {
+        let path = child.directory.join(field);
+        std::fs::read_to_string(&path)
+            .map_err(|error| PlatformError::io(&path, error))?
+            .trim()
+            .parse::<u64>()
+            .map_err(|error| PlatformError::parse(format!("{}: {error}", path.display())))
+    };
+    let start = read("start")?;
+    let sectors = read("size")?;
+    Ok(Some((
+        start
+            .checked_mul(512)
+            .ok_or_else(|| PlatformError::parse("the kernel partition start overflows bytes"))?,
+        sectors
+            .checked_mul(512)
+            .ok_or_else(|| PlatformError::parse("the kernel partition length overflows bytes"))?,
+    )))
+}
+
+/// 按整盘 rdev 定位 sysfs 目录，拒绝把分区节点当整盘枚举。
+fn kernel_disk_directory(sysfs: &Path, disk: &Path) -> PlatformResult<PathBuf> {
+    let metadata = std::fs::metadata(disk).map_err(|error| PlatformError::io(disk, error))?;
+    if !metadata.file_type().is_block_device() {
+        return Err(PlatformError::not_applicable(format!(
+            "{} is not a block device; it has no kernel child partitions",
+            disk.display()
+        )));
+    }
+    let directory =
+        rdev_sysfs_node(sysfs, metadata.rdev()).map_err(|error| PlatformError::io(sysfs, error))?;
+    if kernel_partition_number(&directory)
+        .map_err(|error| PlatformError::io(&directory, error))?
+        .is_some()
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is a partition, not a whole disk",
+            disk.display()
+        )));
+    }
+    Ok(directory)
+}
+
+/// 枚举整盘 sysfs 目录下的直接内核分区号。
+fn kernel_partitions_at(
+    sysfs: &Path,
+    proc_partitions: &Path,
+    disk: &Path,
+) -> PlatformResult<Vec<u32>> {
+    let directory = kernel_disk_directory(sysfs, disk)?;
+    kernel_partitions_in(proc_partitions, &directory)
+}
+
+/// 读取已定位整盘目录的直接子分区；测试可用临时 proc/sysfs 根注入完整拓扑。
+fn kernel_partitions_in(proc_partitions: &Path, directory: &Path) -> PlatformResult<Vec<u32>> {
+    let mut numbers: Vec<u32> = kernel_partition_directories(proc_partitions, directory)?
+        .into_iter()
+        .map(|child| child.number)
+        .collect();
+    numbers.sort_unstable();
+    // 不去重：同一 sysfs 中若出现重复号码，上层必须把它视为拓扑异常，而不是
+    // 在这里静默合并成一个“完整分区集合”。
+    Ok(numbers)
+}
+
+/// 完整扫描直接子目录并返回分区号与 sysfs 路径。
+fn kernel_partition_directories(
+    proc_partitions: &Path,
+    directory: &Path,
+) -> PlatformResult<Vec<KernelPartitionEntry>> {
+    kernel_partition_entries(proc_partitions, directory)
+        .map_err(|error| PlatformError::io(directory, error))
+}
+
+/// 目标分区的设备号（major, minor）。
+///
+/// `/dev` 节点缺失时，sysfs 的 `dev` 文件仍由内核提供同一设备号；两份来源都
+/// 不可读才是探测失败。不能用节点路径或 `/proc` 来源文本猜测设备是否空闲。
 fn partition_dev_no(disk: &Path, partition: u32) -> PlatformResult<(u64, u64)> {
-    let node = LinuxPlatform.partition_device(disk, partition)?;
-    let metadata = std::fs::metadata(&node).map_err(|error| PlatformError::io(&node, error))?;
-    let rdev = metadata.rdev();
-    Ok((u64::from(libc::major(rdev)), u64::from(libc::minor(rdev))))
+    match LinuxPlatform.partition_device(disk, partition) {
+        Ok(node) => {
+            let metadata =
+                std::fs::metadata(&node).map_err(|error| PlatformError::io(&node, error))?;
+            let rdev = metadata.rdev();
+            Ok((u64::from(libc::major(rdev)), u64::from(libc::minor(rdev))))
+        }
+        Err(error) if error.kind() == Some(io::ErrorKind::NotFound) => {
+            let name = disk
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
+            let node = partition_node_path(disk, partition)?;
+            let partition_name = node
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| PlatformError::parse("partition device path has no name"))?;
+            let sysfs = Path::new(super::blkdev::SYSFS)
+                .join("class/block")
+                .join(name)
+                .join(partition_name)
+                .join("dev");
+            let text = std::fs::read_to_string(&sysfs)
+                .map_err(|error| PlatformError::io(&sysfs, error))?;
+            let (major, minor) = text.trim().split_once(':').ok_or_else(|| {
+                PlatformError::parse(format!("{} has an invalid device number", sysfs.display()))
+            })?;
+            let major = major.parse().map_err(|_| {
+                PlatformError::parse(format!("{} has an invalid major number", sysfs.display()))
+            })?;
+            let minor = minor.parse().map_err(|_| {
+                PlatformError::parse(format!("{} has an invalid minor number", sysfs.display()))
+            })?;
+            Ok((major, minor))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// 分区在全部可读挂载命名空间里的使用情况。
 fn partition_mount(disk: &Path, partition: u32) -> PlatformResult<PartitionMount> {
     let target = partition_dev_no(disk, partition)?;
-    let own: Vec<PathBuf> = own_mountinfo()?
+    let own = own_mountinfo()?;
+    let other = other_mountinfo()?;
+    classify_partition_mount(target, own, other)
+}
+
+/// 合并全部命名空间的同一设备挂载事实；`other` 已完整读取，任何 Err 都在调用方
+/// 先向上传播，不能被本命名空间的 `Here` 掩盖。
+fn classify_partition_mount(
+    target: (u64, u64),
+    own: Vec<super::procfs::MountEntry>,
+    other: Vec<super::procfs::NamespaceMounts>,
+) -> PlatformResult<PartitionMount> {
+    let own: Vec<PathBuf> = own
         .into_iter()
         .filter(|(dev, _)| *dev == target)
         .map(|(_, mount_point)| mount_point)
         .collect();
-    match own.len() {
-        1 => {
-            return Ok(PartitionMount::Here {
-                mount_point: own.into_iter().next().expect("长度为一"),
-            });
-        }
-        n if n > 1 => return Ok(PartitionMount::Ambiguous),
-        _ => {}
+    if own.len() > 1 {
+        return Ok(PartitionMount::Ambiguous);
     }
-    for (pid, entries) in other_mountinfo()? {
+    // 同一分区可以同时出现在本命名空间和其他命名空间；只要别处也挂载，
+    // 在线路径就不能把它当成本命名空间独占。
+    for (pid, entries) in other {
         if let Some((_, mount_point)) = entries.into_iter().find(|(dev, _)| *dev == target) {
             return Ok(PartitionMount::Elsewhere { mount_point, pid });
         }
     }
-    Ok(PartitionMount::NotMounted)
+    match own.len() {
+        1 => Ok(PartitionMount::Here {
+            mount_point: own.into_iter().next().expect("长度为一"),
+        }),
+        _ => Ok(PartitionMount::NotMounted),
+    }
 }
 
 /// 分区是否是活动 swap 区域；读不出的条目按环境故障上抛，不折叠成"没有"。
 fn swap_active(disk: &Path, partition: u32) -> PlatformResult<bool> {
     let target = partition_dev_no(disk, partition)?;
-    let text = std::fs::read_to_string("/proc/swaps")
+    let sources = read_swap_sources(Path::new("/proc/swaps"))
         .map_err(|error| PlatformError::io(Path::new("/proc/swaps"), error))?;
-    for line in text.lines().skip(1) {
-        let Some(source) = line.split_whitespace().next() else {
+    for escaped in sources {
+        let source = unescape_mount(&escaped);
+        let path = Path::new(&source);
+        if !path.is_absolute() {
             continue;
-        };
-        let metadata = std::fs::metadata(source).map_err(|error| {
+        }
+        let metadata = std::fs::metadata(path).map_err(|error| {
             PlatformError::io(
-                Path::new(source),
+                path,
                 io::Error::new(
                     error.kind(),
                     format!("cannot resolve the /proc/swaps entry {source}: {error}"),
@@ -300,7 +820,7 @@ fn resize_partition_live(
         .metadata()
         .map_err(|error| PlatformError::io(disk, error))?;
     let fingerprint = if metadata.file_type().is_block_device() {
-        block_identity(disk, &metadata)?
+        block_identity(&metadata)
     } else {
         file_fingerprint(&metadata)
     };
@@ -333,5 +853,301 @@ fn resize_partition_live(
             "the kernel refuses a live partition resize without CAP_SYS_ADMIN: {error}"
         ))),
         _ => Err(PlatformError::io(disk, error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::linux::testutil::temporary_root;
+
+    #[test]
+    fn another_namespace_mount_is_not_hidden_by_a_here_mount() {
+        let dev = (8, 1);
+        let own = vec![(dev, PathBuf::from("/mnt/own"))];
+        let other = vec![(Some(4242), vec![(dev, PathBuf::from("/mnt/other"))])];
+        let observed = classify_partition_mount(dev, own, other).expect("事实可分类");
+        assert_eq!(
+            observed,
+            PartitionMount::Elsewhere {
+                mount_point: PathBuf::from("/mnt/other"),
+                pid: Some(4242),
+            }
+        );
+
+        let own = vec![(dev, PathBuf::from("/mnt/own"))];
+        let observed = classify_partition_mount(dev, own, Vec::new()).expect("事实可分类");
+        assert_eq!(
+            observed,
+            PartitionMount::Here {
+                mount_point: PathBuf::from("/mnt/own"),
+            }
+        );
+    }
+
+    #[test]
+    fn namespace_identity_separates_elsewhere_pid_from_own_here() {
+        let root = temporary_root("partition-mnt-ns");
+        let proc_root = root.join("proc");
+        let self_ns = proc_root.join("self/ns/mnt");
+        std::fs::create_dir_all(self_ns.parent().expect("ns 父目录")).expect("self ns 可建");
+        std::fs::write(&self_ns, b"same namespace").expect("self ns 可写");
+        std::fs::write(
+            proc_root.join("self/status"),
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+        )
+        .expect("self status 可写");
+        std::fs::write(
+            proc_root.join("mounts"),
+            "proc /proc proc rw,hidepid=0 0 0\n",
+        )
+        .expect("proc mounts 可写");
+
+        let same = proc_root.join("243");
+        let same_ns = same.join("ns/mnt");
+        std::fs::create_dir_all(same_ns.parent().expect("ns 父目录")).expect("pid ns 可建");
+        std::fs::hard_link(&self_ns, same_ns).expect("硬链接表示同一 ns inode");
+        std::fs::write(
+            same.join("mountinfo"),
+            "36 35 8:1 / /mnt/own rw - ext4 /dev/sda1 rw\n",
+        )
+        .expect("同 ns mountinfo 可写");
+
+        let other = proc_root.join("4242");
+        let other_ns = other.join("ns/mnt");
+        std::fs::create_dir_all(other_ns.parent().expect("ns 父目录")).expect("pid ns 可建");
+        std::fs::write(other_ns, b"other namespace").expect("不同 inode 表示另一 ns");
+        std::fs::write(
+            other.join("mountinfo"),
+            "36 35 8:1 / /mnt/other rw - ext4 /dev/sda1 rw\n",
+        )
+        .expect("other mountinfo 可写");
+
+        let own = || vec![((8, 1), PathBuf::from("/mnt/own"))];
+        let scanned =
+            super::super::procfs::other_mountinfo_at(&proc_root, 1).expect("跨 ns 扫描应成功");
+        let observed = classify_partition_mount((8, 1), own(), scanned).expect("分类应成功");
+        assert_eq!(
+            observed,
+            PartitionMount::Elsewhere {
+                mount_point: PathBuf::from("/mnt/other"),
+                pid: Some(4242),
+            }
+        );
+
+        std::fs::remove_dir_all(&other).expect("移除另一 ns 进程");
+        let scanned =
+            super::super::procfs::other_mountinfo_at(&proc_root, 1).expect("同 ns 扫描应成功");
+        assert!(scanned.is_empty(), "同 ns 的 pid 不应进入 other");
+        let observed = classify_partition_mount((8, 1), own(), scanned).expect("分类应成功");
+        assert_eq!(
+            observed,
+            PartitionMount::Here {
+                mount_point: PathBuf::from("/mnt/own"),
+            }
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn kernel_partition_enumeration_requires_readable_child_numbers() {
+        let root = temporary_root("kernel-partitions");
+        let disk = root.join("sda");
+        std::fs::create_dir_all(&disk).expect("整盘目录可建立");
+        std::fs::write(disk.join("dev"), b"8:0\n").expect("普通属性文件可写");
+        for (name, number) in [("sda1", "1"), ("sda2", "2")] {
+            let child = disk.join(name);
+            std::fs::create_dir_all(child.join("holders")).expect("子分区目录可建立");
+            std::fs::write(child.join("dev"), format!("8:{number}\n")).expect("dev 可写");
+            std::fs::write(child.join("partition"), format!("{number}\n")).expect("分区号可写");
+        }
+        let device = disk.join("device");
+        std::fs::create_dir_all(&device).expect("普通 device 子目录可建立");
+        let proc = root.join("partitions");
+        std::fs::write(
+            &proc,
+            "major minor  #blocks  name\n8 0 1000 sda\n8 1 1000 sda1\n8 2 1000 sda2\n",
+        )
+        .expect("proc 分区表可写");
+
+        let numbers = kernel_partitions_in(&proc, &disk).expect("完整拓扑可读");
+        assert_eq!(numbers, vec![1, 2]);
+
+        std::fs::remove_file(disk.join("sda2/partition")).expect("模拟 device_del 先删属性");
+        let error = kernel_partitions_in(&proc, &disk)
+            .expect_err("proc 在册候选丢失 partition 必须使枚举失败");
+        assert!(
+            error.to_string().contains("registered kernel partition"),
+            "{error}"
+        );
+        std::fs::write(disk.join("sda2/partition"), b"2\n").expect("恢复分区属性");
+
+        std::fs::write(disk.join("sda2/partition"), b"broken\n").expect("破坏分区号");
+        assert!(
+            kernel_partitions_in(&proc, &disk).is_err(),
+            "任一直接子项无法确认时不能声称枚举完整"
+        );
+
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn kernel_partition_geometry_uses_the_same_complete_enumeration() {
+        let root = temporary_root("kernel-partition-geometry");
+        let disk = root.join("sda");
+        let child = disk.join("sda1");
+        std::fs::create_dir_all(&child).expect("分区目录可建立");
+        std::fs::write(child.join("dev"), b"8:1\n").expect("dev 可写");
+        std::fs::write(child.join("partition"), b"1\n").expect("partition 可写");
+        std::fs::write(child.join("start"), b"2048\n").expect("start 可写");
+        std::fs::write(child.join("size"), b"4096\n").expect("size 可写");
+        let proc = root.join("partitions");
+        std::fs::write(
+            &proc,
+            "major minor #blocks name\n8 0 1000 sda\n8 1 1000 sda1\n",
+        )
+        .expect("proc 可写");
+
+        assert_eq!(
+            kernel_partition_in(&proc, &disk, 1).expect("几何可读"),
+            Some((2048 * 512, 4096 * 512))
+        );
+        assert_eq!(
+            kernel_partition_in(&proc, &disk, 2).expect("完整扫描后无 2 号"),
+            None
+        );
+
+        std::fs::remove_file(child.join("partition")).expect("在册分区先丢属性");
+        assert!(
+            kernel_partition_in(&proc, &disk, 1).is_err(),
+            "在册候选不可确认时不能返回 None"
+        );
+        assert!(
+            kernel_partition_in(&proc, &disk, 2).is_err(),
+            "查询不存在的号码也必须先保证全集完整"
+        );
+
+        std::fs::remove_file(child.join("dev")).expect("继续完成设备移除");
+        std::fs::write(&proc, "major minor #blocks name\n8 0 1000 sda\n")
+            .expect("proc 已摘除该分区");
+        assert_eq!(
+            kernel_partition_in(&proc, &disk, 1).expect("残影省略后无此号码"),
+            None
+        );
+
+        std::fs::write(&proc, "malformed\n").expect("破坏整张 proc 表");
+        assert!(
+            kernel_partition_in(&proc, &disk, 1).is_err(),
+            "proc 解析失败不能被当成无分区"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn duplicate_kernel_partition_numbers_are_not_silently_merged() {
+        let root = temporary_root("kernel-partition-duplicates");
+        let disk = root.join("sda");
+        for (index, name) in ["sda1", "sda-copy"].into_iter().enumerate() {
+            let child = disk.join(name);
+            std::fs::create_dir_all(&child).expect("子目录可建立");
+            std::fs::write(child.join("dev"), format!("8:{}\n", index + 1))
+                .expect("块设备候选 dev 可写");
+            std::fs::write(child.join("partition"), b"1\n").expect("重复分区号可写");
+        }
+        let proc = root.join("partitions");
+        std::fs::write(
+            &proc,
+            "major minor #blocks name\n8 0 1000 sda\n8 1 1000 sda1\n8 2 1000 sda-copy\n",
+        )
+        .expect("proc 分区表可写");
+        let numbers = kernel_partitions_in(&proc, &disk).expect("目录与号码可读");
+        assert_eq!(numbers, vec![1, 1], "重复必须保留给上层判 Unknown");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    fn rdev(major: u64, minor: u64) -> u64 {
+        // Linux new_encode_dev 的逆向编码；测试只构造少量常见主/次设备号。
+        ((major & 0x0000_0fff) << 8)
+            | ((major & 0xffff_f000) << 32)
+            | (minor & 0xff)
+            | ((minor & 0xffff_ff00) << 12)
+    }
+
+    #[test]
+    fn mountinfo_requires_exactly_one_record_for_the_wanted_mount_point() {
+        let root = temporary_root("mountinfo");
+        let info = root.join("mountinfo");
+        let line = |mount_point: &str, dev: &str| {
+            format!("36 35 {dev} / {mount_point} rw - ext4 /dev/sda1 rw\n")
+        };
+        std::fs::write(
+            &info,
+            format!("{}\n{}", line("/mnt/data", "8:1"), line("/other", "8:2")),
+        )
+        .expect("mountinfo");
+        let entries = super::super::procfs::read_mountinfo(&info).expect("mountinfo 可解析");
+        assert_eq!(
+            unique_mount_device(entries, Path::new("/mnt/data")).expect("唯一记录"),
+            (8, 1)
+        );
+        ensure_mount_source_dev((8, 1), rdev(8, 1)).expect("dev_t 与来源 rdev 一致");
+        let mismatch = ensure_mount_source_dev((8, 1), rdev(8, 2))
+            .expect_err("来源路径若已指向另一设备必须拒绝");
+        assert!(mismatch.contains("replaced source node"), "{mismatch}");
+        std::fs::write(
+            &info,
+            format!("{}\n{}", line("/mnt/data", "8:1"), line("/mnt/data", "8:1")),
+        )
+        .expect("重复挂载");
+        let entries = super::super::procfs::read_mountinfo(&info).expect("mountinfo 可解析");
+        assert!(unique_mount_device(entries.clone(), Path::new("/mnt/data")).is_err());
+        assert!(unique_mount_device(entries, Path::new("/missing")).is_err());
+        std::fs::remove_dir_all(root).expect("清理");
+    }
+
+    #[test]
+    fn sysfs_binding_accepts_only_the_matching_partition_and_opened_disk_parent() {
+        let root = temporary_root("sysfs");
+        let class = root.join("class/block");
+        let disk = class.join("sda");
+        let part = disk.join("sda1");
+        std::fs::create_dir_all(&part).expect("sysfs 拓扑");
+        std::fs::write(disk.join("dev"), "8:0\n").expect("disk dev");
+        std::fs::write(part.join("dev"), "8:1\n").expect("part dev");
+        std::fs::write(part.join("partition"), "1\n").expect("partition");
+        let by_dev = root.join("dev/block");
+        std::fs::create_dir_all(&by_dev).expect("dev links");
+        std::os::unix::fs::symlink(&disk, by_dev.join("8:0")).expect("disk dev link");
+        std::os::unix::fs::symlink(&part, by_dev.join("8:1")).expect("part dev link");
+        assert_eq!(
+            (
+                u64::from(libc::major(rdev(8, 1))),
+                u64::from(libc::minor(rdev(8, 1)))
+            ),
+            (8, 1)
+        );
+        verify_sysfs_partition_parent(&root, rdev(8, 1), rdev(8, 0), 1).expect("同盘1号分区应通过");
+        assert!(verify_sysfs_partition_parent(&root, rdev(8, 1), rdev(8, 0), 2).is_err());
+        assert!(verify_sysfs_partition_parent(&root, rdev(8, 1), rdev(8, 2), 1).is_err());
+        std::fs::remove_file(part.join("partition")).expect("删除分区属性");
+        assert!(verify_sysfs_partition_parent(&root, rdev(8, 1), rdev(8, 0), 1).is_err());
+        std::fs::remove_dir_all(root).expect("清理");
+    }
+
+    #[test]
+    fn loop_backing_identity_requires_both_device_and_inode() {
+        assert!(loop_backing_matches(8, 123, 8, 123));
+        assert!(!loop_backing_matches(8, 123, 8, 124));
+        assert!(!loop_backing_matches(8, 123, 9, 123));
+    }
+
+    #[test]
+    fn loop_range_check_rejects_backing_offset_and_size_mismatch() {
+        let node = Path::new("/dev/loop0");
+        assert!(verify_loop_range(node, 4096, 8192, 4096, 8192).is_ok());
+        // 绑定明确传了 sizelimit，就不能把 0 当作“沿用整文件”而接受。
+        assert!(verify_loop_range(node, 4096, 0, 4096, 8192).is_err());
+        assert!(verify_loop_range(node, 0, 8192, 4096, 8192).is_err());
+        assert!(verify_loop_range(node, 4096, 4096, 4096, 8192).is_err());
     }
 }

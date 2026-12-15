@@ -9,20 +9,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use diskedit::app::decide::plan::step::TableSegment;
-use diskedit::app::decide::{OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, confirm};
+use diskedit::app::decide::{
+    GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, WriteContext,
+    confirm,
+};
 use diskedit::app::execute::relocate;
 use diskedit::app::execute::table;
 use diskedit::app::execute::{ExecutionState, FailureKind};
-use diskedit::app::observe::TableFormat;
-use diskedit::app::observe::{PartitionUsageFacts, Probe};
+use diskedit::app::observe::{
+    Command, PartitionUsageFacts, Probe, Request, TableFormat, TargetSpec, capture_new,
+};
 use diskedit::platform::{
     LoopBinding, Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry,
     StateLock, TargetHandle, TargetKind, ToolRun,
 };
-use diskedit_core::evidence::{Generation, Observation, Source};
+use diskedit_core::evidence::{Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::Region;
-use diskedit_core::table::stamp::{stamp_regions, table_stamp};
+use diskedit_core::table::TableSnapshot;
+
+mod support;
 
 const SECTOR: u64 = 512;
 const TOTAL: u64 = 16 * SECTOR;
@@ -33,6 +39,7 @@ impl StateLock for Lock {}
 
 struct MemoryTarget {
     bytes: Arc<Mutex<Vec<u8>>>,
+    kind: TargetKind,
 }
 
 impl TargetHandle for MemoryTarget {
@@ -43,7 +50,7 @@ impl TargetHandle for MemoryTarget {
         self.bytes.lock().unwrap().len() as u64
     }
     fn kind(&self) -> TargetKind {
-        TargetKind::File
+        self.kind
     }
     fn sector_size(&self) -> Option<u64> {
         Some(SECTOR)
@@ -85,10 +92,15 @@ impl TargetHandle for MemoryTarget {
 
 struct Memory {
     bytes: Arc<Mutex<Vec<u8>>>,
+    kind: TargetKind,
     occupancy: Mutex<Occupancy>,
     content_occupancy: Mutex<Occupancy>,
     mount: Mutex<PartitionMount>,
     swap_active: AtomicBool,
+    kernel_numbers: Mutex<Option<Vec<u32>>>,
+    kernel_enumeration_error: AtomicBool,
+    kernel_geometry: Mutex<Option<(u64, u64)>>,
+    kernel_geometry_missing: AtomicBool,
     files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
 }
 
@@ -96,10 +108,15 @@ impl Memory {
     fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes: Arc::new(Mutex::new(bytes)),
+            kind: TargetKind::File,
             occupancy: Mutex::new(Occupancy::Idle),
             content_occupancy: Mutex::new(Occupancy::Idle),
             mount: Mutex::new(PartitionMount::NotMounted),
             swap_active: AtomicBool::new(false),
+            kernel_numbers: Mutex::new(None),
+            kernel_enumeration_error: AtomicBool::new(false),
+            kernel_geometry: Mutex::new(None),
+            kernel_geometry_missing: AtomicBool::new(false),
             files: Mutex::new(BTreeMap::new()),
         }
     }
@@ -116,6 +133,10 @@ impl Memory {
         self.swap_active.store(active, Ordering::SeqCst);
     }
 
+    fn as_block_device(&mut self) {
+        self.kind = TargetKind::BlockDevice;
+    }
+
     fn bytes(&self) -> Vec<u8> {
         self.bytes.lock().unwrap().clone()
     }
@@ -130,8 +151,12 @@ impl diskedit::platform::RecordStore for Memory {
         false
     }
 
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(Vec::new())
+    fn list_record_entries(
+        &self,
+        _root: &Path,
+        _name: &str,
+    ) -> PlatformResult<diskedit::platform::RecordListing> {
+        Ok(Vec::new().into())
     }
 
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
@@ -146,16 +171,6 @@ impl diskedit::platform::RecordStore for Memory {
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
-        Ok(())
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
         Ok(())
     }
 
@@ -208,6 +223,7 @@ impl diskedit::platform::TargetIo for Memory {
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         Ok(Box::new(MemoryTarget {
             bytes: Arc::clone(&self.bytes),
+            kind: self.kind,
         }))
     }
 
@@ -225,15 +241,15 @@ impl diskedit::platform::TargetIo for Memory {
     }
 
     fn path_kind(&self, _path: &Path) -> TargetKind {
-        TargetKind::File
+        self.kind
     }
 
     fn supports_writes(&self) -> bool {
         true
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        Ok(false)
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
@@ -282,6 +298,14 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn verify_online_mount_device(
+        &self,
+        _facts: &diskedit::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> PlatformResult<()> {
+        Ok(())
+    }
+
     fn partition_mount(&self, _disk: &Path, _partition: u32) -> PlatformResult<PartitionMount> {
         Ok(self.mount.lock().unwrap().clone())
     }
@@ -303,8 +327,66 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        if self.kernel_geometry_missing.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.kernel_geometry
+            .lock()
+            .unwrap()
+            .ok_or_else(|| PlatformError::not_supported("kernel geometry not injected"))
+            .map(Some)
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        if self.kernel_enumeration_error.load(Ordering::SeqCst) {
+            return Err(PlatformError::io(
+                Path::new("partition"),
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "partition attribute disappeared while the candidate directory remained",
+                ),
+            ));
+        }
+        self.kernel_numbers
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PlatformError::not_supported("kernel partition set not injected"))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: diskedit_core::fingerprint::Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "no loop verification in this test",
+        ))
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        _partition: u32,
+        _start: u64,
+        _len: u64,
+    ) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported(
+            "no partition verification in this test",
+        ))
     }
 
     fn partition_device(&self, _disk: &Path, number: u32) -> PlatformResult<PathBuf> {
@@ -344,13 +426,10 @@ fn initial_bytes() -> Vec<u8> {
     (0..TOTAL).map(|i| (i % 251) as u8 ^ 0x5a).collect()
 }
 
-fn stamp_of(bytes: &[u8]) -> [u8; 32] {
-    let parts: Vec<Vec<u8>> = stamp_regions(TOTAL, SECTOR)
-        .into_iter()
-        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
-        .collect();
-    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    table_stamp(&refs)
+fn stamp_of(bytes: &[u8]) -> TableSnapshot {
+    let regions = vec![Region::sized(0, SECTOR).expect("表区")];
+    let parts = [&bytes[..SECTOR as usize]];
+    TableSnapshot::from_parts(regions, &parts)
 }
 
 /// 一扇区的表写计划，携带给定的占用现场。
@@ -361,7 +440,7 @@ fn table_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::deci
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
-            stamp: stamp_of(bytes),
+            stamp: stamp_of(bytes).digest(),
             segments: vec![TableSegment {
                 region,
                 bytes: vec![0x33; SECTOR as usize],
@@ -372,11 +451,14 @@ fn table_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::deci
     let plan = Plan::write(
         vec![step],
         IDENTITY.try_strong().expect("强身份"),
-        stamp_of(bytes),
+        WriteContext::new(
+            stamp_of(bytes),
+            occupancy,
+            GeometryExpectation::NotApplicable,
+        ),
     )
-    .expect("写计划需要强身份")
-    .with_occupancy(occupancy);
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    .expect("写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
 }
 
@@ -441,7 +523,7 @@ fn move_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::decid
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             format: TableFormat::Mbr,
             segment_size: SECTOR,
-            stamp: stamp_of(bytes),
+            stamp: stamp_of(bytes).digest(),
             segments: vec![TableSegment {
                 region: table_region,
                 bytes: vec![0x44; SECTOR as usize],
@@ -452,11 +534,14 @@ fn move_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::decid
     let plan = Plan::write(
         vec![data, table],
         IDENTITY.try_strong().expect("强身份"),
-        stamp_of(bytes),
+        WriteContext::new(
+            stamp_of(bytes),
+            occupancy,
+            GeometryExpectation::NotApplicable,
+        ),
     )
-    .expect("写计划需要强身份")
-    .with_occupancy(occupancy);
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    .expect("写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
 }
 
@@ -475,6 +560,23 @@ fn a_target_mounted_after_planning_is_refused_before_the_table_is_written() {
     assert_eq!(outcome.failure(), Some(FailureKind::Refused));
     let reason = outcome.reason().expect("拒绝要带成因");
     assert!(reason.contains("usage changed after planning"), "{reason}");
+    assert_eq!(memory.bytes(), bytes, "拒绝时不得写目标字节");
+}
+
+#[test]
+fn an_unknown_target_usage_after_planning_is_refused_before_the_table_is_written() {
+    let bytes = initial_bytes();
+    let memory = Memory::new(bytes.clone());
+    let plan = table_plan(&bytes, target_occupancy());
+    memory.set_occupancy(Occupancy::Unknown {
+        why: "the target usage is unreadable".to_owned(),
+    });
+
+    let outcome = diskedit::app::execute::table::run(&memory, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+    let reason = outcome.reason().expect("拒绝要带成因");
+    assert!(reason.contains("usage is unknown"), "{reason}");
     assert_eq!(memory.bytes(), bytes, "拒绝时不得写目标字节");
 }
 
@@ -564,6 +666,575 @@ fn an_unknown_partition_content_refuses_before_the_table_write() {
     let reason = outcome.reason().expect("拒绝要带成因");
     assert!(reason.contains("content usage is unknown"), "{reason}");
     assert_eq!(memory.bytes(), bytes);
+}
+
+#[test]
+fn kernel_enumeration_failure_and_a_disappeared_unlisted_partition_are_unknown() {
+    let mut bytes = vec![0u8; 1024 * 1024];
+    bytes[510] = 0x55;
+    bytes[511] = 0xAA;
+    let mut memory = Memory::new(bytes);
+    memory.as_block_device();
+    let request = Request::new(
+        TargetSpec::new("memory", None),
+        Command::New {
+            table: TableFormat::Mbr,
+            overwrite: true,
+        },
+    )
+    .with_confirmation(true);
+
+    memory
+        .kernel_enumeration_error
+        .store(true, Ordering::SeqCst);
+    let snapshot = capture_new(&memory, &request).expect("枚举错误应保存在分区 Probe 中");
+    let Probe::Unknown { why } = &snapshot.partition_usage else {
+        panic!("直接候选的 partition 属性消失必须使内核全集 Unknown");
+    };
+    assert!(why.contains("could not be enumerated completely"), "{why}");
+    assert!(why.contains("partition attribute disappeared"), "{why}");
+
+    memory
+        .kernel_enumeration_error
+        .store(false, Ordering::SeqCst);
+    *memory.kernel_numbers.lock().unwrap() = Some(vec![7]);
+    memory.kernel_geometry_missing.store(true, Ordering::SeqCst);
+    let snapshot = capture_new(&memory, &request).expect("表外分区消失应保存在 Probe 中");
+    let Probe::Unknown { why } = &snapshot.partition_usage else {
+        panic!("表外已枚举分区在补采几何时消失必须 Unknown");
+    };
+    assert!(why.contains("kernel partition #7 disappeared"), "{why}");
+    assert!(
+        why.contains("partition set cannot be proven complete"),
+        "{why}"
+    );
+
+    memory
+        .kernel_geometry_missing
+        .store(false, Ordering::SeqCst);
+    *memory.kernel_geometry.lock().unwrap() = Some((2048 * SECTOR, 1024 * SECTOR));
+    let snapshot = capture_new(&memory, &request).expect("表外分区可补采");
+    let Probe::Known(facts) = &snapshot.partition_usage else {
+        panic!(
+            "几何与占用事实齐全时应为 Known：{:?}",
+            snapshot.partition_usage
+        );
+    };
+    assert_eq!(
+        facts
+            .iter()
+            .map(PartitionUsageFacts::number)
+            .collect::<Vec<_>>(),
+        vec![7]
+    );
+}
+
+mod hidden_gpt_entries {
+    use super::*;
+    use diskedit::app::decide::Decision;
+    use diskedit::app::decide::command::{edit, new, resize};
+    use diskedit::app::observe::table::TableView;
+    use diskedit::app::observe::{
+        AddRequest, Alignment, Command, PartitionSelector, Request, ResizeRequest, SizeSpec,
+        StartSpec, TableFormat, TargetSpec, TypeSelector, capture_edit, capture_new,
+        capture_resize,
+    };
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::gpt_content;
+
+    const TOTAL_BYTES: u64 = 64 << 20;
+    const HIDDEN_START: u64 = 8192;
+
+    fn request(command: Command) -> Request {
+        Request::new(TargetSpec::new("memory", None), command)
+            .with_sector_size(Some(SECTOR))
+            .with_confirmation(true)
+    }
+
+    fn add_request() -> Request {
+        request(Command::Add(AddRequest {
+            size: 512 * SECTOR,
+            start: Some(StartSpec::Lba(HIDDEN_START)),
+            align: Alignment::None,
+            part_number: Some(2),
+            name: None,
+            type_guid: Some(TypeSelector::Guid(Guid([0x83; 16]))),
+            dry_run: true,
+        }))
+    }
+
+    fn resize_request() -> Request {
+        request(Command::Resize(ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size: Some(SizeSpec::Grow),
+            end: None,
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: true,
+            fs_only: false,
+            dry_run: true,
+        }))
+    }
+
+    fn new_request() -> Request {
+        request(Command::New {
+            table: TableFormat::Gpt,
+            overwrite: true,
+        })
+    }
+
+    /// 主副本有一个可见分区；备份头声明 `backup_count` 项，第 129 项可放隐藏分区。
+    fn image(backup_count: u32, install_hidden: bool) -> Vec<u8> {
+        let content = gpt_content(TOTAL_BYTES, SECTOR, Guid([7; 16])).expect("GPT 可生成");
+        let layout = content.layout;
+        let mut bytes = vec![0u8; TOTAL_BYTES as usize];
+        for segment in content.segments {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+
+        let primary_array = layout.primary_array().start() as usize;
+        let entry = primary_array + 32;
+        bytes[primary_array..primary_array + 16].fill(0x11);
+        bytes[primary_array + 16..primary_array + 32].fill(0x22);
+        bytes[entry..entry + 8].copy_from_slice(&2048u64.to_le_bytes());
+        bytes[entry + 8..entry + 16].copy_from_slice(&4095u64.to_le_bytes());
+        let primary_crc = diskedit_core::table::crc32(
+            &bytes[primary_array..primary_array + (128 * 128) as usize],
+        );
+        let primary_header = layout.primary_header().start() as usize;
+        bytes[primary_header + 88..primary_header + 92].copy_from_slice(&primary_crc.to_le_bytes());
+        repair_header_crc(&mut bytes, primary_header);
+
+        let canonical_backup_array = layout.backup_array().start() as usize;
+        let backup_array = if backup_count > 128 {
+            // 129×128 字节占 32 个完整扇区加 128 字节。整体前移一扇区后，
+            // 数组仍在 LastUsable 之后，并在盘末备份头之前完整结束。
+            canonical_backup_array - SECTOR as usize
+        } else {
+            canonical_backup_array
+        };
+        let backup_bytes = backup_count as usize * 128;
+        // 前 128 项始终复制主数组，保证 128 项对照是真正一致的副本；129 项
+        // 场景的额外槽随后单独填充。
+        let primary_entries = bytes[primary_array..primary_array + 128 * 128].to_vec();
+        bytes[backup_array..backup_array + 128 * 128].copy_from_slice(&primary_entries);
+        if install_hidden {
+            assert_eq!(backup_count, 129);
+            let hidden = backup_array + 128 * 128;
+            bytes[hidden..hidden + 16].fill(0x33);
+            bytes[hidden + 16..hidden + 32].fill(0x44);
+            bytes[hidden + 32..hidden + 40].copy_from_slice(&HIDDEN_START.to_le_bytes());
+            bytes[hidden + 40..hidden + 48].copy_from_slice(&10239u64.to_le_bytes());
+        }
+        let backup_crc =
+            diskedit_core::table::crc32(&bytes[backup_array..backup_array + backup_bytes]);
+        let backup_header_at = layout.backup_header().start() as usize;
+        // 测试需要写出实现上限之外的真实 129 项头，不能走带写形状校验的 serializer。
+        bytes[backup_header_at + 72..backup_header_at + 80]
+            .copy_from_slice(&((backup_array as u64) / SECTOR).to_le_bytes());
+        bytes[backup_header_at + 80..backup_header_at + 84]
+            .copy_from_slice(&backup_count.to_le_bytes());
+        bytes[backup_header_at + 88..backup_header_at + 92]
+            .copy_from_slice(&backup_crc.to_le_bytes());
+        repair_header_crc(&mut bytes, backup_header_at);
+        bytes
+    }
+
+    fn repair_header_crc(bytes: &mut [u8], at: usize) {
+        let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap()) as usize;
+        bytes[at + 16..at + 20].fill(0);
+        let crc = diskedit_core::table::crc32(&bytes[at..at + size]);
+        bytes[at + 16..at + 20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn assert_occupancy_unknown(decision: Decision, command: &str) {
+        let Decision::Refuse(diskedit::app::decide::Refusal::OccupancyUnknown { why }) = decision
+        else {
+            panic!("{command}: 隐藏条目无法排除时必须拒绝，实际为 {decision:?}");
+        };
+        assert!(
+            why.contains("partition usage is incomplete"),
+            "{command}: {why}"
+        );
+    }
+
+    #[test]
+    fn whole_target_occupancy_unknown_does_not_block_read_only_layout() {
+        let bytes = image(128, false);
+        let platform = Memory::new(bytes);
+        platform.set_occupancy(Occupancy::Unknown {
+            why: "non-root process cannot prove other mount namespaces under hidepid=2".to_owned(),
+        });
+        let request = request(Command::Layout { json: true });
+        let snapshot = diskedit::app::observe::capture(&platform, &request)
+            .expect("layout 只读取表与整目标占用文本，不应因 Unknown 采集失败");
+        assert!(matches!(snapshot.occupancy, Occupancy::Unknown { .. }));
+        assert!(
+            matches!(
+                diskedit::app::decide::command::layout::decide(&snapshot, &request),
+                Decision::Report { .. }
+            ),
+            "占用 Unknown 不得把只读 layout 变成拒绝"
+        );
+    }
+
+    #[test]
+    fn one_hundred_twenty_ninth_entry_makes_new_add_and_resize_unknown() {
+        let bytes = image(129, true);
+        let platform = Memory::new(bytes);
+
+        let new_request = new_request();
+        let snapshot = capture_new(&platform, &new_request).expect("观察应完成");
+        let TableView::Gpt(view) = &snapshot.table else {
+            panic!("应有主 GPT");
+        };
+        assert!(view.unadopted_entries);
+        assert_occupancy_unknown(new::decide(&snapshot, &new_request), "new");
+
+        let add_request = add_request();
+        let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
+        assert_occupancy_unknown(edit::add(&snapshot, &add_request), "add dry-run");
+
+        let resize_request = resize_request();
+        let snapshot = capture_resize(&platform, &resize_request).expect("观察应完成");
+        assert_occupancy_unknown(resize::decide(&snapshot, &resize_request), "resize dry-run");
+        assert_eq!(platform.bytes(), image(129, true), "dry-run/拒绝均不得写入");
+    }
+
+    fn image_with_zero_type_residual(residual_in_primary: bool) -> Vec<u8> {
+        let mut bytes = image(128, false);
+        let content = gpt_content(TOTAL_BYTES, SECTOR, Guid([7; 16])).expect("GPT 可生成");
+        let layout = content.layout;
+        if !residual_in_primary {
+            let primary_array = layout.primary_array().start() as usize;
+            let primary_header = layout.primary_header().start() as usize;
+            bytes[primary_array..primary_array + 128].fill(0);
+            let crc = diskedit_core::table::crc32(&bytes[primary_array..primary_array + 128 * 128]);
+            bytes[primary_header + 88..primary_header + 92].copy_from_slice(&crc.to_le_bytes());
+            repair_header_crc(&mut bytes, primary_header);
+        }
+        let (array, header) = if residual_in_primary {
+            (
+                layout.primary_array().start() as usize,
+                layout.primary_header().start() as usize,
+            )
+        } else {
+            (
+                layout.backup_array().start() as usize,
+                layout.backup_header().start() as usize,
+            )
+        };
+        // 只清零类型 GUID；2048..4095 的起止 LBA 与唯一 GUID 均保留。
+        bytes[array..array + 16].fill(0);
+        let crc = diskedit_core::table::crc32(&bytes[array..array + 128 * 128]);
+        bytes[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+        repair_header_crc(&mut bytes, header);
+        bytes
+    }
+
+    #[test]
+    fn backup_only_zero_type_residual_lba_is_an_unadopted_range() {
+        let bytes = image_with_zero_type_residual(false);
+        let platform = Memory::new(bytes);
+        let request = new_request();
+        let snapshot = capture_new(&platform, &request).expect("观察应完成");
+        let TableView::Gpt(view) = &snapshot.table else {
+            panic!("应有主 GPT");
+        };
+        assert!(view.partitions.is_empty(), "主副本槽位已清空");
+        assert!(view.unadopted_entries, "备份独有残留 LBA 不能按空槽忽略");
+        assert!(
+            view.issues
+                .contains(&diskedit_core::table::gpt::HeaderIssue::CopiesDiverge)
+        );
+        assert_occupancy_unknown(new::decide(&snapshot, &request), "new");
+    }
+
+    #[test]
+    fn adopted_zero_type_residual_covers_the_same_defined_backup_extent() {
+        let bytes = image_with_zero_type_residual(true);
+        let platform = Memory::new(bytes);
+        let request = new_request();
+        let snapshot = capture_new(&platform, &request).expect("观察应完成");
+        let TableView::Gpt(view) = &snapshot.table else {
+            panic!("应有主 GPT");
+        };
+        assert!(view.partitions.is_empty(), "零类型残留不显示为已定义分区");
+        assert!(
+            !view.unadopted_entries,
+            "adopted 残留覆盖备份同区间已定义项时不是 Extra"
+        );
+        assert!(view.needs_repair, "类型差异仍需修复");
+        assert!(
+            view.issues
+                .contains(&diskedit_core::table::gpt::HeaderIssue::CopiesDiverge),
+            "CopiesDiverge 修复语义必须保留：{:?}",
+            view.issues
+        );
+        assert!(
+            matches!(new::decide(&snapshot, &request), Decision::Execute { .. }),
+            "同 LBA 的类型差异不应触发隐藏区间拒绝"
+        );
+    }
+
+    fn divergent_metadata_image(case: usize) -> Vec<u8> {
+        let mut bytes = image(128, false);
+        let content = gpt_content(TOTAL_BYTES, SECTOR, Guid([7; 16])).expect("GPT 可生成");
+        let backup = content.layout.backup_array().start() as usize;
+        // 只改备份槽 1 的元数据，保留其 type GUID、起止 LBA 与其余槽位。
+        match case {
+            0 => bytes[backup + 56..backup + 58].copy_from_slice(&0x004Eu16.to_le_bytes()), // "N"
+            1 => bytes[backup + 48..backup + 56].copy_from_slice(&1u64.to_le_bytes()),
+            2 => bytes[backup..backup + 16].copy_from_slice(&[0x44; 16]),
+            3 => bytes[backup + 16..backup + 32].copy_from_slice(&[0x55; 16]),
+            _ => unreachable!(),
+        }
+        let array_len = 128 * 128;
+        let crc = diskedit_core::table::crc32(&bytes[backup..backup + array_len]);
+        let header = content.layout.backup_header().start() as usize;
+        bytes[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+        repair_header_crc(&mut bytes, header);
+        bytes
+    }
+
+    fn moved_same_index_image() -> Vec<u8> {
+        let mut bytes = image(128, false);
+        let content = gpt_content(TOTAL_BYTES, SECTOR, Guid([7; 16])).expect("GPT 可生成");
+        let backup = content.layout.backup_array().start() as usize;
+        // 主副本槽 1 是 2048..4095；备份同 index 移到当前视图未覆盖的区间。
+        bytes[backup + 32..backup + 40].copy_from_slice(&HIDDEN_START.to_le_bytes());
+        bytes[backup + 40..backup + 48].copy_from_slice(&10239u64.to_le_bytes());
+        let crc = diskedit_core::table::crc32(&bytes[backup..backup + 128 * 128]);
+        let header = content.layout.backup_header().start() as usize;
+        bytes[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+        repair_header_crc(&mut bytes, header);
+        bytes
+    }
+
+    #[test]
+    fn metadata_only_divergence_keeps_repair_but_does_not_block_normal_writes() {
+        for case in 0..4 {
+            let bytes = divergent_metadata_image(case);
+            let platform = Memory::new(bytes.clone());
+            let new_request = new_request();
+            let snapshot = capture_new(&platform, &new_request).expect("观察应完成");
+            let TableView::Gpt(view) = &snapshot.table else {
+                panic!("应有主 GPT");
+            };
+            assert!(
+                !view.unadopted_entries,
+                "case {case}: 同 LBA 元数据差异不是隐藏区间"
+            );
+            assert!(view.needs_repair, "case {case}: 副本分歧仍需修复");
+            assert!(
+                view.issues
+                    .contains(&diskedit_core::table::gpt::HeaderIssue::CopiesDiverge),
+                "case {case}: CopiesDiverge 修复语义必须保留：{:?}",
+                view.issues
+            );
+            assert!(
+                matches!(
+                    new::decide(&snapshot, &new_request),
+                    Decision::Execute { .. }
+                ),
+                "case {case}: new 不应被隐藏区间 Unknown 拒绝"
+            );
+
+            let add_request = add_request();
+            let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
+            let decision = edit::add(&snapshot, &add_request);
+            assert!(
+                matches!(decision, Decision::Report { .. } | Decision::Execute { .. }),
+                "case {case}: add 应进入正常计划/报告，而非被隐藏区间拒绝：{decision:?}"
+            );
+
+            let delete_request = request(Command::Delete {
+                partition: PartitionSelector::Number(1),
+            });
+            let snapshot = capture_edit(&platform, &delete_request).expect("观察应完成");
+            let decision = edit::delete(&snapshot, &delete_request);
+            assert!(
+                matches!(decision, Decision::Report { .. } | Decision::Execute { .. }),
+                "case {case}: delete 应进入正常计划/报告，而非被隐藏区间拒绝：{decision:?}"
+            );
+
+            let resize_request = resize_request();
+            let snapshot = capture_resize(&platform, &resize_request).expect("观察应完成");
+            let decision = resize::decide(&snapshot, &resize_request);
+            assert!(
+                matches!(decision, Decision::Report { .. } | Decision::Execute { .. }),
+                "case {case}: resize 应进入正常计划/报告，而非被隐藏区间拒绝：{decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_add_dry_run_distinguishes_metadata_divergence_from_moved_lba() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟晚于纪元")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "diskedit-occupancy-cli-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("state")).expect("隔离 state 目录可建");
+        let image_path = root.join("disk.img");
+        let run = |bytes: &[u8]| {
+            std::fs::write(&image_path, bytes).expect("临时镜像可写");
+            let output = crate::support::process::diskedit("occupancy-cli")
+                .args([
+                    "add",
+                    image_path.to_str().expect("临时路径为 UTF-8"),
+                    "1M",
+                    "--start",
+                    "8192",
+                    "--align",
+                    "none",
+                    "--part-number",
+                    "2",
+                    "--type-guid",
+                    "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                    "--dry-run",
+                ])
+                .env("XDG_STATE_HOME", root.join("state"))
+                .output()
+                .expect("CLI 可运行");
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+
+        let metadata = divergent_metadata_image(0);
+        let (success, stderr) = run(&metadata);
+        assert!(success, "仅 name 分歧时 add --dry-run 应可计划：{stderr}");
+        assert_eq!(std::fs::read(&image_path).expect("镜像可读"), metadata);
+
+        let moved = moved_same_index_image();
+        let (success, stderr) = run(&moved);
+        assert!(!success, "独有 LBA 移动仍必须拒绝");
+        assert!(
+            stderr.contains("partition usage is incomplete"),
+            "拒绝应来自隐藏条目的占用 Unknown，而非其他参数：{stderr}"
+        );
+        assert_eq!(std::fs::read(&image_path).expect("镜像可读"), moved);
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn moved_same_index_lba_still_makes_new_add_delete_and_resize_unknown() {
+        let bytes = moved_same_index_image();
+        let platform = Memory::new(bytes);
+        let new_request = new_request();
+        let snapshot = capture_new(&platform, &new_request).expect("观察应完成");
+        let TableView::Gpt(view) = &snapshot.table else {
+            panic!("应有主 GPT");
+        };
+        assert!(view.unadopted_entries, "移动到独有 LBA 不能按同 index 忽略");
+        assert_occupancy_unknown(new::decide(&snapshot, &new_request), "new");
+
+        let add_request = add_request();
+        let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
+        assert_occupancy_unknown(edit::add(&snapshot, &add_request), "add");
+
+        let delete_request = request(Command::Delete {
+            partition: PartitionSelector::Number(1),
+        });
+        let snapshot = capture_edit(&platform, &delete_request).expect("观察应完成");
+        assert_occupancy_unknown(edit::delete(&snapshot, &delete_request), "delete");
+
+        let resize_request = resize_request();
+        let snapshot = capture_resize(&platform, &resize_request).expect("观察应完成");
+        assert_occupancy_unknown(resize::decide(&snapshot, &resize_request), "resize");
+    }
+
+    #[test]
+    fn an_empty_128_entry_array_does_not_block_new_or_add() {
+        let mut bytes = image(128, false);
+        let content = gpt_content(TOTAL_BYTES, SECTOR, Guid([7; 16])).expect("GPT 可生成");
+        for array in [
+            content.layout.primary_array(),
+            content.layout.backup_array(),
+        ] {
+            let start = array.start() as usize;
+            bytes[start..start + 128 * 128].fill(0);
+            let crc = diskedit_core::table::crc32(&bytes[start..start + 128 * 128]);
+            let header = if start == content.layout.primary_array().start() as usize {
+                content.layout.primary_header().start() as usize
+            } else {
+                content.layout.backup_header().start() as usize
+            };
+            bytes[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+            repair_header_crc(&mut bytes, header);
+        }
+        let platform = Memory::new(bytes.clone());
+
+        let new_request = new_request();
+        let snapshot = capture_new(&platform, &new_request).expect("观察应完成");
+        assert!(
+            matches!(
+                new::decide(&snapshot, &new_request),
+                Decision::Execute { .. }
+            ),
+            "全空 128 项不应产生隐藏条目 Unknown"
+        );
+
+        let add_request = add_request();
+        let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
+        assert!(
+            matches!(edit::add(&snapshot, &add_request), Decision::Report { .. }),
+            "全空 128 项时 add dry-run 应成功"
+        );
+    }
+
+    #[test]
+    fn complete_128_entry_comparison_does_not_reject_new_add_or_resize() {
+        let bytes = image(128, false);
+        let platform = Memory::new(bytes.clone());
+
+        let new_request = new_request();
+        let snapshot = capture_new(&platform, &new_request).expect("观察应完成");
+        let TableView::Gpt(view) = &snapshot.table else {
+            panic!("应有主 GPT");
+        };
+        assert!(!view.unadopted_entries);
+        assert!(
+            matches!(
+                new::decide(&snapshot, &new_request),
+                Decision::Execute { .. }
+            ),
+            "128 项完整一致时不应误拒 new"
+        );
+
+        let add_request = add_request();
+        let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
+        assert!(
+            matches!(edit::add(&snapshot, &add_request), Decision::Report { .. }),
+            "无额外项时 add dry-run 应给出计划"
+        );
+
+        let resize_request = resize_request();
+        let snapshot = capture_resize(&platform, &resize_request).expect("观察应完成");
+        assert!(
+            matches!(
+                resize::decide(&snapshot, &resize_request),
+                Decision::Report { .. } | Decision::Execute { .. }
+            ),
+            "无额外项时 resize dry-run 不应被 Unknown 拒绝"
+        );
+        assert_eq!(
+            platform.bytes(),
+            bytes,
+            "所有请求都是 dry-run/new 判定，不得执行写入"
+        );
+    }
 }
 
 #[test]

@@ -5,6 +5,10 @@ pub mod sector;
 pub mod units;
 
 pub use sector::SectorSize;
+pub use units::{
+    ArithmeticError, bytes_of_sectors, bytes_to_sectors_exact, bytes_to_units_exact,
+    lba_byte_offset, sectors_ceil, sectors_floor,
+};
 
 /// 几何计算失败的原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::LayoutField;
 use crate::app::decide::report_value::{LayoutLabel, LayoutReport, RecordsReport};
+use crate::app::execute::diagnose::DiagnoseResult;
 
 /// `layout --json` 的整盘 JSON。
 pub fn layout(report: &LayoutReport) -> String {
@@ -62,6 +63,11 @@ pub fn layout(report: &LayoutReport) -> String {
 
 /// `records` 的 JSON。
 pub fn records(report: &RecordsReport) -> String {
+    records_report(report)
+}
+
+/// 根扫描在返回失败码前也需要输出同一份部分报告。
+pub fn records_report(report: &RecordsReport) -> String {
     let records: Vec<Value> = report
         .records
         .iter()
@@ -70,16 +76,36 @@ pub fn records(report: &RecordsReport) -> String {
                 "id": record.id,
                 "path": record.path.display().to_string(),
                 "bytes": record.bytes,
+                "state": record.state.as_str(),
+                "damaged": record.damaged,
                 "decoded": record.decoded,
             })
         })
         .collect();
-    json!({
+    let mut document = json!({
         "root": report.root.as_ref().map(|root| root.display().to_string()),
         "scanned": report.scanned.as_ref().map(|root| root.display().to_string()),
         // report-contract: RC-SCAN-COMPLETE
         "complete": report.complete,
         "records": records,
+    });
+    if let Some(error) = &report.error {
+        document
+            .as_object_mut()
+            .expect("records document is an object")
+            .insert("error".to_owned(), json!(error));
+    }
+    document.to_string()
+}
+
+/// `check --json`：`conclusion` 只在工具完成检查时为 `clean`/`problems`。
+pub fn check(result: &DiagnoseResult) -> String {
+    json!({
+        "status": result.status(),
+        "completed": result.completed(),
+        "conclusion": result.conclusion(),
+        "certified": result.conclusion().is_some_and(|state| state == "clean"),
+        "message": result.message(),
     })
     .to_string()
 }

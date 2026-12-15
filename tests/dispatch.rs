@@ -14,6 +14,8 @@ use diskedit::platform::{
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
 
+mod support;
+
 /// 每条写命令的最短命令行（含 `--yes`）。
 const WRITE_COMMANDS: &[&[&str]] = &[
     &["undo", "disk.img", "--yes"],
@@ -26,7 +28,14 @@ const WRITE_COMMANDS: &[&[&str]] = &[
     &["set", "disk.img:1", "name", "data", "--yes"],
     &["mkfs", "disk.img:1", "ext4", "--yes"],
     &["new", "disk.img", "--yes"],
-    &["add", "disk.img", "1M", "--yes"],
+    &[
+        "add",
+        "disk.img",
+        "1M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ],
 ];
 
 /// 不能写目标、其余端口一律未接入的宿主。
@@ -60,7 +69,11 @@ impl diskedit::platform::RecordStore for ReadOnlyHost {
         false
     }
 
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
+    fn list_record_entries(
+        &self,
+        _root: &Path,
+        _name: &str,
+    ) -> PlatformResult<diskedit::platform::RecordListing> {
         Err(unwired())
     }
 
@@ -69,10 +82,6 @@ impl diskedit::platform::RecordStore for ReadOnlyHost {
     }
 
     fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-        Err(unwired())
-    }
-
-    fn append_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
         Err(unwired())
     }
 
@@ -145,8 +154,8 @@ impl diskedit::platform::TargetIo for ReadOnlyHost {
         false
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        Ok(false)
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
@@ -196,6 +205,14 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
         ))
     }
 
+    fn verify_online_mount_device(
+        &self,
+        _facts: &diskedit::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Ok(())
+    }
+
     fn partition_mount(
         &self,
         _disk: &std::path::Path,
@@ -229,7 +246,41 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
         ))
     }
 
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        Err(unwired())
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        Err(unwired())
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
+        Err(unwired())
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: diskedit_core::fingerprint::Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        _partition: u32,
+        _start: u64,
+        _len: u64,
+    ) -> PlatformResult<PathBuf> {
         Err(unwired())
     }
 
@@ -323,7 +374,17 @@ fn a_read_only_command_reaches_the_port() {
 fn a_dry_run_is_not_a_write() {
     // `--dry-run` 只预览，不写盘；能力门放行，命令照常进入端口。
     let host = ReadOnlyHost::default();
-    let (code, calls) = dispatch_on(&host, &["add", "disk.img", "1M", "--dry-run"]);
+    let (code, calls) = dispatch_on(
+        &host,
+        &[
+            "add",
+            "disk.img",
+            "1M",
+            "--dry-run",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
+    );
     assert_eq!(code, exit::UNSUPPORTED);
     assert!(calls > 0, "--dry-run 不是写，能力门不应拦下它");
 }
@@ -336,7 +397,7 @@ fn every_write_command_demands_confirmation() {
             .copied()
             .filter(|argument| *argument != "--yes")
             .collect();
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_DiskEdit"))
+        let output = support::process::diskedit("dispatch-confirmation")
             .args(&without_yes)
             .output()
             .unwrap_or_else(|error| panic!("运行 {without_yes:?} 失败: {error}"));

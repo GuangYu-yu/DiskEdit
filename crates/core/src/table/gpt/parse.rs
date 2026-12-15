@@ -3,8 +3,8 @@
 //! 解析只回答"这一份副本能不能用"；主备回退与分叉判定由 [`classify`] 给出，
 //! 全部是纯函数：输入为已读出的扇区字节与容器几何，不读盘、不看时钟。
 
-use super::super::{PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA, TableError};
-use super::entries::{PartitionEntry, parse_entries, validate_entries};
+use super::super::{ENTRY_MIN_BYTES, PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA, TableError};
+use super::entries::{PartitionEntry, parse_entries, validate_entries, validate_write_shape};
 use super::header::GptHeader;
 use super::write::array_crc;
 
@@ -36,6 +36,8 @@ pub enum HeaderIssue {
     BackupUnreadable,
     /// 两份副本各自自洽但陈述不同表。
     CopiesDiverge,
+    /// 条目步长不是 128 字节的倍数；只读可按原步长报告，写盘拒绝。
+    EntrySizeNotMultiple { size: u32 },
 }
 
 /// 一份可用的 GPT 副本。
@@ -44,13 +46,15 @@ pub struct GptCopy {
     pub header: GptHeader,
     pub entries: Vec<PartitionEntry>,
     pub state: GptState,
+    /// 不改变主修复状态的附加问题；写准入拒绝其中不可自动修复的几何问题。
+    pub issues: Vec<HeaderIssue>,
 }
 
-/// 一张 GPT 的条目数组位置与当前几何下的可落位区间。
+/// 一张 GPT 的**写回**数组位置与当前几何下的可落位区间。
 ///
-/// 主数组位置直接取头字段 `partition_entry_lba`（解析已保证主副本该字段恰为 LBA 2），
-/// 备份数组按规范紧贴容器末端的备份头之前。可用区间同时受头声明与当前容器约束：
-/// 容器缩短后末 LBA 随之收紧，不会放行越过当前盘末的条目。
+/// 读取时主备数组起点信任各自头字段并接受符合 UEFI 相对位置约束的非 canonical
+/// 布局；写回仍统一使用主数组 LBA 2、备份数组紧贴盘末备份头之前。可用区间同时
+/// 受头声明与当前容器约束：容器缩短后末 LBA 随之收紧，不会放行越过当前盘末的条目。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GptArrayLayout {
     /// 主条目数组起点 LBA。
@@ -94,7 +98,7 @@ impl GptArrayLayout {
             ))?;
         let last_usable_lba = header.last_usable_lba.min(capacity_last);
         Ok(Self {
-            primary_array_lba: header.partition_entry_lba,
+            primary_array_lba: PRIMARY_ARRAY_LBA,
             backup_array_lba,
             span,
             first_usable_lba,
@@ -166,12 +170,13 @@ pub fn parse_backup(
             }
             copy.header.primary_lba = PRIMARY_HEADER_LBA;
             copy.header.backup_lba = last_lba;
-            // 返回的副本描述规范的主表布局：主数组固定在 LBA 2。备份数组的位置在
-            // 野值校验中已确认为 `last_lba - span`，写回时按当前几何重新推导。
+            // 编辑事实以规范主布局为基准：主数组固定在 LBA 2，备份数组由写回路径
+            // 按当前几何重新推导。原始观测区间仍由观察层单独保留用于摘要。
             copy.header.partition_entry_lba = PRIMARY_ARRAY_LBA;
             copy.state = GptState::NeedsRepair {
                 cause: HeaderIssue::PrimaryUnreadable,
             };
+            copy.issues.push(HeaderIssue::PrimaryUnreadable);
             ParsedCopy::Usable(copy)
         }
         other @ (ParsedCopy::Absent | ParsedCopy::Damaged(_)) => other,
@@ -222,23 +227,38 @@ fn parse_copy(
     if array_crc(&array[..logical]) != header.entry_array_crc32 {
         return ParsedCopy::Damaged(TableError::EntryArrayCrcMismatch);
     }
-    // 头几何与条目校验共用同一个入口；写路径（`GptTable::segments`）也走这里。
-    let state = match validate_layout(&header, &entries, last_lba, sector_size, view) {
+    let state = match validate_read_layout(&header, &entries, last_lba, sector_size, view) {
         Ok(state) => state,
         Err(error) => return ParsedCopy::Damaged(error),
     };
+    let mut state = state;
+    let mut issues = Vec::new();
+    if let GptState::NeedsRepair { cause } = state {
+        issues.push(cause);
+    }
+    if !header
+        .size_of_partition_entry
+        .is_multiple_of(ENTRY_MIN_BYTES as u32)
+    {
+        let cause = HeaderIssue::EntrySizeNotMultiple {
+            size: header.size_of_partition_entry,
+        };
+        issues.push(cause);
+        if state == GptState::Valid {
+            state = GptState::NeedsRepair { cause };
+        }
+    }
+    // 备份返回路径把“主不可读”作为附加问题；主副本自身的 stale 已在上面收集。
     ParsedCopy::Usable(GptCopy {
         header,
         entries,
         state,
+        issues,
     })
 }
 
-/// 一份 GPT 副本的完整校验入口：头几何 + 条目形状 + 条目区间/重叠。
-///
-/// 解析侧（`parse_copy`）与写路径（`GptTable::segments` 对将要写出的主/备头）都
-/// 只调用这一处，避免两处各写一套判据。`entries` 必须与头声明的条目数一致。
-pub fn validate_layout(
+/// 只读布局校验：头几何 + 条目区间/重叠；非 128 倍数步长留作具名问题。
+fn validate_read_layout(
     header: &GptHeader,
     entries: &[PartitionEntry],
     last_lba: u64,
@@ -255,6 +275,21 @@ pub fn validate_layout(
     Ok(state)
 }
 
+/// 写准入：在只读布局结论之上，再拒绝不能写出的条目步长。
+pub fn validate_layout(
+    header: &GptHeader,
+    entries: &[PartitionEntry],
+    last_lba: u64,
+    sector_size: u64,
+    view: GptCopyKind,
+) -> Result<GptState, TableError> {
+    validate_write_shape(
+        header.number_of_partition_entries,
+        header.size_of_partition_entry,
+    )?;
+    validate_read_layout(header, entries, last_lba, sector_size, view)
+}
+
 /// 几何校验：头字段自洽、不越出容器，且条目数组不侵占可用区。
 pub fn validate_geometry(
     header: &GptHeader,
@@ -263,8 +298,8 @@ pub fn validate_geometry(
     view: GptCopyKind,
 ) -> Result<GptState, TableError> {
     let invalid = TableError::InvalidGeometry;
-    // 规范版本上限：1.2（0x0001_0200）。更高版本可能改变条目语义，拒绝识别而不是
-    // 按已知布局猜读（testdisk 同口径）。
+    // 只设高版本上限：更高版本可能改变条目语义。低于 1.2 的修订沿用同一固定头
+    // 布局，没有规范依据仅因版本号偏低而拒绝。
     if header.revision > 0x0001_0200 {
         return Err(invalid("revision is newer than 1.2"));
     }
@@ -297,9 +332,6 @@ pub fn validate_geometry(
             "partition_entry_lba covers the header or protective MBR",
         ));
     }
-    if header.size_of_partition_entry < 128 {
-        return Err(TableError::InvalidEntrySize(header.size_of_partition_entry));
-    }
     let span = entry_array_span(
         header.number_of_partition_entries,
         header.size_of_partition_entry,
@@ -317,51 +349,43 @@ pub fn validate_geometry(
     if last_lba < PRIMARY_ARRAY_LBA + span {
         return Err(invalid("container too small for the entry array"));
     }
+    // 合法备份数组最晚紧贴备份头，因此可用区绝不能越过这个 canonical 上界。
+    // 更早的实际备份数组由 Backup 分支再按头字段检查一次。
     if header.last_usable_lba > last_lba - span - 1 {
         return Err(invalid("last_usable_lba overlaps the backup entry array"));
     }
     match view {
         GptCopyKind::Primary => {
-            // 主数组只允许在 LBA 2：头里其余位置虽大于保护区，却不是规范布局，
-            // 按几何不成立拒绝，而不是接受后按别处读取。
-            if header.partition_entry_lba != PRIMARY_ARRAY_LBA {
-                return Err(invalid("primary entry array is not at LBA 2"));
-            }
+            // UEFI 约束的是相对位置：主数组在主头之后，并在 FirstUsableLBA 之前
+            // 完整结束；并不强制它必须从 LBA 2 开始。
             if array_end > header.first_usable_lba {
                 return Err(invalid("primary entry array overlaps the usable range"));
             }
         }
         GptCopyKind::Backup => {
-            // 备份条目数组必须紧贴在备份头之前：规范布局是 [last_lba - span, last_lba)。
-            // 落在别处说明头被伪造或错位，按几何不成立拒绝，而不是按读到的位置去读。
-            let expected = last_lba
-                .checked_sub(span)
-                .ok_or(invalid("container too small for the backup entry array"))?;
-            if header.partition_entry_lba != expected {
-                return Err(invalid(
-                    "backup entry array is not at its canonical position",
-                ));
-            }
+            // 备份数组同样由头字段定位：它必须在 LastUsableLBA 之后，并在本副本
+            // 备份头之前完整结束。允许数组与可用区、备份头之间存在空隙；写回时
+            // 仍规范化为紧贴盘末备份头。
             if header.partition_entry_lba <= header.last_usable_lba {
                 return Err(invalid("backup entry array overlaps the usable range"));
             }
-            if array_end > last_lba {
+            if array_end > expected_my_lba {
                 return Err(invalid(
                     "backup entry array extends beyond the backup header",
                 ));
             }
         }
     }
-    Ok(if header.backup_lba == last_lba {
-        GptState::Valid
-    } else {
-        GptState::NeedsRepair {
+    if view == GptCopyKind::Primary && header.backup_lba != last_lba {
+        Ok(GptState::NeedsRepair {
             cause: HeaderIssue::BackupLbaStale {
                 expected: last_lba,
                 actual: header.backup_lba,
             },
-        }
-    })
+        })
+    } else {
+        Ok(GptState::Valid)
+    }
 }
 
 /// 条目数组占用的 LBA 数：字节数按逻辑块向上取整。
@@ -384,6 +408,7 @@ fn same_table(left: &GptCopy, right: &GptCopy) -> bool {
         && left.header.disk_guid == right.header.disk_guid
         && left.header.number_of_partition_entries == right.header.number_of_partition_entries
         && left.header.size_of_partition_entry == right.header.size_of_partition_entry
+        && left.header.header_size == right.header.header_size
         && left.header.entry_array_crc32 == right.header.entry_array_crc32
 }
 
@@ -397,46 +422,49 @@ pub fn classify(
     sector_size: u64,
 ) -> GptEvidence {
     let mut damaged = None;
-    match parse_primary(primary_header, primary_array, last_lba, sector_size) {
-        ParsedCopy::Usable(mut copy) => {
-            if copy.state == GptState::Valid {
-                match parse_backup(backup_header, backup_array, last_lba, sector_size) {
-                    ParsedCopy::Usable(backup) => {
-                        if !same_table(&copy, &backup) {
-                            copy.state = GptState::NeedsRepair {
-                                cause: HeaderIssue::CopiesDiverge,
-                            };
-                        }
-                    }
-                    ParsedCopy::Absent | ParsedCopy::Damaged(_) => {
+    let primary = parse_primary(primary_header, primary_array, last_lba, sector_size);
+    if let ParsedCopy::Usable(mut copy) = primary {
+        match parse_backup(backup_header, backup_array, last_lba, sector_size) {
+            ParsedCopy::Usable(backup) => {
+                if !same_table(&copy, &backup) {
+                    copy.issues.push(HeaderIssue::CopiesDiverge);
+                    if copy.state == GptState::Valid {
                         copy.state = GptState::NeedsRepair {
-                            cause: HeaderIssue::BackupUnreadable,
+                            cause: HeaderIssue::CopiesDiverge,
                         };
                     }
                 }
             }
-            return GptEvidence::Usable(copy);
+            ParsedCopy::Absent | ParsedCopy::Damaged(_) => {
+                copy.issues.push(HeaderIssue::BackupUnreadable);
+                if copy.state == GptState::Valid {
+                    copy.state = GptState::NeedsRepair {
+                        cause: HeaderIssue::BackupUnreadable,
+                    };
+                }
+            }
         }
-        ParsedCopy::Absent => {}
-        ParsedCopy::Damaged(error) => damaged = Some(error),
+        return GptEvidence::Usable(copy);
+    }
+    if let ParsedCopy::Damaged(error) = primary {
+        damaged = Some(error);
     }
     match parse_backup(backup_header, backup_array, last_lba, sector_size) {
-        ParsedCopy::Usable(copy) => return GptEvidence::Usable(copy),
-        ParsedCopy::Absent => {}
-        ParsedCopy::Damaged(error) => damaged = damaged.or(Some(error)),
-    }
-    match damaged {
-        Some(error) => GptEvidence::Damaged(error),
-        None => GptEvidence::Absent,
+        ParsedCopy::Usable(copy) => GptEvidence::Usable(copy),
+        ParsedCopy::Absent => match damaged {
+            Some(error) => GptEvidence::Damaged(error),
+            None => GptEvidence::Absent,
+        },
+        ParsedCopy::Damaged(error) => GptEvidence::Damaged(damaged.unwrap_or(error)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::Guid;
     use crate::table::gpt::entries::serialize_entries;
     use crate::table::gpt::entries::{PartitionEntry, PartitionName};
+    use crate::table::{Guid, crc32};
 
     const SECTOR: usize = 512;
     const SS: u64 = 512;
@@ -482,6 +510,7 @@ mod tests {
                 ending_lba: 0,
                 attributes: 0,
                 name: PartitionName::EMPTY,
+                tail: Vec::new(),
             };
             128
         ];
@@ -492,6 +521,7 @@ mod tests {
             ending_lba: 60,
             attributes: 0,
             name: PartitionName::from_str_lossy("data"),
+            tail: Vec::new(),
         };
         entries
     }
@@ -509,12 +539,33 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_entry_array_off_lba_2_is_rejected() {
+    fn a_primary_array_off_lba_2_is_accepted_when_it_precedes_first_usable() {
         let last = 2047;
         let (_, array, _, _) = pair(last);
         let crc = array_crc(&array[..128 * 128]);
         let mut header = primary_header(last, last, crc);
-        // 位置 3 仍越过保护区，但不是规范的主数组位置。
+        header.partition_entry_lba = 3;
+        header.first_usable_lba = 35;
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
+        let ParsedCopy::Usable(copy) = parse_primary(&sector, &array, last, SS) else {
+            panic!("UEFI 允许主数组位于主头之后、FirstUsable 之前：{last}");
+        };
+        assert_eq!(copy.header.partition_entry_lba, 3);
+
+        // 写回布局仍是 canonical，但不能把读取到的头位置误当成写回位置。
+        let layout = GptArrayLayout::for_table(&copy.header, last, SS).expect("写回几何应可计算");
+        assert_eq!(layout.primary_array_lba, PRIMARY_ARRAY_LBA);
+        assert_eq!(layout.first_usable_lba, 35);
+    }
+
+    #[test]
+    fn a_primary_array_overlapping_first_usable_is_still_rejected() {
+        let last = 2047;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut header = primary_header(last, last, crc);
         header.partition_entry_lba = 3;
         let sector = header
             .serialize(SECTOR, &array[..128 * 128])
@@ -522,7 +573,7 @@ mod tests {
         assert_eq!(
             parse_primary(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry(
-                "primary entry array is not at LBA 2"
+                "primary entry array overlaps the usable range"
             ))
         );
     }
@@ -552,6 +603,12 @@ mod tests {
         };
         // 返回的表以主布局描述：主数组固定在 LBA 2，备份数组位置写回时按几何重算。
         assert_eq!(copy.header.partition_entry_lba, PRIMARY_ARRAY_LBA);
+        assert!(
+            !copy
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, HeaderIssue::BackupLbaStale { .. }))
+        );
         assert_eq!(
             copy.entries,
             parse_entries(&array, 128, 128).expect("条目应可解析")
@@ -571,6 +628,23 @@ mod tests {
             parse_primary(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry("revision is newer than 1.2"))
         );
+    }
+
+    #[test]
+    fn a_low_revision_is_read_with_the_fixed_1_0_layout() {
+        let last = 2047;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut header = primary_header(last, last, crc);
+        header.revision = 0;
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("低版本号不影响序列化");
+        let ParsedCopy::Usable(copy) = parse_primary(&sector, &array, last, SS) else {
+            panic!("没有规范依据拒绝低 revision");
+        };
+        assert_eq!(copy.header.revision, 0);
+        assert_eq!(copy.state, GptState::Valid);
     }
 
     #[test]
@@ -677,6 +751,112 @@ mod tests {
     }
 
     #[test]
+    fn header_size_divergence_is_reported() {
+        let last = 2047;
+        let (primary, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut changed = backup_header(last, crc);
+        changed.header_size = 100;
+        let backup = changed
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("较长的头可序列化");
+        let evidence = classify(&primary, &array, &backup, &array, last, SS);
+        let copy = evidence.usable().expect("主副本应可用");
+        assert!(copy.issues.contains(&HeaderIssue::CopiesDiverge));
+        assert_eq!(
+            copy.state,
+            GptState::NeedsRepair {
+                cause: HeaderIssue::CopiesDiverge
+            }
+        );
+    }
+
+    #[test]
+    fn stale_primary_keeps_stale_state_and_reports_backup_divergence() {
+        let last = 4095;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let stale = primary_header(2047, last, crc)
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
+        let mut changed = entries();
+        changed[0].ending_lba = 61;
+        let changed_array = serialize_entries(&changed, 128, 128, SECTOR).expect("序列化应成功");
+        let changed_crc = array_crc(&changed_array[..128 * 128]);
+        let backup = backup_header(last, changed_crc)
+            .serialize(SECTOR, &changed_array[..128 * 128])
+            .expect("序列化应成功");
+
+        let evidence = classify(&stale, &array, &backup, &changed_array, last, SS);
+        let copy = evidence.usable().expect("主副本仍应可读");
+        assert_eq!(
+            copy.state,
+            GptState::NeedsRepair {
+                cause: HeaderIssue::BackupLbaStale {
+                    expected: last,
+                    actual: 2047
+                }
+            }
+        );
+        assert!(copy.issues.contains(&HeaderIssue::CopiesDiverge));
+        assert!(copy.issues.contains(&HeaderIssue::BackupLbaStale {
+            expected: last,
+            actual: 2047
+        }));
+    }
+
+    #[test]
+    fn a_non_multiple_entry_size_is_readable_but_blocked_for_writing() {
+        let last = 4095;
+        let count = 128u32;
+        let entry_size = 130u32;
+        let logical = count as usize * entry_size as usize;
+        let mut array = vec![0u8; logical];
+        array[0..16].copy_from_slice(&[3; 16]);
+        array[32..40].copy_from_slice(&40u64.to_le_bytes());
+        array[40..48].copy_from_slice(&60u64.to_le_bytes());
+        let crc = array_crc(&array);
+        let mut header = primary_header(last, last, crc);
+        header.size_of_partition_entry = entry_size;
+        let sector = header
+            .serialize(SECTOR, &array)
+            .expect_err("serialize 自身必须拒绝 130 字节步长");
+        assert_eq!(sector, TableError::InvalidEntrySize(130));
+
+        // 直接构造 CRC 正确的盘上字节，绕过新 serializer，验证只读分层。
+        let mut bytes = vec![0u8; SECTOR];
+        bytes[..8].copy_from_slice(b"EFI PART");
+        bytes[12..16].copy_from_slice(&92u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&1u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&last.to_le_bytes());
+        bytes[40..48].copy_from_slice(&35u64.to_le_bytes());
+        bytes[48..56].copy_from_slice(&(last - 34).to_le_bytes());
+        bytes[72..80].copy_from_slice(&2u64.to_le_bytes());
+        bytes[80..84].copy_from_slice(&count.to_le_bytes());
+        bytes[84..88].copy_from_slice(&entry_size.to_le_bytes());
+        bytes[88..92].copy_from_slice(&crc.to_le_bytes());
+        let mut checked = bytes[..92].to_vec();
+        checked[16..20].fill(0);
+        let header_crc = crc32(&checked);
+        bytes[16..20].copy_from_slice(&header_crc.to_le_bytes());
+
+        let parsed = parse_primary(&bytes, &array, last, SS);
+        let ParsedCopy::Usable(copy) = parsed else {
+            panic!("非倍数步长在只读路径应保留为可用副本");
+        };
+        assert_eq!(
+            copy.state,
+            GptState::NeedsRepair {
+                cause: HeaderIssue::EntrySizeNotMultiple { size: 130 }
+            }
+        );
+        assert_eq!(copy.entries.len(), count as usize);
+        assert!(
+            validate_layout(&copy.header, &copy.entries, last, SS, GptCopyKind::Primary).is_err()
+        );
+    }
+
+    #[test]
     fn classify_reports_absent_when_both_missing() {
         let last = 2047;
         let zeros = vec![0u8; SECTOR];
@@ -706,12 +886,29 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_entry_array_off_its_canonical_position_is_rejected() {
+    fn a_backup_array_with_a_gap_before_the_header_is_accepted() {
         let last = 2047;
         let (_, array, _, _) = pair(last);
         let crc = array_crc(&array[..128 * 128]);
         let mut header = backup_header(last, crc);
-        // 备份数组应紧贴备份头之前（last_lba - span）；挪到别处说明头被伪造。
+        // canonical 起点是 2015；2014 仍在 LastUsable=2013 之后，且数组在备份头
+        // LBA2047 之前结束，只是末尾留有一个未使用扇区。
+        header.partition_entry_lba = last - 33;
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
+        let ParsedCopy::Usable(copy) = parse_backup(&sector, &array, last, SS) else {
+            panic!("合法的非紧贴备份数组不应被拒绝");
+        };
+        assert_eq!(copy.header.partition_entry_lba, PRIMARY_ARRAY_LBA);
+    }
+
+    #[test]
+    fn a_backup_array_overlapping_last_usable_is_rejected() {
+        let last = 2047;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut header = backup_header(last, crc);
         header.partition_entry_lba = last - 64;
         let sector = header
             .serialize(SECTOR, &array[..128 * 128])
@@ -719,7 +916,25 @@ mod tests {
         assert_eq!(
             parse_backup(&sector, &array, last, SS),
             ParsedCopy::Damaged(TableError::InvalidGeometry(
-                "backup entry array is not at its canonical position"
+                "backup entry array overlaps the usable range"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_backup_array_extending_past_the_backup_header_is_rejected() {
+        let last = 2047;
+        let (_, array, _, _) = pair(last);
+        let crc = array_crc(&array[..128 * 128]);
+        let mut header = backup_header(last, crc);
+        header.partition_entry_lba = last - 31;
+        let sector = header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化应成功");
+        assert_eq!(
+            parse_backup(&sector, &array, last, SS),
+            ParsedCopy::Damaged(TableError::InvalidGeometry(
+                "backup entry array extends beyond the backup header"
             ))
         );
     }

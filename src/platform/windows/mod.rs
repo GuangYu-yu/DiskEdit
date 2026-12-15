@@ -38,7 +38,11 @@ impl crate::platform::RecordStore for WindowsPlatform {
         path.is_dir()
     }
 
-    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>> {
+    fn list_record_entries(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> PlatformResult<crate::platform::RecordListing> {
         record::list(root, name)
     }
 
@@ -48,10 +52,6 @@ impl crate::platform::RecordStore for WindowsPlatform {
 
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         record::write(path, bytes)
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        record::append(path, bytes)
     }
 
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
@@ -147,10 +147,9 @@ impl crate::platform::TargetIo for WindowsPlatform {
         }
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        // 本宿主的块设备没有可按路径打开的分区节点；`\\.\PhysicalDriveN` 不是
-        // 分区视图，不能当作分区节点。
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        // Windows 后端目前只接受普通文件；不存在按 `/dev/sda1` 路径打开的分区视图。
+        Ok(false)
     }
 
     fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
@@ -212,6 +211,14 @@ impl crate::platform::MountControl for WindowsPlatform {
         ))
     }
 
+    fn verify_online_mount_device(
+        &self,
+        _facts: &crate::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> crate::platform::PlatformResult<()> {
+        Ok(())
+    }
+
     fn partition_mount(
         &self,
         _disk: &std::path::Path,
@@ -245,9 +252,51 @@ impl crate::platform::MountControl for WindowsPlatform {
         ))
     }
 
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        Err(PlatformError::not_supported(
+            "Windows has no kernel partition-geometry backend in this build",
+        ))
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        Err(PlatformError::not_supported(
+            "Windows has no kernel partition-enumeration backend in this build",
+        ))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported(
             "this host has no loop devices",
+        ))
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: diskedit_core::fingerprint::Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "Windows cannot verify loop backing identity and range in this build",
+        ))
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        _partition: u32,
+        _start: u64,
+        _len: u64,
+    ) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported(
+            "Windows cannot verify a partition node's identity and geometry in this build",
         ))
     }
 

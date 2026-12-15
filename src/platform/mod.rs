@@ -41,6 +41,8 @@ use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{FsKind, Program};
+use diskedit_core::geometry::SectorSize;
+use diskedit_core::write::{DiskLength, WriteError, WriteRequest, validate_batch};
 
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatform;
@@ -90,7 +92,7 @@ macro_rules! unsupported_platform {
                 &self,
                 _root: &std::path::Path,
                 _name: &str,
-            ) -> $crate::platform::PlatformResult<Vec<std::path::PathBuf>> {
+            ) -> $crate::platform::PlatformResult<$crate::platform::RecordListing> {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no record-directory backend in this build"
@@ -115,17 +117,6 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no record-writing backend in this build"
-                )))
-            }
-
-            fn append_record(
-                &self,
-                _path: &std::path::Path,
-                _bytes: &[u8],
-            ) -> $crate::platform::PlatformResult<()> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no record-appending backend in this build"
                 )))
             }
 
@@ -231,8 +222,14 @@ macro_rules! unsupported_platform {
                 $crate::platform::TargetKind::Other
             }
 
-            fn is_partition_node(&self, _path: &std::path::Path) -> bool {
-                false
+            fn partition_node_probe(
+                &self,
+                _path: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<bool> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no partition-node topology backend in this build"
+                )))
             }
 
             fn identity(
@@ -300,6 +297,14 @@ macro_rules! unsupported_platform {
                 ))
             }
 
+            fn verify_online_mount_device(
+                &self,
+                _facts: &$crate::platform::MountFacts,
+                _disk_rdev: Option<u64>,
+            ) -> $crate::platform::PlatformResult<()> {
+                Ok(())
+            }
+
             fn partition_mount(
                 &self,
                 _disk: &std::path::Path,
@@ -333,6 +338,27 @@ macro_rules! unsupported_platform {
                 ))
             }
 
+            fn kernel_partition(
+                &self,
+                _disk: &std::path::Path,
+                _partition: u32,
+            ) -> $crate::platform::PlatformResult<Option<(u64, u64)>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no kernel partition-geometry backend in this build"
+                )))
+            }
+
+            fn kernel_partitions(
+                &self,
+                _disk: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Vec<u32>> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no kernel partition-enumeration backend in this build"
+                )))
+            }
+
             fn bind_loop(
                 &self,
                 _path: &std::path::Path,
@@ -342,6 +368,34 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no loop devices"
+                )))
+            }
+
+            fn verify_loop_binding(
+                &self,
+                _binding: &$crate::platform::LoopBinding,
+                _target: &std::path::Path,
+                _expected_target: diskedit_core::fingerprint::Fingerprint,
+                _offset: u64,
+                _len: u64,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " cannot verify loop backing identity and range in this build"
+                )))
+            }
+
+            fn open_verified_partition(
+                &self,
+                _disk: &std::path::Path,
+                _expected_disk_rdev: Option<u64>,
+                _partition: u32,
+                _start: u64,
+                _len: u64,
+            ) -> $crate::platform::PlatformResult<std::path::PathBuf> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " cannot verify a partition node's identity and geometry in this build"
                 )))
             }
 
@@ -457,7 +511,13 @@ pub fn host_writes() -> bool {
 #[derive(Debug)]
 pub enum PlatformError {
     /// 目标或系统调用返回的 I/O 错误。
-    Io { path: String, message: String },
+    Io {
+        path: String,
+        message: String,
+        kind: std::io::ErrorKind,
+    },
+    /// 正式记录名可能已经出现或删除，但目录持久化同步失败，无法确认最终状态。
+    RecordStateUncertain { path: String, message: String },
     /// 本平台不提供该能力。
     NotSupported(String),
     /// 无法解释系统返回的数据。
@@ -469,9 +529,38 @@ pub enum PlatformError {
 impl PlatformError {
     /// 以路径与底层错误构造 I/O 失败。
     pub fn io(path: &Path, error: std::io::Error) -> Self {
+        Self::io_with_kind(path, error.kind(), error)
+    }
+
+    /// 以显式错误类别构造 I/O 失败；用于原始系统调用已把错误码转成文本的边界。
+    pub fn io_with_kind(
+        path: &Path,
+        kind: std::io::ErrorKind,
+        error: impl std::fmt::Display,
+    ) -> Self {
         Self::Io {
             path: path.display().to_string(),
             message: error.to_string(),
+            kind,
+        }
+    }
+
+    /// 正式记录目录项的变更已经发出，但无法确认其最终状态。
+    pub fn record_state_uncertain(path: &Path, error: impl std::fmt::Display) -> Self {
+        Self::RecordStateUncertain {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        }
+    }
+
+    /// 下游可按 `NotFound`、`PermissionDenied`、`Interrupted` 等类别分流，不必解析文案。
+    pub fn kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::Io { kind, .. } => Some(*kind),
+            Self::RecordStateUncertain { .. }
+            | Self::NotSupported(_)
+            | Self::Parse(_)
+            | Self::NotApplicable(_) => None,
         }
     }
 
@@ -508,8 +597,14 @@ impl PlatformError {
 impl fmt::Display for PlatformError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, message } => {
+            Self::Io { path, message, .. } => {
                 write!(f, "{path}: {message}")
+            }
+            Self::RecordStateUncertain { path, message } => {
+                write!(
+                    f,
+                    "{path}: the record directory entry may have changed but its final state is uncertain: {message}"
+                )
             }
             Self::NotSupported(why) | Self::Parse(why) | Self::NotApplicable(why) => {
                 f.write_str(why)
@@ -555,7 +650,15 @@ pub enum Occupancy {
     /// 没有任何占用者或占用来源。
     Idle,
     /// 已被占用，附带来源说明。
+    ///
+    /// 这是 mount、swap、md、loop 或无法归入明确 DM 类别的 holder 等普通占用。
+    /// 不得通过解析 `evidence` 文案把它升级为 device-mapper。
     Used { evidence: String },
+    /// 已被完整枚举且明确全部属于 device-mapper 的 holder 链占用。
+    ///
+    /// 只有平台根据结构化 sysfs holder 路径/名称才能构造这一变体；常规写入
+    /// 准入与 [`Occupancy::Used`] 一样拒绝，在线 PV 路径可单独识别它。
+    UsedByDeviceMapper { evidence: String },
     /// 是多设备 btrfs 的一个成员：设备本身可能未挂载，但单独写入会破坏整个
     /// 文件系统。这是内容的能力边界，不是"临时被使用者占用"——判定层按内容
     /// 不支持拒绝，用户无需也无法先卸载来绕过。
@@ -633,6 +736,34 @@ impl ToolRun {
     }
 }
 
+/// 一次记录目录枚举的事实。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordListing {
+    /// 已发现的记录路径；枚举中断时保留中断前的部分。
+    pub entries: Vec<PathBuf>,
+    /// 目录树是否完整遍历；单条记录能否读取不在这里表达。
+    pub complete: bool,
+    /// 提前停止的目录读取错误；完整遍历为 `None`。
+    pub error: Option<String>,
+}
+
+impl RecordListing {
+    /// 目录树完整遍历后的列表。
+    pub fn complete(entries: Vec<PathBuf>) -> Self {
+        Self {
+            entries,
+            complete: true,
+            error: None,
+        }
+    }
+}
+
+impl From<Vec<PathBuf>> for RecordListing {
+    fn from(entries: Vec<PathBuf>) -> Self {
+        Self::complete(entries)
+    }
+}
+
 /// 记录位置上是什么。
 ///
 /// "没有记录"与"位置上有别的东西"必须分开：后者说明记录目录被动过，调用方要
@@ -658,8 +789,9 @@ impl LoopBinding {
         &self.device
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn new(device: PathBuf) -> Self {
+    /// 后端建立绑定时使用；绑定的 backing 身份与区间由
+    /// [`MountControl::verify_loop_binding`] 在内容工具启动前核对。
+    pub fn new(device: PathBuf) -> Self {
         Self { device }
     }
 }
@@ -739,22 +871,70 @@ pub struct OnlineReport {
     pub block_size: Option<u64>,
 }
 
-/// 交给载体的一段绝对偏移写入。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CarrierWrite {
-    pub offset: u64,
-    pub bytes: Vec<u8>,
-}
-
 /// 交给载体的整盘离线写入：来宾把各段按绝对偏移写进同一块盘。
 ///
 /// 用于宿主缺块层能力、本机无法安全写表的块设备目标；记录、锁、摘要与退出码都
 /// 留在宿主，来宾只落字节并重读分区表。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DiskWriteRequest {
-    pub disk: PathBuf,
-    pub sector_size: u64,
-    pub writes: Vec<CarrierWrite>,
+    disk: PathBuf,
+    sector_size: u64,
+    writes: Vec<WriteRequest>,
+    planned_identity: Fingerprint,
+    known_len: u64,
+}
+
+impl DiskWriteRequest {
+    /// 校验扇区尺寸与整批写入区间，然后建立载体请求。
+    pub fn new(
+        disk: PathBuf,
+        sector_size: u64,
+        writes: Vec<WriteRequest>,
+        known_len: u64,
+        planned_identity: Fingerprint,
+    ) -> Result<Self, WriteError> {
+        let sector_size = SectorSize::new(sector_size)
+            .map_err(|_| WriteError::InvalidSectorSize { sector_size })?;
+        if writes.is_empty() {
+            return Err(WriteError::EmptyBatch);
+        }
+        validate_batch(
+            &writes,
+            DiskLength::Known(known_len),
+            Some(sector_size.bytes()),
+        )?;
+        Ok(Self {
+            disk,
+            sector_size: sector_size.bytes(),
+            writes,
+            planned_identity,
+            known_len,
+        })
+    }
+
+    pub fn disk(&self) -> &Path {
+        &self.disk
+    }
+
+    pub fn sector_size(&self) -> u64 {
+        self.sector_size
+    }
+
+    pub fn writes(&self) -> &[WriteRequest] {
+        &self.writes
+    }
+
+    /// 重开路径后必须匹配的计划身份；只供 Linux 载体使用。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(in crate::platform) fn planned_identity(&self) -> Fingerprint {
+        self.planned_identity
+    }
+
+    /// 计划绑定的目标长度；只供 Linux 载体使用。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(in crate::platform) fn known_len(&self) -> u64 {
+        self.known_len
+    }
 }
 
 /// 平台角色的共同标记：六个组合角色都继承它，[`Carrier`] 不继承。
@@ -806,6 +986,14 @@ pub trait TargetHandle {
     /// 描述符归属句柄自身，调用方不关闭、不另存。
     fn raw_fd(&self) -> Option<i32>;
 
+    /// 已打开块设备的内核设备号（Linux `st_rdev`）；普通文件或不支持的后端为 `None`。
+    ///
+    /// 这是句柄自身的事实，不按路径重新 `stat`。内容设备绑定用它把 gate 打开的
+    /// 整盘与随后核验的 sysfs 整盘节点关联起来。
+    fn block_device_number(&self) -> Option<u64> {
+        None
+    }
+
     /// 块设备的逻辑扇区字节数；普通文件没有这一事实。
     fn sector_size(&self) -> Option<u64>;
 
@@ -851,20 +1039,15 @@ pub trait RecordStore: PlatformRole {
     ///
     /// 根不存在或不可读时返回错误。这是记录位置的唯一目录入口；不存在通用的
     /// "列目录"端口，记录扫描无法改走跟随链接的路径。
-    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<Vec<PathBuf>>;
+    fn list_record_entries(&self, root: &Path, name: &str) -> PlatformResult<RecordListing>;
 
     /// 读取记录位置。文件不存在返回 [`RecordEntry::Absent`]，不是普通文件返回
     /// [`RecordEntry::NotARecoveryFile`]；只有真的读不到才是 `Err`。
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry>;
 
-    /// 以覆盖方式写记录位置：同目录临时名落盘并同步后原子改名，半成品不会以
+    /// 以完整内容替换记录位置：同目录临时名落盘并同步后原子改名，半成品不会以
     /// 正式名出现。
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
-
-    /// 以追加方式把一段帧写到已存在的记录位置，并同步文件。
-    ///
-    /// 记录的前缀由 [`Self::write_record`] 一次写下，之后的帧只追加，不重写头部。
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
 
     /// 删除记录位置；不存在视为成功。目录项是否随之落盘由后端决定：POSIX 后端
     /// 同步父目录，Windows 只保证返回时文件已不可见。
@@ -929,8 +1112,16 @@ pub trait TargetIo: PlatformRole {
         host_writes()
     }
 
-    /// 目标本身是不是块设备上的分区节点（`/dev/sda1`），而不是整盘。
-    fn is_partition_node(&self, path: &Path) -> bool;
+    /// 严格的分区节点探测：非块设备返回 `Ok(false)`，块设备无法由设备号与 sysfs
+    /// 确认拓扑时返回 `Err`。每个后端与测试替身都必须显式表态，不能把探测失败
+    /// 折叠成 `false`。
+    fn partition_node_probe(&self, path: &Path) -> PlatformResult<bool>;
+
+    /// 对已打开句柄做严格分区节点探测。默认复用路径探测；能取得句柄元数据的
+    /// 平台应覆盖它，避免打开后路径被替换。
+    fn partition_node_probe_handle(&self, handle: &dyn TargetHandle) -> PlatformResult<bool> {
+        self.partition_node_probe(handle.path())
+    }
 
     /// 目标的稳定身份；镜像取文件对象，块设备取设备本身。
     fn identity(&self, path: &Path) -> PlatformResult<Fingerprint>;
@@ -978,6 +1169,15 @@ pub trait MountControl: PlatformRole {
     /// 把一个挂载点反查成挂载事实；本平台不做反查时按"不支持"返回。
     fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts>;
 
+    /// 核对在线挂载来源、已打开整盘与计划分区仍是同一内核对象。
+    /// Linux 实现中，`None` 表示句柄没有提供整盘设备号，无法证明时不得放行；
+    /// 其他宿主维持既有的非 Linux 放行语义。
+    fn verify_online_mount_device(
+        &self,
+        facts: &MountFacts,
+        disk_rdev: Option<u64>,
+    ) -> PlatformResult<()>;
+
     /// 整盘上第 N 个分区当前的挂载情况，取全部可读挂载命名空间。
     ///
     /// 不能返回空事实猜测"未挂载"：读不出来就是 `Err`，由调用方按未知处理。
@@ -1001,10 +1201,55 @@ pub trait MountControl: PlatformRole {
         _expected: Fingerprint,
     ) -> PlatformResult<()>;
 
+    /// 内核当前看到的分区起点与长度（字节）；完整枚举后没有该号码时为 `None`。
+    /// 无法完整枚举或无法读取几何时返回 `Err`，调用方不得把它当成“已同步”。
+    fn kernel_partition(&self, disk: &Path, partition: u32) -> PlatformResult<Option<(u64, u64)>>;
+
+    /// 枚举整盘在内核视图中实际存在的直接分区号，保留重复号码供上层拒绝。
+    ///
+    /// Linux 以 `/proc/partitions` 的注册成员记录和 sysfs `partition` 属性共同
+    /// 分类直接子项：在册分区缺少可读属性、proc 表无法完整解析或候选身份异常
+    /// 都返回 `Err`；已有 `partition` 属性的零长度及添加中候选仍保留。返回
+    /// `Err` 表示无法保证枚举完整，调用方必须按 Unknown 拒绝。宿主事实探测没有
+    /// 默认体：不支持的后端显式返回 [`PlatformError::NotSupported`]。
+    fn kernel_partitions(&self, disk: &Path) -> PlatformResult<Vec<u32>>;
+
     /// 把文件的字节区间绑定为块设备视图。
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding>;
 
+    /// 核对 loop 节点仍绑定到给定文件对象与精确字节区间。
+    ///
+    /// 实现必须读取活动映射（Linux 的 `LOOP_GET_STATUS64`）并核对 loop 节点自身；
+    /// 不能只比较 backing 路径。证明不了时返回 `Err`，调用方不得启动内容工具。
+    /// 测试后端可注入已知事实；生产不支持的平台必须显式返回 `NotSupported`。
+    fn verify_loop_binding(
+        &self,
+        binding: &LoopBinding,
+        target: &Path,
+        expected_target: Fingerprint,
+        offset: u64,
+        len: u64,
+    ) -> PlatformResult<()>;
+
+    /// 打开并严格核对整盘上的目标分区节点。
+    ///
+    /// 返回值是已经由本端口打开并核验的节点路径。实现须以打开描述符的 `rdev`
+    /// 对照内核 sysfs 中该 disk/partition 的设备号、分区号、起点与长度；不能只
+    /// 相信由 `/dev` 盘名拼出的路径。`start`/`len` 是授权内容区间的字节几何。
+    /// 不支持这些事实的后端显式返回 `NotSupported`，不得静默放行。
+    fn open_verified_partition(
+        &self,
+        disk: &Path,
+        expected_disk_rdev: Option<u64>,
+        partition: u32,
+        start: u64,
+        len: u64,
+    ) -> PlatformResult<PathBuf>;
+
     /// 整盘块设备上第 N 个分区的设备节点。
+    ///
+    /// 只用于观察与路径展示；执行内容写入前必须走
+    /// [`Self::open_verified_partition`]，不能把这里的路径当成已核验对象。
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf>;
 }
 
@@ -1139,5 +1384,68 @@ mod tests {
             sector: Some(4096),
         };
         assert_eq!(probe.resolved_sector_size(), Some(4096));
+    }
+
+    fn disk_write(offset: u64, len: usize) -> WriteRequest {
+        WriteRequest::new(offset, vec![0; len]).expect("非空写请求")
+    }
+
+    #[test]
+    fn disk_write_request_rejects_overlapping_segments() {
+        let writes = vec![disk_write(0, 1024), disk_write(512, 512)];
+        let error = DiskWriteRequest::new(
+            PathBuf::from("disk"),
+            512,
+            writes,
+            8192,
+            Fingerprint::strong([0x42; 32]),
+        )
+        .expect_err("重叠批次必须拒绝");
+        assert!(matches!(error, WriteError::Overlap { offset: 512 }));
+    }
+
+    #[test]
+    fn disk_write_request_rejects_a_segment_past_the_disk_end() {
+        let error = DiskWriteRequest::new(
+            PathBuf::from("disk"),
+            512,
+            vec![disk_write(4096, 512)],
+            4096,
+            Fingerprint::strong([0x42; 32]),
+        )
+        .expect_err("越过盘末的写入必须拒绝");
+        assert!(matches!(error, WriteError::PastEnd { .. }));
+    }
+
+    #[test]
+    fn disk_write_request_rejects_an_invalid_sector_size() {
+        for sector_size in [0, 513] {
+            let error = DiskWriteRequest::new(
+                PathBuf::from("disk"),
+                sector_size,
+                vec![disk_write(0, 512)],
+                8192,
+                Fingerprint::strong([0x42; 32]),
+            )
+            .expect_err("非法扇区尺寸必须拒绝");
+            assert_eq!(
+                error,
+                WriteError::InvalidSectorSize { sector_size },
+                "sector size {sector_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_write_request_rejects_an_empty_batch() {
+        let error = DiskWriteRequest::new(
+            PathBuf::from("disk"),
+            512,
+            Vec::new(),
+            8192,
+            Fingerprint::strong([0x42; 32]),
+        )
+        .expect_err("空批必须拒绝");
+        assert_eq!(error, WriteError::EmptyBatch);
     }
 }

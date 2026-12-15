@@ -11,10 +11,7 @@ use diskedit_core::fs::{
 };
 use diskedit_core::table::Guid;
 use diskedit_core::table::create::Segment;
-use diskedit_core::table::edit::{
-    self, BASIC_DATA_TYPE_GUID, EditError, GptFlag, GptTable, LINUX_FS_TYPE_GUID, LINUX_MBR_TYPE,
-    MbrFlag,
-};
+use diskedit_core::table::edit::{self, EditError, GptFlag, GptTable, MbrFlag};
 use diskedit_core::table::gpt::entries::PartitionEntry;
 
 use crate::app::observe::edit::{EditSnapshot, TableFacts};
@@ -31,7 +28,8 @@ use super::super::plan::step::{
 };
 use super::super::report_value::{AddPreview, Report};
 use super::super::{
-    DEFAULT_CHUNK, Decision, MIB, OccupancyScope, OccupancySnapshot, Plan, Refusal,
+    DEFAULT_CHUNK, Decision, GeometryExpectation, MIB, OccupancyScope, OccupancySnapshot, Plan,
+    Refusal, WriteContext,
 };
 use super::repair;
 
@@ -40,7 +38,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     let Command::Move(moved) = request.command() else {
         return refuse_edit("move reached with a different command");
     };
-    if let Some(refusal) = precheck(snapshot, "move") {
+    if let Some(refusal) = precheck(snapshot, "move", true) {
         return Decision::Refuse(refusal);
     }
     let Some(fingerprint) = snapshot.target.identity else {
@@ -83,7 +81,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         Ok(index) => index,
         Err(error) => return refuse_edit(&error.to_string()),
     };
-    let entry = table.entries[index];
+    let entry = &table.entries[index];
     let old_start = entry.starting_lba;
     let len = match span_sectors(old_start, entry.ending_lba) {
         Some(len) => len,
@@ -94,6 +92,9 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         Err(refusal) => return Decision::Refuse(refusal),
     };
     if new_start == old_start {
+        if let Some(decision) = noop_blocked_by_record(snapshot) {
+            return decision;
+        }
         return Decision::Unchanged {
             note: format!(
                 "partition #{number} already starts at LBA {new_start} — nothing to move"
@@ -147,13 +148,30 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let plan = Plan::write(vec![data, table_step], identity, snapshot.stamp).map(|plan| {
-        plan.with_geometry(vec![PartitionGeometry {
-            number,
-            start_lba: old_start,
-            sectors: len,
-        }])
-    });
+    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
+        Ok(stamp) => stamp,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let occupancy = match occupancy_snapshot(snapshot, true) {
+        Ok(occupancy) => occupancy,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let context = WriteContext::new(
+        stamp,
+        occupancy,
+        GeometryExpectation::Compare(
+            snapshot
+                .view
+                .sector_size()
+                .unwrap_or(snapshot.target.sector_size),
+            vec![PartitionGeometry {
+                number,
+                start_lba: old_start,
+                sectors: len,
+            }],
+        ),
+    );
+    let plan = Plan::write(vec![data, table_step], identity, context);
     finish(
         snapshot,
         plan,
@@ -169,7 +187,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     let Command::Copy(copied) = request.command() else {
         return refuse_edit("copy reached with a different command");
     };
-    if let Some(refusal) = precheck(snapshot, "copy") {
+    if let Some(refusal) = precheck(snapshot, "copy", true) {
         return Decision::Refuse(refusal);
     }
     let Some(fingerprint) = snapshot.target.identity else {
@@ -218,7 +236,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 .to_owned(),
         });
     }
-    let entry = table.entries[index];
+    let entry = table.entries[index].clone();
     let len = match span_sectors(entry.starting_lba, entry.ending_lba) {
         Some(len) => len,
         None => return refuse_edit("the partition's LBA range is inverted"),
@@ -240,7 +258,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     if let Err(refusal) = place_range(&table, usize::MAX, new_start, new_end, false) {
         return Decision::Refuse(refusal);
     }
-    let mut clone = entry;
+    let mut clone = entry.clone();
     if let Some(name) = &copied.name {
         if let Err(refusal) = check_name(name) {
             return Decision::Refuse(refusal);
@@ -282,13 +300,30 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let plan = Plan::write(vec![data, table_step], identity, snapshot.stamp).map(|plan| {
-        plan.with_geometry(vec![PartitionGeometry {
-            number,
-            start_lba: entry.starting_lba,
-            sectors: len,
-        }])
-    });
+    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
+        Ok(stamp) => stamp,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let occupancy = match occupancy_snapshot(snapshot, true) {
+        Ok(occupancy) => occupancy,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let context = WriteContext::new(
+        stamp,
+        occupancy,
+        GeometryExpectation::Compare(
+            snapshot
+                .view
+                .sector_size()
+                .unwrap_or(snapshot.target.sector_size),
+            vec![PartitionGeometry {
+                number,
+                start_lba: entry.starting_lba,
+                sectors: len,
+            }],
+        ),
+    );
+    let plan = Plan::write(vec![data, table_step], identity, context);
     let number = u32::try_from(slot + 1).expect("条目下标可表示");
     finish_copy(
         snapshot,
@@ -376,15 +411,18 @@ fn place_range(
         });
     }
     for (index, entry) in table.entries.iter().enumerate() {
-        if entry.partition_type_guid.is_zero() {
-            continue;
-        }
         if allow_self && index == skip {
             continue;
         }
-        if !(end < entry.starting_lba || start > entry.ending_lba) {
+        let Some((used_start, used_end)) =
+            diskedit_core::table::gpt::entries::occupies_range(entry)
+        else {
+            continue;
+        };
+        if !(end < used_start || start > used_end) {
             return Err(Refusal::PartitionOverlap {
-                number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                number: u32::try_from(index + 1)
+                    .expect("observed GPT entry count is bounded by MAX_ENTRIES"),
             });
         }
     }
@@ -479,7 +517,7 @@ fn table_step(
 /// `copy` 不接受续跑：目标上已有未收尾记录一律拒绝。
 fn finish_copy(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: String) -> Decision {
     let plan = match plan {
-        Ok(plan) => plan.with_occupancy(occupancy_snapshot(snapshot)),
+        Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
     match super::super::prior_admission(&snapshot.prior, || record_path(snapshot)) {
@@ -523,7 +561,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
     let Command::Add(add) = request.command() else {
         return refuse_edit("add reached with a different command");
     };
-    if let Some(refusal) = precheck(snapshot, "add") {
+    if let Some(refusal) = precheck(snapshot, "add", true) {
         return Decision::Refuse(refusal);
     }
     let Some(identity) = snapshot.target.identity else {
@@ -590,7 +628,9 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 Err(error) => return refuse_edit(&error.to_string()),
             };
             let type_guid = match add.type_guid {
-                None => LINUX_FS_TYPE_GUID,
+                None => {
+                    return Decision::Refuse(Refusal::PartitionTypeRequired { command: "add" });
+                }
                 Some(TypeSelector::Guid(guid)) => guid,
                 Some(TypeSelector::Mbr(_)) => {
                     return refuse_edit(
@@ -631,6 +671,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 snapshot,
                 add.dry_run,
                 table_plan(
+                    snapshot,
                     TableFormat::Gpt,
                     *sector_size,
                     segments,
@@ -652,7 +693,9 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 });
             }
             let os_type = match add.type_guid {
-                None => LINUX_MBR_TYPE,
+                None => {
+                    return Decision::Refuse(Refusal::PartitionTypeRequired { command: "add" });
+                }
                 Some(TypeSelector::Mbr(byte)) => byte,
                 Some(TypeSelector::Guid(_)) => {
                     return refuse_edit(
@@ -721,6 +764,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 snapshot,
                 add.dry_run,
                 table_plan(
+                    snapshot,
                     TableFormat::Mbr,
                     sector_size,
                     segments,
@@ -742,7 +786,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
     let Command::Delete { partition } = request.command() else {
         return refuse_edit("delete reached with a different command");
     };
-    if let Some(refusal) = precheck(snapshot, "delete") {
+    if let Some(refusal) = precheck(snapshot, "delete", true) {
         return Decision::Refuse(refusal);
     }
     let Some(identity) = snapshot.target.identity else {
@@ -794,6 +838,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
             finish(
                 snapshot,
                 table_plan(
+                    snapshot,
                     TableFormat::Gpt,
                     *sector_size,
                     segments,
@@ -826,6 +871,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
             finish(
                 snapshot,
                 table_plan(
+                    snapshot,
                     TableFormat::Mbr,
                     sector_size,
                     segments,
@@ -866,7 +912,8 @@ pub fn set(snapshot: &EditSnapshot, request: &Request) -> Decision {
         }
         SetKey::Name | SetKey::Label | SetKey::Uuid | SetKey::Flag | SetKey::Type => {}
     }
-    if let Some(refusal) = precheck(snapshot, "set") {
+    let table_property = !matches!(set.key, SetKey::Label | SetKey::Uuid);
+    if let Some(refusal) = precheck(snapshot, "set", table_property) {
         return Decision::Refuse(refusal);
     }
     let Some(identity) = snapshot.target.identity else {
@@ -887,17 +934,25 @@ pub fn set(snapshot: &EditSnapshot, request: &Request) -> Decision {
             pmbr,
             lba0,
         } => {
-            let mut table = GptTable {
+            let original = GptTable {
                 header: header.clone(),
                 entries: entries.clone(),
                 sector_size: *sector_size,
                 total_bytes: *total_bytes,
             };
+            let mut table = original.clone();
             let repaired = match repair::adopt(&mut table, *state, *pmbr, lba0) {
                 Ok(repaired) => repaired,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
-            set_gpt(snapshot, set, identity, table, repaired.protective_mbr)
+            set_gpt(
+                snapshot,
+                set,
+                identity,
+                original,
+                table,
+                repaired.protective_mbr,
+            )
         }
         TableFacts::Mbr { lba0, .. } => set_mbr(snapshot, set, identity, lba0),
     }
@@ -907,6 +962,7 @@ fn set_gpt(
     snapshot: &EditSnapshot,
     set: &SetRequest,
     identity: diskedit_core::fingerprint::Fingerprint,
+    original: GptTable,
     table: GptTable,
     protective_mbr: Option<Vec<u8>>,
 ) -> Decision {
@@ -918,6 +974,7 @@ fn set_gpt(
         Err(error) => return refuse_edit(&error.to_string()),
     };
     let mut entries = table.entries.clone();
+    let mut esp_without_type = false;
     let note = match set.key {
         SetKey::Name => {
             if set.value.is_empty() {
@@ -957,16 +1014,28 @@ fn set_gpt(
                     GptFlag::NAMES
                 ));
             };
-            let fallback = match snapshot.view.find(number) {
-                Some(partition) if matches!(partition.content.as_str(), "vfat" | "ntfs") => {
-                    Some(BASIC_DATA_TYPE_GUID)
+            let type_guid = match set.type_guid {
+                None => None,
+                Some(TypeSelector::Guid(guid)) => Some(guid),
+                Some(TypeSelector::Mbr(_)) => {
+                    return refuse_edit(
+                        "`--type-guid 0xNN` is an MBR type byte — a GPT entry takes a GUID",
+                    );
                 }
-                _ => Some(LINUX_FS_TYPE_GUID),
             };
-            if let Err(error) = edit::apply_gpt_flag(&mut entries[index], flag, on, fallback) {
+            esp_without_type = flag == GptFlag::Esp && type_guid.is_none();
+            if let Err(error) = edit::apply_gpt_flag(&mut entries[index], flag, on, type_guid) {
                 return refuse_edit(&error.to_string());
             }
-            format!("flag {}={} on partition #{number}", set.value, set.state)
+            if esp_without_type {
+                format!(
+                    "GPT esp/boot selects the ESP type and has no separate attribute bit; \
+                     partition #{number} type was left unchanged ({})",
+                    entries[index].partition_type_guid.to_text()
+                )
+            } else {
+                format!("flag {}={} on partition #{number}", set.value, set.state)
+            }
         }
         SetKey::Label | SetKey::Uuid => return content_property(snapshot, number, set),
     };
@@ -978,10 +1047,36 @@ fn set_gpt(
             });
         }
     };
+    let arrays_are_canonical = match &snapshot.view {
+        TableView::Gpt(view) => {
+            let backup = segments.first().map(|segment| segment.region);
+            let primary = segments.get(2).map(|segment| segment.region);
+            view.entry_arrays == [primary, backup]
+        }
+        TableView::Mbr(_) | TableView::None | TableView::Damaged { .. } => false,
+    };
+    if esp_without_type
+        && protective_mbr.is_none()
+        && original.header == table.header
+        && original.entries == entries
+        && arrays_are_canonical
+        && matches!(
+            &snapshot.view,
+            TableView::Gpt(view) if !view.needs_repair && !view.reserved_damaged
+        )
+    {
+        if let Some(decision) = noop_blocked_by_record(snapshot) {
+            return decision;
+        }
+        return Decision::Unchanged {
+            note: format!("{note} — nothing to write"),
+        };
+    }
     repair::append_protective(&mut segments, protective_mbr);
     finish(
         snapshot,
         table_plan(
+            snapshot,
             TableFormat::Gpt,
             table.sector_size,
             segments,
@@ -1010,7 +1105,7 @@ fn set_mbr(
         return content_property(snapshot, number, set);
     }
     let note;
-    let bytes = match set.key {
+    let mut bytes = match set.key {
         SetKey::Type => {
             if set.value.is_empty() {
                 return refuse_edit("`set type` needs a type byte like 0x83");
@@ -1049,11 +1144,15 @@ fn set_mbr(
                 },
                 MbrFlag::Hidden => match edit::set_mbr_hidden(lba0, number, on) {
                     Ok(Some(bytes)) => bytes,
-                    Ok(None) => {
+                    Ok(None) if set.type_guid.is_none() => {
+                        if let Some(decision) = noop_blocked_by_record(snapshot) {
+                            return decision;
+                        }
                         return Decision::Unchanged {
                             note: format!("flag hidden={} on partition #{number}", set.state),
                         };
                     }
+                    Ok(None) => lba0.to_vec(),
                     Err(error) => return refuse_edit(&error.to_string()),
                 },
             };
@@ -1064,6 +1163,17 @@ fn set_mbr(
             unreachable!("上面的分派已经拦下这些属性")
         }
     };
+    if let Some(selector) = set.type_guid {
+        let TypeSelector::Mbr(os_type) = selector else {
+            return refuse_edit(
+                "`--type-guid` with a GUID is a GPT type — an MBR entry takes a type byte like 0x83",
+            );
+        };
+        match edit::set_mbr_type(&bytes, number, os_type) {
+            Ok(updated) => bytes = updated,
+            Err(error) => return refuse_edit(&error.to_string()),
+        }
+    }
     let sector_size = lba0.len() as u64;
     let table_region = match super::super::region_of_span(0, sector_size) {
         Ok(region) => region,
@@ -1076,6 +1186,7 @@ fn set_mbr(
     finish(
         snapshot,
         table_plan(
+            snapshot,
             TableFormat::Mbr,
             lba0.len() as u64,
             segments,
@@ -1319,9 +1430,49 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    let geometry = match snapshot.view.find(number) {
+        Some(partition) => {
+            let sector = snapshot.target.sector_size;
+            let Some(start_lba) = partition.base_bytes.checked_div(sector) else {
+                return Decision::Refuse(geometry_refusal("the sector size is zero"));
+            };
+            let Some(sectors) = partition.bytes.checked_div(sector) else {
+                return Decision::Refuse(geometry_refusal("the sector size is zero"));
+            };
+            if sectors == 0 {
+                return Decision::Refuse(geometry_refusal(
+                    "the selected partition is shorter than one sector",
+                ));
+            }
+            GeometryExpectation::Compare(
+                snapshot
+                    .view
+                    .sector_size()
+                    .unwrap_or(snapshot.target.sector_size),
+                vec![PartitionGeometry {
+                    number,
+                    start_lba,
+                    sectors,
+                }],
+            )
+        }
+        None => {
+            return Decision::Refuse(Refusal::PartitionMissing { number });
+        }
+    };
+    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
+        Ok(stamp) => stamp,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    // 内容属性步骤不重写分区表：只复核选中分区，不要求完整表外集合 Known。
+    let occupancy = match occupancy_snapshot(snapshot, false) {
+        Ok(occupancy) => occupancy,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let context = WriteContext::new(stamp, occupancy, geometry);
     finish(
         snapshot,
-        Plan::write(vec![step], identity, snapshot.stamp),
+        Plan::write(vec![step], identity, context),
         format!(
             "set {} on partition #{number} ({})",
             set.key.as_str(),
@@ -1330,8 +1481,8 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
     )
 }
 
-/// 公共前置：分区节点、表形态、占用。
-fn precheck(snapshot: &EditSnapshot, command: &str) -> Option<Refusal> {
+/// 公共前置：分区节点、表形态、占用；表写还需任一现存分区都未被占用。
+fn precheck(snapshot: &EditSnapshot, command: &str, table_write: bool) -> Option<Refusal> {
     if snapshot.is_partition_node {
         return Some(Refusal::PartitionNodeTarget {
             command: command.to_owned(),
@@ -1343,13 +1494,28 @@ fn precheck(snapshot: &EditSnapshot, command: &str) -> Option<Refusal> {
         TableView::Damaged { why, .. } => {
             return Some(Refusal::TableDamaged { why: why.clone() });
         }
-        TableView::Gpt(_) | TableView::Mbr(_) => {}
+        TableView::Gpt(_) | TableView::Mbr(_) => {
+            if let Some(why) = snapshot.view.write_blocker() {
+                return Some(Refusal::TableDamaged { why });
+            }
+        }
     }
-    crate::app::decide::admission::usage::admit_usage(
+    if let Some(refusal) = crate::app::decide::admission::usage::admit_usage(
         &snapshot.occupancy,
         snapshot.partition_usage.as_ref(),
     )
     .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
+    {
+        return Some(refusal);
+    }
+    if table_write
+        && let Err(block) = crate::app::decide::admission::usage::admit_partition_usage_set(
+            &snapshot.table_partitions,
+        )
+    {
+        return Some(block.into_refusal());
+    }
+    None
 }
 
 fn unusable(view: &TableView) -> Refusal {
@@ -1423,16 +1589,21 @@ fn conclude_add(
 
 /// 组装执行计划，并处理未收尾记录的同计划续跑/异计划冲突。
 fn finish(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: String) -> Decision {
-    let plan = match plan {
-        Ok(plan) => plan.with_occupancy(occupancy_snapshot(snapshot)),
+    let mut plan = match plan {
+        Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    if let Err(refusal) =
-        super::super::admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
-            record_path(snapshot)
-        })
-    {
-        return Decision::Refuse(refusal);
+    let resumed = match super::super::admit_prior_plan(
+        &snapshot.prior,
+        plan.request_digest(),
+        snapshot.target.identity,
+        || record_path(snapshot),
+    ) {
+        Ok(resumed) => resumed,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    if resumed {
+        plan.mark_resumed_scene();
     }
     Decision::Execute { plan, note }
 }
@@ -1446,18 +1617,58 @@ fn record_path(snapshot: &EditSnapshot) -> String {
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
 }
 
+fn noop_blocked_by_record(snapshot: &EditSnapshot) -> Option<Decision> {
+    super::super::existing_record_blocks_noop(&snapshot.prior, snapshot.target.identity, || {
+        record_path(snapshot)
+    })
+}
+
 /// 本次观察得到的占用现场；受影响分区的使用事实按 `Device`/`ImageContent` 原样带上。
-fn occupancy_snapshot(snapshot: &EditSnapshot) -> OccupancySnapshot {
+fn occupancy_snapshot(
+    snapshot: &EditSnapshot,
+    table_write: bool,
+) -> Result<OccupancySnapshot, Refusal> {
+    let extra_partitions = if table_write {
+        match &snapshot.table_partitions {
+            crate::app::observe::Probe::Known(partitions) => partitions.clone(),
+            crate::app::observe::Probe::Unknown { why } => {
+                return Err(Refusal::OccupancyUnknown {
+                    why: format!("the target's partition usage is incomplete: {why}"),
+                });
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let partition = snapshot.partition_usage.as_ref().cloned();
-    OccupancySnapshot {
+    Ok(OccupancySnapshot {
         scope: OccupancyScope::Target,
         occupancy: snapshot.occupancy.clone(),
         partition,
-        extra_partitions: Vec::new(),
-    }
+        // 表写可能覆盖每个现存表项；执行端按编号逐项重探，镜像项按当前偏移定位。
+        extra_partitions,
+    })
+}
+
+fn write_snapshot(
+    snapshot: &EditSnapshot,
+    digest: [u8; 32],
+) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
+    let regions = crate::app::observe::new::stamp_regions(
+        snapshot.target.bytes,
+        snapshot.target.sector_size,
+        &snapshot.view,
+    )
+    .map_err(|error| Refusal::GeometryUnknown {
+        why: error.to_string(),
+    })?;
+    Ok(diskedit_core::table::TableSnapshot::from_digest(
+        digest, regions,
+    ))
 }
 
 fn table_plan(
+    snapshot: &EditSnapshot,
     format: TableFormat,
     segment_size: u64,
     segments: Vec<Segment>,
@@ -1482,11 +1693,44 @@ fn table_plan(
         },
         regions,
     );
-    Plan::write(vec![step], super::super::write_identity(identity)?, stamp)
+    // 表编辑不移动既有分区：逐号核对所有仍在使用的旧表项，防止覆盖外部几何改动。
+    let mut geometry = Vec::new();
+    for partition in snapshot.view.partitions() {
+        let sectors = span_sectors(partition.first_lba, partition.last_lba).ok_or_else(|| {
+            Refusal::GeometryUnknown {
+                why: format!("partition {} has an inverted LBA span", partition.number),
+            }
+        })?;
+        geometry.push(PartitionGeometry {
+            number: partition.number,
+            start_lba: partition.first_lba,
+            sectors,
+        });
+    }
+    let expectation = if geometry.is_empty() {
+        // 空表新增首个分区没有旧项几何可比；整表摘要仍覆盖外部表改动。
+        GeometryExpectation::NewTable
+    } else {
+        GeometryExpectation::Compare(
+            snapshot
+                .view
+                .sector_size()
+                .unwrap_or(snapshot.target.sector_size),
+            geometry,
+        )
+    };
+    let context = WriteContext::new(
+        write_snapshot(snapshot, snapshot.stamp)?,
+        occupancy_snapshot(snapshot, true)?,
+        expectation,
+    );
+    Plan::write(vec![step], super::super::write_identity(identity)?, context)
 }
 
 #[cfg(test)]
 mod tests {
+    use diskedit_core::region::Region;
+
     use super::is_uuid;
     use super::label_readback_gate;
     use super::{Alignment, Refusal, StartSpec, place, placement_last, sectors_ceil, span_sectors};
@@ -1583,5 +1827,507 @@ mod tests {
         assert_eq!(sectors_ceil(1, 512), Some(1));
         assert_eq!(sectors_ceil(10, 0), None);
         assert_eq!(span_sectors(10, 9), None);
+    }
+
+    use std::path::PathBuf;
+
+    use diskedit_core::fingerprint::Fingerprint;
+    use diskedit_core::fs::ContentKind;
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::PmbrSize;
+    use diskedit_core::table::gpt::entries::{PartitionEntry, PartitionName};
+    use diskedit_core::table::gpt::header::GptHeader;
+    use diskedit_core::table::gpt::parse::GptState;
+    use diskedit_core::table::mbr::primary::{MBR_ENTRY_BASE, MBR_SIGNATURE_OFFSET};
+
+    use crate::app::decide::{Decision, StepKind};
+    use crate::app::observe::edit::TableFacts;
+    use crate::app::observe::records::RecordState;
+    use crate::app::observe::table::{GptView, MbrView, PartitionView, TableView};
+    use crate::app::observe::{
+        Command, EditSnapshot, PartitionSelector, PriorRecord, PriorState, Request, SetKey,
+        SetRequest, TargetFacts, TargetSpec, TypeSelector,
+    };
+    use crate::platform::{Occupancy, TargetKind};
+
+    const NOOP_IDENTITY: Fingerprint = Fingerprint::strong([0x42; 32]);
+
+    fn noop_partition(number: u32, first_lba: u64, last_lba: u64) -> PartitionView {
+        PartitionView {
+            number,
+            first_lba,
+            last_lba,
+            type_text: "0x0C".to_owned(),
+            name: String::new(),
+            base_bytes: first_lba * 512,
+            bytes: (last_lba - first_lba + 1) * 512,
+            content: ContentKind::Unknown,
+        }
+    }
+
+    fn noop_snapshot(view: TableView, facts: TableFacts) -> EditSnapshot {
+        EditSnapshot {
+            target: TargetFacts {
+                display: "disk.img".to_owned(),
+                path: PathBuf::from("disk.img"),
+                bytes: 4096 * 512,
+                kind: TargetKind::File,
+                sector_size: 512,
+                identity: Some(NOOP_IDENTITY),
+                is_partition_node: Some(false),
+            },
+            occupancy: Occupancy::Idle,
+            record: RecordState {
+                directory: Some(PathBuf::from("state/images/test")),
+                directory_exists: true,
+                file: Some(PathBuf::from("state/images/test/record")),
+                bytes: None,
+                unavailable: None,
+            },
+            prior: PriorState::Absent,
+            view,
+            facts: Some(facts),
+            stamp: [0; 32],
+            is_partition_node: false,
+            partition_usage: None,
+            table_partitions: crate::app::observe::Probe::Known(Vec::new()),
+            tools: Vec::new(),
+        }
+    }
+
+    fn set_pending_record(snapshot: &mut EditSnapshot) {
+        snapshot.prior = PriorState::Present(PriorRecord {
+            target: NOOP_IDENTITY,
+            plan_digest: [0xD; 32],
+            pending: true,
+            intent: None,
+            table_preimage: false,
+            create_intent: false,
+            relocation_chunk: None,
+        });
+    }
+
+    fn assert_pending_blocks_noop(snapshot: &mut EditSnapshot, decision: Decision) {
+        assert!(
+            matches!(decision, Decision::Unchanged { .. }),
+            "无记录时该请求应是 no-op：{decision:?}"
+        );
+        set_pending_record(snapshot);
+    }
+
+    fn gpt_flag_request() -> Request {
+        Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Set(SetRequest {
+                partition: PartitionSelector::Number(1),
+                key: SetKey::Flag,
+                value: "boot".to_owned(),
+                state: "on".to_owned(),
+                random: false,
+                type_guid: None,
+            }),
+        )
+    }
+
+    fn gpt_esp_snapshot(state: GptState, last_usable_lba: u64) -> EditSnapshot {
+        let entry = PartitionEntry {
+            partition_type_guid: Guid([0x0C; 16]),
+            unique_partition_guid: Guid([0x01; 16]),
+            starting_lba: 2048,
+            ending_lba: 3071,
+            attributes: 0,
+            name: PartitionName::EMPTY,
+            tail: Vec::new(),
+        };
+        let mut entries = vec![PartitionEntry::EMPTY; 128];
+        entries[0] = entry;
+        let header = GptHeader {
+            revision: 0x0001_0000,
+            primary_lba: 1,
+            backup_lba: 4095,
+            first_usable_lba: 34,
+            last_usable_lba,
+            disk_guid: Guid::ZERO,
+            partition_entry_lba: 2,
+            number_of_partition_entries: 128,
+            size_of_partition_entry: 128,
+            header_size: 92,
+            entry_array_crc32: 0,
+        };
+        let primary = Region::sized(2 * 512, 32 * 512).expect("主数组区间");
+        let backup = Region::sized((4095 - 32) * 512, 32 * 512).expect("备数组区间");
+        let repair = state != GptState::Valid;
+        noop_snapshot(
+            TableView::Gpt(GptView {
+                sector_size: 512,
+                disk_guid: String::new(),
+                last_usable_lba,
+                partitions: vec![noop_partition(1, 2048, 3071)],
+                reserved_damaged: false,
+                needs_repair: repair,
+                issues: Vec::new(),
+                stamp_regions: Vec::new(),
+                entry_arrays: [Some(primary), Some(backup)],
+                unadopted_entries: false,
+            }),
+            TableFacts::Gpt {
+                header,
+                entries,
+                sector_size: 512,
+                total_bytes: 4096 * 512,
+                state,
+                pmbr: PmbrSize::Normal,
+                lba0: vec![0; 512],
+            },
+        )
+    }
+
+    fn execute_table_segments(
+        decision: Decision,
+    ) -> Vec<super::super::super::plan::step::TableSegment> {
+        let Decision::Execute { plan, .. } = decision else {
+            panic!("修复请求必须继续生成执行计划：{decision:?}");
+        };
+        let mut segments = Vec::new();
+        for step in plan.steps() {
+            if let StepKind::WriteTable {
+                segments: written, ..
+            } = &step.kind
+            {
+                segments.extend(written.iter().cloned());
+            }
+        }
+        segments
+    }
+
+    #[test]
+    fn gpt_esp_without_type_is_noop_but_a_pending_record_still_blocks_it() {
+        let mut snapshot = gpt_esp_snapshot(GptState::Valid, 4062);
+        let request = gpt_flag_request();
+        let decision = super::set(&snapshot, &request);
+        let Decision::Unchanged { note } = &decision else {
+            panic!("无需修复时应为 unchanged：{decision:?}");
+        };
+        assert!(note.contains("type was left unchanged"), "{note}");
+        assert_pending_blocks_noop(&mut snapshot, decision);
+
+        let decision = super::set(&snapshot, &request);
+        assert!(
+            matches!(decision, Decision::Refuse(Refusal::RecordConflict { .. })),
+            "pending 记录存在时 ESP no-op 必须走既有守卫：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn gpt_esp_noop_does_not_swallow_protective_mbr_repair() {
+        let mut snapshot = gpt_esp_snapshot(GptState::Valid, 4062);
+        let Some(TableFacts::Gpt { pmbr, .. }) = &mut snapshot.facts else {
+            unreachable!();
+        };
+        *pmbr = PmbrSize::NeedsRepair {
+            cause: diskedit_core::table::create::PmbrIssue::Stale,
+        };
+
+        let segments = execute_table_segments(super::set(&snapshot, &gpt_flag_request()));
+        assert!(
+            segments.iter().any(|segment| segment.region.start() == 0),
+            "PMBR 修复段不得被 ESP no-op 吞掉：{segments:?}"
+        );
+    }
+
+    #[test]
+    fn gpt_esp_noop_does_not_swallow_last_usable_repair() {
+        let state = GptState::NeedsRepair {
+            cause: diskedit_core::table::gpt::parse::HeaderIssue::BackupLbaStale {
+                expected: 4095,
+                actual: 2047,
+            },
+        };
+        let segments = execute_table_segments(super::set(
+            &gpt_esp_snapshot(state, 4000),
+            &gpt_flag_request(),
+        ));
+        assert_eq!(segments.len(), 4, "主备头与主备数组都应写入");
+    }
+
+    #[test]
+    fn move_to_the_current_start_with_a_pending_record_is_a_conflict() {
+        let entry = PartitionEntry {
+            partition_type_guid: Guid([0x0C; 16]),
+            unique_partition_guid: Guid([0x01; 16]),
+            starting_lba: 2048,
+            ending_lba: 3071,
+            attributes: 0,
+            name: PartitionName::EMPTY,
+            tail: Vec::new(),
+        };
+        let header = GptHeader {
+            revision: 0x0001_0000,
+            primary_lba: 1,
+            backup_lba: 4095,
+            first_usable_lba: 34,
+            last_usable_lba: 4062,
+            disk_guid: Guid::ZERO,
+            partition_entry_lba: 2,
+            number_of_partition_entries: 128,
+            size_of_partition_entry: 128,
+            header_size: 92,
+            entry_array_crc32: 0,
+        };
+        let partitions = vec![noop_partition(1, 2048, 3071)];
+        let mut snapshot = noop_snapshot(
+            TableView::Gpt(GptView {
+                sector_size: 512,
+                disk_guid: String::new(),
+                last_usable_lba: 4062,
+                partitions,
+                reserved_damaged: false,
+                needs_repair: false,
+                issues: Vec::new(),
+                stamp_regions: Vec::new(),
+                entry_arrays: [None; 2],
+                unadopted_entries: false,
+            }),
+            TableFacts::Gpt {
+                header,
+                entries: vec![entry],
+                sector_size: 512,
+                total_bytes: 4096 * 512,
+                state: GptState::Valid,
+                pmbr: PmbrSize::Normal,
+                lba0: vec![0; 512],
+            },
+        );
+        let request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Move(crate::app::observe::MoveRequest {
+                partition: PartitionSelector::Number(1),
+                start: StartSpec::Lba(2048),
+                align: Alignment::None,
+                chunk: None,
+            }),
+        );
+        let decision = super::move_partition(&snapshot, &request);
+        assert_pending_blocks_noop(&mut snapshot, decision);
+        let decision = super::move_partition(&snapshot, &request);
+        assert!(
+            matches!(decision, Decision::Refuse(Refusal::RecordConflict { .. })),
+            "pending 记录存在时 move no-op 不得成功：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn mbr_add_uses_4k_total_lba_and_plan_sector_size() {
+        let sector_size = 4096u64;
+        let total_lba = 2048u64;
+        let mut lba0 = vec![0u8; sector_size as usize];
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        let view = TableView::Mbr(MbrView {
+            sector_size,
+            partitions: Vec::new(),
+            damage: None,
+            stamp_regions: Vec::new(),
+        });
+        let mut snapshot = noop_snapshot(
+            view,
+            TableFacts::Mbr {
+                lba0: lba0.clone(),
+                total_lba,
+            },
+        );
+        snapshot.target.sector_size = sector_size;
+        snapshot.target.bytes = total_lba * sector_size;
+        let request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Add(crate::app::observe::AddRequest {
+                size: 100 * sector_size,
+                start: Some(crate::app::observe::StartSpec::Lba(2047)),
+                align: crate::app::observe::Alignment::None,
+                part_number: None,
+                name: None,
+                type_guid: Some(crate::app::observe::TypeSelector::Mbr(0x83)),
+                dry_run: true,
+            }),
+        );
+        let decision = super::add(&snapshot, &request);
+        let Decision::Refuse(Refusal::TableEdit { why }) = decision else {
+            panic!("LBA 2047..2146 应越过 2048 个 4K 扇区：{decision:?}");
+        };
+        assert!(why.contains("outside the usable range 1..2047"), "{why}");
+
+        let request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Add(crate::app::observe::AddRequest {
+                size: 100 * sector_size,
+                start: Some(crate::app::observe::StartSpec::Lba(100)),
+                align: crate::app::observe::Alignment::None,
+                part_number: None,
+                name: None,
+                type_guid: Some(crate::app::observe::TypeSelector::Mbr(0x83)),
+                dry_run: false,
+            }),
+        );
+        let decision = super::add(&snapshot, &request);
+        let Decision::Execute { plan, .. } = decision else {
+            panic!("4K 范围内的新增应生成计划：{decision:?}");
+        };
+        let table_steps: Vec<_> = plan
+            .steps()
+            .iter()
+            .filter_map(|step| match &step.kind {
+                StepKind::WriteTable {
+                    segment_size,
+                    segments,
+                    ..
+                } => Some((segment_size, segments)),
+                StepKind::Inspect
+                | StepKind::Check { .. }
+                | StepKind::ListRecords
+                | StepKind::VerifyRecord { .. }
+                | StepKind::ScanRecords
+                | StepKind::SetProperty { .. }
+                | StepKind::MakeFilesystem { .. }
+                | StepKind::GrowFilesystem { .. }
+                | StepKind::ShrinkFilesystem { .. }
+                | StepKind::RebuildSwap { .. }
+                | StepKind::GrowFilesystemOnline { .. }
+                | StepKind::ShrinkFilesystemOnline { .. }
+                | StepKind::LvmPvShrink { .. }
+                | StepKind::LvmGrowChain { .. }
+                | StepKind::CopyPartition { .. }
+                | StepKind::MovePartition { .. }
+                | StepKind::RefreshKernelView { .. }
+                | StepKind::RecoverRecords { .. } => None,
+            })
+            .collect();
+        assert_eq!(table_steps.len(), 1);
+        let (segment_size, segments) = table_steps[0];
+        assert_eq!(segment_size, &4096);
+        assert_eq!(segments[0].region.start(), 0);
+        assert_eq!(segments[0].region.len(), 4096);
+        let record = &segments[0].bytes[MBR_ENTRY_BASE + 8..MBR_ENTRY_BASE + 16];
+        assert_eq!(&record[..4], &100u32.to_le_bytes());
+        assert_eq!(&record[4..], &100u32.to_le_bytes());
+    }
+
+    #[test]
+    fn damaged_extended_chain_blocks_add_before_any_table_step() {
+        let lba0 = mbr_test_sector();
+        let view = TableView::Mbr(MbrView {
+            sector_size: 512,
+            partitions: Vec::new(),
+            damage: Some("MBR extended chain: logical partition 5 overlaps the EBR".to_owned()),
+            stamp_regions: vec![Region::sized(0, 512).expect("主引导扇区")],
+        });
+        let snapshot = noop_snapshot(
+            view,
+            TableFacts::Mbr {
+                lba0,
+                total_lba: 4096,
+            },
+        );
+        let request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Add(crate::app::observe::AddRequest {
+                size: 100 * 512,
+                start: Some(StartSpec::Lba(100)),
+                align: Alignment::None,
+                part_number: None,
+                name: None,
+                type_guid: Some(TypeSelector::Mbr(0x83)),
+                dry_run: false,
+            }),
+        );
+        let decision = super::add(&snapshot, &request);
+        let Decision::Refuse(Refusal::TableDamaged { why }) = decision else {
+            panic!("扩展链损坏必须由公共写闸拒绝：{decision:?}");
+        };
+        assert!(why.contains("overlaps the EBR"), "{why}");
+    }
+
+    #[test]
+    fn unknown_complete_partition_set_refuses_even_when_the_view_is_empty() {
+        let lba0 = mbr_test_sector();
+        let mut snapshot = noop_snapshot(
+            TableView::Mbr(MbrView {
+                sector_size: 512,
+                partitions: Vec::new(),
+                damage: None,
+                stamp_regions: vec![Region::sized(0, 512).expect("主引导扇区")],
+            }),
+            TableFacts::Mbr {
+                lba0,
+                total_lba: 4096,
+            },
+        );
+        snapshot.table_partitions = crate::app::observe::Probe::Unknown {
+            why: "kernel #7 disappeared before geometry read".to_owned(),
+        };
+        let request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Add(crate::app::observe::AddRequest {
+                size: 1024 * 512,
+                start: None,
+                align: Alignment::Mib,
+                part_number: None,
+                type_guid: Some(TypeSelector::Mbr(0x83)),
+                name: None,
+                dry_run: false,
+            }),
+        );
+        let decision = super::add(&snapshot, &request);
+        assert!(
+            matches!(decision, Decision::Refuse(Refusal::OccupancyUnknown { .. })),
+            "Unknown 全集不得在 add 中变成空列表：{decision:?}"
+        );
+    }
+
+    fn mbr_test_sector() -> Vec<u8> {
+        let mut lba0 = vec![0u8; 512];
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        lba0
+    }
+
+    #[test]
+    fn mbr_hidden_already_set_with_a_pending_record_is_a_conflict() {
+        let mut lba0 = vec![0u8; 512];
+        lba0[MBR_ENTRY_BASE + 4] = 0x1C;
+        lba0[MBR_ENTRY_BASE + 8..MBR_ENTRY_BASE + 12].copy_from_slice(&2048u32.to_le_bytes());
+        lba0[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&1024u32.to_le_bytes());
+        lba0[MBR_SIGNATURE_OFFSET] = 0x55;
+        lba0[MBR_SIGNATURE_OFFSET + 1] = 0xAA;
+        let partitions = vec![noop_partition(1, 2048, 3071)];
+        let mut snapshot = noop_snapshot(
+            TableView::Mbr(MbrView {
+                sector_size: 512,
+                partitions,
+                damage: None,
+                stamp_regions: vec![Region::sized(0, 512).expect("主引导扇区")],
+            }),
+            TableFacts::Mbr {
+                lba0,
+                total_lba: 4096,
+            },
+        );
+        let request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Set(SetRequest {
+                partition: PartitionSelector::Number(1),
+                key: SetKey::Flag,
+                value: "hidden".to_owned(),
+                state: "on".to_owned(),
+                random: false,
+                type_guid: None,
+            }),
+        );
+        let decision = super::set(&snapshot, &request);
+        assert_pending_blocks_noop(&mut snapshot, decision);
+        let decision = super::set(&snapshot, &request);
+        assert!(
+            matches!(decision, Decision::Refuse(Refusal::RecordConflict { .. })),
+            "pending 记录存在时 hidden no-op 不得成功：{decision:?}"
+        );
     }
 }

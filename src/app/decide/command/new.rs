@@ -11,8 +11,8 @@ use crate::app::observe::{Command, Request, TableFormat};
 
 use super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor};
 use super::super::{
-    Decision, OccupancyScope, OccupancySnapshot, Plan, PriorAdmission, Refusal, admit_prior_plan,
-    prior_admission,
+    Decision, GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, PriorAdmission,
+    Refusal, WriteContext, admit_prior_plan, prior_admission,
 };
 
 /// 判定 `new`。
@@ -93,15 +93,13 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         return Decision::Refuse(refusal);
     }
     // 目标是整块盘时，盘上任一分区在用同样拒绝：新表会覆盖这些表项。
-    if let Some(refusal) = snapshot
-        .partition_usage
-        .iter()
-        .filter_map(crate::app::decide::admission::usage::admit_partition_usage)
-        .next()
-        .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
-    {
-        return Decision::Refuse(refusal);
-    }
+    // 分区表/内核枚举不完整时整组为 Unknown，绝不能当成“没有分区”。
+    let partition_usage = match crate::app::decide::admission::usage::admit_partition_usage_set(
+        &snapshot.partition_usage,
+    ) {
+        Ok(partitions) => partitions,
+        Err(block) => return Decision::Refuse(block.into_refusal()),
+    };
 
     let total_lba = match sectors_floor(snapshot.target.bytes, snapshot.target.sector_size) {
         Some(total_lba) => total_lba,
@@ -115,6 +113,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         let Some(recorded) = snapshot.resume_segments.as_ref() else {
             return Decision::Refuse(Refusal::RecordUnreadable {
                 path: record_path(snapshot),
+                why: "the pending create-table record has no complete postimage".to_owned(),
             });
         };
         recorded
@@ -145,23 +144,39 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    match Plan::write(vec![step], strong, snapshot.stamp) {
-        Ok(plan) => {
-            if resume
-                && let Err(refusal) =
-                    admit_prior_plan(&snapshot.prior, plan.request_digest(), || {
-                        record_path(snapshot)
-                    })
-            {
-                return Decision::Refuse(refusal);
+    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
+        Ok(stamp) => stamp,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let context = WriteContext::new(
+        stamp,
+        OccupancySnapshot {
+            scope: OccupancyScope::Target,
+            occupancy: snapshot.occupancy.clone(),
+            partition: None,
+            extra_partitions: partition_usage.to_vec(),
+        },
+        GeometryExpectation::NewTable,
+    );
+    match Plan::write(vec![step], strong, context) {
+        Ok(mut plan) => {
+            if resume {
+                match admit_prior_plan(
+                    &snapshot.prior,
+                    plan.request_digest(),
+                    Some(identity),
+                    || record_path(snapshot),
+                ) {
+                    Ok(resumed) => {
+                        if resumed {
+                            plan.mark_resumed_scene();
+                        }
+                    }
+                    Err(refusal) => return Decision::Refuse(refusal),
+                }
             }
             Decision::Execute {
-                plan: plan.with_occupancy(OccupancySnapshot {
-                    scope: OccupancyScope::Target,
-                    occupancy: snapshot.occupancy.clone(),
-                    partition: None,
-                    extra_partitions: snapshot.partition_usage.clone(),
-                }),
+                plan,
                 note: format!(
                     "created {} table (verify with: diskedit layout {})",
                     match format {
@@ -174,6 +189,24 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         }
         Err(refusal) => Decision::Refuse(refusal),
     }
+}
+
+fn write_snapshot(
+    snapshot: &NewSnapshot,
+    digest: [u8; 32],
+) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
+    let regions = crate::app::observe::new::new_stamp_regions(
+        snapshot.target.bytes,
+        snapshot.target.sector_size,
+        &snapshot.table,
+        &snapshot.captured,
+    )
+    .map_err(|error| Refusal::GeometryUnknown {
+        why: error.to_string(),
+    })?;
+    Ok(diskedit_core::table::TableSnapshot::from_digest(
+        digest, regions,
+    ))
 }
 
 fn build_segments(
@@ -220,9 +253,23 @@ fn build_segments(
         TableFormat::Mbr => {
             let mut segments = Vec::with_capacity(snapshot.captured.len());
             for captured in &snapshot.captured {
+                let captured_len =
+                    u64::try_from(captured.bytes.len()).map_err(|_| Refusal::GeometryUnknown {
+                        why: "captured MBR region length does not fit u64".to_owned(),
+                    })?;
+                if captured_len != captured.region.len() {
+                    return Err(Refusal::GeometryUnknown {
+                        why: format!(
+                            "captured MBR region [{}, {}) holds {captured_len} bytes",
+                            captured.region.start(),
+                            captured.region.end()
+                        ),
+                    });
+                }
                 let bytes = if captured.region.start() == 0 {
                     create::new_mbr_lba0(&captured.bytes, snapshot.target.sector_size)
                 } else {
+                    // 清零长度取自同一份已读回字节，且上面已与计划区间逐字节核对。
                     vec![0u8; captured.bytes.len()]
                 };
                 segments.push(TableSegment {

@@ -1,7 +1,12 @@
 //! 恢复执行器的最小宿主：记录与目标由共享 fake 提供，其余端口显式失败。
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
-use diskedit_core::record::{Frame, FrameKind, Preimage as RecordPreimage, RecordBody, encode};
+use diskedit_core::record::codec::encode_body;
+use diskedit_core::record::{
+    Frame, FrameKind, Preimage as RecordPreimage, RecordBody, RecordError, RecordHeader, encode,
+    encode_frame,
+};
 
 use super::*;
 use crate::app::decide::{Plan, Step, StepKind, confirm};
@@ -67,11 +72,21 @@ fn preimage_frame(original: &[u8]) -> Frame {
     preimage_frame_with(original, &[])
 }
 
+fn first_preimage_frame(original: &[u8]) -> Frame {
+    let mut frame = preimage_frame(original);
+    frame.seq = 0;
+    frame
+}
+
 fn preimage_frame_with(original: &[u8], after: &[u8]) -> Frame {
+    preimage_frame_at(1, original, after)
+}
+
+fn preimage_frame_at(seq: u32, original: &[u8], after: &[u8]) -> Frame {
     let mut hasher = Hasher::new();
     hasher.update(original);
     Frame {
-        seq: 1,
+        seq,
         kind: FrameKind::Preimage,
         completed: true,
         irreversible: false,
@@ -99,12 +114,21 @@ fn intent_frame() -> Frame {
 
 fn confirmed(mode: RecoverMode, regions: Vec<Region>) -> ConfirmedPlan {
     let step = Step::new(StepKind::RecoverRecords { mode }, regions);
-    let plan = Plan::recover_write(vec![step], IDENTITY.try_strong().expect("强身份"))
-        .expect("写计划需要强身份");
+    let occupancy = crate::app::decide::OccupancySnapshot {
+        scope: crate::app::decide::OccupancyScope::Target,
+        occupancy: crate::platform::Occupancy::Idle,
+        partition: None,
+        extra_partitions: Vec::new(),
+    };
+    let plan = Plan::recover_write_with_occupancy(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        occupancy,
+    )
+    .expect("写计划需要强身份");
     let current = diskedit_core::evidence::Observation::known(
         IDENTITY,
         diskedit_core::evidence::Source::new("test"),
-        diskedit_core::evidence::Generation::FIRST,
     );
     confirm(plan, true, &current).expect("确认应成立")
 }
@@ -152,6 +176,96 @@ fn rollback_verifies_the_preimage_and_cleans_the_record() {
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(memory.target_bytes().as_slice(), original.as_slice());
     assert!(memory.get(&record_path()).is_none(), "清理后记录不应存在");
+}
+
+#[test]
+fn rollback_barrier_precedes_record_cleanup() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0x55u8; SECTOR];
+    let memory = Memory::with_target(after.clone());
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
+    );
+    let plan = confirmed(
+        RecoverMode::Undo,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+
+    let outcome = run(&memory, Path::new("memory"), &plan);
+
+    assert!(recovered(&outcome), "{:?}", outcome.reason());
+    assert_eq!(memory.barrier_calls(), 1);
+    let events = memory.events.lock().unwrap();
+    let barrier = events
+        .iter()
+        .rposition(|event| *event == "target-barrier")
+        .expect("回写后应调用目标屏障");
+    let remove = events
+        .iter()
+        .position(|event| *event == "record-remove")
+        .expect("成功后应删除记录");
+    assert!(barrier < remove, "次序错误：{events:?}");
+}
+
+#[test]
+fn a_rollback_barrier_failure_keeps_the_record_and_reports_recovery() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0x55u8; SECTOR];
+    let memory = Memory::with_target(after.clone());
+    memory.fail_barrier_at.store(1, Ordering::SeqCst);
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
+    );
+    let plan = confirmed(
+        RecoverMode::Undo,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+
+    let outcome = run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
+    assert!(memory.get(&record_path()).is_some());
+    let events = memory.events.lock().unwrap();
+    assert!(!events.contains(&"record-remove"), "{events:?}");
+}
+
+#[test]
+fn cleanup_of_an_already_restored_target_still_waits_for_a_barrier() {
+    let original = vec![0xAAu8; SECTOR];
+    let memory = Memory::with_target(original.clone());
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), preimage_frame(&original)]),
+    );
+    let plan = confirmed(RecoverMode::Undo, Vec::new());
+
+    let outcome = run(&memory, Path::new("memory"), &plan);
+
+    assert!(recovered(&outcome), "{:?}", outcome.reason());
+    assert_eq!(memory.barrier_calls(), 1);
+    assert!(memory.get(&record_path()).is_none());
+}
+
+#[test]
+fn replay_of_an_already_written_target_reports_a_barrier_failure_as_recovery() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let memory = Memory::with_target(after.clone());
+    memory.fail_barrier_at.store(1, Ordering::SeqCst);
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
+    );
+    let plan = confirmed(RecoverMode::ReplayTableOnly, Vec::new());
+
+    let outcome = run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
+    assert!(memory.get(&record_path()).is_some());
+    let events = memory.events.lock().unwrap();
+    assert!(!events.contains(&"record-remove"), "{events:?}");
 }
 
 #[test]
@@ -379,6 +493,35 @@ fn a_target_that_no_longer_proves_its_identity_is_not_rolled_back() {
 }
 
 #[test]
+fn a_recovery_target_without_handle_attestation_is_not_written() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let mut memory = Memory::with_target(after.clone());
+    memory.handle_identity = None;
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
+    );
+    let plan = confirmed(
+        RecoverMode::Undo,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+
+    let outcome = run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::Unwritten,
+        "{:?}",
+        outcome.reason()
+    );
+    let reason = outcome.reason().expect("拒绝应带原因");
+    assert!(reason.contains("cannot attest"), "{reason}");
+    assert_eq!(memory.target_bytes(), after);
+    assert!(memory.get(&record_path()).is_some());
+}
+
+#[test]
 fn a_torn_table_write_is_completed_to_the_postimage() {
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0xBBu8; SECTOR];
@@ -508,7 +651,10 @@ fn recorded_write_classifies_after_torn_and_original() {
     torn[4..].copy_from_slice(&after[4..]);
     assert_eq!(
         RecordedWrite::of(&torn, &after, &pre),
-        Some(RecordedWrite::Torn { cut: 4 })
+        Some(RecordedWrite::Torn {
+            cut: 4,
+            forward: false
+        })
     );
     assert_eq!(RecordedWrite::of(&[0x5A; 8], &after, &pre), None);
     assert_eq!(
@@ -518,12 +664,111 @@ fn recorded_write_classifies_after_torn_and_original() {
     );
 }
 
+/// 多扇区、非回文的一对表字节；在会被切点比较读到的位置保证两侧不同。
+fn asymmetric_write_pair(len: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(len >= 1024);
+    let mut before: Vec<u8> = (0..len).map(|i| ((i * 67 + 19) % 251) as u8).collect();
+    let mut after: Vec<u8> = (0..len).map(|i| ((i * 151 + 83) % 251) as u8).collect();
+    before[0] = 0x10;
+    before[1] = 0x11;
+    before[len - 2] = 0x12;
+    before[len - 1] = 0x13;
+    after[0] = 0x20;
+    after[1] = 0x21;
+    after[len - 2] = 0x22;
+    after[len - 1] = 0x23;
+    let cut = len / 3;
+    let first = len / 4;
+    let second = len * 3 / 4;
+    let reversed_join = len / 2 - 1;
+    let reversed_after_join = len / 2;
+    for index in [
+        cut - 1,
+        cut,
+        first,
+        second,
+        reversed_join,
+        reversed_after_join,
+    ] {
+        before[index] = 0x40 ^ (index % 32) as u8;
+        after[index] = before[index] ^ 0xFF;
+        assert_ne!(before[index], after[index]);
+    }
+    assert_ne!(before[0], before[len - 1]);
+    assert_ne!(after[0], after[len - 1]);
+    assert!(before.iter().zip(before.iter().rev()).any(|(a, b)| a != b));
+    assert!(after.iter().zip(after.iter().rev()).any(|(a, b)| a != b));
+    (before, after)
+}
+
+#[test]
+fn recorded_write_accepts_single_cut_tears_on_non_palindromic_multisector_bytes() {
+    let len = 1024;
+    let (before, after) = asymmetric_write_pair(len);
+    let cut = len / 3;
+
+    // 正向写停在 cut：after[..cut] + before[cut..]。
+    let mut forward = before.clone();
+    forward[..cut].copy_from_slice(&after[..cut]);
+    assert_eq!(
+        RecordedWrite::of(&forward, &after, &before),
+        Some(RecordedWrite::Torn { cut, forward: true })
+    );
+
+    // 反向写停在 cut：before[..cut] + after[cut..]。
+    let mut backward = before.clone();
+    backward[cut..].copy_from_slice(&after[cut..]);
+    assert_eq!(
+        RecordedWrite::of(&backward, &after, &before),
+        Some(RecordedWrite::Torn {
+            cut,
+            forward: false
+        })
+    );
+}
+
+#[test]
+fn recorded_write_rejects_foreign_and_two_point_splices() {
+    let len = 1024;
+    let (before, after) = asymmetric_write_pair(len);
+    let cut = len / 3;
+
+    // 只替换原像中间的一个字节：它不是 from/to 任一侧的连续写后前缀或后缀。
+    let mut foreign = before.clone();
+    foreign[cut] ^= 0x55;
+    assert_ne!(foreign[cut], after[cut]);
+    assert_eq!(RecordedWrite::of(&foreign, &after, &before), None);
+
+    // 两段写后前缀夹着一段原像：两个独立切点不能当成一次写入撕裂。
+    let first = len / 4;
+    let second = len * 3 / 4;
+    let mut two_cuts = before.clone();
+    two_cuts[..first].copy_from_slice(&after[..first]);
+    two_cuts[second..].copy_from_slice(&after[second..]);
+    assert_eq!(RecordedWrite::of(&two_cuts, &after, &before), None);
+}
+
+#[test]
+fn recorded_write_rejects_a_reversed_preimage_prefix_disguised_as_a_suffix() {
+    let len = 1024;
+    let (before, after) = asymmetric_write_pair(len);
+    let prefix = len / 2;
+    let reversed = len - prefix;
+
+    // 反转比较方向会把 before[..reversed] 与当前尾部的逆序逐字节相等，从而把
+    // after 前缀加“反转的原像前缀”误认成单切点撕裂。
+    let mut forged = vec![0u8; len];
+    forged[..prefix].copy_from_slice(&after[..prefix]);
+    forged[prefix..].copy_from_slice(&before[..reversed].iter().rev().copied().collect::<Vec<_>>());
+    assert_eq!(RecordedWrite::of(&forged, &after, &before), None);
+}
+
 #[test]
 fn release_archives_instead_of_touching_the_target() {
     let memory = Memory::with_target(vec![0x55u8; SECTOR]);
     memory.put(
         &record_path(),
-        memory.record_bytes(&[preimage_frame(&vec![0xAAu8; SECTOR])]),
+        memory.record_bytes(&[first_preimage_frame(&vec![0xAAu8; SECTOR])]),
     );
     let outcome = run_mode(
         &memory,
@@ -542,11 +787,128 @@ fn release_archives_instead_of_touching_the_target() {
 }
 
 #[test]
+fn a_failed_archive_write_keeps_the_active_record() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let memory = Memory::with_target(vec![0x55u8; SECTOR]);
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[preimage_frame_at(0, &original, &after)]),
+    );
+    memory.fail_next_write.store(true, Ordering::SeqCst);
+    let outcome = run_mode(
+        &memory,
+        RecoverMode::Release {
+            discard_replay: true,
+        },
+    );
+    assert_eq!(outcome.state(), ExecutionState::Unwritten);
+    assert!(memory.get(&record_path()).is_some());
+    assert!(!memory.names().contains(&"record.1.abandoned".to_owned()));
+}
+
+#[test]
+fn a_restore_gate_failure_inherits_pending_recovery_risk() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let memory = Memory::with_target(after.clone());
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[preimage_frame_at(0, &original, &after)]),
+    );
+    *memory.occupancy.lock().unwrap() = Some(crate::platform::Occupancy::Used {
+        evidence: "injected owner".to_owned(),
+    });
+    let outcome = run_mode(&memory, RecoverMode::ReplayTableOnly);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.failure(),
+        Some(crate::app::execute::FailureKind::NeedsRecovery)
+    );
+    assert!(memory.get(&record_path()).is_some());
+    assert_eq!(memory.target_bytes(), after);
+}
+
+#[test]
+fn a_committed_record_cleanup_failure_needs_recovery() {
+    let original = vec![0xAAu8; SECTOR];
+    let memory = Memory::with_target(original.clone());
+    let bytes = memory.record_bytes(&[
+        Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: b"write-table".to_vec(),
+            regions: Vec::new(),
+        },
+        preimage_frame(&original),
+        Frame {
+            seq: 2,
+            kind: FrameKind::Committed,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: Vec::new(),
+        },
+    ]);
+    memory.put(&record_path(), bytes);
+    memory.fail_next_remove.store(true, Ordering::SeqCst);
+    let outcome = run_mode(&memory, RecoverMode::Undo);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert!(memory.get(&record_path()).is_some());
+    assert_eq!(memory.target_bytes(), original);
+}
+
+#[test]
+fn a_failed_original_removal_after_archiving_needs_recovery() {
+    let memory = Memory::with_target(vec![0x55u8; SECTOR]);
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[first_preimage_frame(&vec![0xAAu8; SECTOR])]),
+    );
+    memory.fail_next_remove.store(true, Ordering::SeqCst);
+    let outcome = run_mode(
+        &memory,
+        RecoverMode::Release {
+            discard_replay: true,
+        },
+    );
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.failure(),
+        Some(crate::app::execute::FailureKind::NeedsRecovery)
+    );
+    assert!(memory.get(&record_path()).is_some(), "原记录必须保留");
+    assert!(
+        memory.names().contains(&"record.1.abandoned".to_owned()),
+        "归档副本已经写入：{:?}",
+        memory.names()
+    );
+    let reason = outcome.reason().expect("保留失败原因");
+    assert!(reason.contains("record.1.abandoned"), "{reason}");
+    assert!(reason.contains("could not be removed"), "{reason}");
+    assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
+}
+
+#[test]
 fn a_second_release_does_not_overwrite_the_first_archive() {
     let memory = Memory::with_target(vec![0x55u8; SECTOR]);
     memory.put(
         &record_path(),
-        memory.record_bytes(&[preimage_frame(&vec![0xAAu8; SECTOR])]),
+        memory.record_bytes(&[first_preimage_frame(&vec![0xAAu8; SECTOR])]),
     );
     let first = run_mode(
         &memory,
@@ -557,7 +919,7 @@ fn a_second_release_does_not_overwrite_the_first_archive() {
     assert!(recovered(&first));
     memory.put(
         &record_path(),
-        memory.record_bytes(&[preimage_frame(&vec![0xBBu8; SECTOR])]),
+        memory.record_bytes(&[first_preimage_frame(&vec![0xBBu8; SECTOR])]),
     );
     let second = run_mode(
         &memory,
@@ -613,12 +975,12 @@ fn only_the_directory_derived_from_the_identity_is_consulted() {
     let memory = Memory::with_target(vec![0x55u8; SECTOR]);
     memory.put(
         &record_path(),
-        memory.record_bytes(&[preimage_frame(&vec![0xAAu8; SECTOR])]),
+        memory.record_bytes(&[first_preimage_frame(&vec![0xAAu8; SECTOR])]),
     );
     let elsewhere = PathBuf::from("/state/images/deadbeef/record");
     memory.put(
         &elsewhere,
-        memory.record_bytes(&[preimage_frame(&vec![0xCCu8; SECTOR])]),
+        memory.record_bytes(&[first_preimage_frame(&vec![0xCCu8; SECTOR])]),
     );
     let outcome = run_mode(
         &memory,
@@ -708,10 +1070,24 @@ fn a_record_with_non_monotonic_frames_is_refused_before_writing() {
     let memory = Memory::with_target(bytes.clone());
     let mut second = preimage_frame(&bytes);
     second.seq = 0;
-    memory.put(
-        &record_path(),
-        memory.record_bytes(&[intent_frame(), second]),
+    let mut payload = Vec::new();
+    encode_body(&body(bytes.len() as u64), &mut payload);
+    payload.extend_from_slice(&encode_frame(&intent_frame()).expect("意图帧可编码"));
+    payload.extend_from_slice(&encode_frame(&second).expect("序号非法不影响单帧编码"));
+    let header = RecordHeader::of_payload(&payload).expect("载荷可形成记录头");
+    let mut encoded = header.to_bytes().to_vec();
+    encoded.extend_from_slice(&payload);
+    assert!(
+        matches!(
+            diskedit_core::record::decode(&encoded),
+            Err(RecordError::FrameSequence {
+                expected: 1,
+                actual: 0
+            })
+        ),
+        "非法序号样本必须在执行前被严格解码拒绝"
     );
+    memory.put(&record_path(), encoded);
     let plan = confirmed(
         RecoverMode::Undo,
         vec![Region::sized(0, SECTOR as u64).unwrap()],
@@ -828,4 +1204,84 @@ fn a_completed_irreversible_step_is_not_undone() {
     );
     assert!(memory.get(&record_path()).is_some(), "记录必须保留");
     assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
+}
+
+#[test]
+fn a_read_failure_during_admission_needs_recovery_and_keeps_the_record() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let memory = Memory::with_target(after.clone());
+    let record = memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]);
+    memory.put(&record_path(), record.clone());
+    memory.fail_read_at.store(1, Ordering::SeqCst);
+    let plan = confirmed(
+        RecoverMode::Undo,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.failure(),
+        Some(crate::app::execute::FailureKind::NeedsRecovery)
+    );
+    let reason = outcome.reason().expect("读取失败应带原因");
+    assert!(reason.contains("injected target read failure"), "{reason}");
+    assert_eq!(memory.target_bytes(), after, "只读判定失败不得写目标");
+    assert_eq!(memory.get(&record_path()), Some(record), "记录必须保留");
+}
+
+#[test]
+fn foreign_target_bytes_are_still_refused_as_unwritten_and_keep_the_record() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let foreign = vec![0x5Au8; SECTOR];
+    let memory = Memory::with_target(foreign.clone());
+    let record = memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]);
+    memory.put(&record_path(), record.clone());
+    let plan = confirmed(
+        RecoverMode::Undo,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(
+        outcome.failure(),
+        Some(crate::app::execute::FailureKind::Refused)
+    );
+    let reason = outcome.reason().expect("拒绝应带原因");
+    assert!(reason.contains("changed outside this tool"), "{reason}");
+    assert_eq!(memory.target_bytes(), foreign);
+    assert_eq!(memory.get(&record_path()), Some(record));
+}
+
+#[test]
+fn a_restore_open_failure_inherits_the_pending_record_risk() {
+    let original = vec![0xAAu8; SECTOR];
+    let after = vec![0xBBu8; SECTOR];
+    let memory = Memory::with_target(after.clone());
+    let record = memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]);
+    memory.put(&record_path(), record.clone());
+    memory.fail_next_open_target.store(true, Ordering::SeqCst);
+    let plan = confirmed(
+        RecoverMode::Undo,
+        vec![Region::sized(0, SECTOR as u64).unwrap()],
+    );
+    let outcome = run(&memory, Path::new("memory"), &plan);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.failure(),
+        Some(crate::app::execute::FailureKind::NeedsRecovery)
+    );
+    let reason = outcome.reason().expect("打开失败应带原因");
+    assert!(reason.contains("injected target open failure"), "{reason}");
+    assert_eq!(memory.target_bytes(), after);
+    assert_eq!(memory.get(&record_path()), Some(record));
 }

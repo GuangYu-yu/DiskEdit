@@ -44,9 +44,13 @@ impl Carrier for VmCarrier {
     }
 
     fn write_disk(&self, request: &DiskWriteRequest) -> PlatformResult<()> {
-        let disk = session::Disk::open(&request.disk)?;
+        let disk = session::Disk::open_verified(
+            request.disk(),
+            request.planned_identity(),
+            request.known_len(),
+        )?;
         let mut guest =
-            session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())?;
+            session::Session::open(&self.bundle, &disk, request.sector_size(), carrier_token())?;
         guest.write_disk(request)
     }
 }

@@ -1,14 +1,14 @@
 //! 已解析的用户意图。
 //!
 //! 只承载命令与参数，不含任何目标事实；观察层把请求与宿主端口合成为不可变的
-//! 事实快照，判定层只消费快照。这里的类型在解析之后不再变化。
+//! 事实快照，判定层只消费快照。这里的类型在解析之后保持不变。
 
 use std::path::{Path, PathBuf};
 
-use diskedit_core::evidence::Generation;
 use diskedit_core::fs::MkfsKind;
 use diskedit_core::table::Guid;
 
+pub mod content;
 pub mod edit;
 pub mod filesystem;
 pub mod new;
@@ -20,7 +20,10 @@ pub mod table;
 pub use edit::{EditSnapshot, TableFacts, capture_edit};
 pub use filesystem::{FilesystemSnapshot, PartitionFacts, capture as capture_filesystem};
 pub use new::{CapturedRegion, NewSnapshot, PriorRecord, PriorState, capture_new};
-pub use resize::{MinimumSizeError, ResizeSnapshot, capture_resize};
+pub use resize::{
+    ContentSize, LvmCurrent, LvmFacts, MinimumSizeError, OnlineFacts, ResizeSnapshot,
+    capture_resize,
+};
 pub use snapshot::{
     CaptureError, PartitionUsageFacts, Probe, RecordSiteSnapshot, RecordSnapshot, RecoverSnapshot,
     Snapshot, TargetFacts, capture, capture_partition_content, capture_partition_usage,
@@ -166,6 +169,7 @@ pub enum Command {
     Set(SetRequest),
     Check {
         partition: PartitionSelector,
+        json: bool,
     },
     Mkfs {
         partition: Option<PartitionSelector>,
@@ -294,7 +298,7 @@ pub struct CopyRequest {
     pub keep_partuuid: bool,
 }
 
-/// `add` 的参数；起点、对齐与类型都留待判定层补默认。
+/// `add` 的参数；起点与对齐留待判定层处理，类型必须由请求显式给出。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddRequest {
     /// 要完整容纳的分区尺寸，字节。
@@ -370,6 +374,8 @@ pub struct SetRequest {
     pub state: String,
     /// `uuid` 的 `--random`。
     pub random: bool,
+    /// `flag` 同时显式设置的分区类型；缺省保留原类型。
+    pub type_guid: Option<TypeSelector>,
 }
 
 /// `--start` 的三种取值。
@@ -403,6 +409,3 @@ pub enum ContentProperty {
     Label,
     Uuid,
 }
-
-/// 首次观察使用的代次。执行期重探所得代次不得早于此值。
-pub const FIRST_GENERATION: Generation = Generation::new(1);

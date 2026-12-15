@@ -1,7 +1,6 @@
 //! 仓库级结构约束：CI 作业形态、工具链不锁版本、载体包的定义与消费方式。
 //!
-//! 这些性质只能靠读工作树判定；证据由 harness 自己写，不依赖手填或只在评审时
-//! 目测。YAML 只在这里解析一次，审计脚本不再重复解析。
+//! 这些性质只能靠读工作树判定；证据由 harness 自己写。YAML 只在这里解析一次。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

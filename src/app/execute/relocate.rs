@@ -1,15 +1,16 @@
 //! 搬移与复制：先按块搬数据，再整表提交，全程用一条可续跑的记录。
 //!
 //! 数据步不登记原像（搬移已写的数据不回滚），但要先落一条意图帧才能写；
-//! 搬移每写完一块就追加一条进度帧（块游标与已写前缀摘要），续跑据此判断能否
+//! 搬移每写完一块就写入一条进度帧（块游标与已写前缀摘要），续跑据此判断能否
 //! 接上。表步仍走"先登记整扇区原像、再经唯一写通道落盘"的同一套约束。
 
 use std::path::Path;
 
+use diskedit_core::geometry::{bytes_to_sectors_exact, lba_byte_offset};
 use diskedit_core::region::Region;
 use diskedit_core::table::relocate::{self, ChunkSpan};
 
-use super::digest::{Hasher, read_region};
+use super::digest::{Digest, Hasher, digest, read_region};
 use super::transaction::{Commit, RelocateSession};
 use super::{ExecError, Outcome, WriteChannel, failure};
 use crate::app::decide::plan::step::TableSegment;
@@ -67,91 +68,63 @@ fn execute(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<Option<String>, (ExecError, bool)> {
-    // 本函数只取首条表步与首条数据步，其余步骤会被静默忽略；决定层已保证搬移计划
-    // 至多一条数据步与一条表步，这里再用仅 debug/test 生效的断言自证这条不变量。
-    debug_assert!(
-        plan.steps()
-            .iter()
-            .filter(|step| matches!(step.kind, StepKind::WriteTable { .. }))
-            .count()
-            <= 1,
-        "a relocation plan must contain at most one table write step; the first would be \
-         executed and the rest silently ignored"
-    );
-    debug_assert!(
-        plan.steps()
-            .iter()
-            .filter(|step| matches!(
-                step.kind,
-                StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
-            ))
-            .count()
-            <= 1,
-        "a relocation plan must contain at most one data step; the first would be executed and \
-         the rest silently ignored"
-    );
-    let (table_index, table) = plan
-        .steps()
-        .iter()
-        .enumerate()
-        .find(|(_, step)| matches!(step.kind, StepKind::WriteTable { .. }))
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the plan has no table write step".to_owned()),
-                false,
-            )
-        })?;
+    let table_index = super::single_step_index(plan, "table write", |kind| {
+        matches!(kind, StepKind::WriteTable { .. })
+    })?;
+    let table = &plan.steps()[table_index];
     let (segment_size, segments) = table_parts(table)?;
-    let data = data_step(plan, segment_size)?;
-    let data_index = plan
-        .steps()
-        .iter()
-        .position(|step| {
-            matches!(
-                step.kind,
-                StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
-            )
-        })
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the plan has no copy step".to_owned()),
-                false,
-            )
-        })?;
+    let data_index = super::single_step_index(plan, "copy/move data", |kind| {
+        matches!(
+            kind,
+            StepKind::MovePartition { .. } | StepKind::CopyPartition { .. }
+        )
+    })?;
+    let data = data_step(&plan.steps()[data_index], segment_size)?;
     let sector_size = segment_size;
-    let source_bytes = data
-        .source_lba
-        .checked_add(data.sectors)
-        .and_then(|end| end.checked_mul(sector_size))
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the source range overflows".to_owned()),
-                false,
-            )
-        })?;
-    let dest_bytes = data
-        .dest_lba
-        .checked_add(data.sectors)
-        .and_then(|end| end.checked_mul(sector_size))
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan("the target range overflows".to_owned()),
-                false,
-            )
-        })?;
+    if sector_size == 0 {
+        return Err((
+            ExecError::InvalidPlan("the table sector size is zero".to_owned()),
+            false,
+        ));
+    }
+    if data.chunk == 0 || !data.chunk.is_multiple_of(sector_size) {
+        return Err((
+            ExecError::InvalidPlan(
+                "the relocation chunk must be a nonzero multiple of the sector size".to_owned(),
+            ),
+            false,
+        ));
+    }
+    let source_end = data.source_lba.checked_add(data.sectors).ok_or_else(|| {
+        (
+            ExecError::InvalidPlan("the source range overflows".to_owned()),
+            false,
+        )
+    })?;
+    let dest_end = data.dest_lba.checked_add(data.sectors).ok_or_else(|| {
+        (
+            ExecError::InvalidPlan("the target range overflows".to_owned()),
+            false,
+        )
+    })?;
 
     let mut handle = platform
         .open_target(target)
         .map_err(|error| (ExecError::from(error), false))?;
-    let needed = source_bytes.max(dest_bytes).max(segment_size);
-    if handle.len() < needed {
-        return Err((
-            ExecError::Io(format!(
-                "the target holds {} bytes but the job needs {needed}",
-                handle.len()
-            )),
-            false,
-        ));
+    let disk_len = handle.len();
+    for (lba, end) in [(data.source_lba, source_end), (data.dest_lba, dest_end)] {
+        let start = lba_byte_offset(lba, sector_size)
+            .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
+        let needed = lba_byte_offset(end, sector_size)
+            .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
+        if needed > disk_len || start > needed {
+            return Err((
+                ExecError::InvalidPlan(format!(
+                    "the relocation range [{start}, {needed}) is outside the {disk_len}-byte target"
+                )),
+                false,
+            ));
+        }
     }
     let spec = RelocationSpec {
         resumable: data.resumable,
@@ -160,9 +133,11 @@ fn execute(
         dest_lba: data.dest_lba,
         chunk: data.chunk,
         sector_size,
-        disk_len: handle.len(),
-    }
-    .encode();
+        disk_len,
+    };
+    spec.checked_geometry(sector_size, disk_len)
+        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
+    let spec = spec.encode();
     let (mut session, recorded) =
         RelocateSession::prepare(platform, plan.identity(), plan.request_digest(), &spec)?;
     // 接手了盘上既有记录（意图/进度/原像任一帧）只说明上一次运行可能已经写过目标：
@@ -172,9 +147,24 @@ fn execute(
     // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
     // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
     let fail = |error: ExecError| (error, continued);
+    let data_target =
+        lba_region(data.dest_lba, data.sectors, sector_size).map_err(|(error, _)| fail(error))?;
+    let resumed_preimage = session.has_resumed_table_preimage();
     // 数据步与表步都会写目标字节：搬第一块之前过同一道写前重验闸。
-    let pass = super::preflight::gate(platform, target, plan, handle.as_ref(), Some(sector_size))
-        .map_err(fail)?;
+    // 已有表原像时，当前表可能是上一轮的完整后像，旧 stamp/几何已不适用。
+    let initial_pass = super::preflight::table_before_preimage_gate(
+        platform,
+        target,
+        plan,
+        handle.as_ref(),
+        Some(sector_size),
+        super::preflight::TablePreimageCheck {
+            resumed_preimage,
+            baseline: None,
+            data_regions: std::slice::from_ref(&data_target),
+        },
+    )
+    .map_err(fail)?;
 
     let layout =
         relocate::layout(data.sectors, sector_size, data.shift, data.chunk).ok_or_else(|| {
@@ -186,39 +176,32 @@ fn execute(
     let total = u64::try_from(spans.len()).expect("块数可表示");
 
     let mut cursor = 0u64;
+    let mut prefix_written = Vec::new();
+    let mut rolling = Hasher::new();
     if let Some((recorded_cursor, recorded_digest)) = recorded {
         if recorded_cursor > total {
             return Err(fail(ExecError::Record(
                 "the record's chunk cursor is past the job's end".to_owned(),
             )));
         }
-        let mut prefix = Hasher::new();
-        hash_prefix(
+        let prefix = hash_prefix(
             handle.as_mut(),
             &spans,
             recorded_cursor,
             sector_size,
             data.shift,
-            &mut prefix,
+            &mut rolling,
         )
         .map_err(|(error, _)| fail(error))?;
-        match relocate::resume(Some((recorded_cursor, recorded_digest)), prefix.finish()) {
-            relocate::Resume::Start => cursor = 0,
-            relocate::Resume::Continue { cursor: at } => cursor = at,
-            relocate::Resume::Mismatch => {
-                let overlaps =
-                    relocate::relocation_overlaps(data.shift.unsigned_abs(), data.sectors);
-                if overlaps {
-                    return Err(fail(ExecError::Record(
-                        "the target prefix does not match the record's written prefix; a \
-                         self-overlapping move cannot restart without rereading overwritten \
-                         source bytes — inspect and release the record"
-                            .to_owned(),
-                    )));
-                }
-                cursor = 0;
-            }
+        if recorded_digest != prefix.digest {
+            return Err(fail(ExecError::IdentityChanged(
+                "the target changed after the checkpoint and no longer matches the recorded \
+                 written prefix; inspect it manually before continuing"
+                    .to_owned(),
+            )));
         }
+        cursor = recorded_cursor;
+        prefix_written = prefix.regions;
     }
     if session.table_registered() && cursor < total {
         return Err(fail(ExecError::Record(
@@ -240,14 +223,14 @@ fn execute(
     // 写阶段：续跑记录说明目标上可能已有上一次运行写下的块，`wrote` 的初值因此
     // 取 `continued`，此后本会话每写成一笔再置真。
     let mut wrote = continued;
-    if cursor < total {
+    {
         let data_number = u64::try_from(data_index).expect("步骤号可表示");
         let token = session
             .token(data_number, &data.regions)
             .map_err(|(error, _)| (error, wrote))?;
         let mut channel = WriteChannel::new(
             handle.as_mut(),
-            &pass,
+            &initial_pass,
             session.id(),
             session.bound_identity(),
             token,
@@ -255,26 +238,32 @@ fn execute(
             &data.regions,
         )
         .map_err(|error| (error, wrote))?;
-        let mut rolling = Hasher::new();
-        hash_prefix_in_channel(
-            &channel,
-            &spans,
-            cursor,
-            sector_size,
-            data.shift,
-            &mut rolling,
-        )
-        .map_err(|(error, _)| (error, wrote))?;
-        for (index, span) in spans.iter().enumerate().skip(usize_from(cursor)) {
+        channel
+            .include_confirmed_prefix(&prefix_written)
+            .map_err(|error| (error, wrote))?;
+        let skip = usize::try_from(cursor).map_err(|_| {
+            (
+                ExecError::InvalidPlan("the resume cursor does not fit this platform".to_owned()),
+                wrote,
+            )
+        })?;
+        for (index, span) in spans.iter().enumerate().skip(skip) {
             let source = lba_region(span.first_lba, span.len_lba, sector_size)
                 .map_err(|(error, _)| (error, wrote))?;
             let destination =
                 shifted(span, data.shift, sector_size).map_err(|(error, _)| (error, wrote))?;
+            let source_len = usize::try_from(source.len()).map_err(|_| {
+                (
+                    ExecError::InvalidPlan("a source chunk does not fit this platform".to_owned()),
+                    wrote,
+                )
+            })?;
             let mut bytes = channel
-                .read_exact(source.start(), usize_from(source.len()))
+                .read_exact(source.start(), source_len)
                 .map_err(|error| (error, wrote))?;
             if let Some(hidden) = &hidden {
-                patch_hidden_sectors(&mut bytes, span, sector_size, hidden);
+                patch_hidden_sectors(&mut bytes, span, sector_size, hidden)
+                    .map_err(|error| (error, wrote))?;
             }
             channel.write(destination, &bytes).map_err(|error| {
                 let uncertain = error.may_have_written();
@@ -283,30 +272,60 @@ fn execute(
             wrote = true;
             rolling.update(&bytes);
             if data.resumable {
+                let durable = channel.finish().map_err(|error| (error, wrote))?;
                 let at = u64::try_from(index + 1).expect("块下标可表示");
                 session
-                    .checkpoint(at, rolling.finish())
+                    .checkpoint(&durable, at, rolling.finish())
                     .map_err(|(error, _)| (error, wrote))?;
             }
         }
-        channel.barrier().map_err(|error| (error, wrote))?;
-        channel.verify_written().map_err(|error| (error, wrote))?;
+        if data.resumable {
+            // 分段 checkpoint 只清待读集合；表原像前仍须按最终覆盖关系核对全部
+            // 数据目标，包括续跑前缀，发现 checkpoint 之后的外部改动。末块
+            // checkpoint 已完成 barrier，这里不增加同步点。
+            channel.verify_written().map_err(|error| (error, wrote))?;
+        } else {
+            channel.finish_final().map_err(|error| (error, wrote))?;
+        }
     }
 
+    // 长数据阶段之后，读当前表字节作为原像之前重新核对计划快照。续跑原像的
+    // 后像/撕裂形态由随后的记录核对处理；身份与占用在此仍必须匹配。
+    super::preflight::table_before_preimage_gate(
+        platform,
+        target,
+        plan,
+        handle.as_ref(),
+        Some(sector_size),
+        super::preflight::TablePreimageCheck {
+            resumed_preimage,
+            baseline: initial_pass.table_stamp_baseline(),
+            data_regions: std::slice::from_ref(&data_target),
+        },
+    )
+    .map_err(|error| (error, wrote))?;
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
         let bytes =
             read_region(handle.as_mut(), segment.region, CHUNK).map_err(|error| (error, wrote))?;
         registered.push((segment.region, bytes, segment.bytes.clone()));
     }
+    let registration = session.register_table(&registered);
+    // 与表执行器同口径：register_table 的 Err 也可能留下了记录；Ok 后记录必然
+    // 已登记。此后所有失败都必须按“记录残留、需要恢复”归档，而非只看数据字节。
+    wrote = true;
+    registration.map_err(|(error, _)| (error, wrote))?;
     session
-        .register_table(&registered)
-        .map_err(|(error, _)| (error, wrote))?;
+        .verify_resumed_table(handle.as_ref(), &registered)
+        .map_err(|error| (error, wrote))?;
 
     let table_number = u64::try_from(table_index).expect("步骤号可表示");
     let token = session
         .token(table_number, &table.regions)
         .map_err(|(error, _)| (error, wrote))?;
+    // 原像登记后、实际写表前再核身份与占用，不重复读旧 stamp。
+    let pass = super::preflight::table_before_write_gate(platform, target, plan, handle.as_ref())
+        .map_err(|error| (error, wrote))?;
     let mut channel = WriteChannel::new(
         handle.as_mut(),
         &pass,
@@ -326,11 +345,10 @@ fn execute(
             })?;
         wrote = true;
     }
-    channel.barrier().map_err(|error| (error, wrote))?;
-    super::postcondition::verify(&channel).map_err(|error| (error, wrote))?;
+    let durable = channel.finish().map_err(|error| (error, wrote))?;
     drop(channel);
 
-    match session.commit() {
+    match session.commit(&durable) {
         Commit::Clean => {}
         // 走到提交时目标字节必然已经写过；终态帧未落盘和记录未清理都只是
         // "写完了但没收尾"，只能报已写待恢复，不能报未写。
@@ -344,90 +362,93 @@ fn execute(
     }
 }
 
-fn data_step(plan: &ConfirmedPlan, sector_size: u64) -> Result<DataStep, (ExecError, bool)> {
-    for step in plan.steps() {
-        match &step.kind {
-            StepKind::MovePartition {
-                source_lba,
-                offset_sectors,
-                chunk,
-                ntfs_hidden,
-                ..
-            } => {
-                let dest = i128::from(*source_lba) + i128::from(*offset_sectors);
-                let dest_lba = u64::try_from(dest).map_err(|_| {
-                    (
-                        ExecError::InvalidPlan("the move target LBA is out of range".to_owned()),
-                        false,
-                    )
-                })?;
-                let regions = step.regions.clone();
-                let sectors = regions.first().map(|region| region.len()).unwrap_or(0);
-                if sectors == 0 || sector_size == 0 {
-                    return Err((
-                        ExecError::InvalidPlan("the move step declares no region".to_owned()),
-                        false,
-                    ));
-                }
-                return Ok(DataStep {
-                    source_lba: *source_lba,
-                    dest_lba,
-                    sectors: sectors / sector_size,
-                    chunk: *chunk,
-                    shift: *offset_sectors,
-                    resumable: true,
-                    ntfs_hidden: *ntfs_hidden,
-                    regions,
-                });
+fn data_step(step: &Step, sector_size: u64) -> Result<DataStep, (ExecError, bool)> {
+    match &step.kind {
+        StepKind::MovePartition {
+            source_lba,
+            offset_sectors,
+            chunk,
+            ntfs_hidden,
+            ..
+        } => {
+            let dest = i128::from(*source_lba) + i128::from(*offset_sectors);
+            let dest_lba = u64::try_from(dest).map_err(|_| {
+                (
+                    ExecError::InvalidPlan("the move target LBA is out of range".to_owned()),
+                    false,
+                )
+            })?;
+            let regions = step.regions.clone();
+            let region_bytes = regions.first().map(|region| region.len()).unwrap_or(0);
+            let sectors = bytes_to_sectors_exact(region_bytes, sector_size).map_err(|error| {
+                (
+                    ExecError::InvalidPlan(format!("the move region: {error}")),
+                    false,
+                )
+            })?;
+            if sectors == 0 {
+                return Err((
+                    ExecError::InvalidPlan("the move step declares no region".to_owned()),
+                    false,
+                ));
             }
-            StepKind::CopyPartition {
-                source_lba,
-                start_lba,
+            Ok(DataStep {
+                source_lba: *source_lba,
+                dest_lba,
                 sectors,
-                chunk,
-                ..
-            } => {
-                let shift = i128::from(*start_lba) - i128::from(*source_lba);
-                let shift = i64::try_from(shift).map_err(|_| {
-                    (
-                        ExecError::InvalidPlan("the copy shift is out of range".to_owned()),
-                        false,
-                    )
-                })?;
-                return Ok(DataStep {
-                    source_lba: *source_lba,
-                    dest_lba: *start_lba,
-                    sectors: *sectors,
-                    chunk: *chunk,
-                    shift,
-                    resumable: false,
-                    ntfs_hidden: false,
-                    regions: step.regions.clone(),
-                });
-            }
-            StepKind::Inspect
-            | StepKind::Check { .. }
-            | StepKind::ListRecords
-            | StepKind::VerifyRecord { .. }
-            | StepKind::ScanRecords
-            | StepKind::WriteTable { .. }
-            | StepKind::SetProperty { .. }
-            | StepKind::MakeFilesystem { .. }
-            | StepKind::GrowFilesystem { .. }
-            | StepKind::ShrinkFilesystem { .. }
-            | StepKind::GrowFilesystemOnline { .. }
-            | StepKind::ShrinkFilesystemOnline { .. }
-            | StepKind::RebuildSwap { .. }
-            | StepKind::LvmPvShrink { .. }
-            | StepKind::LvmGrowChain { .. }
-            | StepKind::RefreshKernelView { .. }
-            | StepKind::RecoverRecords { .. } => {}
+                chunk: *chunk,
+                shift: *offset_sectors,
+                resumable: true,
+                ntfs_hidden: *ntfs_hidden,
+                regions,
+            })
         }
+        StepKind::CopyPartition {
+            source_lba,
+            start_lba,
+            sectors,
+            chunk,
+            ..
+        } => {
+            let shift = i128::from(*start_lba) - i128::from(*source_lba);
+            let shift = i64::try_from(shift).map_err(|_| {
+                (
+                    ExecError::InvalidPlan("the copy shift is out of range".to_owned()),
+                    false,
+                )
+            })?;
+            Ok(DataStep {
+                source_lba: *source_lba,
+                dest_lba: *start_lba,
+                sectors: *sectors,
+                chunk: *chunk,
+                shift,
+                resumable: false,
+                ntfs_hidden: false,
+                regions: step.regions.clone(),
+            })
+        }
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::WriteTable { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::GrowFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::GrowFilesystemOnline { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::RebuildSwap { .. }
+        | StepKind::LvmPvShrink { .. }
+        | StepKind::LvmGrowChain { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => Err((
+            ExecError::InvalidPlan("the relocation index does not point to a data step".to_owned()),
+            false,
+        )),
     }
-    Err((
-        ExecError::InvalidPlan("the plan has no relocation step".to_owned()),
-        false,
-    ))
 }
 
 /// 表写步骤的二元组：扇区大小与分段；写前摘要由统一闸自行取用。
@@ -497,10 +518,10 @@ struct HiddenSectors {
     backup: u64,
 }
 
-/// 核对 NTFS 引导扇区并求出两处位置；调用发生在本次运行的任何目标写入之前。
+/// 核对尚未复制的 NTFS 引导扇区并求出两处位置；调用发生在本次剩余块写入之前。
 ///
-/// 主扇区给出卷总扇区数，备份扇区落在卷尾；两处签名任一不符即拒绝。
-/// 备份块已写在记录里的前缀中时，签名在它被复制的那次核对过，这里不再重读。
+/// 主扇区给出卷总扇区数，备份扇区落在卷尾。已经位于续跑前缀中的源扇区可能已被
+/// 自重叠搬移覆盖，只能从它的目标副本读取；其签名与内容已由前缀摘要核对。
 fn hidden_sectors_plan(
     data: &DataStep,
     sector_size: u64,
@@ -524,7 +545,55 @@ fn hidden_sectors_plan(
             false,
         )
     })?;
-    let primary = read_boot_sector(target, data.source_lba, sector_size, "primary")?;
+    let primary_span = span_containing(spans, data.source_lba).ok_or_else(|| {
+        (
+            ExecError::InvalidPlan(
+                "the NTFS primary boot sector lies outside the moved range".to_owned(),
+            ),
+            false,
+        )
+    })?;
+    let primary = if source_lba_is_copied(spans, cursor, data.source_lba)? {
+        let destination = shifted(primary_span, data.shift, sector_size)?;
+        let relative = data.source_lba - primary_span.first_lba;
+        let offset = destination
+            .start()
+            .checked_add(relative.checked_mul(sector_size).ok_or_else(|| {
+                (
+                    ExecError::InvalidPlan("the NTFS primary offset overflows".to_owned()),
+                    false,
+                )
+            })?)
+            .ok_or_else(|| {
+                (
+                    ExecError::InvalidPlan("the NTFS primary offset overflows".to_owned()),
+                    false,
+                )
+            })?;
+        let bytes = read_region(
+            target,
+            Region::sized(offset, sector_size).map_err(|_| {
+                (
+                    ExecError::InvalidPlan("the NTFS primary region is invalid".to_owned()),
+                    false,
+                )
+            })?,
+            CHUNK,
+        )
+        .map_err(|error| (error, false))?;
+        if !is_ntfs_boot_sector(&bytes) {
+            return Err((
+                ExecError::Record(
+                    "the copied primary boot sector does not match the verified resume prefix"
+                        .to_owned(),
+                ),
+                false,
+            ));
+        }
+        bytes
+    } else {
+        read_boot_sector(target, data.source_lba, sector_size, "primary")?
+    };
     let total = u64::from_le_bytes(
         primary[NTFS_TOTAL_SECTORS_OFFSET..NTFS_TOTAL_SECTORS_OFFSET + 8]
             .try_into()
@@ -545,20 +614,13 @@ fn hidden_sectors_plan(
             false,
         )
     })?;
-    let backup_span = spans
-        .iter()
-        .position(|span| {
-            span.first_lba <= backup && backup < span.first_lba.saturating_add(span.len_lba)
-        })
-        .ok_or_else(|| {
-            (
-                ExecError::InvalidPlan(
-                    "the NTFS volume end lies outside the moved range".to_owned(),
-                ),
-                false,
-            )
-        })?;
-    if u64::try_from(backup_span).expect("块下标可表示") >= cursor {
+    span_containing(spans, backup).ok_or_else(|| {
+        (
+            ExecError::InvalidPlan("the NTFS volume end lies outside the moved range".to_owned()),
+            false,
+        )
+    })?;
+    if !source_lba_is_copied(spans, cursor, backup)? {
         read_boot_sector(target, backup, sector_size, "backup")?;
     }
     Ok(HiddenSectors {
@@ -566,6 +628,26 @@ fn hidden_sectors_plan(
         primary: data.source_lba,
         backup,
     })
+}
+
+/// 返回包含给定源 LBA 的块；块顺序就是实际拷贝顺序。
+fn span_containing(spans: &[ChunkSpan], lba: u64) -> Option<&ChunkSpan> {
+    spans
+        .iter()
+        .find(|span| span.first_lba <= lba && lba < span.first_lba.saturating_add(span.len_lba))
+}
+
+/// 该源 LBA 是否位于已完成的前 `cursor` 个拷贝块中。
+fn source_lba_is_copied(
+    spans: &[ChunkSpan],
+    cursor: u64,
+    lba: u64,
+) -> Result<bool, (ExecError, bool)> {
+    let completed = usize_from(cursor).map_err(|error| (error, false))?;
+    Ok(spans
+        .iter()
+        .take(completed)
+        .any(|span| span.first_lba <= lba && lba < span.first_lba.saturating_add(span.len_lba)))
 }
 
 /// 读一个扇区并核对它是 NTFS 引导扇区。
@@ -606,18 +688,32 @@ fn patch_hidden_sectors(
     span: &ChunkSpan,
     sector_size: u64,
     hidden: &HiddenSectors,
-) {
-    let sector = usize_from(sector_size);
+) -> Result<(), ExecError> {
+    let sector = usize_from(sector_size)?;
     for lba in [hidden.primary, hidden.backup] {
         if lba < span.first_lba || lba >= span.first_lba.saturating_add(span.len_lba) {
             continue;
         }
-        let at = usize_from(lba - span.first_lba) * sector + NTFS_HIDDEN_SECTORS_OFFSET;
-        bytes[at..at + 4].copy_from_slice(&hidden.value.to_le_bytes());
+        let relative = usize_from(lba - span.first_lba)?;
+        let at = relative
+            .checked_mul(sector)
+            .and_then(|at| at.checked_add(NTFS_HIDDEN_SECTORS_OFFSET))
+            .ok_or_else(|| ExecError::InvalidPlan("the NTFS field offset overflows".to_owned()))?;
+        let field = bytes.get_mut(at..at + 4).ok_or_else(|| {
+            ExecError::InvalidPlan("the NTFS field lies outside the chunk".to_owned())
+        })?;
+        field.copy_from_slice(&hidden.value.to_le_bytes());
     }
+    Ok(())
 }
 
-/// 把目标里按拷贝顺序已写的 `upto` 个块重新摘要，用于续跑比对。
+/// 目标前缀的逐块内容摘要与跨块滚动摘要。
+struct PrefixDigests {
+    regions: Vec<(Region, Digest)>,
+    digest: Digest,
+}
+
+/// 读取目标前缀并生成续跑比对与最终图像核对所需的摘要。
 fn hash_prefix(
     handle: &mut dyn TargetHandle,
     spans: &[ChunkSpan],
@@ -625,33 +721,86 @@ fn hash_prefix(
     sector_size: u64,
     shift: i64,
     hasher: &mut Hasher,
-) -> Result<(), (ExecError, bool)> {
-    for span in spans.iter().take(usize_from(upto)) {
+) -> Result<PrefixDigests, (ExecError, bool)> {
+    let upto = usize_from(upto).map_err(|error| (error, false))?;
+    let mut written = Vec::with_capacity(upto);
+    for span in spans.iter().take(upto) {
         let region = shifted(span, shift, sector_size)?;
         let bytes = read_region(handle, region, CHUNK).map_err(|error| (error, false))?;
         hasher.update(&bytes);
+        written.push((region, digest(&bytes)));
     }
-    Ok(())
+    Ok(PrefixDigests {
+        regions: written,
+        digest: hasher.finish(),
+    })
 }
 
-fn hash_prefix_in_channel(
-    channel: &WriteChannel<'_>,
-    spans: &[ChunkSpan],
-    upto: u64,
-    sector_size: u64,
-    shift: i64,
-    hasher: &mut Hasher,
-) -> Result<(), (ExecError, bool)> {
-    for span in spans.iter().take(usize_from(upto)) {
-        let region = shifted(span, shift, sector_size)?;
-        let bytes = channel
-            .read_exact(region.start(), usize_from(region.len()))
-            .map_err(|error| (error, false))?;
-        hasher.update(&bytes);
-    }
-    Ok(())
+fn usize_from(value: impl Into<u128>) -> Result<usize, ExecError> {
+    let value = value.into();
+    usize::try_from(value)
+        .map_err(|_| ExecError::InvalidPlan(format!("{value} does not fit this platform's usize")))
 }
 
-fn usize_from(value: u64) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_source_lba_boundaries_follow_the_chunk_cursor() {
+        let spans = [
+            ChunkSpan {
+                first_lba: 3000,
+                len_lba: 2,
+            },
+            ChunkSpan {
+                first_lba: 3002,
+                len_lba: 2,
+            },
+            ChunkSpan {
+                first_lba: 3004,
+                len_lba: 2,
+            },
+        ];
+        for cursor in [0, 1, 2, 3, 99] {
+            for lba in 2999..3007 {
+                let expected = spans.iter().take(cursor).any(|span| {
+                    span.first_lba <= lba && lba < span.first_lba.saturating_add(span.len_lba)
+                });
+                assert_eq!(
+                    source_lba_is_copied(&spans, cursor as u64, lba).expect("测试游标适合当前平台"),
+                    expected,
+                    "cursor={cursor}, lba={lba}"
+                );
+            }
+        }
+        for (cursor, lba, expected) in [
+            (0, 3000, false),
+            (1, 3000, true),
+            (1, 3001, true),
+            (1, 3002, false),
+            (2, 3004, false),
+            (3, 3005, true),
+            (3, 3006, false),
+        ] {
+            assert_eq!(
+                source_lba_is_copied(&spans, cursor, lba).expect("测试游标适合当前平台"),
+                expected
+            );
+        }
+        assert_eq!(
+            span_containing(&spans, 3001).map(|span| span.first_lba),
+            Some(3000)
+        );
+        assert_eq!(span_containing(&spans, 3006), None);
+    }
+
+    #[test]
+    fn checked_usize_conversion_refuses_values_beyond_the_target() {
+        assert_eq!(usize_from(0u64).ok(), Some(0));
+        assert_eq!(usize_from(512u64).ok(), Some(512));
+        assert!(usize_from(u128::MAX).is_err());
+        #[cfg(target_pointer_width = "32")]
+        assert!(usize_from(u128::from(u32::MAX) + 1).is_err());
+    }
 }

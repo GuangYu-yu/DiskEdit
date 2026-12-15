@@ -15,4 +15,4 @@ pub use catalog::{
     online_shrink, profile,
 };
 pub use profile::{ContentKind, FsKind, MkfsKind};
-pub use program::{Access, Determinism, Program, ProgramKind};
+pub use program::{Access, Determinism, LvmArgumentError, LvmPositional, Program, ProgramKind};

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
-use diskedit_core::geometry::{SectorSize, units};
+use diskedit_core::geometry::{ArithmeticError, SectorSize, bytes_to_sectors_exact, units};
 use diskedit_core::region::Region;
 
 use crate::app::observe::{ContentProperty, RecoverMode, TableFormat};
@@ -26,7 +26,7 @@ impl Access {
     /// 该影响方式是否改写目标字节。
     ///
     /// 只有 [`Access::WritesTarget`] 落在目标字节上；外部状态与只读都不写目标。
-    /// “写目标”在此处是唯一判据，计划校验与摘要都从这里派生，不再各写一份清单。
+    /// “写目标”在此处是唯一判据，计划校验与摘要都从这里派生，共用同一份分类。
     pub const fn writes_target_bytes(self) -> bool {
         matches!(self, Self::WritesTarget)
     }
@@ -89,8 +89,7 @@ pub enum StepKind {
         /// 这次写表是建表还是表编辑；一并进入计划摘要与记录意图。
         intent: TableWriteIntent,
         segment_size: u64,
-        /// 写前表区摘要：执行前重读同一组取样窗口必须得到同一个值；取样点是
-        /// [`diskedit_core::table::stamp::stamp_regions`]。
+        /// 写前表区摘要；取样区间保存在计划的写前现场中，执行端按同一顺序重读。
         stamp: [u8; 32],
         /// 按落盘顺序排列的写段；`regions` 是本步声明的全部区间。
         segments: Vec<TableSegment>,
@@ -348,6 +347,16 @@ impl StepKind {
     }
 }
 
+/// 内容步骤授权使用的分区对象与字节区间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentGeometry {
+    pub partition: u32,
+    pub start: u64,
+    pub len: u64,
+    /// 表提交后的扩容、swap 重建或在线 grow：内核必须已经暴露这个新长度。
+    pub grows_into_table: bool,
+}
+
 /// 一个计划步骤。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -362,6 +371,80 @@ impl Step {
 
     pub fn access(&self) -> Access {
         self.kind.access()
+    }
+
+    /// 解释内容步骤的唯一设备区间，并核对步骤显式尺寸与声明区域一致。
+    ///
+    /// `GrowFilesystem`/LVM 扩容的 `bytes/new_bytes` 是新分区长度；收缩步骤的
+    /// `bytes` 是内容目标，设备仍覆盖表前旧区间，因此只采用声明区域长度。
+    /// 返回 `None` 表示该步骤不经过 FS/PV 内容设备。
+    pub fn content_geometry(&self) -> Option<Result<ContentGeometry, String>> {
+        let region = self.regions.first().copied();
+        let (partition, start, grows_into_table, explicit) = match &self.kind {
+            StepKind::MakeFilesystem { partition, .. }
+            | StepKind::SetProperty { partition, .. } => (*partition, None, false, None),
+            StepKind::GrowFilesystem {
+                partition, bytes, ..
+            } => (*partition, None, true, Some(*bytes)),
+            StepKind::ShrinkFilesystem { partition, .. } => (*partition, None, false, None),
+            StepKind::RebuildSwap {
+                partition,
+                start_bytes,
+                bytes,
+            } => (*partition, Some(*start_bytes), true, Some(*bytes)),
+            StepKind::GrowFilesystemOnline {
+                partition, bytes, ..
+            } => (*partition, None, true, Some(*bytes)),
+            StepKind::ShrinkFilesystemOnline { partition, .. } => (*partition, None, false, None),
+            StepKind::LvmPvShrink {
+                partition,
+                start_bytes,
+                ..
+            } => (*partition, Some(*start_bytes), false, None),
+            StepKind::LvmGrowChain {
+                partition,
+                start_bytes,
+                new_bytes,
+                ..
+            } => (*partition, Some(*start_bytes), true, Some(*new_bytes)),
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::WriteTable { .. }
+            | StepKind::CopyPartition { .. }
+            | StepKind::MovePartition { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => return None,
+        };
+        Some((|| {
+            let region = region.ok_or_else(|| {
+                "the content step declares no authorized device region".to_owned()
+            })?;
+            if let Some(start) = start
+                && start != region.start()
+            {
+                return Err(format!(
+                    "partition {partition} step starts at {start} but its declared region starts at {}",
+                    region.start()
+                ));
+            }
+            if let Some(bytes) = explicit
+                && bytes != region.len()
+            {
+                return Err(format!(
+                    "partition {partition} step authorizes {bytes} bytes but its declared region is {} bytes",
+                    region.len()
+                ));
+            }
+            Ok(ContentGeometry {
+                partition,
+                start: region.start(),
+                len: region.len(),
+                grows_into_table,
+            })
+        })())
     }
 }
 
@@ -395,7 +478,14 @@ impl Displacement {
     }
 }
 
-/// 字节换算成扇区，向下取整；扇区尺寸不在几何允许集合内即 `None`。
+/// 字节精确换算成扇区；余数、零扇区与非法扇区尺寸都拒绝。
+pub fn sectors_exact(bytes: u64, sector_size: u64) -> Result<u64, ArithmeticError> {
+    SectorSize::new(sector_size)?;
+    bytes_to_sectors_exact(bytes, sector_size)
+}
+
+/// 字节换算成扇区，向下取整；只用于明确允许丢弃尾余数的容器容量/对齐计算。
+/// 扇区尺寸不在几何允许集合内即 `None`。
 ///
 /// 换算与校验只有 core 一份；这里只把字节尺寸换成已校验的 [`SectorSize`]，
 /// 不另写一套整除。

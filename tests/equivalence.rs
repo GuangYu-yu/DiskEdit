@@ -3,10 +3,10 @@
 //! 基线二进制由 `DISKEDIT_BASELINE` 指定；未提供时回报 `NotApplicable`，不静默跳过。
 //! 对照覆盖进程级出口（帮助、版本、用法）与命令行为。
 
-use std::process::Command;
-
 mod fixtures;
 mod support;
+
+use support::process::product as isolated_command;
 
 struct Scenario {
     name: &'static str,
@@ -96,7 +96,14 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "add --dry-run on a GPT image",
-        argv: &["add", "target/fixtures/s1/gpt.img", "1M", "--dry-run"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/gpt.img",
+            "1M",
+            "--dry-run",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "add --dry-run with a slot hint",
@@ -107,11 +114,20 @@ const SCENARIOS: &[Scenario] = &[
             "--part-number",
             "3",
             "--dry-run",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
         ],
     },
     Scenario {
         name: "add --dry-run on MBR",
-        argv: &["add", "target/fixtures/s1/mbr.img", "1M", "--dry-run"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/mbr.img",
+            "1M",
+            "--dry-run",
+            "--type-guid",
+            "0x83",
+        ],
     },
     Scenario {
         name: "layout with an invalid sector size",
@@ -198,7 +214,14 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "add --dry-run refuses a partition selector",
-        argv: &["add", "target/fixtures/s1/gpt.img:1", "1M", "--dry-run"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/gpt.img:1",
+            "1M",
+            "--dry-run",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "layout with a missing option value",
@@ -280,23 +303,58 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "add refuses a partition selector",
-        argv: &["add", "target/fixtures/s1/gpt.img:1", "1M", "--yes"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/gpt.img:1",
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "add refuses a relative size",
-        argv: &["add", "target/fixtures/s1/gpt.img", "+1M", "--yes"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/gpt.img",
+            "+1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "add refuses a zero size",
-        argv: &["add", "target/fixtures/s1/gpt.img", "0", "--yes"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/gpt.img",
+            "0",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "add refuses a target without a table",
-        argv: &["add", "target/fixtures/s1/empty.img", "1M", "--yes"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/empty.img",
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "add refuses a damaged table",
-        argv: &["add", "target/fixtures/s1/damaged.img", "1M", "--yes"],
+        argv: &[
+            "add",
+            "target/fixtures/s1/damaged.img",
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
     },
     Scenario {
         name: "delete refuses a target without a table",
@@ -506,16 +564,40 @@ fn legacy_adapter_maps_the_renamed_surface() {
     assert_eq!(map(&["help", "layout"]), Some(owned(&["help", "info"])));
     assert_eq!(map(&["--help", "layout"]), Some(owned(&["--help"])));
     // 旧版没有预览通道：不伪造对照。
-    assert_eq!(map(&["add", "img", "1M", "--dry-run"]), None);
+    assert_eq!(
+        map(&[
+            "add",
+            "img",
+            "1M",
+            "--dry-run",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+        ]),
+        None
+    );
     // 未改名、未变更形态的命令原样透传。
     assert_eq!(
-        map(&["add", "img", "1M", "--yes"]),
-        Some(owned(&["add", "img", "1M", "--yes"]))
+        map(&[
+            "add",
+            "img",
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+        ]),
+        Some(owned(&[
+            "add",
+            "img",
+            "1M",
+            "--yes",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+        ]))
     );
 }
 
 fn code(program: &std::path::Path, argv: &[&str]) -> i32 {
-    Command::new(program)
+    isolated_command(program, "equivalence-code")
         .env("XDG_STATE_HOME", fixtures::STATE_HOME)
         .args(argv)
         .output()
@@ -526,7 +608,7 @@ fn code(program: &std::path::Path, argv: &[&str]) -> i32 {
 }
 
 fn code_owned(program: &std::path::Path, argv: &[String]) -> i32 {
-    Command::new(program)
+    isolated_command(program, "equivalence-code")
         .env("XDG_STATE_HOME", fixtures::STATE_HOME)
         .args(argv)
         .output()
@@ -614,7 +696,7 @@ fn changed_offsets(before: &[u8], after: &[u8]) -> Vec<usize> {
 }
 
 fn capture(program: &std::path::Path, argv: &[&str]) -> std::process::Output {
-    Command::new(program)
+    isolated_command(program, "equivalence-code")
         .env("XDG_STATE_HOME", fixtures::STATE_HOME)
         .args(argv)
         .output()
@@ -622,7 +704,7 @@ fn capture(program: &std::path::Path, argv: &[&str]) -> std::process::Output {
 }
 
 fn capture_owned(program: &std::path::Path, argv: &[String]) -> std::process::Output {
-    Command::new(program)
+    isolated_command(program, "equivalence-code")
         .env("XDG_STATE_HOME", fixtures::STATE_HOME)
         .args(argv)
         .output()
@@ -654,7 +736,7 @@ fn both_binaries_agree_on_layout_json_fields() {
     let Some(baseline) = baseline_binary() else {
         return;
     };
-    let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
+    let candidate = std::path::PathBuf::from(support::process::Scenario::binary());
     fixtures::prepare();
     let cases: &[&[&str]] = &[
         &["layout", "target/fixtures/s1/gpt.img", "--json"],
@@ -662,7 +744,14 @@ fn both_binaries_agree_on_layout_json_fields() {
         &["layout", "target/fixtures/s1/empty.img", "--json"],
         &["layout", "target/fixtures/s1/damaged.img", "--json"],
         &["layout", "target/fixtures/s1/gpt.img:1", "--json"],
-        &["add", "target/fixtures/s1/gpt.img", "1M", "--dry-run"],
+        &[
+            "add",
+            "target/fixtures/s1/gpt.img",
+            "1M",
+            "--dry-run",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        ],
         &[
             "layout",
             "target/fixtures/s1/gpt.img",
@@ -711,7 +800,7 @@ fn both_binaries_agree_on_write_scenarios() {
     let Some(baseline) = baseline_binary() else {
         return;
     };
-    let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
+    let candidate = std::path::PathBuf::from(support::process::Scenario::binary());
     fixtures::prepare();
     let cases: &[(&str, &str, &[&str])] = &[
         ("new gpt", "blank.img", &["new", "--yes"]),
@@ -762,16 +851,40 @@ fn both_binaries_agree_on_table_edits() {
     let Some(baseline) = baseline_binary() else {
         return;
     };
-    let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
+    let candidate = std::path::PathBuf::from(support::process::Scenario::binary());
     fixtures::prepare();
     let cases: &[(&str, &str, &[&str])] = &[
-        ("add gpt", "gpt.img", &["add", "{T}", "1M", "--yes"]),
+        (
+            "add gpt",
+            "gpt.img",
+            &[
+                "add",
+                "{T}",
+                "1M",
+                "--yes",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            ],
+        ),
         (
             "add gpt explicit start",
             "gpt.img",
-            &["add", "{T}", "300K", "--start", "5000", "--yes"],
+            &[
+                "add",
+                "{T}",
+                "300K",
+                "--start",
+                "5000",
+                "--yes",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            ],
         ),
-        ("add mbr", "mbr.img", &["add", "{T}", "512K", "--yes"]),
+        (
+            "add mbr",
+            "mbr.img",
+            &["add", "{T}", "512K", "--yes", "--type-guid", "0x83"],
+        ),
         ("delete gpt", "gpt.img", &["delete", "{T}:2", "--yes"]),
         ("delete mbr", "mbr.img", &["delete", "{T}:1", "--yes"]),
         (
@@ -854,7 +967,7 @@ fn both_binaries_agree_on_every_scenario() {
         });
         return;
     };
-    let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_DiskEdit"));
+    let candidate = std::path::PathBuf::from(support::process::Scenario::binary());
     fixtures::prepare();
     let mut compared = 0;
 

@@ -8,5 +8,5 @@ pub mod records;
 pub mod refusal;
 pub mod step;
 
-pub use model::PartitionGeometry;
-pub use model::Plan;
+pub(crate) use model::ExecutionShape;
+pub use model::{GeometryExpectation, PartitionGeometry, Plan, TableStamp, WriteContext};

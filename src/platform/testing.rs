@@ -1,7 +1,7 @@
 //! 单元测试共用的六角色宿主替身。
 //!
 //! 记录、目标、外部工具与占用都由同一组字段回答；各测试模块只按需配置或读取
-//! 这些字段，不再各自实现一遍端口。替身不触碰真实文件系统与内核，只模拟宿主
+//! 这些字段，共用同一套端口实现。替身不触碰真实文件系统与内核，只模拟宿主
 //! 事实，未配置的能力显式失败，不假装成功。
 
 use std::collections::{BTreeMap, VecDeque};
@@ -28,11 +28,17 @@ pub(crate) struct FakePlatform {
     pub state_root: Option<PathBuf>,
     /// 记录位置到字节的映射。
     pub files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
-    /// 置位后下一次记录追加失败，随后自动复位。
-    pub fail_next_append: AtomicBool,
+    /// 置位后下一次完整记录写入失败，随后自动复位。
+    pub fail_next_write: AtomicBool,
     /// 置位后下一次记录删除失败，随后自动复位。
     pub fail_next_remove: AtomicBool,
-    /// 记录位置累计写入的字节数（覆盖写与追加都计入）。
+    /// 置位后下一次记录写入先落盘再报目录项状态不确定，随后自动复位。
+    pub fail_next_write_uncertain: AtomicBool,
+    /// 置位后下一次记录删除先生效再报目录项状态不确定，随后自动复位。
+    pub fail_next_remove_uncertain: AtomicBool,
+    /// 置位后下一次打开读写目标失败，随后自动复位；只读打开不消耗该位。
+    pub fail_next_open_target: AtomicBool,
+    /// 记录位置累计写入的字节数。
     pub state_bytes: AtomicUsize,
     /// 外部工具按顺序回答的结果。
     pub replies: Mutex<VecDeque<ToolRun>>,
@@ -40,20 +46,39 @@ pub(crate) struct FakePlatform {
     pub calls: Mutex<Vec<(Program, Vec<String>)>>,
     /// 外部工具是否可用。
     pub tools_available: bool,
-    /// 占用结论；`None` 表示空闲。
+    /// 整目标占用结论；`None` 表示空闲。
     pub occupancy: Mutex<Option<Occupancy>>,
-    /// 目标当前给出的身份；`None` 表示仍是默认身份。
+    /// 镜像分区内容占用；`None` 表示该用例没有配置探测结果，端口显式拒绝。
+    pub content_occupancy: Mutex<Option<Occupancy>>,
+    /// 平台路径身份；`None` 表示仍是默认身份。
     pub identity: Option<Fingerprint>,
+    /// 已打开目标句柄自证的身份；默认给出测试身份，`None` 表示不支持。
+    pub handle_identity: Option<Fingerprint>,
     /// 目标字节；`None` 表示本替身不提供目标。
     pub target: Option<Arc<Mutex<Vec<u8>>>>,
     /// 第 N 次目标写入失败；0 表示不注入失败。
     pub fail_write_at: Arc<AtomicUsize>,
+    /// 第 N 次目标读取失败；0 表示不注入失败。
+    pub fail_read_at: Arc<AtomicUsize>,
+    /// 目标屏障失败；0 表示不注入失败。
+    pub fail_barrier_at: Arc<AtomicUsize>,
+    /// 已发生的目标屏障次数。
+    pub(crate) barrier_calls: Arc<AtomicUsize>,
+    /// 记录写、删与目标屏障的发生顺序。
+    pub events: Arc<Mutex<Vec<&'static str>>>,
     /// 载体临时目录。
     pub temp: Option<PathBuf>,
     /// 被清理的目录记录。
     pub removed: Mutex<Vec<PathBuf>>,
     /// 目标形态。
     pub path_kind: TargetKind,
+    /// 已打开块设备句柄回报的 rdev；`None` 模拟无法证明。
+    pub block_rdev: Option<u64>,
+    /// `partition_node_probe_handle` 的模拟结论；默认整盘。
+    pub handle_is_partition: bool,
+    /// 允许通过严格核验的分区号、起点与长度；同时记录所有调用。
+    pub verified_partition: Mutex<Option<(u32, u64, u64)>>,
+    pub partition_verification_calls: Mutex<Vec<(u32, u64, u64)>>,
     /// `compare_devices` 的答复；默认证明不了相同。
     pub device_match: DeviceMatch,
 }
@@ -63,19 +88,32 @@ impl Default for FakePlatform {
         Self {
             state_root: Some(PathBuf::from("/state")),
             files: Mutex::new(BTreeMap::new()),
-            fail_next_append: AtomicBool::new(false),
+            fail_next_write: AtomicBool::new(false),
             fail_next_remove: AtomicBool::new(false),
+            fail_next_write_uncertain: AtomicBool::new(false),
+            fail_next_remove_uncertain: AtomicBool::new(false),
+            fail_next_open_target: AtomicBool::new(false),
             state_bytes: AtomicUsize::new(0),
             replies: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
             tools_available: true,
             occupancy: Mutex::new(None),
+            content_occupancy: Mutex::new(None),
             identity: None,
+            handle_identity: Some(IDENTITY),
             target: None,
             fail_write_at: Arc::new(AtomicUsize::new(0)),
+            fail_read_at: Arc::new(AtomicUsize::new(0)),
+            fail_barrier_at: Arc::new(AtomicUsize::new(0)),
+            barrier_calls: Arc::new(AtomicUsize::new(0)),
+            events: Arc::new(Mutex::new(Vec::new())),
             temp: None,
             removed: Mutex::new(Vec::new()),
             path_kind: TargetKind::Other,
+            block_rdev: None,
+            handle_is_partition: false,
+            verified_partition: Mutex::new(None),
+            partition_verification_calls: Mutex::new(Vec::new()),
             device_match: DeviceMatch::Unknown(
                 "this host cannot compare device identities".to_owned(),
             ),
@@ -118,6 +156,12 @@ impl FakePlatform {
         }
     }
 
+    /// 显式配置镜像分区内容探测的已知结论；未调用时端口返回 `NotSupported`。
+    pub(crate) fn with_content_occupancy(self, occupancy: Occupancy) -> Self {
+        *self.content_occupancy.lock().unwrap() = Some(occupancy);
+        self
+    }
+
     /// 目标当前字节。
     pub(crate) fn target_bytes(&self) -> Vec<u8> {
         self.target
@@ -137,6 +181,11 @@ impl FakePlatform {
     pub(crate) fn removed(&self) -> Vec<PathBuf> {
         self.removed.lock().unwrap().clone()
     }
+
+    /// 已尝试的目标屏障次数。
+    pub(crate) fn barrier_calls(&self) -> usize {
+        self.barrier_calls.load(Ordering::SeqCst)
+    }
 }
 
 struct Lock;
@@ -152,8 +201,12 @@ impl crate::platform::RecordStore for FakePlatform {
         true
     }
 
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(Vec::new())
+    fn list_record_entries(
+        &self,
+        _root: &Path,
+        _name: &str,
+    ) -> PlatformResult<crate::platform::RecordListing> {
+        Ok(Vec::new().into())
     }
 
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
@@ -164,33 +217,47 @@ impl crate::platform::RecordStore for FakePlatform {
     }
 
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        let event = match diskedit_core::record::decode(bytes) {
+            Ok(decoded) => match decoded.frames.last().map(|frame| frame.kind) {
+                Some(diskedit_core::record::FrameKind::Progress) => "completion-record",
+                Some(diskedit_core::record::FrameKind::Committed) => "commit-record",
+                _ => "record-write",
+            },
+            Err(_) => "record-write",
+        };
+        self.events.lock().unwrap().push(event);
+        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            return Err(PlatformError::parse("injected record write failure"));
+        }
         self.files
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
         self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        if self.fail_next_append.swap(false, Ordering::SeqCst) {
-            return Err(PlatformError::parse("injected record append failure"));
+        if self.fail_next_write_uncertain.swap(false, Ordering::SeqCst) {
+            return Err(PlatformError::record_state_uncertain(
+                path,
+                "injected record directory sync failure",
+            ));
         }
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
-        self.state_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
         Ok(())
     }
 
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+        self.events.lock().unwrap().push("record-remove");
         if self.fail_next_remove.swap(false, Ordering::SeqCst) {
             return Err(PlatformError::parse("injected record removal failure"));
         }
         self.files.lock().unwrap().remove(path);
+        if self
+            .fail_next_remove_uncertain
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(PlatformError::record_state_uncertain(
+                path,
+                "injected record directory sync failure",
+            ));
+        }
         Ok(())
     }
 
@@ -243,32 +310,52 @@ impl crate::platform::ToolRunner for FakePlatform {
     }
 }
 
-impl TargetIo for FakePlatform {
-    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+impl FakePlatform {
+    fn open_handle(&self) -> PlatformResult<Box<dyn TargetHandle>> {
         let Some(bytes) = &self.target else {
             return Err(PlatformError::not_supported("no target in this test"));
         };
         Ok(Box::new(FakeTarget {
             bytes: Arc::clone(bytes),
+            identity: self.handle_identity,
             fail_write_at: Arc::clone(&self.fail_write_at),
+            fail_read_at: Arc::clone(&self.fail_read_at),
+            fail_barrier_at: Arc::clone(&self.fail_barrier_at),
+            events: Arc::clone(&self.events),
+            barriers: Arc::clone(&self.barrier_calls),
             writes: Arc::new(AtomicUsize::new(0)),
+            reads: Arc::new(AtomicUsize::new(0)),
+            block_rdev: self.block_rdev,
         }))
     }
+}
 
-    fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.open_target(path)
+impl TargetIo for FakePlatform {
+    fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        if self.fail_next_open_target.swap(false, Ordering::SeqCst) {
+            return Err(PlatformError::parse("injected target open failure"));
+        }
+        self.open_handle()
     }
 
-    fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        self.open_target(path)
+    fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.open_handle()
+    }
+
+    fn open_target_direct(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        self.open_handle()
     }
 
     fn path_kind(&self, _path: &Path) -> TargetKind {
         self.path_kind
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        Ok(self.handle_is_partition)
+    }
+
+    fn partition_node_probe_handle(&self, _handle: &dyn TargetHandle) -> PlatformResult<bool> {
+        Ok(self.handle_is_partition)
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
@@ -299,7 +386,15 @@ impl crate::platform::OccupancyProbe for FakePlatform {
     }
 
     fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
-        Ok(Occupancy::Idle)
+        self.content_occupancy
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| {
+                PlatformError::not_supported(
+                    "this test has not configured image-partition content occupancy",
+                )
+            })
     }
 }
 
@@ -312,6 +407,14 @@ impl crate::platform::MountControl for FakePlatform {
         Err(PlatformError::not_supported(
             "this host does not resolve mount points",
         ))
+    }
+
+    fn verify_online_mount_device(
+        &self,
+        _facts: &crate::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> PlatformResult<()> {
+        Ok(())
     }
 
     fn partition_mount(
@@ -343,8 +446,64 @@ impl crate::platform::MountControl for FakePlatform {
         ))
     }
 
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        Err(PlatformError::not_supported(
+            "the shared fake has no kernel partition-geometry backend",
+        ))
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        Err(PlatformError::not_supported(
+            "the shared fake cannot enumerate kernel partitions",
+        ))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "the shared fake cannot verify loop backing identity",
+        ))
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        partition: u32,
+        start: u64,
+        len: u64,
+    ) -> PlatformResult<PathBuf> {
+        self.partition_verification_calls
+            .lock()
+            .unwrap()
+            .push((partition, start, len));
+        match *self.verified_partition.lock().unwrap() {
+            Some((number, expected_start, expected_len))
+                if number == partition && expected_start == start && expected_len == len =>
+            {
+                Ok(PathBuf::from("/dev/sda1"))
+            }
+            Some(_) => Err(PlatformError::parse(
+                "the injected partition geometry does not match the authorized range",
+            )),
+            None => Err(PlatformError::not_supported(
+                "the shared fake cannot verify a partition node",
+            )),
+        }
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
@@ -385,8 +544,15 @@ impl Platform for FakePlatform {}
 /// 内存目标句柄：读写直接落在共享字节上。
 struct FakeTarget {
     bytes: Arc<Mutex<Vec<u8>>>,
+    identity: Option<Fingerprint>,
     fail_write_at: Arc<AtomicUsize>,
+    fail_read_at: Arc<AtomicUsize>,
+    fail_barrier_at: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<&'static str>>>,
+    barriers: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    block_rdev: Option<u64>,
 }
 
 impl TargetHandle for FakeTarget {
@@ -402,8 +568,23 @@ impl TargetHandle for FakeTarget {
         TargetKind::File
     }
 
+    fn identity(&self) -> PlatformResult<Fingerprint> {
+        self.identity.map_or_else(
+            || {
+                Err(PlatformError::not_supported(
+                    "the fake target has no handle identity",
+                ))
+            },
+            Ok,
+        )
+    }
+
     fn sector_size(&self) -> Option<u64> {
         Some(SECTOR as u64)
+    }
+
+    fn block_device_number(&self) -> Option<u64> {
+        self.block_rdev
     }
 
     fn raw_fd(&self) -> Option<i32> {
@@ -412,6 +593,10 @@ impl TargetHandle for FakeTarget {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+        let call = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_read_at.load(Ordering::SeqCst) == call {
+            return Err(PlatformError::parse("injected target read failure"));
+        }
         let bytes = self.bytes.lock().unwrap();
         let start = offset as usize;
         if start >= bytes.len() {
@@ -438,10 +623,38 @@ impl TargetHandle for FakeTarget {
     }
 
     fn barrier(&mut self) -> PlatformResult<()> {
+        let call = self.barriers.fetch_add(1, Ordering::SeqCst) + 1;
+        self.events.lock().unwrap().push("target-barrier");
+        if self.fail_barrier_at.load(Ordering::SeqCst) == call {
+            return Err(PlatformError::parse("injected target barrier failure"));
+        }
         Ok(())
     }
 
     fn refresh_partitions(&mut self) -> PlatformResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::OccupancyProbe;
+
+    #[test]
+    fn content_occupancy_must_be_configured_instead_of_defaulting_to_idle() {
+        let platform = FakePlatform::default();
+        assert!(
+            platform
+                .content_occupancy_at(Path::new("image"), 0)
+                .is_err()
+        );
+        let platform = platform.with_content_occupancy(Occupancy::Idle);
+        assert_eq!(
+            platform
+                .content_occupancy_at(Path::new("image"), 0)
+                .expect("显式配置的结论"),
+            Occupancy::Idle
+        );
     }
 }

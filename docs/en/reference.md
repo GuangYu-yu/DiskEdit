@@ -154,25 +154,25 @@ set a partition or filesystem attribute
 DiskEdit set <TARGET>:N name S --yes
 DiskEdit set <TARGET>:N label S --yes
 DiskEdit set <TARGET>:N uuid [U] --yes [--random]
-DiskEdit set <TARGET>:N flag F on|off --yes
+DiskEdit set <TARGET>:N flag F on|off --yes [--type-guid G]
 DiskEdit set <TARGET>:N type GUID|0xXX --yes
 ```
 
 | property | value | options |
 |---|---|---|
-| `:N` or `:last` required | required (`--yes`) | `--alias`, `--random`, `--sector-size`, `--yes` |
+| `:N` or `:last` required | required (`--yes`) | `--alias`, `--random`, `--sector-size`, `--type-guid`, `--yes` |
 
 ### `check`
 
 check the filesystem in a partition
 
 ```text
-DiskEdit check <TARGET>:N
+DiskEdit check <TARGET>:N [--json]
 ```
 
 | property | value | options |
 |---|---|---|
-| `:N` or `:last` required | none | `--sector-size` |
+| `:N` or `:last` required | none | `--json`, `--sector-size` |
 
 ### `mkfs`
 
@@ -202,10 +202,10 @@ DiskEdit new <TARGET> [--table gpt|mbr] --yes [--overwrite-data]
 
 ### `add`
 
-add a partition
+add a partition; --type-guid is required
 
 ```text
-DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S] [--type-guid G] [--dry-run] --yes
+DiskEdit add <TARGET> SIZE --type-guid G [--start LBA] [--align A] [--part-number N] [--name S] [--dry-run] --yes
 ```
 
 | property | value | options |
@@ -226,7 +226,7 @@ DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S
 | `--fs-only` | — | resize only the filesystem: grow it into its partition, or through a mountpoint |
 | `--grow-lv` | — | also grow the LV: the one named by --lv, else the only LV |
 | `--grow-to-end` | — | pin the end at the last usable LBA (fill semantics) |
-| `--json` | — | print the structured per-partition detail instead of the text layout |
+| `--json` | — | print structured output instead of text: per-partition detail for layout, the check conclusion for check |
 | `--keep-partuuid` | — | reuse the source PARTUUID instead of generating a new one |
 | `--label` | `S` | filesystem label (omitted means an empty label, not a default) |
 | `--lv` | `NAME` | the LV to grow (implies --grow-lv) |
@@ -239,5 +239,5 @@ DiskEdit add <TARGET> SIZE [--start LBA] [--align A] [--part-number N] [--name S
 | `--sector-size` | `N` | logical sector size override for raw images (power of two, at most 65536) |
 | `--start` | `LBA|end|align` | new start: an LBA, `end` for tail packing, or `align` for the next 1 MiB boundary |
 | `--table` | `gpt|mbr` | partition table type: gpt (default) or mbr |
-| `--type-guid` | `GUID|0xNN` | GPT type GUID text, or an MBR type byte 0xNN |
+| `--type-guid` | `GUID|0xNN` | required by `add`: GPT type GUID text or MBR type byte 0xNN; with `set flag`, explicitly sets the type while changing the flag, while omission preserves the current type |
 | `--yes` | — | acknowledge a write before it starts |

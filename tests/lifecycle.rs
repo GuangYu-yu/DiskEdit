@@ -14,14 +14,16 @@ use diskedit::platform::{
     LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry, StateLock,
     TargetHandle, TargetKind, ToolOutcome, ToolRun,
 };
-use diskedit_core::evidence::{Generation, Observation, Source};
+use diskedit_core::evidence::{Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{Program, ProgramKind};
 use diskedit_core::record::{self, FrameKind};
 use diskedit_core::region::Region;
 use diskedit_core::table::Guid;
+use diskedit_core::table::TableSnapshot;
 use diskedit_core::table::create::gpt_content;
-use diskedit_core::table::stamp::{stamp_regions, table_stamp};
+
+mod support;
 
 const IDENTITY: Fingerprint = Fingerprint::strong([0x11; 32]);
 
@@ -130,8 +132,12 @@ impl diskedit::platform::RecordStore for Memory {
         true
     }
 
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(Vec::new())
+    fn list_record_entries(
+        &self,
+        _root: &Path,
+        _name: &str,
+    ) -> PlatformResult<diskedit::platform::RecordListing> {
+        Ok(Vec::new().into())
     }
 
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
@@ -146,16 +152,6 @@ impl diskedit::platform::RecordStore for Memory {
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
-        Ok(())
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
         Ok(())
     }
 
@@ -237,8 +233,8 @@ impl diskedit::platform::TargetIo for Memory {
         TargetKind::File
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        Ok(false)
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
@@ -287,6 +283,14 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn verify_online_mount_device(
+        &self,
+        _facts: &diskedit::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Ok(())
+    }
+
     fn partition_mount(
         &self,
         _disk: &std::path::Path,
@@ -320,8 +324,50 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        Err(PlatformError::not_supported(
+            "this test host cannot read kernel partition geometry",
+        ))
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        Err(PlatformError::not_supported(
+            "this test host cannot enumerate kernel partitions",
+        ))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: diskedit_core::fingerprint::Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "no loop verification in this test",
+        ))
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        _partition: u32,
+        _start: u64,
+        _len: u64,
+    ) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported(
+            "no partition verification in this test",
+        ))
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
@@ -358,7 +404,7 @@ impl diskedit::platform::PlatformRole for Memory {}
 impl Platform for Memory {}
 
 /// 整盘上的 swap 分区：`start_bytes` 起的分区按 `bytes` 重建。
-fn swap_plan(start_bytes: u64, bytes: u64, stamp: [u8; 32]) -> ConfirmedPlan {
+fn swap_plan(start_bytes: u64, bytes: u64, stamp: TableSnapshot) -> ConfirmedPlan {
     let region = Region::sized(start_bytes, bytes).expect("swap 区间可构造");
     let step = Step::new(
         StepKind::RebuildSwap {
@@ -368,19 +414,19 @@ fn swap_plan(start_bytes: u64, bytes: u64, stamp: [u8; 32]) -> ConfirmedPlan {
         },
         vec![region],
     );
-    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), stamp)
-        .expect("swap 计划可构造");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(stamp),
+    )
+    .expect("swap 计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("计划可确认")
 }
 
-fn image_stamp(bytes: &[u8]) -> [u8; 32] {
-    let parts: Vec<Vec<u8>> = stamp_regions(bytes.len() as u64, 512)
-        .into_iter()
-        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
-        .collect();
-    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    table_stamp(&refs)
+fn image_stamp(bytes: &[u8]) -> TableSnapshot {
+    let regions = support::write_context::end_windows(bytes.len() as u64);
+    support::write_context::snapshot(bytes, &regions)
 }
 
 #[test]

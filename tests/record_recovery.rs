@@ -16,15 +16,17 @@ use diskedit::platform::{
     LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry, StateLock,
     TargetHandle, TargetKind, ToolRun,
 };
-use diskedit_core::evidence::{Generation, Observation, Source};
+use diskedit_core::evidence::{Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{
     Disposition, Frame, FrameKind, ManualReason, RecordBody, RecoveryExpectation, decode, encode,
     length_generation, recover,
 };
 use diskedit_core::region::Region;
+use diskedit_core::table::TableSnapshot;
 use diskedit_core::table::relocate::layout;
-use diskedit_core::table::stamp::{stamp_regions, table_stamp};
+
+mod support;
 
 const SECTOR: u64 = 512;
 const TOTAL: u64 = 64 * SECTOR;
@@ -102,8 +104,6 @@ struct Memory {
     files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
     /// 每次记录写入的字节，按写入顺序保存。
     record_writes: Mutex<Vec<Vec<u8>>>,
-    /// 每次记录追加的字节，按追加顺序保存。
-    record_appends: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Memory {
@@ -112,7 +112,6 @@ impl Memory {
             bytes: Arc::new(Mutex::new(bytes)),
             files: Mutex::new(BTreeMap::new()),
             record_writes: Mutex::new(Vec::new()),
-            record_appends: Mutex::new(Vec::new()),
         }
     }
 
@@ -122,10 +121,6 @@ impl Memory {
 
     fn record_writes(&self) -> Vec<Vec<u8>> {
         self.record_writes.lock().unwrap().clone()
-    }
-
-    fn record_appends(&self) -> Vec<Vec<u8>> {
-        self.record_appends.lock().unwrap().clone()
     }
 }
 
@@ -138,8 +133,12 @@ impl diskedit::platform::RecordStore for Memory {
         true
     }
 
-    fn list_record_entries(&self, _root: &Path, _name: &str) -> PlatformResult<Vec<PathBuf>> {
-        Ok(Vec::new())
+    fn list_record_entries(
+        &self,
+        _root: &Path,
+        _name: &str,
+    ) -> PlatformResult<diskedit::platform::RecordListing> {
+        Ok(Vec::new().into())
     }
 
     fn read_record(&self, path: &Path) -> PlatformResult<RecordEntry> {
@@ -155,17 +154,6 @@ impl diskedit::platform::RecordStore for Memory {
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
         self.record_writes.lock().unwrap().push(bytes.to_vec());
-        Ok(())
-    }
-
-    fn append_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .entry(path.to_path_buf())
-            .or_default()
-            .extend_from_slice(bytes);
-        self.record_appends.lock().unwrap().push(bytes.to_vec());
         Ok(())
     }
 
@@ -240,8 +228,8 @@ impl diskedit::platform::TargetIo for Memory {
         TargetKind::File
     }
 
-    fn is_partition_node(&self, _path: &Path) -> bool {
-        false
+    fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+        Ok(false)
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
@@ -290,6 +278,14 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn verify_online_mount_device(
+        &self,
+        _facts: &diskedit::platform::MountFacts,
+        _disk_rdev: Option<u64>,
+    ) -> diskedit::platform::PlatformResult<()> {
+        Ok(())
+    }
+
     fn partition_mount(
         &self,
         _disk: &std::path::Path,
@@ -323,8 +319,50 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn kernel_partition(
+        &self,
+        _disk: &Path,
+        _partition: u32,
+    ) -> PlatformResult<Option<(u64, u64)>> {
+        Err(PlatformError::not_supported(
+            "this test host cannot read kernel partition geometry",
+        ))
+    }
+
+    fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+        Err(PlatformError::not_supported(
+            "this test host cannot enumerate kernel partitions",
+        ))
+    }
+
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
         Err(PlatformError::not_supported("no loop"))
+    }
+
+    fn verify_loop_binding(
+        &self,
+        _binding: &LoopBinding,
+        _target: &Path,
+        _expected_target: diskedit_core::fingerprint::Fingerprint,
+        _offset: u64,
+        _len: u64,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "no loop verification in this test",
+        ))
+    }
+
+    fn open_verified_partition(
+        &self,
+        _disk: &Path,
+        _expected_disk_rdev: Option<u64>,
+        _partition: u32,
+        _start: u64,
+        _len: u64,
+    ) -> PlatformResult<PathBuf> {
+        Err(PlatformError::not_supported(
+            "no partition verification in this test",
+        ))
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
@@ -360,18 +398,14 @@ impl diskedit::platform::PlatformRole for Memory {}
 
 impl Platform for Memory {}
 
-fn stamp_of(bytes: &[u8]) -> [u8; 32] {
-    let parts: Vec<Vec<u8>> = stamp_regions(TOTAL, SECTOR)
-        .into_iter()
-        .map(|region| bytes[region.start() as usize..region.end() as usize].to_vec())
-        .collect();
-    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    table_stamp(&refs)
+fn stamp_of(bytes: &[u8]) -> TableSnapshot {
+    let region = Region::sized(0, TOTAL).expect("完整测试目标");
+    support::write_context::snapshot(bytes, &[region])
 }
 
 /// 一份搬移计划：数据步在前，表写入步在后。
 fn move_plan(
-    stamp: [u8; 32],
+    stamp: TableSnapshot,
     source_lba: u64,
     sectors: u64,
     shift: i64,
@@ -397,7 +431,7 @@ fn move_plan(
             format: TableFormat::Mbr,
             intent: diskedit::app::decide::TableWriteIntent::Edit,
             segment_size: SECTOR,
-            stamp,
+            stamp: stamp.digest(),
             segments: vec![TableSegment {
                 region: table_region,
                 bytes: vec![0xa5; SECTOR as usize],
@@ -409,10 +443,10 @@ fn move_plan(
     let plan = Plan::write(
         vec![data, table],
         IDENTITY.try_strong().expect("强身份"),
-        stamp,
+        support::write_context::for_stamp(stamp),
     )
     .expect("写计划需要强身份");
-    let current = Observation::known(IDENTITY, Source::new("test"), Generation::FIRST);
+    let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("确认应成立")
 }
 
@@ -570,8 +604,7 @@ fn first_written_record() -> Vec<u8> {
 }
 
 #[test]
-fn a_relocation_appends_progress_frames_to_its_record() {
-    // 记录前缀只写一次，之后的进度帧以追加方式落盘；否则记录字节会随进度平方增长。
+fn relocation_progress_writes_complete_decodable_records() {
     let source_lba = 8;
     let sectors = 16;
     let bytes = filled_sectors(TOTAL / SECTOR);
@@ -580,10 +613,17 @@ fn a_relocation_appends_progress_frames_to_its_record() {
     let plan = move_plan(stamp, source_lba, sectors, -(source_lba as i64), false);
     let outcome = relocate::run(&memory, Path::new("memory"), &plan);
     assert!(outcome.succeeded(), "搬移应完成：{:?}", outcome.reason());
-    assert!(
-        !memory.record_appends().is_empty(),
-        "搬移进度必须以追加方式写进记录"
-    );
+    let writes = memory.record_writes();
+    assert!(writes.len() > 1, "意图、进度、原像与提交都应产生记录写入");
+    for bytes in writes {
+        let decoded = decode(&bytes).expect("每次写入都必须是完整可解码记录");
+        let header = diskedit_core::record::RecordHeader::parse(&bytes).expect("记录头应可解析");
+        assert_eq!(
+            header.payload_len as usize,
+            bytes.len() - diskedit_core::record::HEADER_LEN
+        );
+        assert!(!decoded.frames.is_empty());
+    }
 }
 
 #[test]

@@ -191,8 +191,18 @@ fn the_resize_dispatcher_has_no_filesystem_literals() {
     }
 }
 
+const DECIDE_ROOT_FILES: &[&str] = &["mod.rs", "report_value.rs", "tests.rs"];
+
+fn decide_root_violations(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|name| !DECIDE_ROOT_FILES.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
 #[test]
-fn the_decide_root_holds_only_the_module_and_report_value() {
+fn the_decide_root_holds_only_its_module_report_value_and_tests() {
     let directory = manifest_dir().join("src/app/decide");
     let mut files: Vec<String> = std::fs::read_dir(&directory)
         .expect("decide 目录可读")
@@ -206,10 +216,24 @@ fn the_decide_root_holds_only_the_module_and_report_value() {
         .collect();
     files.sort();
     assert_eq!(
-        files,
-        ["mod.rs", "report_value.rs"],
-        "decide 根只允许 mod.rs 与 report_value.rs；新的判定域必须落成子目录，不能回到扁平文件"
+        files, DECIDE_ROOT_FILES,
+        "decide 根只允许 mod.rs、report_value.rs 与由 mod.rs 显式引入的 tests.rs；新的判定域必须落成子目录"
     );
+    assert!(
+        files.contains(&"tests.rs".to_owned())
+            && support::declares_cfg_test_module(&read_source(&directory.join("mod.rs")), "tests"),
+        "tests.rs 只能作为 decide 根的显式外部测试模块存在"
+    );
+    assert!(decide_root_violations(&files).is_empty());
+}
+
+#[test]
+fn decide_root_still_rejects_any_stray_file() {
+    let files = ["mod.rs", "report_value.rs", "tests.rs", "stray.rs"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(decide_root_violations(&files), ["stray.rs"]);
 }
 
 #[test]
@@ -235,8 +259,8 @@ fn every_filesystem_capability_keeps_its_tests_next_to_it() {
         );
         checked += 1;
     }
-    // 六个能力文件：online/property/resize/swap/verify/wipe。建卷形态已归 core 的
-    // 档案（catalog::mkfs_invocation），不再有 app 侧建卷模块。
+    // 六个能力文件：online/property/resize/swap/verify/wipe。建卷由 core 的
+    // catalog::mkfs_invocation 承担，不属于这六个 app 能力模块。
     assert!(checked >= 6, "至少应检查全部能力模块，实际 {checked}");
 }
 

@@ -119,7 +119,7 @@ fn no_backup_or_patch_files_are_left_behind() {
 /// 会进入交付的文件：已跟踪文件，加上未被忽略的新文件。`tmp/`、`target/`
 /// 等本地工作目录不参与判定；已跟踪的备份文件仍然会被拦下。
 fn delivery_candidates(root: &Path) -> Vec<std::path::PathBuf> {
-    let output = std::process::Command::new("git")
+    let output = support::process::git("delivery-candidates")
         .current_dir(root)
         .args([
             "ls-files",

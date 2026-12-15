@@ -11,17 +11,20 @@ use super::transaction::RecordSession;
 use super::{ExecError, FailureKind, Outcome};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::app::lvm::{self, LvmError, lv_state, pv_size_report, select_lv, tool_stdout};
+use crate::app::recovery::LVM_INTENT;
 use crate::platform::{Platform, TargetIo, ToolRunner};
 use diskedit_core::fs::{LVM_LV_EXTEND, LVM_PV_RESIZE};
-
-/// 意图记录里的固定标签：一次 PV 元数据改写。
-const LVM_INTENT: &[u8] = b"lvm-pv";
 
 /// 执行一份只含 LVM 步骤的计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
     match execute_plan(platform, target, plan) {
         Ok(()) => Outcome::completed(),
         Err((error, started)) => {
+            if matches!(error, ExecError::KernelUnsynced(_))
+                || super::classify(&error) == FailureKind::NeedsRecovery
+            {
+                return super::failure(error, started);
+            }
             if started {
                 Outcome::needs_recovery(error.to_string())
             } else {
@@ -45,26 +48,14 @@ enum Action {
     },
 }
 
-fn action(steps: &[Step]) -> Result<(Action, Region), ExecError> {
-    // 锁内复核：计划成形处已拒绝多个 LVM 步骤，执行端再核一遍，不取首个静默忽略其余。
-    let lvm: Vec<&Step> = steps.iter().filter(|step| step.kind.is_lvm()).collect();
-    if lvm.len() > 1 {
-        return Err(ExecError::InvalidPlan(
-            "the plan carries more than one LVM step".to_owned(),
-        ));
-    }
-    let Some(first) = lvm.first().copied() else {
-        return Err(ExecError::InvalidPlan(
-            "the plan has no LVM step".to_owned(),
-        ));
-    };
-    let action = match &first.kind {
+fn action(step: &Step) -> Result<(Action, Region), ExecError> {
+    let action = match &step.kind {
         StepKind::LvmPvShrink {
             partition, bytes, ..
-        } => Some(Action::Shrink {
+        } => Action::Shrink {
             partition: *partition,
             bytes: *bytes,
-        }),
+        },
         StepKind::LvmGrowChain {
             partition,
             old_bytes,
@@ -72,13 +63,13 @@ fn action(steps: &[Step]) -> Result<(Action, Region), ExecError> {
             grow_lv,
             lv,
             ..
-        } => Some(Action::Grow {
+        } => Action::Grow {
             partition: *partition,
             old_bytes: *old_bytes,
             new_bytes: *new_bytes,
             grow_lv: *grow_lv,
             lv: lv.clone(),
-        }),
+        },
         StepKind::Inspect
         | StepKind::Check { .. }
         | StepKind::ListRecords
@@ -95,18 +86,18 @@ fn action(steps: &[Step]) -> Result<(Action, Region), ExecError> {
         | StepKind::CopyPartition { .. }
         | StepKind::MovePartition { .. }
         | StepKind::RefreshKernelView { .. }
-        | StepKind::RecoverRecords { .. } => None,
+        | StepKind::RecoverRecords { .. } => {
+            return Err(ExecError::InvalidPlan(
+                "the LVM action index does not point to an LVM step".to_owned(),
+            ));
+        }
     };
-    if let Some(action) = action {
-        let region =
-            first.regions.first().copied().ok_or_else(|| {
-                ExecError::InvalidPlan("the LVM step declares no region".to_owned())
-            })?;
-        return Ok((action, region));
-    }
-    Err(ExecError::InvalidPlan(
-        "the plan has no LVM step".to_owned(),
-    ))
+    let region = step
+        .regions
+        .first()
+        .copied()
+        .ok_or_else(|| ExecError::InvalidPlan("the LVM step declares no region".to_owned()))?;
+    Ok((action, region))
 }
 
 /// 缩 PV 的边界判据：已分配 extent 的末端超出目标尺寸即拒绝。
@@ -127,7 +118,8 @@ pub(super) fn execute_plan(
     target: &Path,
     plan: &ConfirmedPlan,
 ) -> Result<(), (ExecError, bool)> {
-    let (action, region) = action(plan.steps()).map_err(|error| (error, false))?;
+    let step_index = super::single_step_index(plan, "LVM", StepKind::is_lvm)?;
+    let (action, region) = action(&plan.steps()[step_index]).map_err(|error| (error, false))?;
     // 决策层只产出变大的 PV 尺寸；new < old 说明计划自相矛盾。差值不能按 0 处理
     // 后照常放大/改写 PV 元数据——那会把 PV 静默缩小。
     if let Action::Grow {
@@ -145,12 +137,12 @@ pub(super) fn execute_plan(
         ));
     }
     super::filesystem::ensure_block_capability(platform, target).map_err(|error| (error, false))?;
-    super::filesystem::check_identity(platform, target, plan).map_err(|error| (error, false))?;
     let probe = platform
         .open_target_read_only(target)
         .map_err(|error| (ExecError::from(error), false))?;
+    super::preflight::verify_identity(plan, probe.as_ref()).map_err(|error| (error, false))?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare(platform, plan.identity(), total_bytes)
+    let mut session = RecordSession::prepare_for_plan(platform, plan, total_bytes)
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
@@ -158,31 +150,35 @@ pub(super) fn execute_plan(
     // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
     // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
     let fail = |error: ExecError| (error, continued);
-    super::filesystem::check_identity(platform, target, plan).map_err(fail)?;
+    super::preflight::verify_identity(plan, probe.as_ref()).map_err(fail)?;
     // 快照类判据只在首个写目标字节之前成立：复合计划里表先被计划自己改写后，
-    // 后续的 LVM 步看到的不再是计划前的表。
-    let step_index = plan
-        .steps()
-        .iter()
-        .position(|step| step.kind.is_lvm())
-        .ok_or_else(|| {
-            fail(ExecError::InvalidPlan(
-                "the plan has no LVM step".to_owned(),
-            ))
-        })?;
-    if super::preflight::first_target_write(plan.steps()) == Some(step_index) {
-        super::preflight::gate(platform, target, plan, probe.as_ref(), None).map_err(fail)?;
-    }
+    // 后续 LVM 步面对的是计划内的当前表。
+    let phase = super::preflight::phase_for_step(plan, step_index);
+    super::preflight::gate_for_step(
+        platform,
+        target,
+        plan,
+        step_index,
+        probe.as_ref(),
+        None,
+        phase,
+    )
+    .map_err(fail)?;
 
     let partition = match &action {
         Action::Shrink { partition, .. } | Action::Grow { partition, .. } => *partition,
     };
-    let device = super::filesystem::resolve_device(
+    let device = super::filesystem::resolve_device_with_probe(
         platform,
-        target,
-        partition,
-        region.start(),
-        region.len(),
+        super::filesystem::DeviceResolution {
+            target,
+            expected_target: plan.identity(),
+            expected_disk_rdev: probe.block_device_number(),
+            partition,
+            base: region.start(),
+            len: region.len(),
+            disk_probe: Some(probe.as_ref()),
+        },
     )
     .map_err(fail)?;
 
@@ -199,8 +195,9 @@ pub(super) fn execute_plan(
         shrink_allocated_check(allocated, *bytes).map_err(fail)?;
     }
 
+    let intent = plan.bound_stage_intent(step_index, LVM_INTENT);
     session
-        .begin_irreversible(plan.request_digest(), LVM_INTENT)
+        .begin_irreversible(plan.request_digest(), &intent)
         .map_err(fail)?;
     // 不可逆意图帧已经落盘：此后任何失败都有一条待恢复记录留在盘上，不能报"未写"。
     let written = |error: ExecError| (error, true);
@@ -224,6 +221,7 @@ pub(super) fn execute_plan(
             &GrowRequest {
                 part_dev: device.device(),
                 delta_bytes: new_bytes - old_bytes,
+                expected_pv_bytes: (new_bytes == old_bytes).then_some(*new_bytes),
                 grow_lv: *grow_lv,
                 want_lv: lv.as_deref(),
             },
@@ -232,8 +230,9 @@ pub(super) fn execute_plan(
     if let Err(error) = result {
         return Err(written(lvm_exec_error(error)));
     }
-    session.complete_irreversible().map_err(written)?;
-    session.commit().into_exec(true)?;
+    let durable = super::write::sync_external_writer(platform, device.device()).map_err(written)?;
+    session.complete_irreversible(&durable).map_err(written)?;
+    session.commit(&durable).into_exec(true)?;
     Ok(())
 }
 
@@ -246,6 +245,8 @@ fn lvm_exec_error(error: LvmError) -> ExecError {
 struct GrowRequest<'a> {
     part_dev: &'a Path,
     delta_bytes: u64,
+    /// 内容-only 续跑没有“本次设备增量”，改用请求分区边界核对 PV 已吸收空间。
+    expected_pv_bytes: Option<u64>,
     grow_lv: bool,
     want_lv: Option<&'a str>,
 }
@@ -306,7 +307,11 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
         None
     };
     let before = pv_size_report(platform, dev)?;
-    tool_stdout(platform, LVM_PV_RESIZE.program, &[dev.to_string()])?;
+    tool_stdout(
+        platform,
+        LVM_PV_RESIZE.program,
+        &["--".to_string(), dev.to_string()],
+    )?;
     let report = pv_size_report(platform, dev)?;
     // 吸收判据只看这次设备增长：数据区从 `pe_start` 起，尾部可能还有一份固定
     // 大小的元数据副本，用 `dev_size - pe_start` 推上限会把这份预留误判成
@@ -323,13 +328,24 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
             report.pv_pe_count, report.pv_size
         )));
     };
-    let grown_bytes = report.dev_size.saturating_sub(before.dev_size);
-    let required = grown_bytes / extent * extent;
-    if report.pv_size < before.pv_size.saturating_add(required) {
-        return Err(LvmError::Failed(format!(
-            "PV resize: {dev} grew from {} to {} bytes but reports pv_size {} bytes, below the {} bytes it must gain over the previous {} bytes — the PV did not absorb the resize",
-            before.dev_size, report.dev_size, report.pv_size, required, before.pv_size
-        )));
+    if let Some(target) = chain.expected_pv_bytes {
+        let available = report.pv_size;
+        if available < target && target - available >= extent {
+            return Err(LvmError::Failed(format!(
+                "PV resize: {dev} reports pv_size {} bytes after the table was already at the \
+                 requested {target}-byte boundary — the PV did not absorb the remaining space",
+                report.pv_size
+            )));
+        }
+    } else {
+        let grown_bytes = report.dev_size.saturating_sub(before.dev_size);
+        let required = grown_bytes / extent * extent;
+        if report.pv_size < before.pv_size.saturating_add(required) {
+            return Err(LvmError::Failed(format!(
+                "PV resize: {dev} grew from {} to {} bytes but reports pv_size {} bytes, below the {} bytes it must gain over the previous {} bytes — the PV did not absorb the resize",
+                before.dev_size, report.dev_size, report.pv_size, required, before.pv_size
+            )));
+        }
     }
     let Some(selection) = selection else {
         return Ok(());
@@ -370,6 +386,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
             "-l".to_string(),
             format!("+{want}"),
             "-r".to_string(),
+            "--".to_string(),
             selection.path.clone(),
         ],
     )?;
@@ -405,6 +422,7 @@ fn shrink_pv<P: ToolRunner + TargetIo + ?Sized>(
             "--yes".to_string(),
             "--setphysicalvolumesize".to_string(),
             format!("{bytes}b"),
+            "--".to_string(),
             dev.to_string(),
         ],
     )?;
@@ -458,9 +476,13 @@ mod tests {
             },
             vec![region],
         );
+        let plan = ConfirmedPlan::for_test(
+            crate::app::decide::ExecutionShape::LvmShrink,
+            vec![shrink, grow],
+        );
         assert!(
-            action(&[shrink, grow]).is_err(),
-            "两个 LVM 步骤必须在执行端复核拒绝"
+            super::super::single_step_index(&plan, "LVM", StepKind::is_lvm).is_err(),
+            "两个 LVM 步骤必须在执行端取唯一一步时拒绝"
         );
     }
 
@@ -510,7 +532,159 @@ mod tests {
     }
 
     fn pvs_row(dev_size: u64, pv_size: u64, pe_count: u64) -> String {
-        format!("fake-pv|{dev_size}|{pv_size}|1048576|{pe_count}|0\n")
+        format!("/dev/fake-pv|{dev_size}|{pv_size}|1048576|{pe_count}|0\n")
+    }
+
+    fn confirmed_pv_shrink(bytes: u64, target: &[u8]) -> ConfirmedPlan {
+        assert_eq!(bytes, target.len() as u64);
+        let region = Region::sized(0, bytes).expect("PV 完整授权区间");
+        let step = Step::new(
+            StepKind::LvmPvShrink {
+                partition: 0,
+                start_bytes: 0,
+                bytes,
+            },
+            vec![region],
+        );
+        let stamp_region = Region::sized(0, 512).expect("表摘要区间");
+        assert!(target.len() >= 512);
+        let stamp =
+            diskedit_core::table::TableSnapshot::from_parts(vec![stamp_region], &[&target[..512]]);
+        let occupancy = crate::app::decide::OccupancySnapshot {
+            scope: crate::app::decide::OccupancyScope::Target,
+            occupancy: crate::platform::Occupancy::Idle,
+            partition: None,
+            extra_partitions: Vec::new(),
+        };
+        let context = crate::app::decide::WriteContext::new(
+            stamp,
+            occupancy,
+            crate::app::decide::GeometryExpectation::NotApplicable,
+        );
+        let plan = crate::app::decide::Plan::write(
+            vec![step],
+            crate::platform::testing::IDENTITY
+                .try_strong()
+                .expect("强身份"),
+            context,
+        )
+        .expect("LVM 计划可构造");
+        let current = diskedit_core::evidence::Observation::known(
+            crate::platform::testing::IDENTITY,
+            diskedit_core::evidence::Source::new("test"),
+        );
+        crate::app::decide::confirm(plan, true, &current).expect("计划可确认")
+    }
+
+    fn pv_execution_platform() -> crate::platform::testing::FakePlatform {
+        let row = pvs_row(8_388_608, 8_388_608, 8);
+        pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, &row),
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(crate::platform::ToolOutcome::Succeeded, &row),
+        ])
+    }
+
+    #[test]
+    fn an_uncertain_intent_record_write_needs_recovery_without_touching_the_target() {
+        let dev = if cfg!(windows) {
+            "C:\\diskedit-lvm-test"
+        } else {
+            "/dev/memory"
+        };
+        let row = format!("{dev}|8388608|8388608|1048576|8|0\n");
+        let mut platform = pv_platform(vec![
+            tool(crate::platform::ToolOutcome::Succeeded, &row),
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(crate::platform::ToolOutcome::Succeeded, &row),
+        ]);
+        let target = vec![0u8; 8 << 20];
+        platform.target = Some(std::sync::Arc::new(std::sync::Mutex::new(target.clone())));
+        platform.path_kind = crate::platform::TargetKind::File;
+        platform
+            .fail_next_write_uncertain
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let plan = confirmed_pv_shrink(8_388_608, &target);
+
+        let outcome = run(&platform, Path::new(dev), &plan);
+
+        assert_eq!(
+            outcome.state(),
+            super::super::ExecutionState::NeedsRecovery,
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+        assert_eq!(crate::app::report::exit::exit_of(&outcome), 5);
+        let reason = outcome.reason().expect("不确定状态应带原因");
+        assert!(reason.contains("final state is uncertain"), "{reason}");
+        assert!(
+            reason.contains("injected record directory sync failure"),
+            "{reason}"
+        );
+        let files = platform.files.lock().unwrap();
+        assert_eq!(files.len(), 1, "意图记录已落盘且必须保留");
+        let decoded = diskedit_core::record::decode(files.values().next().expect("意图记录"))
+            .expect("记录应可解码");
+        assert_eq!(decoded.frames.len(), 1, "{:?}", decoded.frames);
+        let frame = &decoded.frames[0];
+        assert_eq!(frame.kind, diskedit_core::record::FrameKind::Intent);
+        assert!(frame.irreversible, "{frame:?}");
+        assert!(!frame.completed, "{frame:?}");
+        drop(files);
+        assert_eq!(platform.target_bytes(), target, "目标字节不得改变");
+        let calls = platform.calls();
+        assert_eq!(calls.len(), 1, "只应运行缩容前的只读报表：{calls:?}");
+        assert_eq!(calls[0].0.kind(), diskedit_core::fs::ProgramKind::Pvs);
+        assert!(!platform.events.lock().unwrap().contains(&"record-remove"));
+    }
+
+    #[test]
+    fn lvm_completion_waits_for_the_target_barrier() {
+        let mut platform = pv_execution_platform();
+        let target = vec![0u8; 8 << 20];
+        platform.target = Some(std::sync::Arc::new(std::sync::Mutex::new(target.clone())));
+        platform.path_kind = crate::platform::TargetKind::File;
+        let plan = confirmed_pv_shrink(8_388_608, &target);
+        execute_plan(&platform, Path::new("/dev/memory"), &plan).expect("LVM 阶段应成功");
+        assert!(platform.barrier_calls() >= 1);
+        let events = platform.events.lock().unwrap();
+        let barrier = events
+            .iter()
+            .position(|event| *event == "target-barrier")
+            .expect("LVM 工具成功后应同步目标");
+        let completion = events
+            .iter()
+            .position(|event| *event == "completion-record")
+            .expect("应写完成帧");
+        assert!(barrier < completion, "{events:?}");
+    }
+
+    #[test]
+    fn lvm_barrier_failure_leaves_the_operation_uncommitted() {
+        let mut platform = pv_execution_platform();
+        let target = vec![0u8; 8 << 20];
+        platform.target = Some(std::sync::Arc::new(std::sync::Mutex::new(target.clone())));
+        platform.path_kind = crate::platform::TargetKind::File;
+        platform
+            .fail_barrier_at
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let plan = confirmed_pv_shrink(8_388_608, &target);
+        let (error, wrote) = execute_plan(&platform, Path::new("/dev/memory"), &plan)
+            .expect_err("目标同步失败必须阻止完成帧");
+        assert!(wrote, "外部 LVM 动作已发生，必须按已写归档：{error}");
+        assert_eq!(platform.barrier_calls(), 1);
+        let files = platform.files.lock().unwrap();
+        assert_eq!(files.len(), 1, "意图记录应保留");
+        let bytes = files.values().next().expect("意图记录");
+        let decoded = diskedit_core::record::decode(bytes).expect("记录应可解码");
+        assert!(
+            decoded.frames.iter().all(|frame| !frame.completed),
+            "不得写完成或提交帧：{:?}",
+            decoded.frames
+        );
+        drop(files);
+        let events = platform.events.lock().unwrap();
+        assert!(!events.contains(&"record-remove"), "{events:?}");
     }
 
     fn tool(outcome: crate::platform::ToolOutcome, stdout: &str) -> crate::platform::ToolRun {
@@ -539,8 +713,9 @@ mod tests {
         let error = grow_chain(
             &platform,
             &GrowRequest {
-                part_dev: Path::new("fake-pv"),
+                part_dev: Path::new("/dev/fake-pv"),
                 delta_bytes: 0,
+                expected_pv_bytes: None,
                 grow_lv: false,
                 want_lv: None,
             },
@@ -567,8 +742,9 @@ mod tests {
         grow_chain(
             &platform,
             &GrowRequest {
-                part_dev: Path::new("fake-pv"),
+                part_dev: Path::new("/dev/fake-pv"),
                 delta_bytes: 0,
+                expected_pv_bytes: None,
                 grow_lv: false,
                 want_lv: None,
             },
@@ -595,8 +771,9 @@ mod tests {
         grow_chain(
             &platform,
             &GrowRequest {
-                part_dev: Path::new("fake-pv"),
+                part_dev: Path::new("/dev/fake-pv"),
                 delta_bytes: 0,
+                expected_pv_bytes: None,
                 grow_lv: false,
                 want_lv: None,
             },
@@ -613,7 +790,7 @@ mod tests {
                 &pvs_row(8_388_608, 5_242_880, 2),
             ),
         ]);
-        let error = shrink_pv(&too_large, Path::new("fake-pv"), 4_194_304)
+        let error = shrink_pv(&too_large, Path::new("/dev/fake-pv"), 4_194_304)
             .expect_err("写工具退 0 但 pv_size 仍大于目标必须失败");
         assert!(error.to_string().contains("did not shrink"), "{error}");
 
@@ -622,7 +799,7 @@ mod tests {
             tool(crate::platform::ToolOutcome::Failed(1), ""),
         ]);
         assert!(
-            shrink_pv(&read_back_failed, Path::new("fake-pv"), 4_194_304).is_err(),
+            shrink_pv(&read_back_failed, Path::new("/dev/fake-pv"), 4_194_304).is_err(),
             "读回失败不得当作成功"
         );
 
@@ -633,6 +810,6 @@ mod tests {
                 &pvs_row(8_388_608, 4_194_304, 2),
             ),
         ]);
-        shrink_pv(&shrunk, Path::new("fake-pv"), 4_194_304).expect("pv_size 不超过目标应成立");
+        shrink_pv(&shrunk, Path::new("/dev/fake-pv"), 4_194_304).expect("pv_size 不超过目标应成立");
     }
 }

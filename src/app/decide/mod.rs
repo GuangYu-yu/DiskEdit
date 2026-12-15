@@ -31,8 +31,20 @@ pub(crate) enum PriorAdmission {
 pub(crate) fn prior_admission(prior: &PriorState, path: impl Fn() -> String) -> PriorAdmission {
     match prior {
         PriorState::Absent => PriorAdmission::Fresh,
-        PriorState::Unreadable => {
-            PriorAdmission::Refused(Refusal::RecordUnreadable { path: path() })
+        PriorState::Unreadable { why } => {
+            if why.foreign {
+                PriorAdmission::Refused(Refusal::RecordForeign {
+                    why: "format: the record magic is not recognized as DREC, so the record is \
+                          foreign and was not decoded — keep it for manual inspection; no write \
+                          may adopt or overwrite it"
+                        .to_owned(),
+                })
+            } else {
+                PriorAdmission::Refused(Refusal::RecordUnreadable {
+                    path: path(),
+                    why: why.message.clone(),
+                })
+            }
         }
         PriorState::Present(record) if !record.pending => {
             PriorAdmission::Refused(Refusal::RecordConflict { path: path() })
@@ -45,16 +57,86 @@ pub(crate) fn prior_admission(prior: &PriorState, path: impl Fn() -> String) -> 
 ///
 /// `pending` 记录只允许摘要相同的原计划续跑；其余记录先收尾。分类与期限由
 /// [`prior_admission`] 统一给出。
+pub(crate) fn prior_target_matches(
+    record: &PriorRecord,
+    expected_identity: Option<Fingerprint>,
+) -> bool {
+    // 来源标记参与比较：设备事实与声明名不能互认，声明名必须逐字节相同。
+    expected_identity.is_some_and(|expected| expected.matches(record.target))
+}
+
+/// 无写步骤可构造时，已有记录不能被 `Unchanged` 掩盖。
+///
+/// `Absent` 才允许 no-op；`Unreadable` 保留读取成因，`Present` 无论 pending 还是
+/// 终态都走普通写计划的分类。pending 记录即使摘要恰好相同也返回冲突：没有当前
+/// 步骤可执行，就没有合法的自动收尾动作。
+pub(crate) fn existing_record_blocks_noop(
+    prior: &PriorState,
+    identity: Option<Fingerprint>,
+    path: impl Fn() -> String,
+) -> Option<Decision> {
+    if matches!(prior, PriorState::Absent) {
+        return None;
+    }
+    let digest = match prior {
+        PriorState::Present(record) => record.plan_digest,
+        PriorState::Unreadable { .. } => [0; 32],
+        PriorState::Absent => return None,
+    };
+    match admit_prior_plan(prior, digest, identity, &path) {
+        Ok(_) => Some(Decision::Refuse(Refusal::RecordConflict { path: path() })),
+        Err(refusal) => Some(Decision::Refuse(refusal)),
+    }
+}
+
+/// 返回 `true` 当且仅当 pending 记录的目标、摘要与阶段关系全部匹配并被本次计划接管。
 pub(crate) fn admit_prior_plan(
     prior: &PriorState,
     request_digest: [u8; 32],
+    expected_identity: Option<Fingerprint>,
     path: impl Fn() -> String,
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
+    admit_prior_plan_with_stage(prior, request_digest, expected_identity, None, None, path)
+}
+
+/// 普通计划只接受记录体摘要等于当前请求摘要。
+///
+/// `stage_digest` 为 `Some` 时表示当前是表已提交后的剩余阶段：记录体必须是调用
+/// 方从同一授权关系取得的 `original_digest`，且最近不可逆意图必须携带当前步骤
+/// 摘要附件。附件缺失的旧记录、附件/原摘要不符以及目标不符都按冲突拒绝；这里
+/// 没有“任意 prior_digest 覆盖”，也不接受调用方任意指定一个原摘要。
+#[doc(hidden)]
+pub fn admit_prior_plan_with_stage(
+    prior: &PriorState,
+    request_digest: [u8; 32],
+    expected_identity: Option<Fingerprint>,
+    original_digest: Option<[u8; 32]>,
+    stage_digest: Option<[u8; 32]>,
+    path: impl Fn() -> String,
+) -> Result<bool, Refusal> {
     match prior_admission(prior, &path) {
-        PriorAdmission::Fresh => Ok(()),
+        PriorAdmission::Fresh => Ok(false),
         PriorAdmission::Resume(record) => {
-            if record.plan_digest == request_digest {
-                Ok(())
+            let target_matches = prior_target_matches(&record, expected_identity);
+            let digest_matches = match (original_digest, stage_digest) {
+                (Some(original), Some(stage)) => {
+                    stage == request_digest
+                        && record.plan_digest == original
+                        && crate::app::recovery::recorded_stage_digest(record.intent.as_deref())
+                            == Some(stage)
+                        && crate::app::recovery::recorded_stage_original(record.intent.as_deref())
+                            == Some(original)
+                }
+                // 只有普通完整计划允许走记录体摘要相等；剩余阶段调用方必须
+                // 同时提供原摘要与阶段摘要，缺任一项都不能降级成宽松比较。
+                _ => {
+                    original_digest.is_none()
+                        && stage_digest.is_none()
+                        && record.plan_digest == request_digest
+                }
+            };
+            if target_matches && digest_matches {
+                Ok(true)
             } else {
                 Err(Refusal::RecordConflict { path: path() })
             }
@@ -63,15 +145,19 @@ pub(crate) fn admit_prior_plan(
     }
 }
 
-pub use plan::Plan;
+pub(crate) use plan::ExecutionShape;
 pub use plan::confirmed::{ConfirmedPlan, confirm};
 pub use plan::identity::{DeclaredIdentity, WriteIdentity};
 pub use plan::refusal::Refusal;
 pub use plan::step::{Access, PropertyValue, Step, StepKind, TableWriteIntent};
+pub use plan::{GeometryExpectation, Plan, WriteContext};
 pub use report_value::Report;
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::region::{Region, RegionError};
+
+#[cfg(test)]
+mod tests;
 
 use crate::app::observe::PartitionUsageFacts;
 use crate::platform::Occupancy;

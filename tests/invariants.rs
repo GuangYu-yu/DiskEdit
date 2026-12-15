@@ -155,6 +155,14 @@ fn occupancy_admission_is_decided_in_one_place() {
         &support::WalkOptions::rust_text(),
     )
     .expect("读取源码失败");
+    let offenders = occupancy_violations(root, sources);
+    assert!(
+        offenders.is_empty(),
+        "占用准入必须只由 src/app/decide/admission/usage.rs 判定：{offenders:#?}"
+    );
+}
+
+fn occupancy_violations(root: &Path, sources: Vec<(std::path::PathBuf, String)>) -> Vec<String> {
     let decision = "src/app/decide/admission/usage.rs";
     // 只构造占用事实、不做放行/拒绝的文件；渲染层只把事实写成人读文本。
     let producers = [
@@ -173,7 +181,7 @@ fn occupancy_admission_is_decided_in_one_place() {
         if relative == decision || producers.contains(&relative.as_str()) {
             continue;
         }
-        let code = support::code_only(&support::non_test_code(&text));
+        let code = support::code_only(&support::production_source(&path, &text));
         if code.contains("Occupancy::") {
             offenders.push(format!("{relative} 又展开了一份额外三态匹配"));
         }
@@ -183,10 +191,31 @@ fn occupancy_admission_is_decided_in_one_place() {
             ));
         }
     }
+    offenders
+}
+
+#[test]
+fn occupancy_guard_exempts_only_the_declared_external_test_module() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let external_test = root.join("src/app/execute/undo/tests.rs");
+    let test_source = "fn fixture() { let _ = Occupancy::Idle; }\n".to_owned();
     assert!(
-        offenders.is_empty(),
-        "占用准入必须只由 {decision} 判定：{offenders:#?}"
+        support::is_cfg_test_module(&external_test),
+        "undo/tests.rs 必须由 undo.rs 的 cfg(test) mod tests; 明确认定为测试模块"
     );
+    assert!(
+        occupancy_violations(root, vec![(external_test, test_source.clone())]).is_empty(),
+        "父模块显式 cfg(test) 引入的外部测试文件不应计入生产准入"
+    );
+
+    let production = root.join("src/app/execute/undo/live.rs");
+    let offenders = occupancy_violations(root, vec![(production, test_source)]);
+    assert_eq!(
+        offenders.len(),
+        1,
+        "生产文件中的 Occupancy::Idle 必须被抓到"
+    );
+    assert!(offenders[0].contains("undo/live.rs"), "{offenders:#?}");
 }
 
 #[test]

@@ -42,6 +42,86 @@ impl MbrEntry {
     pub fn is_empty(self) -> bool {
         self.part_type == 0
     }
+
+    /// 落位与最终重叠闸需要避开的 LBA 闭区间。
+    ///
+    /// `total_lba` 是容器的 512 字节扇区总数；`None` 表示调用方无法给出上界。
+    /// 类型 0 的非零、末端可计算跨末残留不构成 [`validate_entries`] 的越界损伤，但其
+    /// `[start, end)` 与容器相交的部分仍参与重叠校验和避让；这类残留中 `start >= total_lba`
+    /// 的完全盘外项没有区间。在用记录的越界不能在这里被静默放行，调用方必须
+    /// 先用 [`validate_entries`] 拒绝。零长度及加法溢出的空槽也没有可避让区间。
+    pub fn occupied_range(self, total_lba: Option<u64>) -> Option<(u64, u64)> {
+        self.checked_range(total_lba)
+            .ok()
+            .flatten()
+            .map(|(start, end)| (start, end - 1))
+    }
+
+    /// 非空记录的 LBA 闭区间，供末端与损伤核对使用。
+    ///
+    /// 空槽残留不进入这个视图，尤其不能用它的声明末端压低可用末端或制造损伤。
+    /// 在用记录越界时返回 `None`；调用方仍须通过 [`validate_entries`] 取得并
+    /// 报告严格的几何错误。
+    pub fn live_range(self, total_lba: Option<u64>) -> Option<(u64, u64)> {
+        if self.is_empty() {
+            return None;
+        }
+        self.checked_range(total_lba)
+            .ok()
+            .flatten()
+            .map(|(start, end)| (start, end - 1))
+    }
+
+    /// 不考虑容器上界的声明区间，返回半开 `[start, end)`。
+    fn declared_range(self) -> Result<Option<(u64, u64)>, MbrRangeError> {
+        if self.is_empty() && self.size_lba == 0 {
+            return Ok(None);
+        }
+        let start = u64::from(self.start_lba);
+        let size = u64::from(self.size_lba);
+        let Some(end) = start.checked_add(size) else {
+            if self.is_empty() {
+                return Ok(None);
+            }
+            return Err(MbrRangeError::Invalid);
+        };
+        if size == 0 {
+            return Err(MbrRangeError::Invalid);
+        }
+        Ok(Some((start, end)))
+    }
+
+    /// 单条记录的落位几何判定，返回半开 `[start, end)`；[`validate_entries`]
+    /// 与 [`Self::occupied_range`] 共用这一份规则。非零且末端可计算的跨末空槽只保留
+    /// 盘内前缀，其中完全盘外者没有可比较区间；零长度及溢出空槽也没有区间。
+    /// 在用记录越界仍是严格错误。
+    fn checked_range(self, total_lba: Option<u64>) -> Result<Option<(u64, u64)>, MbrRangeError> {
+        let Some((start, end)) = self.declared_range()? else {
+            return Ok(None);
+        };
+        if let Some(total) = total_lba
+            && end > total
+        {
+            if self.is_empty() {
+                return if start >= total {
+                    Ok(None)
+                } else {
+                    Ok(Some((start, total)))
+                };
+            }
+            return Err(MbrRangeError::BeyondContainer {
+                end_lba: end,
+                total_lba: total,
+            });
+        }
+        Ok(Some((start, end)))
+    }
+}
+
+/// 单条在用记录的几何错误；调用方补上槽位号后转成 [`TableError`]。
+enum MbrRangeError {
+    Invalid,
+    BeyondContainer { end_lba: u64, total_lba: u64 },
 }
 
 /// 解析出的主 MBR。
@@ -57,6 +137,54 @@ impl Mbr {
             .copied()
             .find(|entry| entry.is_extended())
     }
+}
+
+/// 校验四条主记录的区间；类型 0 残留槽与容器相交的非零区间也参与重叠检查。
+///
+/// `total_lba` 是容器的 512 字节扇区总数；`None` 表示调用方无法给出上界。
+/// 非零且末端可计算的跨末空槽只以其盘内前缀参与比较，其中 `start >= total_lba`
+/// 者忽略；零长度及溢出空槽也不产生区间。在用记录越界仍返回几何错误。
+/// 区间按半开 `[start, end)` 比较，首尾相接不算重叠。
+pub fn validate_entries(entries: &[MbrEntry], total_lba: Option<u64>) -> Result<(), TableError> {
+    let mut ranges = Vec::new();
+    for (index, entry) in entries.iter().copied().enumerate() {
+        let (start, end) = match entry.checked_range(total_lba) {
+            Ok(Some(range)) => range,
+            Ok(None) => continue,
+            Err(MbrRangeError::Invalid) => {
+                return Err(TableError::MbrInvalidEntry {
+                    index: index + 1,
+                    start_lba: entry.start_lba,
+                    size_lba: entry.size_lba,
+                });
+            }
+            Err(MbrRangeError::BeyondContainer { end_lba, total_lba }) => {
+                return Err(TableError::MbrBeyondContainer {
+                    index: index + 1,
+                    end_lba,
+                    total_lba,
+                });
+            }
+        };
+        // 无区间的残留已跳过；跨末残留使用上面裁出的盘内前缀。
+        ranges.push((index + 1, start, end));
+    }
+    ranges.sort_unstable_by_key(|&(_, start, end)| (start, end));
+    let mut previous: Option<(usize, u64, u64)> = None;
+    for (index, start, end) in ranges {
+        if let Some((first, _, previous_end)) = previous
+            && start < previous_end
+        {
+            return Err(TableError::MbrOverlappingEntries {
+                first,
+                second: index,
+            });
+        }
+        if previous.is_none_or(|(_, _, previous_end)| end > previous_end) {
+            previous = Some((index, start, end));
+        }
+    }
+    Ok(())
 }
 
 /// 解析 LBA0：要求至少 512 字节且带 0x55AA 签名。
@@ -133,6 +261,126 @@ mod tests {
         let sector = sector_with(&[(0x83, 2048, 100), (0x0F, 4096, 1000)]);
         let mbr = parse(&sector).expect("应可解析");
         assert_eq!(mbr.extended().map(|entry| entry.part_type), Some(0x0F));
+    }
+
+    #[test]
+    fn geometry_checks_residual_overlap_container_and_adjacency() {
+        let mut entries = [MbrEntry::default(); 4];
+        entries[0] = MbrEntry {
+            part_type: 0x83,
+            start_lba: 100,
+            size_lba: 20,
+            ..MbrEntry::default()
+        };
+        entries[1] = MbrEntry {
+            part_type: 0,
+            start_lba: 110,
+            size_lba: 5,
+            ..MbrEntry::default()
+        };
+        assert!(matches!(
+            validate_entries(&entries, Some(1000)),
+            Err(TableError::MbrOverlappingEntries {
+                first: 1,
+                second: 2
+            })
+        ));
+
+        entries[1].start_lba = 120;
+        assert_eq!(validate_entries(&entries, Some(1000)), Ok(()));
+        entries[1].start_lba = 990;
+        assert_eq!(validate_entries(&entries, Some(1000)), Ok(()));
+
+        entries[1].part_type = 0x83;
+        entries[1].size_lba = 20;
+        assert!(matches!(
+            validate_entries(&entries, Some(1000)),
+            Err(TableError::MbrBeyondContainer { index: 2, .. })
+        ));
+
+        entries[1].part_type = 0;
+        assert_eq!(validate_entries(&entries, Some(1000)), Ok(()));
+    }
+
+    #[test]
+    fn crossing_empty_residue_avoids_its_in_container_part_only() {
+        let crossing = MbrEntry {
+            part_type: 0,
+            start_lba: 1000,
+            size_lba: 100,
+            ..MbrEntry::default()
+        };
+        assert_eq!(validate_entries(&[crossing], Some(1024)), Ok(()));
+        assert_eq!(crossing.occupied_range(Some(1024)), Some((1000, 1023)));
+        assert_eq!(crossing.live_range(Some(1024)), None);
+
+        let outside = MbrEntry {
+            part_type: 0,
+            start_lba: 1024,
+            size_lba: 100,
+            ..MbrEntry::default()
+        };
+        assert_eq!(validate_entries(&[outside], Some(1024)), Ok(()));
+        assert_eq!(outside.occupied_range(Some(1024)), None);
+        assert_eq!(outside.live_range(Some(1024)), None);
+    }
+
+    #[test]
+    fn crossing_empty_residue_overlaps_live_entries_only_with_its_prefix() {
+        let live = MbrEntry {
+            part_type: 0x83,
+            start_lba: 990,
+            size_lba: 5,
+            ..MbrEntry::default()
+        };
+        let crossing = MbrEntry {
+            part_type: 0,
+            start_lba: 992,
+            size_lba: 100,
+            ..MbrEntry::default()
+        };
+        assert!(matches!(
+            validate_entries(&[live, crossing], Some(1024)),
+            Err(TableError::MbrOverlappingEntries {
+                first: 1,
+                second: 2
+            })
+        ));
+        assert_eq!(crossing.occupied_range(Some(1024)), Some((992, 1023)));
+        assert_eq!(crossing.live_range(Some(1024)), None);
+
+        let adjacent = MbrEntry {
+            start_lba: 1000,
+            ..crossing
+        };
+        let live_through_999 = MbrEntry {
+            size_lba: 10,
+            ..live
+        };
+        assert_eq!(
+            validate_entries(&[live_through_999, adjacent], Some(1024)),
+            Ok(()),
+            "半开区间在 1000 首尾相接不算重叠"
+        );
+    }
+
+    #[test]
+    fn zero_length_used_entries_are_invalid() {
+        let zero = MbrEntry {
+            part_type: 0x83,
+            ..MbrEntry::default()
+        };
+        assert!(matches!(
+            validate_entries(&[zero], Some(100)),
+            Err(TableError::MbrInvalidEntry { index: 1, .. })
+        ));
+        let empty_residue = MbrEntry {
+            part_type: 0,
+            start_lba: 50,
+            ..MbrEntry::default()
+        };
+        assert_eq!(validate_entries(&[empty_residue], Some(100)), Ok(()));
+        assert_eq!(empty_residue.occupied_range(Some(100)), None);
     }
 
     #[test]

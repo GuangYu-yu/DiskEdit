@@ -1,9 +1,11 @@
-//! 文本类守卫共用的源码预处理与目录遍历。
+//! 测试守卫共用的源码投影、目录遍历、证据与进程环境辅助。
 //!
-//! 只留下代码：注释里的示例、字面量里的单词都不应算作定义或引用。
+//! 文本投影只留下指定视图：注释里的示例、字面量里的单词不应混进代码结论。
 #![allow(dead_code)] // 不同测试二进制只消费其中一部分辅助入口。
 
 pub mod evidence;
+pub mod process;
+pub mod write_context;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -404,6 +406,40 @@ pub fn collect_relative(
         .collect()
 }
 
+/// 由本次 `create_dir` 成功创建的临时目录。
+///
+/// 构造时不删除同名旧目录；创建成功后才由 `Drop` 整棵清理。
+pub struct OwnedDir {
+    path: PathBuf,
+}
+
+impl OwnedDir {
+    pub fn create(path: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl std::ops::Deref for OwnedDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for OwnedDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.path));
+    }
+}
+
 /// 目录顶层全部直接子项路径，按路径排序；读不到目录时 panic。
 pub fn top_level_entries(dir: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(dir)
@@ -502,6 +538,58 @@ pub fn non_test_code(source: &str) -> String {
         kept.push('\n');
     }
     kept
+}
+
+/// 读取文件的生产视图。除文件内联的 `#[cfg(test)]` item 外，还识别由父模块
+/// `#[cfg(test)] mod tests;` 引入的外部测试文件。
+///
+/// 只按父模块中的顶层声明逐文件认定，不能仅凭文件名或所在目录豁免整棵子树。
+pub fn production_source(path: &Path, source: &str) -> String {
+    if is_cfg_test_module(path) {
+        String::new()
+    } else {
+        non_test_code(source)
+    }
+}
+
+/// 当前文件是否被其父模块显式声明为仅测试模块。
+pub fn is_cfg_test_module(path: &Path) -> bool {
+    let Some(module) = path.file_stem().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    let mut parents = vec![directory.join("mod.rs"), directory.join("lib.rs")];
+    if let Some(name) = directory.file_name().and_then(|name| name.to_str())
+        && let Some(parent) = directory.parent()
+    {
+        parents.push(parent.join(format!("{name}.rs")));
+    }
+    parents.into_iter().any(|parent| {
+        std::fs::read_to_string(parent)
+            .is_ok_and(|source| declares_cfg_test_module(&source, module))
+    })
+}
+
+/// 父模块源码是否在顶层用 `#[cfg(test)] mod <module>;` 声明外部文件。
+pub fn declares_cfg_test_module(parent_source: &str, module: &str) -> bool {
+    let Ok(file) = syn::parse_file(parent_source) else {
+        return false;
+    };
+    file.items.iter().any(|item| {
+        let syn::Item::Mod(item) = item else {
+            return false;
+        };
+        item.content.is_none()
+            && item.ident == module
+            && item.attrs.iter().any(|attr| {
+                attr.path().is_ident("cfg")
+                    && attr
+                        .parse_args::<syn::Ident>()
+                        .is_ok_and(|condition| condition == "test")
+            })
+    })
 }
 
 /// 这一行是否属于紧随其后的 item：外层文档注释或属性行。

@@ -7,51 +7,77 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::app::observe::records::has_foreign_magic;
 use crate::app::observe::snapshot::{RecordSiteSnapshot, RecordSnapshot};
 
 use super::super::report_value::{
-    self as report, RecordEntry, RecordSiteReport, RecordVerdict, RecordsReport, Report,
+    self as report, RecordEntry, RecordEntryState, RecordSiteReport, RecordVerdict, RecordsReport,
+    Report,
 };
 use super::super::{Decision, Refusal};
 use super::step::{Step, StepKind};
 
 /// 列出目标的记录。
-pub fn list(snapshot: Option<&RecordSnapshot>, root: Option<PathBuf>) -> Decision {
+pub fn list(snapshot: &RecordSnapshot, root: Option<PathBuf>) -> Decision {
     let mut records = Vec::new();
-    if let Some(snapshot) = snapshot {
-        if snapshot.record.directory.is_none() {
-            return Decision::Refuse(Refusal::RecordDirectoryUnresolved {
+    if snapshot.record.directory.is_none() {
+        return match &snapshot.record.unavailable {
+            Some(why) => Decision::Refuse(Refusal::RecordUnavailable { why: why.clone() }),
+            None => Decision::Refuse(Refusal::RecordDirectoryUnresolved {
                 target: snapshot.target.display.clone(),
+            }),
+        };
+    }
+    match (&snapshot.record.bytes, &snapshot.record.unavailable) {
+        (Some(bytes), _) => {
+            let path = match &snapshot.record.file {
+                Some(path) => path.clone(),
+                None => match record_path(snapshot) {
+                    Some(path) => path,
+                    None => {
+                        return Decision::Refuse(Refusal::RecordDirectoryUnresolved {
+                            target: snapshot.target.display.clone(),
+                        });
+                    }
+                },
+            };
+            let foreign = match decode_for_display(bytes) {
+                Ok((prefix, _)) => match require_owned(&prefix.body, snapshot.target.identity) {
+                    Ok(()) => None,
+                    Err(Refusal::RecordForeign { why }) => Some(why),
+                    Err(error) => return Decision::Refuse(error),
+                },
+                Err(_) => None,
+            };
+            records.push(entry(&path, bytes, foreign));
+        }
+        // 记录位置存在但读不出字节：如实拒绝，不能把"读不到"折成空列表。
+        (None, Some(why)) => {
+            let Some(path) = record_path(snapshot) else {
+                return Decision::Refuse(Refusal::RecordUnavailable {
+                    why: snapshot
+                        .record
+                        .unavailable
+                        .clone()
+                        .unwrap_or_else(|| "record path is unresolved".to_owned()),
+                });
+            };
+            return Decision::Refuse(Refusal::RecordUnreadable {
+                path: path.display().to_string(),
+                why: why.clone(),
             });
         }
-        match (&snapshot.record.bytes, &snapshot.record.unavailable) {
-            (Some(bytes), _) => {
-                let Some(path) = &snapshot.record.file else {
-                    return Decision::Refuse(Refusal::RecordDirectoryUnresolved {
-                        target: snapshot.target.display.clone(),
-                    });
-                };
-                records.push(entry(path, bytes));
-            }
-            // 记录位置存在但读不出字节：如实拒绝，不能把"读不到"折成空列表。
-            (None, Some(_)) => {
-                let path =
-                    snapshot.record.file.clone().unwrap_or_else(|| {
-                        snapshot.record.directory.clone().expect("目录已判非空")
-                    });
-                return Decision::Refuse(Refusal::RecordUnreadable {
-                    path: path.display().to_string(),
-                });
-            }
-            // 没有记录：空列表是如实答案。
-            (None, None) => {}
-        }
+        // 没有记录：空列表是如实答案。
+        (None, None) => {}
     }
+    let complete = snapshot.record.bytes.is_some()
+        || (snapshot.record.unavailable.is_none() && snapshot.record.file.is_some());
     let report = RecordsReport {
         root,
         records,
         scanned: None,
-        complete: true,
+        complete,
+        error: None,
     };
     report::decision(
         Report::Records(report),
@@ -65,16 +91,16 @@ pub fn verify(snapshot: &RecordSnapshot, token: &str) -> Decision {
         // "读不到"与"没有这条记录"是两个结论：读不到要保留现场人工检查，
         // 不存在才按未找到拒绝。
         return match &snapshot.record.unavailable {
-            Some(_) => {
-                let path = snapshot.record.file.clone().unwrap_or_else(|| {
-                    snapshot
-                        .record
-                        .directory
-                        .clone()
-                        .expect("记录目录未解析时字节必然缺席")
-                });
+            Some(why) => {
+                let path = match record_path(snapshot) {
+                    Some(path) => path,
+                    None => {
+                        return Decision::Refuse(Refusal::RecordUnavailable { why: why.clone() });
+                    }
+                };
                 Decision::Refuse(Refusal::RecordUnreadable {
                     path: path.display().to_string(),
+                    why: why.clone(),
                 })
             }
             None => Decision::Refuse(Refusal::RecordNotFound {
@@ -82,22 +108,29 @@ pub fn verify(snapshot: &RecordSnapshot, token: &str) -> Decision {
             }),
         };
     };
-    let id = record_id(bytes);
-    if id != token {
+    if record_id(bytes) != token {
         return Decision::Refuse(Refusal::RecordNotFound {
             token: token.to_owned(),
         });
     }
-    let Some(path) = snapshot.record.file.clone() else {
+    let (prefix, _) = match decode_for_display(bytes) {
+        Ok(decoded) => decoded,
+        Err(error) => return Decision::Refuse(decode_refusal(bytes, &error)),
+    };
+    if let Err(refusal) = require_owned(&prefix.body, snapshot.target.identity) {
+        return Decision::Refuse(refusal);
+    }
+    let Some(path) = record_path(snapshot) else {
         return Decision::Refuse(Refusal::RecordNotFound {
             token: token.to_owned(),
         });
     };
     let report = RecordsReport {
         root: snapshot.record.directory.clone(),
-        records: vec![entry(&path, bytes)],
+        records: vec![entry(&path, bytes, None)],
         scanned: None,
         complete: true,
+        error: None,
     };
     report::decision(
         Report::Records(report),
@@ -110,22 +143,73 @@ pub fn verify(snapshot: &RecordSnapshot, token: &str) -> Decision {
     )
 }
 
-/// 扫描一个目录树下的记录文件；字节由命令层读好传入。
-pub fn scan_with(root: &Path, records: &[(PathBuf, Vec<u8>)]) -> Decision {
-    let records: Vec<RecordEntry> = records
+/// 扫描时一个目录项的读取结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScannedRecord {
+    /// 普通文件的完整字节。
+    Contents { path: PathBuf, bytes: Vec<u8> },
+    /// 目录项存在但读取失败或读取时消失。
+    Unreadable { path: PathBuf, why: String },
+    /// 路径上不是普通记录文件。
+    NotRecoveryFile { path: PathBuf },
+}
+
+impl ScannedRecord {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Contents { path, .. }
+            | Self::Unreadable { path, .. }
+            | Self::NotRecoveryFile { path } => path,
+        }
+    }
+}
+
+/// 扫描一个目录树下的记录；`listing_complete` 来自目录遍历本身。
+///
+/// 可解码性只决定每一行的 `state`，不把已枚举记录从列表删除；任何条目读取失败
+/// 或目录遍历提前结束都会让整份报告 `complete=false`。
+pub fn scan_with(root: &Path, records: &[ScannedRecord], listing_complete: bool) -> Decision {
+    let mut complete = listing_complete;
+    let mut error = None;
+    let entries: Vec<RecordEntry> = records
         .iter()
-        .map(|(path, bytes)| entry(path, bytes))
+        .map(|record| match record {
+            ScannedRecord::Contents { path, bytes } => entry(path, bytes, None),
+            ScannedRecord::Unreadable { path, why } => {
+                complete = false;
+                error.get_or_insert_with(|| why.clone());
+                unavailable_entry(path, RecordEntryState::Unreadable, why)
+            }
+            ScannedRecord::NotRecoveryFile { path } => {
+                complete = false;
+                let why = "not a regular recovery file";
+                error.get_or_insert_with(|| why.to_owned());
+                unavailable_entry(path, RecordEntryState::NotRecoveryFile, why)
+            }
+        })
         .collect();
     let report = RecordsReport {
         root: None,
-        records,
+        records: entries,
         scanned: Some(root.to_path_buf()),
-        complete: true,
+        complete,
+        error,
     };
     report::decision(
         Report::Records(report),
         vec![Step::new(StepKind::ScanRecords, Vec::new())],
     )
+}
+
+/// `verify` 无法形成记录路径时的结构化原因。
+fn record_path(snapshot: &RecordSnapshot) -> Option<PathBuf> {
+    snapshot.record.file.clone().or_else(|| {
+        snapshot
+            .record
+            .directory
+            .clone()
+            .map(|directory| directory.join("record"))
+    })
 }
 
 /// 呈现 `records show` 的现场：记录状态与占用来源。
@@ -157,23 +241,10 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
         (Some(bytes), _) => {
             let (prefix, resumable) = match decode_for_display(bytes) {
                 Ok(decoded) => decoded,
-                Err(error) => {
-                    return Decision::Refuse(Refusal::RecordDamaged {
-                        why: damage(&error),
-                    });
-                }
+                Err(error) => return Decision::Refuse(decode_refusal(bytes, &error)),
             };
-            // 记录里写着它属于哪个目标：能自行证明身份的目标必须与之相符，否则记录是
-            // 别的工作留下的证据，不能被当作本目标的现状。身份认定走 `matches`：
-            // 任一方不可用等级、或来源域不同，都不成立。
-            if let Some(identity) = snapshot.target.identity
-                && !prefix.body.target.matches(identity)
-            {
-                return Decision::Refuse(Refusal::RecordForeign {
-                    why: "identity: the record belongs to a different target — it must not be \
-                          cleaned up or replayed for this target"
-                        .to_owned(),
-                });
+            if let Err(refusal) = require_owned(&prefix.body, snapshot.target.identity) {
+                return Decision::Refuse(refusal);
             }
             RecordVerdict::Present {
                 bytes: bytes.len() as u64,
@@ -181,7 +252,7 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
                 resumable,
             }
         }
-        (None, Some(_)) => {
+        (None, Some(why)) => {
             let path = snapshot
                 .record
                 .file
@@ -189,6 +260,7 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
                 .unwrap_or_else(|| directory.clone());
             return Decision::Refuse(Refusal::RecordUnreadable {
                 path: path.display().to_string(),
+                why: why.clone(),
             });
         }
         (None, None) => RecordVerdict::Absent,
@@ -202,6 +274,35 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
         Report::Show(report),
         vec![Step::new(StepKind::Inspect, Vec::new())],
     )
+}
+
+fn record_is_foreign(
+    body: &diskedit_core::record::RecordBody,
+    identity: Option<diskedit_core::fingerprint::Fingerprint>,
+) -> Option<bool> {
+    use diskedit_core::fingerprint::Strength;
+    identity
+        .filter(|identity| identity.strength() == Strength::Strong)
+        .map(|identity| !body.target.matches(identity))
+}
+
+fn require_owned(
+    body: &diskedit_core::record::RecordBody,
+    identity: Option<diskedit_core::fingerprint::Fingerprint>,
+) -> Result<(), Refusal> {
+    match record_is_foreign(body, identity) {
+        Some(false) => Ok(()),
+        Some(true) => Err(Refusal::RecordForeign {
+            why: "identity: the record belongs to a different target — it must not be \
+                  cleaned up or replayed for this target"
+                .to_owned(),
+        }),
+        None => Err(Refusal::IdentityUnprovable {
+            why: "the current target exposes no comparable identity, so record ownership \
+                  cannot be certified"
+                .to_owned(),
+        }),
+    }
 }
 
 fn decode_summary(body: &diskedit_core::record::RecordBody, resumable: bool) -> String {
@@ -219,26 +320,43 @@ fn decode_summary(body: &diskedit_core::record::RecordBody, resumable: bool) -> 
 /// 展示层的解码：完整记录、可续跑的残尾，或损坏。
 ///
 /// 残尾能否续跑不由展示层另立判据：恢复器（`record::recover`）与判定层
-/// （`observe::new::prior_from_decoded`）都用 `record::tail_is_resumable`
+/// （`observe::new::prior_from_decoded`）都用 `record::torn_tail_is_resumable`
 /// 判同一件事，这里沿用同一判据，避免同一份残尾在两个层里得出相反结论。
 fn decode_for_display(
     bytes: &[u8],
 ) -> Result<(diskedit_core::record::DecodedPrefix, bool), diskedit_core::record::RecordError> {
-    use diskedit_core::record::{RecordError, decode_prefix, tail_is_resumable};
+    use diskedit_core::record::{RecordError, decode_prefix, torn_tail_is_resumable};
     let decoded = decode_prefix(bytes)?;
     if decoded.trailing == 0 {
         return Ok((decoded, false));
     }
-    if tail_is_resumable(&decoded.frames) {
+    if torn_tail_is_resumable(&decoded.frames) {
         return Ok((decoded, true));
     }
     Err(RecordError::IncompleteTail)
 }
 
-/// 把解码失败归类成四组结构结论：载荷截断、帧尾截断、校验不符、格式不认。
+/// `verify`/`show` 与列表使用同一分类：完整非 DREC magic 是外来格式，只有
+/// DREC 记录的结构损坏才是 `RecordDamaged`。
+fn decode_refusal(bytes: &[u8], error: &diskedit_core::record::RecordError) -> Refusal {
+    let why = damage(error);
+    if has_foreign_magic(bytes) {
+        Refusal::RecordForeign { why }
+    } else {
+        Refusal::RecordDamaged { why }
+    }
+}
+
+/// 生成解码失败的具体人工处理说明；非 DREC 的外来格式由调用方另归 `RecordForeign`。
 fn damage(error: &diskedit_core::record::RecordError) -> String {
     use diskedit_core::record::RecordError;
     match error {
+        RecordError::ForeignFormat { .. } => {
+            "format: the record magic is not recognized as DREC, so the record is foreign and \
+             was not decoded — keep it for manual inspection, or use `diskedit release` to \
+             archive it as `record.<N>.abandoned`; no write may adopt or overwrite it"
+                .to_owned()
+        }
         RecordError::TooShort { .. } => {
             "structure: the record is shorter than its declared length — keep the file for manual \
              inspection"
@@ -263,12 +381,12 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
             "structure: the record's CRC does not match — keep the file for manual inspection"
                 .to_owned()
         }
-        RecordError::ForeignFormat { .. }
-        | RecordError::PayloadTooLarge(_)
+        RecordError::PayloadTooLarge(_)
         | RecordError::FrameSequence { .. }
         | RecordError::UnknownFrameKind(_)
         | RecordError::ReservedFrameFlags(_)
         | RecordError::FramesAfterTerminal
+        | RecordError::TooManyFrames
         | RecordError::IntentTooLong
         | RecordError::TooManyRegions
         | RecordError::PreimageLengthMismatch
@@ -295,16 +413,73 @@ pub fn record_id(bytes: &[u8]) -> String {
     text
 }
 
-fn entry(path: &Path, bytes: &[u8]) -> RecordEntry {
-    let decoded = match decode_for_display(bytes) {
-        Ok((prefix, resumable)) => decode_summary(&prefix.body, resumable),
-        Err(error) => format!("record is unreadable: {error:?}"),
+fn entry(path: &Path, bytes: &[u8], foreign: Option<String>) -> RecordEntry {
+    let (state, decoded) = match decode_for_display(bytes) {
+        Ok((prefix, resumable)) => {
+            let summary = decode_summary(&prefix.body, resumable);
+            match foreign {
+                Some(why) => (RecordEntryState::Foreign, format!("{summary}; {why}")),
+                None => (RecordEntryState::Valid, summary),
+            }
+        }
+        Err(error) => {
+            use diskedit_core::record::RecordError;
+            let foreign = has_foreign_magic(bytes);
+            let state = if foreign {
+                RecordEntryState::Foreign
+            } else {
+                match error {
+                    RecordError::ForeignFormat { .. } => {
+                        unreachable!("foreign magic was handled above")
+                    }
+                    RecordError::TooShort { .. }
+                    | RecordError::HeaderCrcMismatch
+                    | RecordError::PayloadCrcMismatch
+                    | RecordError::BodyCrcMismatch
+                    | RecordError::IncompletePrefix
+                    | RecordError::IncompleteTail
+                    | RecordError::FrameCrcMismatch { .. }
+                    | RecordError::RegionDigestMismatch
+                    | RecordError::PayloadTooLarge(_)
+                    | RecordError::FrameSequence { .. }
+                    | RecordError::UnknownFrameKind(_)
+                    | RecordError::ReservedFrameFlags(_)
+                    | RecordError::FramesAfterTerminal
+                    | RecordError::TooManyFrames
+                    | RecordError::IntentTooLong
+                    | RecordError::TooManyRegions
+                    | RecordError::PreimageLengthMismatch
+                    | RecordError::PostimageLengthMismatch
+                    | RecordError::PreimageTooLarge
+                    | RecordError::RegionGeometry { .. } => RecordEntryState::Damaged,
+                }
+            };
+            let summary = if foreign {
+                "record has a foreign format"
+            } else {
+                "record is unreadable/damaged"
+            };
+            (state, format!("{summary}: {error:?}"))
+        }
     };
     RecordEntry {
-        id: record_id(bytes),
+        id: Some(record_id(bytes)),
         path: path.to_path_buf(),
-        bytes: bytes.len() as u64,
+        bytes: Some(bytes.len() as u64),
+        state,
+        damaged: state.damaged(),
         decoded,
+    }
+}
+
+fn unavailable_entry(path: &Path, state: RecordEntryState, why: &str) -> RecordEntry {
+    RecordEntry {
+        id: None,
+        path: path.to_path_buf(),
+        bytes: None,
+        state,
+        damaged: state.damaged(),
+        decoded: why.to_owned(),
     }
 }
 
@@ -318,13 +493,18 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::record::{
         Disposition, Frame, FrameKind, RecordBody, RecordError, RecoveryExpectation,
         RelocationSpec, encode, encode_frame, length_generation, recover,
     };
 
-    use super::{decode_for_display, record_id};
+    use super::{RecordEntryState, ScannedRecord, decode_for_display, record_id, scan_with};
+    use crate::app::decide::{Decision, Report};
+    use crate::app::observe::records::has_foreign_magic;
+    use crate::app::report::{json, text};
 
     /// 目标总字节数：记录里的长度代次与恢复期期望用同一个值。
     const TOTAL_BYTES: u64 = 1 << 20;
@@ -348,9 +528,9 @@ mod tests {
             RelocationSpec {
                 resumable: true,
                 source_lba: 2048,
-                sectors: 4096,
+                sectors: 1024,
                 dest_lba: 8192,
-                chunk: 64,
+                chunk: 64 * 512,
                 sector_size: 512,
                 disk_len: TOTAL_BYTES,
             }
@@ -390,7 +570,7 @@ mod tests {
         encode(&body, frames).expect("编码应成立")
     }
 
-    /// 写到一半的追加帧：与残尾在字节上不可区分。
+    /// 旧追加格式中写到一半的帧：与长度字段损坏在字节上不可区分。
     fn torn_tail() -> Vec<u8> {
         let mut bytes = encode_frame(&progress(9)).expect("编码应成立");
         bytes.truncate(bytes.len() - 1);
@@ -441,6 +621,123 @@ mod tests {
             Err(RecordError::IncompleteTail)
         ));
         assert!(matches!(recover_of(&bytes), Disposition::Manual { .. }));
+    }
+
+    fn scanned_report(
+        records: &[ScannedRecord],
+        listing_complete: bool,
+    ) -> crate::app::decide::report_value::RecordsReport {
+        let Decision::Report { report, .. } =
+            scan_with(Path::new("/state"), records, listing_complete)
+        else {
+            panic!("扫描必须给出报告");
+        };
+        let Report::Records(report) = report else {
+            panic!("报告类型必须是 records");
+        };
+        report
+    }
+
+    #[test]
+    fn damaged_and_unreadable_entries_stay_visible_and_incomplete_reads_mark_the_report() {
+        let records = [
+            ScannedRecord::Contents {
+                path: PathBuf::from("/state/a/record"),
+                bytes: b"DREC damaged payload".to_vec(),
+            },
+            ScannedRecord::Unreadable {
+                path: PathBuf::from("/state/b/record"),
+                why: "permission denied".to_owned(),
+            },
+            ScannedRecord::NotRecoveryFile {
+                path: PathBuf::from("/state/c/record"),
+            },
+        ];
+        let report = scanned_report(&records, true);
+        assert!(!report.complete, "任一条目读取失败都不是完整读取");
+        assert_eq!(report.records.len(), 3, "不得删除损坏或不可读行");
+        assert!(report.records.iter().all(|entry| entry.damaged));
+        assert_eq!(report.records[0].state, RecordEntryState::Damaged);
+        assert_eq!(report.records[1].state, RecordEntryState::Unreadable);
+        assert_eq!(report.records[2].state, RecordEntryState::NotRecoveryFile);
+        let json = json::records(&report);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("记录 JSON 可解析");
+        assert_eq!(value["complete"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("permission denied")),
+            "部分读取失败必须给出顶层 error：{value}"
+        );
+        assert_eq!(value["records"].as_array().expect("数组").len(), 3);
+        assert_eq!(value["records"][0]["damaged"], true);
+        assert_eq!(value["records"][0]["state"], "damaged");
+        assert!(value["records"][1]["id"].is_null());
+        assert!(value["records"][1]["bytes"].is_null());
+        let line = text::record_entry(&report.records[0]);
+        assert!(line.contains("damaged=true"), "{line}");
+        assert!(line.contains("state=damaged"), "{line}");
+    }
+
+    #[test]
+    fn an_interrupted_directory_walk_is_incomplete_even_when_every_selected_file_reads() {
+        let records = [ScannedRecord::Contents {
+            path: PathBuf::from("/state/a/record"),
+            bytes: b"not a record".to_vec(),
+        }];
+        let report = scanned_report(&records, false);
+        assert!(!report.complete, "目录遍历提前停止必须为 false");
+        assert_eq!(report.records.len(), 1, "已发现条目仍需保留");
+        assert!(report.error.is_none(), "目录遍历错误不冒充条目读取错误");
+        let interrupted_json = json::records(&report);
+        let interrupted: serde_json::Value =
+            serde_json::from_str(&interrupted_json).expect("记录 JSON 可解析");
+        assert!(interrupted.get("error").is_none());
+        let complete = scanned_report(&[], true);
+        assert!(complete.complete, "完整遍历且无条目读取失败才为 true");
+    }
+
+    #[test]
+    fn non_drec_is_foreign_for_verify_and_show_too() {
+        for len in [4, 8, 16, 200] {
+            let bytes = vec![b'Z'; len];
+            assert!(has_foreign_magic(&bytes), "{len}-byte foreign prefix");
+        }
+        assert!(!has_foreign_magic(b"DREC"));
+        assert!(!has_foreign_magic(b"Z"));
+        let bytes = b"ZZZZ\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let id = record_id(&bytes);
+        let snapshot = crate::app::observe::RecordSnapshot {
+            target: crate::app::observe::TargetFacts {
+                display: "disk.img".to_owned(),
+                path: PathBuf::from("disk.img"),
+                bytes: TOTAL_BYTES,
+                kind: crate::platform::TargetKind::File,
+                sector_size: 512,
+                identity: Some(TARGET),
+                is_partition_node: None,
+            },
+            record: crate::app::observe::records::RecordState {
+                directory: Some(PathBuf::from("/state/images/x")),
+                directory_exists: true,
+                file: Some(PathBuf::from("/state/images/x/record")),
+                bytes: Some(bytes),
+                unavailable: None,
+            },
+        };
+        assert!(matches!(
+            super::verify(&snapshot, &id),
+            Decision::Refuse(crate::app::decide::Refusal::RecordForeign { .. })
+        ));
+        let site = crate::app::observe::RecordSiteSnapshot {
+            target: snapshot.target,
+            record: snapshot.record,
+            occupancy: crate::platform::Occupancy::Idle,
+        };
+        assert!(matches!(
+            super::show(&site),
+            Decision::Refuse(crate::app::decide::Refusal::RecordForeign { .. })
+        ));
     }
 
     #[test]
