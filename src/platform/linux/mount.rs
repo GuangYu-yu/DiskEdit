@@ -727,10 +727,22 @@ fn classify_partition_mount(
     if own.len() > 1 {
         return Ok(PartitionMount::Ambiguous);
     }
-    // 同一分区可以同时出现在本命名空间和其他命名空间；只要别处也挂载，
-    // 在线路径就不能把它当成本命名空间独占。
+    // 其他命名空间里与本命名空间完全同设备、同挂载点路径的条目，是本 ns 挂载经
+    // 传播进入其他命名空间（如私有 mount namespace 的 udev worker）的副本，不是
+    // 第二个使用者，跳过。own 为空时没有本 ns 挂载可对照，同设备条目一律按别处
+    // 挂载拒绝；路径不同的同设备条目仍是真实的外部占用。外部使用者恰好在相同
+    // 路径挂载同一设备时会被豁免，由外部串行化契约兜底。
     for (pid, entries) in other {
-        if let Some((_, mount_point)) = entries.into_iter().find(|(dev, _)| *dev == target) {
+        for (dev, mount_point) in entries {
+            if dev != target {
+                continue;
+            }
+            if own
+                .first()
+                .is_some_and(|own_point| *own_point == mount_point)
+            {
+                continue;
+            }
             return Ok(PartitionMount::Elsewhere { mount_point, pid });
         }
     }
@@ -882,6 +894,49 @@ mod tests {
             PartitionMount::Here {
                 mount_point: PathBuf::from("/mnt/own"),
             }
+        );
+    }
+
+    #[test]
+    fn a_propagation_copy_of_the_own_mount_is_not_an_elsewhere_user() {
+        let dev = (7, 1);
+        // 与本 ns 挂载完全同设备、同路径的条目是传播副本，不构成别处挂载。
+        let own = vec![(dev, PathBuf::from("/s05"))];
+        let other = vec![(Some(234), vec![(dev, PathBuf::from("/s05"))])];
+        assert_eq!(
+            classify_partition_mount(dev, own, other).expect("事实可分类"),
+            PartitionMount::Here {
+                mount_point: PathBuf::from("/s05"),
+            }
+        );
+
+        // 路径不同的同设备条目仍是真实的外部占用。
+        let own = vec![(dev, PathBuf::from("/s05"))];
+        let other = vec![(Some(234), vec![(dev, PathBuf::from("/other"))])];
+        assert_eq!(
+            classify_partition_mount(dev, own, other).expect("事实可分类"),
+            PartitionMount::Elsewhere {
+                mount_point: PathBuf::from("/other"),
+                pid: Some(234),
+            }
+        );
+
+        // own 为空时没有可对照的本 ns 挂载，同设备条目按别处挂载保守拒绝。
+        let other = vec![(Some(234), vec![(dev, PathBuf::from("/s05"))])];
+        assert_eq!(
+            classify_partition_mount(dev, Vec::new(), other).expect("事实可分类"),
+            PartitionMount::Elsewhere {
+                mount_point: PathBuf::from("/s05"),
+                pid: Some(234),
+            }
+        );
+
+        // 本 ns 自身的多条同设备挂载仍是 Ambiguous，不被镜像豁免掩盖。
+        let own = vec![(dev, PathBuf::from("/s05")), (dev, PathBuf::from("/s05b"))];
+        let other = vec![(Some(234), vec![(dev, PathBuf::from("/s05"))])];
+        assert_eq!(
+            classify_partition_mount(dev, own, other).expect("事实可分类"),
+            PartitionMount::Ambiguous
         );
     }
 

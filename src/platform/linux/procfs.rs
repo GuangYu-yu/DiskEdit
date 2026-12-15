@@ -265,7 +265,8 @@ pub(super) fn own_mountinfo() -> PlatformResult<Vec<MountEntry>> {
 /// 进程在枚举与读取之间退出时，`procfs` 可能返回 `NotFound`，也可能对退出中的
 /// 进程返回 `InvalidInput`。读取失败后重新检查进程状态：已经消失或成为僵尸的进程
 /// 跳过；仍存活却读不出来是"查询失败"，上抛为错误，由调用方转成 `Unknown`——
-/// 不能静默跳过，否则跨命名空间的占用会被读成空闲。
+/// 不能静默跳过，否则跨命名空间的占用会被读成空闲。消失类错误与"进程未退出"
+/// 并存的矛盾按 [`other_mountinfo_at`] 的整轮重扫处理。
 pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
     other_mountinfo_at(Path::new("/proc"), std::process::id())
 }
@@ -275,6 +276,10 @@ pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
 /// 只跳过 `self_pid` 不够：同一命名空间里的其他进程会读到与 `/proc/self/mountinfo`
 /// 相同的记录，若当成 other 就会把本命名空间的挂载误报成 Elsewhere。测试用临时
 /// proc 根中的普通文件及其硬链接表示相同的 ns 身份。
+///
+/// 目标 pid 目录、`ns/mnt` 或 `mountinfo` 的读取得到消失类错误（`NotFound` 或
+/// `ESTALE`）而进程并未退出时，无法区分"进程刚退出"与"PID 已被复用"，本轮作废
+/// 并整体重扫；重扫有界，耗尽后按最后一次底层错误上抛，仍按活进程读取失败对待。
 pub(super) fn other_mountinfo_at(
     proc_root: &Path,
     self_pid: u32,
@@ -290,12 +295,50 @@ pub(super) fn other_mountinfo_at(
             ),
         )
     })?;
+    // hidepid 预检只读取本命名空间的 status/mounts，与进程退出竞态无关，跑一次。
     ensure_complete_process_enumeration(&self_directory.join("status"), &proc_root.join("mounts"))?;
-    let entries =
-        std::fs::read_dir(proc_root).map_err(|error| PlatformError::io(proc_root, error))?;
+    let mut last_unstable = None;
+    for _ in 0..SCAN_ROUNDS {
+        match enumerate_processes_once(proc_root, self_pid, self_ns) {
+            ScanRound::Complete(found) => return Ok(found),
+            ScanRound::Unstable(error) => last_unstable = Some(error),
+            ScanRound::Fatal(error) => return Err(error),
+        }
+    }
+    Err(last_unstable.expect("每轮都以 Unstable 结束才会耗尽，最后一次错误必然存在"))
+}
+
+/// 进程消失与 PID 复用竞态的整轮重扫上限。
+const SCAN_ROUNDS: usize = 4;
+
+/// 一轮进程枚举的结局。
+enum ScanRound {
+    /// 一轮完整枚举：每个可见 pid 的读取要么成功、要么确认进程已退出。
+    Complete(Vec<NamespaceMounts>),
+    /// 消失类错误叠加"进程未退出"：PID 疑似在枚举与读取之间被复用，本轮作废；
+    /// 携带最后一次底层错误，供重扫耗尽后按原样上抛。
+    Unstable(PlatformError),
+    /// 与退出竞态无关的读取故障（权限、记录损坏等），直接上抛。
+    Fatal(PlatformError),
+}
+
+/// 进程目录、`ns/mnt` 或 `mountinfo` 读取得到的消失类错误：对象刚被内核移除。
+fn is_vanishing_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESTALE)
+}
+
+/// 枚举一轮 `proc_root` 下的 pid；消失类错误与未退出并存时终止本轮。
+fn enumerate_processes_once(proc_root: &Path, self_pid: u32, self_ns: (u64, u64)) -> ScanRound {
+    let entries = match std::fs::read_dir(proc_root) {
+        Ok(entries) => entries,
+        Err(error) => return ScanRound::Fatal(PlatformError::io(proc_root, error)),
+    };
     let mut found = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| PlatformError::io(proc_root, error))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return ScanRound::Fatal(PlatformError::io(proc_root, error)),
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -305,12 +348,17 @@ pub(super) fn other_mountinfo_at(
         if pid == self_pid {
             continue;
         }
+        #[cfg(test)]
+        per_pid_tick(pid);
         let directory = proc_root.join(&name);
         let ns_path = directory.join("ns/mnt");
         let namespace = match mount_namespace_identity(&ns_path) {
             Ok(identity) => identity,
             Err(_) if process_exited(&directory) => continue,
-            Err(error) => return Err(PlatformError::io(&ns_path, error)),
+            Err(error) if is_vanishing_error(&error) => {
+                return ScanRound::Unstable(PlatformError::io(&ns_path, error));
+            }
+            Err(error) => return ScanRound::Fatal(PlatformError::io(&ns_path, error)),
         };
         if namespace == self_ns {
             continue;
@@ -319,10 +367,33 @@ pub(super) fn other_mountinfo_at(
         match read_mountinfo(&path) {
             Ok(entries) => found.push((Some(pid), entries)),
             Err(_) if process_exited(&directory) => {}
-            Err(error) => return Err(PlatformError::io(&path, error)),
+            Err(error) if is_vanishing_error(&error) => {
+                return ScanRound::Unstable(PlatformError::io(&path, error));
+            }
+            Err(error) => return ScanRound::Fatal(PlatformError::io(&path, error)),
         }
     }
-    Ok(found)
+    ScanRound::Complete(found)
+}
+
+/// 处理每个 pid 前调用的测试注入点：在纯文件 mock 中制造"read_dir 可见、读取
+/// 前消失或恢复"的时序；生产构建没有钩子。
+#[cfg(test)]
+fn per_pid_tick(pid: u32) {
+    PER_PID_TICK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(pid);
+        }
+    });
+}
+
+#[cfg(test)]
+type PerPidTick = Box<dyn FnMut(u32)>;
+
+#[cfg(test)]
+thread_local! {
+    static PER_PID_TICK: std::cell::RefCell<Option<PerPidTick>> =
+        std::cell::RefCell::new(None);
 }
 
 /// `CAP_SYS_PTRACE` 在 Linux capability 位掩码中的编号。
@@ -549,6 +620,8 @@ fn process_state(stat: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::platform::linux::testutil::temporary_root;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     fn install_self_namespace(proc_root: &Path) -> PathBuf {
         let ns = proc_root.join("self/ns/mnt");
@@ -594,6 +667,13 @@ mod tests {
         )
         .expect("proc mounts 可写");
         mounts
+    }
+
+    /// 给本轮测试安装每 pid 注入钩子，跑完即卸载。
+    fn with_per_pid_tick(hook: impl FnMut(u32) + 'static, run: impl FnOnce()) {
+        PER_PID_TICK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        run();
+        PER_PID_TICK.with(|slot| *slot.borrow_mut() = None);
     }
 
     #[test]
@@ -919,6 +999,80 @@ mod tests {
                 .expect("僵尸进程的 ns 读取竞态可跳过")
                 .is_empty()
         );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_pid_that_vanishes_between_listing_and_reading_reschedules_the_round() {
+        let root = temporary_root("procfs-rescan-recover");
+        let proc_root = root.join("proc");
+        install_self_namespace(&proc_root);
+        let other = proc_root.join("4242");
+        let other_ns = other.join("ns/mnt");
+        std::fs::create_dir_all(other_ns.parent().expect("ns 父目录")).expect("ns 目录可建");
+        std::fs::write(&other_ns, b"other namespace").expect("不同 inode 的 ns 身份可写");
+        write_mountinfo(&other, "other");
+        std::fs::write(
+            other.join("stat"),
+            "4242 (short lived) R 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("存活状态可写");
+
+        let visits = Rc::new(Cell::new(0usize));
+        let hook_visits = Rc::clone(&visits);
+        let hook_ns = other_ns.clone();
+        with_per_pid_tick(
+            move |pid| {
+                if pid != 4242 {
+                    return;
+                }
+                let seen = hook_visits.get() + 1;
+                hook_visits.set(seen);
+                if seen == 1 {
+                    std::fs::remove_file(&hook_ns).expect("第一轮模拟读取前的消失");
+                } else {
+                    std::fs::write(&hook_ns, b"other namespace").expect("重扫轮恢复 ns 身份");
+                }
+            },
+            || {
+                let found = other_mountinfo_at(&proc_root, 1).expect("重扫应完成整轮枚举");
+                assert_eq!(found.len(), 1, "恢复后的唯一其他 ns 进程应入列：{found:?}");
+                assert_eq!(found[0].0, Some(4242));
+                assert_eq!(found[0].1.len(), 1);
+            },
+        );
+        assert_eq!(visits.get(), 2, "第一轮因消失作废，第二轮才读到该进程");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_unresolvable_vanish_is_retried_to_the_bound_and_then_refused() {
+        let root = temporary_root("procfs-rescan-bound");
+        let proc_root = root.join("proc");
+        install_self_namespace(&proc_root);
+        let live = proc_root.join("243");
+        std::fs::create_dir_all(live.join("ns")).expect("保留缺失的 ns/mnt");
+        std::fs::write(
+            live.join("stat"),
+            "243 (short lived) R 1 243 243 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+        )
+        .expect("存活状态可写");
+
+        let visits = Rc::new(Cell::new(0usize));
+        let hook_visits = Rc::clone(&visits);
+        with_per_pid_tick(
+            move |pid| {
+                if pid == 243 {
+                    hook_visits.set(hook_visits.get() + 1);
+                }
+            },
+            || {
+                let error = other_mountinfo_at(&proc_root, 1)
+                    .expect_err("矛盾无法消解时按活进程读取失败拒绝");
+                assert!(error.to_string().contains("ns/mnt"), "{error}");
+            },
+        );
+        assert_eq!(visits.get(), SCAN_ROUNDS, "重扫应有界并重试到上限");
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 
