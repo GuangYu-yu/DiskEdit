@@ -1490,7 +1490,34 @@ mod tests {
         std::fs::create_dir_all(&replaced).expect("原目录可建立");
         let observed = std::fs::metadata(&replaced).expect("原 inode");
         std::fs::remove_dir_all(&replaced).expect("删除原目录");
-        std::fs::create_dir_all(&replaced).expect("同名目录重建");
+        // 文件系统可能把刚释放的 inode 立即分给下一个目录，重建出的同名目录因此
+        // 可能拿到原 inode，替换场景构造不出来。复用时先创建一批临时目录占住被
+        // 释放的 inode，再重建同名目录，使新目录拿到别的 inode；扰动耗尽仍复用
+        // 则报错终止。
+        const REPLACEMENT_ATTEMPTS: usize = 8;
+        const PERTURBATION_DIRECTORIES: usize = 64;
+        let mut rebuilt = false;
+        for attempt in 0..REPLACEMENT_ATTEMPTS {
+            if attempt > 0 {
+                for index in 0..PERTURBATION_DIRECTORIES {
+                    let probe = root.join(format!("rebuild-probe-{attempt}-{index}"));
+                    std::fs::create_dir_all(&probe).expect("扰动目录可建立");
+                }
+            }
+            std::fs::create_dir_all(&replaced).expect("同名目录重建");
+            let metadata = std::fs::metadata(&replaced).expect("重建后的元数据");
+            if (metadata.dev(), metadata.ino()) == (observed.dev(), observed.ino()) {
+                std::fs::remove_dir_all(&replaced).expect("复用原 inode 后可再次删除");
+            } else {
+                rebuilt = true;
+                break;
+            }
+        }
+        assert!(
+            rebuilt,
+            "重建目录在 {REPLACEMENT_ATTEMPTS} 轮扰动后仍复用原 inode，\
+             本机文件系统构造不出同名替换场景"
+        );
         let error = ensure_same_enumerated_directory(&replaced, &observed)
             .expect_err("同名替换不能冒充原来的候选");
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
