@@ -462,13 +462,12 @@ macro_rules! unsupported_platform {
         impl $crate::platform::PlatformRole for $ty {}
 
         impl $crate::platform::Platform for $ty {
-            // accepted-residual: D-4 — 未接入宿主显式返回不支持；
-            // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
+            // accepted-residual: D-4 — 未接入宿主显式返回不支持，不继承空闲默认体。
         }
     };
 }
 
-// 环境级 residual：下列行为不在本仓库的常规 CI 环境中验证，结论文本随记号保留。
+// 环境级 residual：下列路径只在具备对应能力的主机上验证，不进入默认测试环境。
 // accepted-residual: D-ENV-WSL — WSL 的挂载与路径语义只在真实 WSL 主机上验证。
 // accepted-residual: D-ENV-ROOT — 需要 root 与 loop 设备的端到端路径只在具备该能力的主机上验证。
 // accepted-residual: D-ENV-QEMU — 载体与 QEMU 的端到端接管只在具备 bundle 的主机上运行。

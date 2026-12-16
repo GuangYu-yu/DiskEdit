@@ -4,10 +4,10 @@
 //! 属于执行层，位于 `app::execute::lvm`。设备身份按 [`DeviceMatch`] 三态判定：
 //! "无法证明相同"不等于"不同"，按拒绝处理。
 //!
-//! accepted-residual: D-DECIDABLE — LV 扩容仍以本次增量折算 extent 下发，中断窗口内
+//! accepted-residual: D-DECIDABLE — LV 扩容以本次增量折算 extent 下发，中断窗口内
 //! "LV 是否已按原计划到位"没有落盘记录可独立判定；已带新尺寸但仍有空闲 extent 时
 //! 只报需人工确认。f2fs 扩容没有尺寸读回、btrfs 在线收缩下界由执行期工具判定，
-//! 同属这一类。撤回条件：新增 `lvresize` 程序身份或恢复期读回协议落地时重启。
+//! 同属这一类。
 
 use std::path::Path;
 

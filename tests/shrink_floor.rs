@@ -16,7 +16,7 @@ struct Floor {
     kind: &'static str,
     /// 观察/判定层探针的可定位标识符；`None` 表示以负向声明为准。
     probe: Option<&'static str>,
-    /// 对应的负向声明编号（见 docs/en/internals.md 的 Accepted residuals 节）；`None` 表示必须有探针。
+    /// 对应的负向声明编号（见 docs/en/internals.md 的 Known limits 节）；`None` 表示必须有探针。
     declaration: Option<&'static str>,
 }
 

@@ -350,8 +350,7 @@ impl crate::platform::HostEnvironment for WindowsPlatform {
 impl PlatformRole for WindowsPlatform {}
 
 impl Platform for WindowsPlatform {
-    // accepted-residual: D-4 — 显式保持“不支持”，不继承 Idle 默认体；
-    // 撤回条件是 WRITING_HOSTS 开放该宿主写入，或出现结论误导决策的实证。
+    // accepted-residual: D-4 — 显式保持“不支持”，不继承 Idle 默认体。
 }
 
 /// 句柄关闭即释放整文件锁。

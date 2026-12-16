@@ -235,7 +235,7 @@ pub fn decode_prefix(bytes: &[u8]) -> Result<DecodedPrefix, RecordError> {
     })
 }
 
-// accepted-residual: D-CRC — 记录三段校验用 CRC32，只检偶然位翻转、不抗刻意改写后重算；撤回条件是威胁模型扩大或需要跨机搬运记录。
+// accepted-residual: D-CRC — 记录三段校验用 CRC32，只检偶然位翻转、不抗刻意改写后重算。
 /// 写出载荷固定前缀。
 pub fn encode_body(body: &RecordBody, out: &mut Vec<u8>) {
     let start = out.len();
