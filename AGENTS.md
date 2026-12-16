@@ -26,17 +26,29 @@ The design principles behind most of the code are in [docs/policy.md](docs/polic
   `crates/core/src/`. Do not add a second capability check, predicate, constant, write
   path, or program-identity mapping in the application layer.
 - **Push invariants into types and constructors.** Prefer making invalid states
-  unrepresentable over runtime checks in every caller. Where a rule cannot be expressed in
-  the type system, back it with a static gate or a test that fails when the rule is broken.
+  unrepresentable over runtime checks in every caller. The order of preference is: a shape
+  the type system cannot construct, a single constructor or write point, a value derived by
+  a generator, then a static gate or test that can fail. "A reviewer will check" is not an
+  enforcement mechanism; do not present review-only conventions as a control, and do not
+  restate in prose the mechanical facts already enforced by code or gates.
 - **Fix the class, not the example.** When a bug reveals a broken rule, find every entry
   point and representation of that rule before editing, then remove the cause or make the
   invalid shape unconstructable. Do not leave one patched call site and a second old path.
+  Before adding behaviour, identify which module, invariant, or contract owns it; if none
+  does, stop and resolve that first rather than adding code and assigning ownership later.
 - **Remove what is replaced.** Do not keep dead branches, superseded implementations,
   compatibility shims, or unused fields as leftovers. A replaced path is deleted, and its
-  callers, tests, declarations, and docs move to the single surviving path.
+  callers, tests, declarations, and docs move to the single surviving path. Add no
+  speculative abstraction, flag, ledger, or table without a current consumer or check.
 - **Do not change a promise silently.** User-visible output, exit codes, accepted forms,
-  and recovery promises are part of the contract. If a requirement is ambiguous or
-  conflicting, surface the conflict or record the decision instead of choosing silently.
+  and recovery promises are part of the contract. Changes that alter what the tool
+  accepts, refuses, writes, or reports need an explicit decision before implementation.
+  When requirements are ambiguous or conflicting, surface the conflict and take the most
+  conservative refusal until it is resolved; do not silently narrow, widen, or redefine
+  the capability.
+- **Defaults fail closed.** A platform method, dispatch arm, or fallback used for a new
+  host or capability returns explicit unsupported or unknown. It must not default to
+  success, idle, zero, or a best-effort value.
 - **Checked arithmetic in decisions.** The decision layer rejects overflow and division
   errors explicitly; `saturating_*` and `unwrap_or_default` are not allowed to hide them.
 - **Raw writes and `unsafe` stay in the platform layer.** Application code goes through the
@@ -48,8 +60,14 @@ The design principles behind most of the code are in [docs/policy.md](docs/polic
   change-history narration. Test names describe behaviour, not the change that introduced
   them. User-visible strings must not contain internal identifiers.
 - **Do not weaken the evidence.** Do not relax an existing gate, delete or skip a failing
-  assertion, or introduce a blanket exception to make a change pass. If an exception is
-  genuinely required, register it with its reason next to the existing exemptions.
+  assertion, or introduce a blanket exception to make a change pass. Exemptions are
+  registered with reasons and checked mechanically; do not add mocks, permissive defaults,
+  or relaxed allowlists merely to make a gate pass. If an exception is genuinely required,
+  register it with its reason next to the existing exemptions.
+- **Trust raw sources over summaries.** Make decisions from the current source, raw diffs,
+  and fresh command output rather than from recollection, a prose summary, or an earlier
+  report. When a summary and the raw material disagree, resolve the discrepancy against the
+  raw material and the actual tree.
 - **Avoid new dependencies** unless they are clearly necessary and fit the existing
   dependency and licence policy (`tests/dependency_licenses.rs`).
 
@@ -101,6 +119,12 @@ call site.
   review ledger. Keep the matching markers on the implementation side and in both language
   docs (`accepted-residual: <ID>`, `report-contract: <ID>`), as checked by
   `tests/declarations.rs`.
+- Decision records state the choice, scope, and reason; implementation details and line
+  references belong in code and tests, not copied into decision prose. Do not create
+  checklists, tables, or status ledgers that no test, generator, or consumer reads; a
+  durable list needs an owner and a mechanical check.
+- Docs and comments explain design rationale where the code is not self-evident; they do
+  not duplicate facts already enforced mechanically or serve as a parallel source of truth.
 
 ## Build and test
 
@@ -139,43 +163,61 @@ Environment-gated suites are opt-in:
 - **Evidence gate:** CI runs `cargo test --test evidence_gate` with `DISKEDIT_RUN_ID` and
   `DISKEDIT_EXPECT`; exit codes must be checked directly, not swallowed by a pipeline.
 
-If you run the full suite from a filesystem that does not support Unix permission bits
-(such as a 9p mount), permission-related tests will fail spuriously; run from a local
-tmpfs directory instead. Always check the actual exit status and the `test result:` lines.
+The default test suite must stay safe on an ordinary developer machine: no root, no real
+block devices, no QEMU, no baseline binary, and no dependence on the user's real state
+directory. If you run the full suite from a filesystem that does not support Unix
+permission bits (such as a 9p mount), permission-related tests will fail spuriously; run
+from a local tmpfs directory instead. Always check the actual exit status and the
+`test result:` lines. Clean up only temporary resources proven to belong to this run; never
+remove a shared state directory or unknown process.
 
 ## Testing expectations
 
 - Test observable behaviour: exit codes, output, and on-disk bytes. Prefer independent
-  expected values or fixtures over recomputing the expectation with the code under test.
+  expected values, fixtures, generated artefacts, or external tool output. A test that
+  computes its expectation with the code under test proves only self-consistency, not
+  correctness, and does not count as evidence. Prefer assertions of a required property
+  over a lucky sample.
 - Do not write assertions that hold regardless of the behaviour, and do not turn a missing
   dependency into a silent pass where the test is supposed to prove a guarantee. A test
   that cannot run in its environment must say why, and a skipped check must not be reported
-  as a pass.
-- A static gate must prove it can fail: include a synthetic negative case or mutation check
-  for the forbidden shape. If the gate cannot go red when the old shape returns, it is not
-  a gate.
+  as a pass. An empty or zero-hit case must fail where absence is not a valid outcome.
+- A gate must be shown to fail before it can be trusted: exercise a synthetic negative case
+  or mutation that reintroduces the forbidden shape, observe red on the broken tree and
+  green after restoring it. Scanning gates must derive their scope from directory traversal
+  and assert a hit floor so a renamed path or dead check cannot silently match zero items.
 - Use the shared constructors in `tests/support/` for child processes, isolated
   directories, and environment setup instead of ad-hoc process or temporary-path code.
 - For fixes involving writes, recovery, or table editing, add a regression test that fails
   before the fix. Update both language docs and regenerated documentation when behaviour
   changes, especially declarations, options, refusals, and exit codes.
 - Delete tests for deleted paths; do not leave ignored or superseded tests behind.
+- Do not add mocks or test-only bypasses that hide the real call path; if a test double is
+  required, keep it behind the existing platform boundary and prove the real path remains
+  covered by another test or static check.
 
 ## Reviewing changes
 
-- Work in coherent, buildable batches. Before handing off a batch, review the complete diff
-  against the target branch as one whole, not as a summary of what the implementer intended.
+- Work in coherent, buildable batches; each batch or commit addresses one root cause or
+  class of change and leaves no half-finished draft behind. Before handing off a batch,
+  review the complete diff against the target branch as one whole, not as a summary of what
+  the implementer intended.
 - The reviewer should be independent of the implementation and read the raw diff first,
   opening surrounding source only to verify context. Each finding needs a concrete code
   location, trigger, observable impact, and its strongest counterexample; vague style
   preferences do not block a change.
 - Fix substantive findings and re-review the resulting diff until the reviewer has no
   unresolved correctness, data-safety, root-cause, or clean-documentation concerns. Record
-  reasoned refusals with evidence rather than looping on disagreement.
+  reasoned refusals with evidence rather than looping on disagreement. If an issue remains
+  unresolved after two rounds without new evidence, take the most conservative refusal and
+  record the open question instead of endlessly debating.
 - Safety-critical paths — device writes, partition tables and geometry, occupancy, external
   tools, transactions, records, recovery, and identity — deserve a dedicated static review
   independent of test results. Static analysis can show a path exists; it cannot claim
   runtime success.
-- Keep scratch review notes and logs out of the versioned tree. In handoffs, state which
-  checks actually ran and which boundaries remain untested (real block devices, QEMU
-  guests, power loss, other operating systems). Never describe an unrun check as passing.
+- Keep evidence and handoffs honest and tied to one tree state: identify the revision and
+  command, distinguish "actually executed here" from "static reading" and "not verified in
+  this environment", and draw untested boundaries explicitly (real block devices, QEMU
+  guests, power loss, other operating systems). Never upgrade a static conclusion to a
+  reproduction, and never describe an unrun, skipped, or filtered check as passing.
+- Keep scratch review notes and logs out of the versioned tree.
