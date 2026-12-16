@@ -127,6 +127,7 @@ fn build_mbr_with_logical() -> Vec<u8> {
     bytes
 }
 
+#[cfg(target_os = "linux")]
 fn repair_header_crc(bytes: &mut [u8], at: usize) {
     let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("头长度")) as usize;
     bytes[at + 16..at + 20].fill(0);
