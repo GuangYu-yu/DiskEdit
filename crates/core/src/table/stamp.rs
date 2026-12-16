@@ -1,7 +1,9 @@
 //! 表区摘要：按实际表结构覆盖元数据，用于写前“字节未变”核对。
 //!
-//! 摘要不承诺密码学强度，只承诺同输入同输出、任一所覆盖字节变化即不同。四条独立
-//! FNV-1a 通道拼成 32 字节，避免单通道在短输入上的碰撞面。
+//! 摘要是 SHA-256，编码带域分隔、段数与每段长度前缀，使段边界参与摘要；同输入
+//! 同输出，不同切分得到不同摘要。
+
+use sha2::{Digest, Sha256};
 
 use crate::region::Region;
 
@@ -35,25 +37,19 @@ impl TableSnapshot {
     }
 }
 
-/// 计算多段字节的摘要；段与段的边界参与折叠（不同切分得到不同结果）。
+/// 计算多段字节的 SHA-256 摘要；段边界参与编码（不同切分得到不同结果）。
+///
+/// 编码为域分隔串、段数的小端 `u64`、随后每段的长度小端 `u64` 与原始字节。
 pub fn table_stamp(parts: &[&[u8]]) -> [u8; 32] {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut out = [0u8; 32];
-    for lane in 0u64..4 {
-        let mut hash = BASIS ^ lane.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        for (index, part) in parts.iter().enumerate() {
-            hash ^= index as u64;
-            hash = hash.wrapping_mul(PRIME);
-            for &byte in *part {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(PRIME);
-            }
-        }
-        let at = lane as usize * 8;
-        out[at..at + 8].copy_from_slice(&hash.to_le_bytes());
+    const DOMAIN: &[u8] = b"diskedit.table_stamp.v1\0";
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN);
+    hasher.update((parts.len() as u64).to_le_bytes());
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
     }
-    out
+    hasher.finalize().into()
 }
 
 #[cfg(test)]
@@ -71,5 +67,35 @@ mod tests {
     #[test]
     fn empty_input_is_stable() {
         assert_eq!(table_stamp(&[]), table_stamp(&[]));
+    }
+
+    #[test]
+    fn digest_is_sha256_over_the_segmented_encoding() {
+        // SHA-256("diskedit.table_stamp.v1\0" || 2u64 LE || 3u64 LE || "abc" || 3u64 LE || "def")
+        assert_eq!(
+            table_stamp(&[b"abc", b"def"]),
+            [
+                0x0a, 0xb6, 0x7e, 0x1d, 0x85, 0x30, 0xbe, 0xdf, 0xb2, 0x64, 0x0d, 0x07, 0xda, 0xcb,
+                0x40, 0x7e, 0x29, 0xe8, 0x75, 0xfa, 0x4b, 0xcb, 0x83, 0x7f, 0x07, 0x78, 0x5d, 0x3f,
+                0xd3, 0xd7, 0x6a, 0x77,
+            ]
+        );
+    }
+
+    #[test]
+    fn long_inputs_are_stable_and_sensitive_to_a_single_byte() {
+        let mut long = vec![0u8; 1 << 20];
+        let baseline = table_stamp(&[&long]);
+        assert_eq!(baseline, table_stamp(&[&long]));
+        for index in [0usize, (1 << 19), long.len() - 1] {
+            long[index] ^= 0x01;
+            assert_ne!(
+                baseline,
+                table_stamp(&[&long]),
+                "字节 {index} 变化应改变摘要"
+            );
+            long[index] ^= 0x01;
+        }
+        assert_ne!(table_stamp(&[b"ab", b"c"]), table_stamp(&[b"a", b"bc"]));
     }
 }

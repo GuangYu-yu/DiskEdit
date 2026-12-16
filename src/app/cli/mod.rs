@@ -26,11 +26,16 @@ pub fn dispatch(args: impl IntoIterator<Item = OsString>) -> u8 {
 
 /// 以给定端口运行一次命令行调用。测试用它注入假端口，生产路径只经 [`dispatch`]。
 pub fn dispatch_with(platform: &dyn Platform, args: impl IntoIterator<Item = OsString>) -> u8 {
-    let argv: Vec<String> = args
-        .into_iter()
-        .skip(1)
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
+    let mut argv: Vec<String> = Vec::new();
+    for argument in args.into_iter().skip(1) {
+        match argument.into_string() {
+            Ok(argument) => argv.push(argument),
+            Err(_) => {
+                eprintln!("diskedit: arguments must be valid UTF-8");
+                return usage();
+            }
+        }
+    }
 
     if argv.first().is_some_and(|first| first == "help") {
         return help_topic(&argv[1..]);
@@ -500,7 +505,7 @@ fn write(
     };
     let outcome = execute::run(platform, path, &plan);
     let code = exit::exit_of(&outcome);
-    if outcome.succeeded() {
+    if exit::is_success_state(outcome.state()) {
         println!("{note}");
         if let Some(boundary) =
             report::text::success_verification_note(&plan, |program| platform.tool_name(program))

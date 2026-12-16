@@ -3967,6 +3967,37 @@ fn rerun_after_pv_table_commit_plans_only_the_lvm_grow_chain() {
 }
 
 #[test]
+fn rerun_after_pv_table_commit_rejects_a_pv_above_the_partition_boundary() {
+    let mut snapshot = pv_online_snapshot(2048, 2048);
+    snapshot.target.kind = TargetKind::File;
+    snapshot
+        .tools
+        .push((Program::from_kind(ProgramKind::Losetup), true));
+    snapshot.partition_usage = None;
+    snapshot.online = None;
+    snapshot.content_size = Some(Ok(diskedit::app::observe::ContentSize::Pv(
+        diskedit::app::observe::LvmCurrent {
+            dev_size: 3072 * 512,
+            pv_size: 3072 * 512,
+            pv_pe_count: 2048,
+        },
+    )));
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(4095)),
+    );
+    assert!(
+        matches!(
+            decision,
+            diskedit::app::decide::Decision::Refuse(
+                diskedit::app::decide::Refusal::RecoveryRefused { .. }
+            )
+        ),
+        "PV 的 pv_size 大于分区边界时不得折叠成 Unchanged/Complete：{decision:?}"
+    );
+}
+
+#[test]
 fn rerun_after_pv_table_commit_adopts_only_a_bound_lvm_stage() {
     let target_bytes = 2048 * 512;
     let old_bytes = target_bytes / 2;

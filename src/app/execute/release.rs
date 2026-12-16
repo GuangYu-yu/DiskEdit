@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use super::undo::prepare;
+use super::undo::{prepare, remove_record_if_matches};
 use super::{ExecError, Outcome, failure};
 use crate::app::decide::ConfirmedPlan;
 use crate::app::observe::RecoverMode;
@@ -163,12 +163,12 @@ fn abandon(
             AbandonError::BeforeArchive(error)
         }
     })?;
-    platform
-        .remove_record(file)
-        .map_err(|error| AbandonError::AfterArchive {
+    remove_record_if_matches(platform, file, bytes).map_err(|error| {
+        AbandonError::AfterArchive {
             archived: archived.clone(),
-            error: ExecError::from(error),
-        })?;
+            error,
+        }
+    })?;
     Ok(())
 }
 
@@ -319,6 +319,371 @@ mod tests {
             get(&memory, &record_path().with_file_name("record.1.abandoned")),
             None,
             "写前失败不得留下归档"
+        );
+        assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
+    }
+
+    /// 归档写入成功后改写原记录，模拟归档与删除之间的外部写者。
+    struct MutatingPlatform {
+        inner: FakePlatform,
+        record: PathBuf,
+        archived: PathBuf,
+        replacement: Vec<u8>,
+    }
+
+    impl crate::platform::RecordStore for MutatingPlatform {
+        fn state_root(&self) -> Option<PathBuf> {
+            self.inner.state_root()
+        }
+
+        fn is_directory(&self, path: &Path) -> bool {
+            crate::platform::RecordStore::is_directory(&self.inner, path)
+        }
+
+        fn list_record_entries(
+            &self,
+            root: &Path,
+            name: &str,
+        ) -> crate::platform::PlatformResult<crate::platform::RecordListing> {
+            self.inner.list_record_entries(root, name)
+        }
+
+        fn read_record(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::RecordEntry> {
+            self.inner.read_record(path)
+        }
+
+        fn write_record(&self, path: &Path, bytes: &[u8]) -> crate::platform::PlatformResult<()> {
+            self.inner.write_record(path, bytes)?;
+            if path == self.archived {
+                self.inner
+                    .files
+                    .lock()
+                    .unwrap()
+                    .insert(self.record.clone(), self.replacement.clone());
+            }
+            Ok(())
+        }
+
+        fn remove_record(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.remove_record(path)
+        }
+
+        fn rename_record(&self, from: &Path, to: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.rename_record(from, to)
+        }
+
+        fn lock_state(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::StateLock>> {
+            self.inner.lock_state(path)
+        }
+    }
+
+    impl crate::platform::ToolRunner for MutatingPlatform {
+        fn check_arguments(&self, program: diskedit_core::fs::Program) -> &'static [&'static str] {
+            self.inner.check_arguments(program)
+        }
+
+        fn run(
+            &self,
+            program: diskedit_core::fs::Program,
+            args: &[String],
+            deadline: std::time::Duration,
+        ) -> crate::platform::PlatformResult<crate::platform::ToolRun> {
+            self.inner.run(program, args, deadline)
+        }
+
+        fn tool_available(&self, program: diskedit_core::fs::Program) -> bool {
+            crate::platform::ToolRunner::tool_available(&self.inner, program)
+        }
+
+        fn tool_name(&self, program: diskedit_core::fs::Program) -> &'static str {
+            self.inner.tool_name(program)
+        }
+
+        fn entropy(&self, len: usize) -> crate::platform::PlatformResult<Vec<u8>> {
+            self.inner.entropy(len)
+        }
+    }
+
+    impl crate::platform::TargetIo for MutatingPlatform {
+        fn open_target(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.inner.open_target(path)
+        }
+
+        fn open_target_read_only(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.inner.open_target_read_only(path)
+        }
+
+        fn open_target_direct(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.inner.open_target_direct(path)
+        }
+
+        fn path_kind(&self, path: &Path) -> crate::platform::TargetKind {
+            self.inner.path_kind(path)
+        }
+
+        fn partition_node_probe(&self, path: &Path) -> crate::platform::PlatformResult<bool> {
+            self.inner.partition_node_probe(path)
+        }
+
+        fn partition_node_probe_handle(
+            &self,
+            handle: &dyn crate::platform::TargetHandle,
+        ) -> crate::platform::PlatformResult<bool> {
+            self.inner.partition_node_probe_handle(handle)
+        }
+
+        fn identity(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+            self.inner.identity(path)
+        }
+
+        fn compare_devices(&self, target: &Path, reported: &Path) -> crate::platform::DeviceMatch {
+            self.inner.compare_devices(target, reported)
+        }
+    }
+
+    impl crate::platform::OccupancyProbe for MutatingPlatform {
+        fn occupancy(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.occupancy(path)
+        }
+
+        fn occupancy_for_lvm(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.occupancy_for_lvm(path)
+        }
+
+        fn minimum_content_bytes(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Option<u64>> {
+            self.inner.minimum_content_bytes(path)
+        }
+
+        fn content_occupancy_at(
+            &self,
+            path: &Path,
+            offset: u64,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.content_occupancy_at(path, offset)
+        }
+    }
+
+    impl crate::platform::MountControl for MutatingPlatform {
+        fn filesystem_ready(&self, path: &Path) -> bool {
+            crate::platform::MountControl::filesystem_ready(&self.inner, path)
+        }
+
+        fn mount_facts(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+            self.inner.mount_facts(path)
+        }
+
+        fn verify_online_mount_device(
+            &self,
+            facts: &crate::platform::MountFacts,
+            disk_rdev: Option<u64>,
+        ) -> crate::platform::PlatformResult<()> {
+            self.inner.verify_online_mount_device(facts, disk_rdev)
+        }
+
+        fn partition_mount(
+            &self,
+            disk: &Path,
+            partition: u32,
+        ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+            self.inner.partition_mount(disk, partition)
+        }
+
+        fn swap_active(
+            &self,
+            disk: &Path,
+            partition: u32,
+        ) -> crate::platform::PlatformResult<bool> {
+            self.inner.swap_active(disk, partition)
+        }
+
+        fn resize_partition_live(
+            &self,
+            disk: &Path,
+            partition: u32,
+            start_bytes: u64,
+            len_bytes: u64,
+            expected: diskedit_core::fingerprint::Fingerprint,
+        ) -> crate::platform::PlatformResult<()> {
+            self.inner
+                .resize_partition_live(disk, partition, start_bytes, len_bytes, expected)
+        }
+
+        fn kernel_partition(
+            &self,
+            disk: &Path,
+            partition: u32,
+        ) -> crate::platform::PlatformResult<Option<(u64, u64)>> {
+            self.inner.kernel_partition(disk, partition)
+        }
+
+        fn kernel_partitions(&self, disk: &Path) -> crate::platform::PlatformResult<Vec<u32>> {
+            self.inner.kernel_partitions(disk)
+        }
+
+        fn bind_loop(
+            &self,
+            path: &Path,
+            offset: u64,
+            len: u64,
+        ) -> crate::platform::PlatformResult<crate::platform::LoopBinding> {
+            self.inner.bind_loop(path, offset, len)
+        }
+
+        fn verify_loop_binding(
+            &self,
+            binding: &crate::platform::LoopBinding,
+            target: &Path,
+            expected_target: diskedit_core::fingerprint::Fingerprint,
+            offset: u64,
+            len: u64,
+        ) -> crate::platform::PlatformResult<()> {
+            self.inner
+                .verify_loop_binding(binding, target, expected_target, offset, len)
+        }
+
+        fn open_verified_partition(
+            &self,
+            disk: &Path,
+            expected_disk_rdev: Option<u64>,
+            partition: u32,
+            start: u64,
+            len: u64,
+        ) -> crate::platform::PlatformResult<PathBuf> {
+            self.inner
+                .open_verified_partition(disk, expected_disk_rdev, partition, start, len)
+        }
+
+        fn partition_device(
+            &self,
+            disk: &Path,
+            number: u32,
+        ) -> crate::platform::PlatformResult<PathBuf> {
+            self.inner.partition_device(disk, number)
+        }
+    }
+
+    impl crate::platform::HostEnvironment for MutatingPlatform {
+        fn carrier(
+            &self,
+        ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+            self.inner.carrier()
+        }
+
+        fn create_directory_all(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.create_directory_all(path)
+        }
+
+        fn remove_directory(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.remove_directory(path)
+        }
+
+        fn remove_directory_tree(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.remove_directory_tree(path)
+        }
+
+        fn temporary_directory(&self, tag: &str) -> crate::platform::PlatformResult<PathBuf> {
+            self.inner.temporary_directory(tag)
+        }
+    }
+
+    impl crate::platform::PlatformRole for MutatingPlatform {}
+    impl crate::platform::Platform for MutatingPlatform {}
+
+    #[test]
+    fn a_record_changed_after_archiving_is_refused_and_needs_recovery() {
+        let original = vec![0xAAu8; SECTOR];
+        let memory = FakePlatform::with_target(vec![0x55u8; SECTOR]);
+        let record = record_bytes(&memory, &[first_preimage_frame(&original)]);
+        put(&memory, &record_path(), record.clone());
+        let archive_path = record_path().with_file_name("record.1.abandoned");
+        let replacement = vec![0xEEu8; 8];
+        let platform = MutatingPlatform {
+            inner: memory,
+            record: record_path(),
+            archived: archive_path.clone(),
+            replacement: replacement.clone(),
+        };
+
+        let outcome = run(&platform, Path::new("memory"), &release_plan());
+
+        assert_eq!(
+            outcome.state(),
+            ExecutionState::NeedsRecovery,
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+        assert_eq!(
+            get(&platform.inner, &record_path()),
+            Some(replacement),
+            "被外部改写的原记录必须保留，不得删除"
+        );
+        assert_eq!(
+            get(&platform.inner, &archive_path),
+            Some(record),
+            "归档副本必须是 prepare 时读到的记录"
+        );
+        assert!(
+            !platform
+                .inner
+                .events
+                .lock()
+                .unwrap()
+                .contains(&"record-remove"),
+            "比对不一致时不得删除原记录"
+        );
+        assert_eq!(platform.inner.target_bytes().as_slice(), &[0x55u8; SECTOR]);
+        let reason = outcome.reason().expect("保留失败原因");
+        assert!(reason.contains("record.1.abandoned"), "{reason}");
+    }
+
+    #[test]
+    fn an_unchanged_record_is_archived_and_removed() {
+        let original = vec![0xAAu8; SECTOR];
+        let memory = FakePlatform::with_target(vec![0x55u8; SECTOR]);
+        let record = record_bytes(&memory, &[first_preimage_frame(&original)]);
+        put(&memory, &record_path(), record.clone());
+
+        let outcome = run(&memory, Path::new("memory"), &release_plan());
+
+        assert_eq!(outcome.state(), ExecutionState::Committed, "{outcome:?}");
+        assert_eq!(get(&memory, &record_path()), None);
+        assert_eq!(
+            get(&memory, &record_path().with_file_name("record.1.abandoned")),
+            Some(record)
+        );
+        assert!(
+            memory.events.lock().unwrap().contains(&"record-remove"),
+            "一致时应删除原记录"
         );
         assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
     }

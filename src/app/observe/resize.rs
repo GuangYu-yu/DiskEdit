@@ -161,7 +161,6 @@ pub fn capture_resize<
             handle.as_ref(),
             target.bytes,
             sector_size,
-            Some(&view),
         )?),
         TableView::Mbr(_) => Some(edit::capture_mbr(
             handle.as_ref(),
@@ -181,7 +180,7 @@ pub fn capture_resize<
     let prior = prior_state(&record);
     let selector = resize.partition;
     let selected = selector
-        .and_then(|selector| resolve(&view, selector))
+        .and_then(|selector| view.resolve_selector(selector))
         .cloned();
     let is_pv = selected
         .as_ref()
@@ -395,7 +394,6 @@ fn capture_mounted<
             handle.as_ref(),
             target.bytes,
             sector_size,
-            Some(&view),
         )?),
         TableView::Mbr(_) => Some(edit::capture_mbr(
             handle.as_ref(),
@@ -1008,13 +1006,6 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
         }
     };
     Ok(ContentSize::Filesystem { bytes, unit })
-}
-
-fn resolve(view: &TableView, selector: PartitionSelector) -> Option<&PartitionView> {
-    match selector {
-        PartitionSelector::Number(number) => view.find(number),
-        PartitionSelector::Last => view.last(),
-    }
 }
 
 fn programs_for(content: ContentKind) -> Vec<Program> {

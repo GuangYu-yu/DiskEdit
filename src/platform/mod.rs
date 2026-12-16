@@ -524,6 +524,8 @@ pub enum PlatformError {
     Parse(String),
     /// 当前对象不适用该操作。
     NotApplicable(String),
+    /// 载体在启动来宾或写入目标之前就拒绝，未开始任何目标写入。
+    CarrierNotStarted(String),
 }
 
 impl PlatformError {
@@ -560,7 +562,8 @@ impl PlatformError {
             Self::RecordStateUncertain { .. }
             | Self::NotSupported(_)
             | Self::Parse(_)
-            | Self::NotApplicable(_) => None,
+            | Self::NotApplicable(_)
+            | Self::CarrierNotStarted(_) => None,
         }
     }
 
@@ -592,6 +595,11 @@ impl PlatformError {
     pub fn not_applicable(why: impl Into<String>) -> Self {
         Self::NotApplicable(why.into())
     }
+
+    /// 载体在启动来宾或写入目标之前就拒绝，未开始任何目标写入。
+    pub fn carrier_not_started(why: impl Into<String>) -> Self {
+        Self::CarrierNotStarted(why.into())
+    }
 }
 
 impl fmt::Display for PlatformError {
@@ -606,9 +614,10 @@ impl fmt::Display for PlatformError {
                     "{path}: the record directory entry may have changed but its final state is uncertain: {message}"
                 )
             }
-            Self::NotSupported(why) | Self::Parse(why) | Self::NotApplicable(why) => {
-                f.write_str(why)
-            }
+            Self::NotSupported(why)
+            | Self::Parse(why)
+            | Self::NotApplicable(why)
+            | Self::CarrierNotStarted(why) => f.write_str(why),
         }
     }
 }
@@ -850,7 +859,7 @@ pub enum PartitionMount {
 }
 
 /// 交给载体的在线扩容请求。载体在来宾里把文件系统撑满所在分区。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct OnlineRequest {
     pub mount_point: PathBuf,
     pub device: PathBuf,
@@ -860,9 +869,33 @@ pub struct OnlineRequest {
     /// 分区容量；文件系统应长到这个字节数。
     pub bytes: u64,
     pub sector_size: u64,
+    /// 重开整盘路径后必须匹配的计划身份。
+    pub planned_identity: Fingerprint,
+    /// 计划绑定的目标长度；重开整盘路径后必须保持不变。
+    pub known_len: u64,
 }
 
-/// 载体报回的在线扩容结果：工具报告的文件系统几何。
+impl PartialEq for OnlineRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.mount_point == other.mount_point
+            && self.device == other.device
+            && self.disk == other.disk
+            && self.partition == other.partition
+            && self.filesystem == other.filesystem
+            && self.bytes == other.bytes
+            && self.sector_size == other.sector_size
+            && self.planned_identity.source_flags() == other.planned_identity.source_flags()
+            && self.planned_identity.bytes() == other.planned_identity.bytes()
+            && self.known_len == other.known_len
+    }
+}
+
+impl Eq for OnlineRequest {}
+
+/// 载体报回的在线扩容结果：来宾回读的文件系统几何。
+///
+/// ext 必须给出两项具体几何并由宿主核对目标字节数；其他文件系统族在工具成功后
+/// 可以只报 `(None, None)`（该家族没有几何回读），给出几何时宿主同样核对。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnlineReport {
     /// 块数；载体没能读出时为 `None`。

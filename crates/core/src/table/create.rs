@@ -212,13 +212,15 @@ pub struct GptContent {
 }
 
 impl GptContent {
-    /// 追加保护 MBR 写段；已合规时不写。
+    /// 追加保护 MBR 写段；已合规时不写，无法判读为已合规时写整扇区。
     pub fn with_protective(mut self, lba0: &[u8], total_lba: u64) -> Self {
-        if let Some(bytes) = protective_mbr_content(lba0, total_lba) {
-            self.segments.push(Segment {
-                region: self.layout.protective(),
-                bytes,
-            });
+        if let Some(mut bytes) = protective_mbr_content(lba0, total_lba) {
+            let region = self.layout.protective();
+            let len = usize::try_from(region.len()).expect("扇区区间自洽");
+            if bytes.len() < len {
+                bytes.resize(len, 0);
+            }
+            self.segments.push(Segment { region, bytes });
         }
         self
     }
@@ -384,30 +386,31 @@ pub fn pmbr_size_state(lba0: &[u8], total_bytes: u64, table_sector_size: u64) ->
     }
 }
 
-/// 保护 MBR 已合规时返回 `None`，否则返回整扇区的新内容。
+/// 保护 MBR 已合规时返回 `None`，否则返回至少一整扇区（512 字节）的新内容。
 ///
 /// 合规判据覆盖重写会改动的每个字段：签名、LBA0 尾部、槽位 2–4、槽位 1 的
-/// BootIndicator、两个 CHS、类型、起点与 SizeInLBA。
+/// BootIndicator、两个 CHS、类型、起点与 SizeInLBA。缓冲不足 512 字节或容器
+/// 总扇区数为零时无法判读为已合规，按需要重写处理：与 [`pmbr_size_state`] 对
+/// 同一输入判 `Inconsistent` 的口径一致，不能折叠成“已合规、无需写”。
 pub fn protective_mbr_content(lba0: &[u8], total_lba: u64) -> Option<Vec<u8>> {
-    if lba0.len() < MBR_SECTOR_BYTES {
-        return None;
-    }
-    let want_size = size_in_lba(total_lba);
-    let reserved_zero = lba0[MBR_SECTOR_BYTES..].iter().all(|&byte| byte == 0);
-    if has_signature(lba0) && reserved_zero {
-        let rec = &lba0[MBR_ENTRY_BASE..MBR_ENTRY_BASE + 16];
-        let other_slots_zero = lba0[MBR_ENTRY_BASE + 16..MBR_SIGNATURE_AT]
-            .iter()
-            .all(|&byte| byte == 0);
-        if other_slots_zero
-            && rec[4] == TYPE_PROTECTIVE
-            && rec[0] == 0x00
-            && rec[1..4] == [0x00, 0x02, 0x00]
-            && rec[5..8] == [0xFF, 0xFF, 0xFF]
-            && read_u32(rec, 8) == 1
-            && read_u32(rec, 12) == want_size
-        {
-            return None;
+    if lba0.len() >= MBR_SECTOR_BYTES && total_lba > 0 {
+        let want_size = size_in_lba(total_lba);
+        let reserved_zero = lba0[MBR_SECTOR_BYTES..].iter().all(|&byte| byte == 0);
+        if has_signature(lba0) && reserved_zero {
+            let rec = &lba0[MBR_ENTRY_BASE..MBR_ENTRY_BASE + 16];
+            let other_slots_zero = lba0[MBR_ENTRY_BASE + 16..MBR_SIGNATURE_AT]
+                .iter()
+                .all(|&byte| byte == 0);
+            if other_slots_zero
+                && rec[4] == TYPE_PROTECTIVE
+                && rec[0] == 0x00
+                && rec[1..4] == [0x00, 0x02, 0x00]
+                && rec[5..8] == [0xFF, 0xFF, 0xFF]
+                && read_u32(rec, 8) == 1
+                && read_u32(rec, 12) == want_size
+            {
+                return None;
+            }
         }
     }
     Some(protective_mbr_image(lba0, total_lba))
@@ -652,6 +655,35 @@ mod tests {
             pmbr_size_state(&[0u8; 512], 4096, 0),
             PmbrSize::Inconsistent
         );
+    }
+
+    #[test]
+    fn short_protective_mbr_input_is_rewritten_as_a_full_sector() {
+        for short in [Vec::new(), vec![0u8; 511]] {
+            let rewritten =
+                protective_mbr_content(&short, 2048).expect("短缓冲不得折叠为保护 MBR 已合规");
+            assert_eq!(rewritten.len(), MBR_SECTOR_BYTES);
+            assert_eq!(&rewritten[510..512], &[0x55, 0xAA]);
+            assert_eq!(rewritten[MBR_ENTRY_BASE + 4], TYPE_PROTECTIVE);
+            assert_eq!(
+                &rewritten[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16],
+                &2047u32.to_le_bytes()
+            );
+        }
+        let zero_blocks = protective_mbr_image(&[0u8; MBR_SECTOR_BYTES], 0);
+        assert!(
+            protective_mbr_content(&zero_blocks, 0).is_some(),
+            "零总块数不得判为保护 MBR 已合规"
+        );
+        let content = gpt_content(TOTAL, SS, Guid([7; 16]))
+            .expect("应可构造")
+            .with_protective(&[], 2048);
+        assert_eq!(content.segments.len(), 5);
+        let protective = content.segments.last().expect("保护 MBR 段");
+        assert_eq!(protective.region, content.layout.protective());
+        assert_eq!(protective.bytes.len() as u64, protective.region.len());
+        assert_eq!(protective.bytes[MBR_ENTRY_BASE + 4], TYPE_PROTECTIVE);
+        assert_eq!(&protective.bytes[510..512], &[0x55, 0xAA]);
     }
 
     #[test]

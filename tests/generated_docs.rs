@@ -308,6 +308,78 @@ fn the_capability_row_detector_separates_unrelated_tables() {
     assert!(capability_rows(exit_codes, &kinds).is_empty());
 }
 
+/// 参考文档里一个命令段落（从 `### `name`` 到下一个三级标题或结尾）。
+fn reference_section<'a>(reference: &'a str, name: &str) -> &'a str {
+    let marker = format!("### `{name}`");
+    let start = reference
+        .find(&marker)
+        .unwrap_or_else(|| panic!("参考文档缺少 {name} 段落"));
+    let rest = &reference[start + marker.len()..];
+    let end = rest.find("\n### ").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// 命令面的每个形态都必须有唯一的选择器组合，非默认形态不能共享判别项。
+#[test]
+fn exported_surface_selectors_distinguish_every_variant() {
+    let document: serde_json::Value =
+        serde_json::from_str(&diskedit::app::cli::declare::surface_json())
+            .expect("命令面应是合法 JSON");
+    for command in document["commands"].as_array().expect("commands 数组") {
+        let name = command["name"].as_str().expect("命令名");
+        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+        for variant in command["variants"].as_array().expect("variants 数组") {
+            let selectors: Vec<String> = variant["selectors"]
+                .as_array()
+                .expect("selectors 数组")
+                .iter()
+                .map(|selector| selector.as_str().expect("选择器为字符串").to_owned())
+                .collect();
+            assert!(
+                seen.insert(selectors.clone()),
+                "{name} 的形态 `{}` 与其他形态共享同一组 selectors：{selectors:?}",
+                variant["syntax"].as_str().unwrap_or_default()
+            );
+        }
+    }
+}
+
+/// 性质表摘要必须覆盖全部形态的事实，而不是只抄首个形态。
+#[test]
+fn reference_property_rows_describe_every_variant() {
+    let reference = generated_files()
+        .into_iter()
+        .find(|(path, _)| path == "docs/en/reference.md")
+        .expect("参考文档应由生成器产出")
+        .1;
+    let resize = reference_section(&reference, "resize");
+    for needle in [
+        "varies by form",
+        "with or without a suffix",
+        "`:N` or `:last` required",
+        "no partition suffix",
+    ] {
+        assert!(
+            resize.contains(needle),
+            "resize 性质行缺少形态后缀差异 {needle}：{resize}"
+        );
+    }
+    assert!(
+        resize.contains("required (`--yes`); `--dry-run` forms need no confirmation"),
+        "resize 性质行应说明 --dry-run 免确认：{resize}"
+    );
+    let add = reference_section(&reference, "add");
+    assert!(
+        add.contains("required (`--yes`); `--dry-run` needs no confirmation"),
+        "add 性质行应说明 --dry-run 免确认：{add}"
+    );
+    let layout = reference_section(&reference, "layout");
+    assert!(
+        layout.contains("| no partition suffix | none |"),
+        "只读命令的确认列应为 none：{layout}"
+    );
+}
+
 /// 夹具：旧写盘哨兵只在取值逐字为 `1` 时红出；其余取值与未设置都不拦。
 #[test]
 fn legacy_write_env_sentinel_panics_only_on_one() {

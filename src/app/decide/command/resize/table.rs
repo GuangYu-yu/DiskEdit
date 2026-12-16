@@ -17,7 +17,7 @@ use crate::app::observe::{
 };
 
 use super::super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor, span_bytes};
-use super::super::super::report_value::{Report, ResizePreview};
+use super::super::super::report_value::ResizePreview;
 use super::super::super::{Decision, MIB, Refusal};
 
 use super::filesystem::{FsGeometry, filesystem_step, online};
@@ -31,13 +31,16 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     if resize.fs_only {
         return refuse("resize --fs-only reached the partition-geometry path");
     }
-    if matches!(snapshot.view, TableView::None) {
-        return superfloppy(snapshot, resize);
-    }
     // 表损伤与写阻断必须先于在线/PV 分支判定：块设备的内核全集补采不会把
     // MBR damage 自动变成 Unknown，不能让在线路径绕过普通 admission 的表闸。
     if let Some(refusal) = table_admission(snapshot) {
         return Decision::Refuse(refusal);
+    }
+    if matches!(snapshot.view, TableView::None) {
+        if let Some(refusal) = admission(snapshot) {
+            return Decision::Refuse(refusal);
+        }
+        return superfloppy(snapshot, resize);
     }
     if let Some(refusal) = online_precondition(snapshot) {
         return Decision::Refuse(refusal);
@@ -372,28 +375,18 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    if resize.dry_run {
-        // 预览与正式路径共用最终准入：待续跑记录不匹配或要搬的分区被占，预览
-        // 同样拒绝，而不是给出一个照做会被拒的计划。
-        if let Err(refusal) = super::admit_plan(snapshot, plan) {
-            return Decision::Refuse(refusal);
-        }
-        return super::super::super::report_value::decision(
-            Report::Resize(ResizePreview {
-                partition: number,
-                start_lba: start,
-                old_end_lba: old_end,
-                new_end_lba: new_end,
-                sector_size: sector,
-                filesystem: filesystem_step
-                    .as_ref()
-                    .map(|_| partition.content)
-                    .or_else(|| lvm_step.as_ref().map(|_| partition.content)),
-                grow,
-            }),
-            vec![Step::new(StepKind::Inspect, Vec::new())],
-        );
-    }
+    let preview = ResizePreview {
+        partition: number,
+        start_lba: start,
+        old_end_lba: old_end,
+        new_end_lba: new_end,
+        sector_size: sector,
+        filesystem: filesystem_step
+            .as_ref()
+            .map(|_| partition.content)
+            .or_else(|| lvm_step.as_ref().map(|_| partition.content)),
+        grow,
+    };
     let relocated = if moves.is_empty() {
         String::new()
     } else {
@@ -401,7 +394,9 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     };
     finish(
         snapshot,
+        resize,
         plan,
+        preview,
         format!(
             "resized partition #{number} to LBA {start}..{new_end}{relocated} (verify with: diskedit layout {})",
             snapshot.target.display
@@ -721,15 +716,9 @@ pub(super) fn table_step(
 /// 公共前置：分区节点、表形态、占用。
 /// 无分区表（superfloppy）的 resize：文件系统占整盘，唯一有意义的动作是把它撑到
 /// 容器末端；缩与"超过容器"都无分区边界可依，拒绝。
+///
+/// 分区节点、整盘占用与分区占用集已由共用的 [`table_admission`]/[`admission`] 判定。
 pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
-    if let Some(refusal) = crate::app::decide::admission::usage::admit_whole_occupancy(
-        "writing this target",
-        &snapshot.occupancy,
-    )
-    .map(crate::app::decide::admission::usage::UsageBlock::into_refusal)
-    {
-        return Decision::Refuse(refusal);
-    }
     if let Some(selector) = resize.partition {
         let shown = match selector {
             PartitionSelector::Number(number) => number.to_string(),
@@ -862,9 +851,25 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    let sector = snapshot.target.sector_size;
+    let end_lba = current
+        .checked_div(sector)
+        .and_then(|sectors| sectors.checked_sub(1))
+        .unwrap_or(0);
+    let preview = ResizePreview {
+        partition: 0,
+        start_lba: 0,
+        old_end_lba: end_lba,
+        new_end_lba: end_lba,
+        sector_size: sector,
+        filesystem: Some(content),
+        grow: true,
+    };
     finish(
         snapshot,
+        resize,
         plan,
+        preview,
         format!(
             "superfloppy: {} grown to full device ({current} bytes) — verify with: diskedit layout {}",
             content.as_str(),
@@ -1272,6 +1277,170 @@ mod tests {
             fs_only: false,
             dry_run: false,
         }
+    }
+
+    fn superfloppy_snapshot() -> crate::app::observe::ResizeSnapshot {
+        let bytes = 2048 * 512;
+        let program = |kind| (diskedit_core::fs::Program::from_kind(kind), true);
+        crate::app::observe::ResizeSnapshot {
+            target: crate::app::observe::TargetFacts {
+                display: "disk.img".to_owned(),
+                path: std::path::PathBuf::from("disk.img"),
+                bytes,
+                kind: crate::platform::TargetKind::File,
+                sector_size: 512,
+                identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
+                is_partition_node: Some(false),
+            },
+            occupancy: crate::platform::Occupancy::Idle,
+            record: crate::app::observe::records::RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            prior: crate::app::observe::PriorState::Absent,
+            view: TableView::None,
+            facts: None,
+            whole_content: Some(ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext)),
+            stamp: [0; 32],
+            is_partition_node: false,
+            selector: None,
+            selected: None,
+            tools: vec![
+                program(diskedit_core::fs::ProgramKind::E2fsck),
+                program(diskedit_core::fs::ProgramKind::Resize2fs),
+                program(diskedit_core::fs::ProgramKind::Dumpe2fs),
+            ],
+            lvm: None,
+            online: None,
+            kernel_partition: None,
+            content_size: None,
+            partition_usage: None,
+            table_partitions: crate::app::observe::Probe::Known(Vec::new()),
+            relocation_usage: Vec::new(),
+            min_bytes: None,
+        }
+    }
+
+    fn superfloppy_request(dry_run: bool) -> Request {
+        Request::new(
+            crate::app::observe::TargetSpec::new("disk.img", None),
+            Command::Resize(ResizeRequest {
+                partition: None,
+                size: Some(SizeSpec::Grow),
+                end: None,
+                grow_to_end: false,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs: false,
+                fs_only: false,
+                dry_run,
+            }),
+        )
+        .with_confirmation(true)
+    }
+
+    #[test]
+    fn superfloppy_dry_run_only_previews_and_never_plans_execution() {
+        let snapshot = superfloppy_snapshot();
+        let decision = decide(&snapshot, &superfloppy_request(true));
+        let Decision::Report {
+            report: crate::app::decide::Report::Resize(preview),
+            ..
+        } = decision
+        else {
+            panic!("superfloppy --dry-run 必须只返回预览：{decision:?}");
+        };
+        assert_eq!(preview.partition, 0);
+        assert_eq!(preview.start_lba, 0);
+        assert_eq!(preview.sector_size, 512);
+        assert_eq!(
+            preview.filesystem,
+            Some(ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext))
+        );
+        assert!(preview.grow);
+
+        let decision = decide(&snapshot, &superfloppy_request(false));
+        assert!(
+            matches!(decision, Decision::Execute { .. }),
+            "非 dry-run 的 superfloppy 仍应生成执行计划：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn superfloppy_keeps_the_shared_target_admission() {
+        let request = superfloppy_request(false);
+
+        let mut snapshot = superfloppy_snapshot();
+        snapshot.is_partition_node = true;
+        assert!(
+            matches!(
+                decide(&snapshot, &request),
+                Decision::Refuse(Refusal::PartitionNodeTarget { .. })
+            ),
+            "无表的分区节点仍必须按分区节点拒绝"
+        );
+
+        let mut snapshot = superfloppy_snapshot();
+        snapshot.occupancy = crate::platform::Occupancy::Used {
+            evidence: "backing loop is mounted".to_owned(),
+        };
+        assert!(
+            matches!(
+                decide(&snapshot, &request),
+                Decision::Refuse(Refusal::Occupied { .. })
+            ),
+            "整盘占用被占用时 superfloppy 必须拒绝"
+        );
+
+        let mut snapshot = superfloppy_snapshot();
+        snapshot.partition_usage = Some(crate::app::observe::PartitionUsageFacts::Device {
+            number: 1,
+            mount: crate::app::observe::Probe::Known(crate::platform::PartitionMount::NotMounted),
+            swap_active: crate::app::observe::Probe::Known(false),
+            occupancy: crate::app::observe::Probe::Known(crate::platform::Occupancy::Used {
+                evidence: "partition device is held".to_owned(),
+            }),
+        });
+        assert!(
+            matches!(
+                decide(&snapshot, &request),
+                Decision::Refuse(Refusal::Occupied { .. })
+            ),
+            "受影响分区被占用时 superfloppy 必须拒绝"
+        );
+
+        let mut snapshot = superfloppy_snapshot();
+        snapshot.table_partitions = crate::app::observe::Probe::Known(vec![
+            crate::app::observe::PartitionUsageFacts::Device {
+                number: 1,
+                mount: crate::app::observe::Probe::Known(
+                    crate::platform::PartitionMount::NotMounted,
+                ),
+                swap_active: crate::app::observe::Probe::Known(false),
+                occupancy: crate::app::observe::Probe::Known(crate::platform::Occupancy::Used {
+                    evidence: "stale kernel partition is in use".to_owned(),
+                }),
+            },
+        ]);
+        assert!(
+            matches!(
+                decide(&snapshot, &request),
+                Decision::Refuse(Refusal::Occupied { .. })
+            ),
+            "表外残留/内核分区的占用集必须进入 superfloppy 准入"
+        );
+
+        let snapshot = superfloppy_snapshot();
+        assert!(
+            matches!(decide(&snapshot, &request), Decision::Execute { .. }),
+            "空闲的无表整盘仍应放行"
+        );
     }
 
     fn context() -> EndContext {

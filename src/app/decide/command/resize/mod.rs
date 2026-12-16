@@ -6,11 +6,13 @@
 
 use diskedit_core::fs::ContentKind;
 
+use crate::app::observe::ResizeRequest;
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 
 use super::super::plan::model::PartitionGeometry;
 use super::super::plan::step::{StepKind, sectors_exact, span_sectors};
+use super::super::report_value::{Report, ResizePreview};
 use super::super::{
     Decision, GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Refusal, Step,
     WriteContext,
@@ -25,7 +27,10 @@ mod table;
 pub use filesystem::decide_filesystem;
 pub use table::decide;
 
-/// 与表形态直接相关的拒绝；任何 resize 分支都不得在它之前进入在线/PV 执行判定。
+/// 与表形态直接相关的拒绝；任何 resize 分支（含 superfloppy）都先经过这里。
+///
+/// `TableView::None` 不在这里拒绝：无表目标的几何由 superfloppy 分支处理，
+/// 分区节点、整盘占用与分区占用集仍由 [`admission`] 统一判定。
 fn table_admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     if snapshot.is_partition_node {
         return Some(Refusal::PartitionNodeTarget {
@@ -34,7 +39,7 @@ fn table_admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
         });
     }
     match &snapshot.view {
-        TableView::None => return Some(Refusal::TableMissing),
+        TableView::None => {}
         TableView::Damaged { why, .. } => {
             return Some(Refusal::TableDamaged { why: why.clone() });
         }
@@ -66,11 +71,28 @@ fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
     None
 }
 
-fn finish(snapshot: &ResizeSnapshot, plan: Plan, note: String) -> Decision {
-    match admit_plan(snapshot, plan) {
-        Ok(plan) => Decision::Execute { plan, note },
-        Err(refusal) => Decision::Refuse(refusal),
+/// 分区几何路径的唯一执行计划完成点：普通表、在线、PV、续跑与 superfloppy
+/// 都在最终准入后经过这里，`--dry-run` 只返回预览，只有非 dry-run 才产出
+/// [`Decision::Execute`]。`--fs-only`/挂载点形态走 `filesystem` 子模块的
+/// `command_fs::finish`，其入口 [`decide_filesystem`] 先拒绝 `--dry-run`。
+fn finish(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    plan: Plan,
+    preview: ResizePreview,
+    note: String,
+) -> Decision {
+    let plan = match admit_plan(snapshot, plan) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    if resize.dry_run {
+        return crate::app::decide::report_value::decision(
+            Report::Resize(preview),
+            vec![Step::new(StepKind::Inspect, Vec::new())],
+        );
     }
+    Decision::Execute { plan, note }
 }
 
 /// 计划的最终准入：搬迁分区占用与待续跑记录；几何已在构造时绑定。

@@ -13,6 +13,7 @@ use diskedit_core::table::Guid;
 use diskedit_core::table::create::Segment;
 use diskedit_core::table::edit::{self, EditError, GptFlag, GptTable, MbrFlag};
 use diskedit_core::table::gpt::entries::PartitionEntry;
+use sha2::{Digest, Sha256};
 
 use crate::app::observe::edit::{EditSnapshot, TableFacts};
 use crate::app::observe::table::TableView;
@@ -74,7 +75,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         Ok(repaired) => repaired,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let Some(number) = resolve_gpt(&table, moved.partition) else {
+    let Some(number) = resolve_number(snapshot, moved.partition) else {
         return refuse_edit("there is no partition to point `:last` at");
     };
     let index = match table.live_index(number) {
@@ -223,7 +224,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         Ok(repaired) => repaired,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let Some(number) = resolve_gpt(&table, copied.partition) else {
+    let Some(number) = resolve_number(snapshot, copied.partition) else {
         return refuse_edit("there is no partition to point `:last` at");
     };
     let index = match table.live_index(number) {
@@ -268,7 +269,8 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     clone.starting_lba = new_start;
     clone.ending_lba = new_end;
     if !copied.keep_partuuid {
-        clone.unique_partition_guid = derive_unique(fingerprint, new_start, new_end);
+        clone.unique_partition_guid =
+            unique_partition_guid(fingerprint, new_start, new_end, &table.entries);
     }
     let slot = match table.add_slot(None, new_start, new_end) {
         Ok(slot) => slot,
@@ -533,27 +535,49 @@ fn finish_copy(snapshot: &EditSnapshot, plan: Result<Plan, Refusal>, note: Strin
     Decision::Execute { plan, note }
 }
 
-/// 新 GPT 分区的唯一 GUID 由目标身份与区间稳定派生。
-fn derive_unique(identity: diskedit_core::fingerprint::Fingerprint, start: u64, end: u64) -> Guid {
+/// 新 GPT 分区的 PARTUUID：由目标身份、区间与顺延序号确定性派生的 UUIDv8。
+///
+/// 同一目标身份与区间总派生出同一值；与表内已有条目的 GUID 冲突时序号顺延，
+/// 保证新条目不与当前表内其它条目重号。派生值带 RFC 9562 的 v8 版本位与
+/// RFC 变体位，不是随机 UUID。
+fn derive_unique(
+    identity: diskedit_core::fingerprint::Fingerprint,
+    start: u64,
+    end: u64,
+    ordinal: u64,
+) -> Guid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"diskedit.partuuid.v1\0");
+    hasher.update(identity.bytes());
+    hasher.update(start.to_le_bytes());
+    hasher.update(end.to_le_bytes());
+    hasher.update(ordinal.to_le_bytes());
+    let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in identity
-        .bytes()
-        .iter()
-        .copied()
-        .chain(start.to_le_bytes())
-        .chain(end.to_le_bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for (index, chunk) in bytes.chunks_mut(8).enumerate() {
-        let seed = hash.wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        chunk.copy_from_slice(&seed.to_le_bytes());
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Guid(bytes)
+}
+
+/// 为新区间挑选一个不与 `entries` 中已定义条目重号的派生 GUID。
+fn unique_partition_guid(
+    identity: diskedit_core::fingerprint::Fingerprint,
+    start: u64,
+    end: u64,
+    entries: &[PartitionEntry],
+) -> Guid {
+    let mut ordinal = 0u64;
+    loop {
+        let candidate = derive_unique(identity, start, end, ordinal);
+        let taken = entries.iter().any(|entry| {
+            !entry.partition_type_guid.is_zero() && entry.unique_partition_guid == candidate
+        });
+        if !taken {
+            return candidate;
+        }
+        ordinal = ordinal.wrapping_add(1);
+    }
 }
 
 /// 判定 `add`。
@@ -654,7 +678,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 placed.start(),
                 placed.end(),
                 type_guid,
-                derive_unique(identity, placed.start(), placed.end()),
+                unique_partition_guid(identity, placed.start(), placed.end(), &entries),
                 name,
             );
             let mut segments = match table.segments(&entries) {
@@ -817,7 +841,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 Ok(repaired) => repaired,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
-            let Some(number) = resolve_gpt(&table, *partition) else {
+            let Some(number) = resolve_number(snapshot, *partition) else {
                 return refuse_edit("there is no partition to point `:last` at");
             };
             let index = match table.live_index(number) {
@@ -852,7 +876,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
             )
         }
         TableFacts::Mbr { lba0, .. } => {
-            let Some(number) = resolve_mbr(lba0, *partition) else {
+            let Some(number) = resolve_number(snapshot, *partition) else {
                 return refuse_edit("there is no partition to point `:last` at");
             };
             let bytes = match edit::delete_mbr(lba0, number) {
@@ -966,7 +990,7 @@ fn set_gpt(
     table: GptTable,
     protective_mbr: Option<Vec<u8>>,
 ) -> Decision {
-    let Some(number) = resolve_gpt(&table, set.partition) else {
+    let Some(number) = resolve_number(snapshot, set.partition) else {
         return refuse_edit("there is no partition to point `:last` at");
     };
     let index = match table.live_index(number) {
@@ -1093,7 +1117,7 @@ fn set_mbr(
     identity: diskedit_core::fingerprint::Fingerprint,
     lba0: &[u8],
 ) -> Decision {
-    let Some(number) = resolve_mbr_number(lba0, set.partition) else {
+    let Some(number) = resolve_number(snapshot, set.partition) else {
         return refuse_edit("there is no partition to point `:last` at");
     };
     if set.key == SetKey::Name {
@@ -1253,22 +1277,11 @@ fn start_unit(alignment: Alignment, sector_size: u64) -> Result<u64, EditError> 
     }
 }
 
-fn resolve_gpt(table: &GptTable, selector: PartitionSelector) -> Option<u32> {
-    match selector {
-        PartitionSelector::Number(number) => Some(number),
-        PartitionSelector::Last => table.last_live(),
-    }
-}
-
-fn resolve_mbr(lba0: &[u8], selector: PartitionSelector) -> Option<u32> {
-    resolve_mbr_number(lba0, selector)
-}
-
-fn resolve_mbr_number(lba0: &[u8], selector: PartitionSelector) -> Option<u32> {
-    match selector {
-        PartitionSelector::Number(number) => Some(number),
-        PartitionSelector::Last => edit::mbr_last_live(lba0).ok().flatten(),
-    }
+fn resolve_number(snapshot: &EditSnapshot, selector: PartitionSelector) -> Option<u32> {
+    snapshot
+        .view
+        .resolve_selector(selector)
+        .map(|partition| partition.number)
 }
 
 fn check_name(name: &str) -> Result<(), Refusal> {
@@ -2328,6 +2341,47 @@ mod tests {
         assert!(
             matches!(decision, Decision::Refuse(Refusal::RecordConflict { .. })),
             "pending 记录存在时 hidden no-op 不得成功：{decision:?}"
+        );
+    }
+
+    fn defined_entry(unique: Guid) -> PartitionEntry {
+        PartitionEntry {
+            partition_type_guid: Guid([0x0C; 16]),
+            unique_partition_guid: unique,
+            starting_lba: 2048,
+            ending_lba: 3071,
+            attributes: 0,
+            name: diskedit_core::table::gpt::entries::PartitionName::EMPTY,
+            tail: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn derived_partuuid_is_stable_uuid_v8_and_skips_guids_already_in_the_table() {
+        use super::{derive_unique, unique_partition_guid};
+
+        let identity = Fingerprint::strong([0x42; 32]);
+        let first = derive_unique(identity, 2048, 3071, 0);
+        assert_eq!(first, derive_unique(identity, 2048, 3071, 0));
+        assert_eq!(first.0[6] >> 4, 8, "版本位应为 UUIDv8");
+        assert_eq!(first.0[8] & 0xC0, 0x80, "变体位应为 RFC 4122/9562");
+        assert_ne!(first, derive_unique(identity, 2048, 3072, 0));
+        assert_ne!(
+            first,
+            derive_unique(Fingerprint::strong([0x43; 32]), 2048, 3071, 0)
+        );
+
+        let taken = vec![defined_entry(first), PartitionEntry::EMPTY];
+        let next = unique_partition_guid(identity, 2048, 3071, &taken);
+        assert_ne!(next, first, "与表内已有条目重号时必须顺延序号");
+        assert_eq!(next, derive_unique(identity, 2048, 3071, 1));
+        assert_eq!(next, unique_partition_guid(identity, 2048, 3071, &taken));
+        assert!(
+            !taken
+                .iter()
+                .any(|entry| !entry.partition_type_guid.is_zero()
+                    && entry.unique_partition_guid == next),
+            "返回值不得与任何已定义条目重号"
         );
     }
 }

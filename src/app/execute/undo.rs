@@ -653,11 +653,34 @@ fn clear_after_restore(
 }
 
 fn clear(platform: &dyn Platform, file: &Path, expected: &[u8]) -> Result<(), ExecError> {
-    let current = crate::app::observe::records::read_bytes(platform, file)?;
-    if current.as_deref() != Some(expected) {
-        return Err(ExecError::Record(
-            "the record changed before it could be cleaned up".to_owned(),
-        ));
+    remove_record_if_matches(platform, file, expected)
+}
+
+/// 回读当前记录，只有与 `expected` 逐字节一致才删除原记录。
+///
+/// 记录已不存在、被改写或有残尾差异时拒绝删除并返回可诊断错误；读回或删除本身
+/// 报不确定状态时原样上行。
+pub(super) fn remove_record_if_matches(
+    platform: &dyn Platform,
+    file: &Path,
+    expected: &[u8],
+) -> Result<(), ExecError> {
+    match crate::app::observe::records::read_bytes(platform, file)? {
+        Some(current) if current == expected => {}
+        Some(current) => {
+            return Err(ExecError::Record(format!(
+                "the record changed before it could be cleaned up: {} holds {} bytes, expected {} bytes",
+                file.display(),
+                current.len(),
+                expected.len()
+            )));
+        }
+        None => {
+            return Err(ExecError::Record(format!(
+                "the record changed before it could be cleaned up: {} is gone",
+                file.display()
+            )));
+        }
     }
     platform.remove_record(file)?;
     Ok(())

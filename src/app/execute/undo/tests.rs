@@ -1285,3 +1285,56 @@ fn a_restore_open_failure_inherits_the_pending_record_risk() {
     assert_eq!(memory.target_bytes(), after);
     assert_eq!(memory.get(&record_path()), Some(record));
 }
+
+#[test]
+fn remove_record_if_matches_requires_exact_readback_before_deleting() {
+    let memory = Memory::default();
+    let path = record_path();
+    let expected = vec![0xAAu8; 32];
+
+    memory.put(&path, vec![0xBBu8; 32]);
+    let error =
+        remove_record_if_matches(&memory, &path, &expected).expect_err("被改写的记录必须拒绝删除");
+    assert!(
+        error
+            .to_string()
+            .contains("the record changed before it could be cleaned up"),
+        "{error}"
+    );
+    assert_eq!(memory.get(&path), Some(vec![0xBBu8; 32]));
+    assert!(!memory.events.lock().unwrap().contains(&"record-remove"));
+
+    memory.files.lock().unwrap().remove(&path);
+    let error = remove_record_if_matches(&memory, &path, &expected)
+        .expect_err("已不存在的记录不能按一致删除");
+    assert!(error.to_string().contains("is gone"), "{error}");
+    assert!(!memory.events.lock().unwrap().contains(&"record-remove"));
+
+    memory.put(&path, expected.clone());
+    remove_record_if_matches(&memory, &path, &expected).expect("逐字节一致才删除");
+    assert_eq!(memory.get(&path), None);
+    assert!(memory.events.lock().unwrap().contains(&"record-remove"));
+}
+
+#[test]
+fn remove_record_if_matches_keeps_an_uncertain_removal_error() {
+    let memory = Memory::default();
+    let path = record_path();
+    let expected = vec![0xCCu8; 16];
+    memory.put(&path, expected.clone());
+    memory
+        .fail_next_remove_uncertain
+        .store(true, Ordering::SeqCst);
+
+    let error =
+        remove_record_if_matches(&memory, &path, &expected).expect_err("删除结果不确定必须上行");
+
+    assert!(
+        matches!(
+            error,
+            ExecError::Platform(crate::platform::PlatformError::RecordStateUncertain { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(memory.get(&path), None, "删除已生效但结果不确定");
+}

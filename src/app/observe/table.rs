@@ -16,6 +16,8 @@ use diskedit_core::table::{Guid, MAX_ENTRIES, PRIMARY_HEADER_LBA, TableError};
 
 use crate::platform::{PlatformError, PlatformResult, TargetHandle, probe};
 
+use super::PartitionSelector;
+
 /// MBR 引导记录的字段与签名位于前 512 字节；分区 LBA 按容器的逻辑扇区换算。
 const MBR_FORMAT_BYTES: u64 = MBR_SECTOR_BYTES as u64;
 
@@ -170,8 +172,36 @@ impl TableView {
             .find(|partition| partition.number == number)
     }
 
-    pub fn last(&self) -> Option<&PartitionView> {
-        self.partitions().last()
+    /// 把分区选择器落到具体分区；采样与判定共用这一条规则。
+    ///
+    /// `:last` 取末端 LBA 最靠后的可操作分区：GPT 是已定义条目中末端最靠后的
+    /// 那个（同末端取编号靠后的条目），MBR 只看 1..=4 主槽并排除扩展容器与
+    /// 0xEE 保护记录，不包含逻辑分区。纯保护 MBR 是 GPT 的占位，混合保护记录
+    /// 的 MBR 会由采集层标为 damage 并从分区列表剔除。
+    pub fn resolve_selector(&self, selector: PartitionSelector) -> Option<&PartitionView> {
+        match selector {
+            PartitionSelector::Number(number) => self.find(number),
+            PartitionSelector::Last => match self {
+                Self::Gpt(view) => view
+                    .partitions
+                    .iter()
+                    .max_by_key(|partition| partition.last_lba),
+                Self::Mbr(view) => {
+                    let mut best: Option<&PartitionView> = None;
+                    for partition in view
+                        .partitions
+                        .iter()
+                        .filter(|partition| (1..=4).contains(&partition.number))
+                    {
+                        if best.is_none_or(|current| partition.last_lba > current.last_lba) {
+                            best = Some(partition);
+                        }
+                    }
+                    best
+                }
+                Self::None | Self::Damaged { .. } => None,
+            },
+        }
     }
 }
 
@@ -625,7 +655,7 @@ fn read_bytes(handle: &dyn TargetHandle, offset: u64, len: usize) -> PlatformRes
 ///
 /// 计数、步长、乘法或区间任何一项不可信都只让该副本得到空数组；分类器会把它
 /// 判为损坏。这里不能按越界 LBA/长度发起读取，也不能拖垮另一份副本。
-fn read_declared_array(
+pub(super) fn read_declared_array(
     handle: &dyn TargetHandle,
     header: Option<&GptHeader>,
     sector_size: u64,
@@ -712,9 +742,27 @@ fn read_mbr(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<MbrRe
             )),
         };
     }
+    // 混合 0xEE 保护记录与其他条目的 MBR 无法作为正常分区表使用：保护记录不是
+    // 可操作分区，也不能把整张表当作纯保护 MBR。
+    if mbr
+        .entries
+        .iter()
+        .any(|entry| !entry.is_empty() && entry.part_type == mbr_primary::TYPE_PROTECTIVE)
+    {
+        let why = "MBR mixes protective record type 0xEE with other entries; it cannot be \
+                   treated as a normal partition table"
+            .to_owned();
+        primary_damage = Some(match primary_damage {
+            Some(primary) => format!("{primary}; {why}"),
+            None => why,
+        });
+    }
     let mut partitions = Vec::new();
     for (index, entry) in mbr.entries.iter().enumerate() {
-        if entry.is_empty() || entry.is_extended() {
+        if entry.is_empty()
+            || entry.is_extended()
+            || entry.part_type == mbr_primary::TYPE_PROTECTIVE
+        {
             continue;
         }
         // 损坏记录不参与内容探测；其余有效记录仍进入只读分区列表。
@@ -1151,6 +1199,77 @@ mod tests {
             "{view:?}"
         );
         assert_eq!(view.partitions.len(), 2);
+    }
+
+    #[test]
+    fn mixed_protective_mbr_is_damaged_and_never_selected_or_edited_as_a_partition() {
+        use crate::app::decide::command::edit::{delete, set};
+        use crate::app::decide::{Decision, Refusal};
+        use crate::app::observe::{
+            Command, PartitionSelector, Request, SetKey, SetRequest, TargetSpec, capture_edit,
+        };
+        use crate::platform::testing::FakePlatform;
+        use crate::platform::{Occupancy, TargetIo};
+
+        let bytes = mbr_image(&[(0x83, 34, 100), (0xEE, 2048, 1024)], 8192).bytes;
+        let platform = FakePlatform::with_target(bytes).with_content_occupancy(Occupancy::Idle);
+        let handle = platform
+            .open_target_read_only(std::path::Path::new("memory"))
+            .expect("内存目标可打开");
+        let observed = observe(handle.as_ref(), Some(512), None).expect("观察不应失败");
+        let TableView::Mbr(view) = observed else {
+            panic!("混合保护 MBR 应得到带 damage 的 MBR 视图：{observed:?}");
+        };
+        let damage = view.damage.clone().expect("混合 0xEE 必须标记 damage");
+        assert!(
+            damage.contains("0xEE") && damage.contains("protective"),
+            "damage 应指出混合 0xEE 保护记录：{damage}"
+        );
+        assert_eq!(view.partitions.len(), 1, "0xEE 保护记录不得进入分区列表");
+        assert_eq!(view.partitions[0].number, 1);
+        assert_eq!(view.partitions[0].type_text, "0x83");
+        let table = TableView::Mbr(view);
+        assert_eq!(
+            table
+                .resolve_selector(PartitionSelector::Last)
+                .map(|partition| partition.number),
+            Some(1),
+            "0xEE 槽的末端更靠后，但 :last 必须落到可操作的 0x83 槽"
+        );
+
+        let set_request = Request::new(
+            TargetSpec::new("memory", Some(PartitionSelector::Last)),
+            Command::Set(SetRequest {
+                partition: PartitionSelector::Last,
+                key: SetKey::Type,
+                value: "0x83".to_owned(),
+                state: String::new(),
+                random: false,
+                type_guid: None,
+            }),
+        )
+        .with_sector_size(Some(512))
+        .with_confirmation(true);
+        let snapshot = capture_edit(&platform, &set_request).expect("编辑现场应可采集");
+        let Decision::Refuse(Refusal::TableDamaged { why }) = set(&snapshot, &set_request) else {
+            panic!("混合保护 MBR 上的 set 必须被 TableDamaged 拒绝");
+        };
+        assert!(why.contains("0xEE"), "{why}");
+
+        let delete_request = Request::new(
+            TargetSpec::new("memory", Some(PartitionSelector::Last)),
+            Command::Delete {
+                partition: PartitionSelector::Last,
+            },
+        )
+        .with_sector_size(Some(512))
+        .with_confirmation(true);
+        let snapshot = capture_edit(&platform, &delete_request).expect("编辑现场应可采集");
+        let Decision::Refuse(Refusal::TableDamaged { why }) = delete(&snapshot, &delete_request)
+        else {
+            panic!("混合保护 MBR 上的 delete 必须被 TableDamaged 拒绝");
+        };
+        assert!(why.contains("0xEE"), "{why}");
     }
 
     #[test]

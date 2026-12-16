@@ -50,6 +50,90 @@ fn scene(name: &str, fixture_directory: &str, fixture: &str) -> Scene {
     }
 }
 
+fn custom_scene(name: &str, build: impl FnOnce(&Path)) -> Scene {
+    fixtures::prepare();
+    let base = Path::new("target/fixtures/table").join(name);
+    drop(std::fs::remove_dir_all(&base));
+    std::fs::create_dir_all(&base).expect("用例目录可建");
+    let image = base.join("disk.img");
+    build(&image);
+    let state = base.join("state");
+    let record_dir = state
+        .join("diskedit")
+        .join("images")
+        .join(fingerprint_key(&image));
+    Scene {
+        image: image.to_string_lossy().into_owned(),
+        state: state.to_string_lossy().into_owned(),
+        record_dir,
+    }
+}
+
+fn build_gpt_image(total_bytes: u64, entries: &[(u64, u64)]) -> Vec<u8> {
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::gpt_content;
+    use diskedit_core::table::edit::{GptTable, new_entry};
+    use diskedit_core::table::gpt::entries::PartitionEntry;
+    use diskedit_core::table::gpt::header::GptHeader;
+
+    let sector = 512u64;
+    let content = gpt_content(total_bytes, sector, Guid([9; 16])).expect("测试 GPT 可生成");
+    let mut bytes = vec![0u8; total_bytes as usize];
+    for segment in &content.segments {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    let header =
+        GptHeader::parse(&bytes[sector as usize..(sector as usize) * 2]).expect("主头可解析");
+    let mut all = vec![PartitionEntry::EMPTY; header.number_of_partition_entries as usize];
+    for (index, &(start, end)) in entries.iter().enumerate() {
+        all[index] = new_entry(
+            start,
+            end,
+            Guid([0x83; 16]),
+            Guid([index as u8 + 1; 16]),
+            "",
+        );
+    }
+    let table = GptTable {
+        header,
+        entries: all.clone(),
+        sector_size: sector,
+        total_bytes,
+    };
+    for segment in table.segments(&all).expect("GPT 表段可生成") {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    bytes
+}
+
+fn build_mbr_with_logical() -> Vec<u8> {
+    let total_lba = 8192usize;
+    let mut bytes = vec![0u8; total_lba * 512];
+    let put = |bytes: &mut [u8], offset: usize, kind: u8, start: u32, sectors: u32| {
+        bytes[offset + 4] = kind;
+        bytes[offset + 8..offset + 12].copy_from_slice(&start.to_le_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(&sectors.to_le_bytes());
+    };
+    put(&mut bytes, 446, 0x83, 2048, 1024);
+    put(&mut bytes, 446 + 16, 0x05, 4096, 2048);
+    let ebr = 4096 * 512;
+    put(&mut bytes, ebr + 446 + 16, 0x83, 1, 512);
+    bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+    bytes[ebr + 510..ebr + 512].copy_from_slice(&[0x55, 0xAA]);
+    bytes
+}
+
+fn repair_header_crc(bytes: &mut [u8], at: usize) {
+    let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("头长度")) as usize;
+    bytes[at + 16..at + 20].fill(0);
+    let crc = diskedit_core::table::crc32(&bytes[at..at + size]);
+    bytes[at + 16..at + 20].copy_from_slice(&crc.to_le_bytes());
+}
+
 fn fingerprint_key(image: &Path) -> String {
     let metadata = std::fs::metadata(image).expect("镜像可读");
     let mut hasher = Sha256::new();
@@ -408,4 +492,322 @@ fn an_external_lock_serializes_writers_but_not_readers() {
     locker.wait().expect("flock 可结束");
     let status = writer.wait().expect("写者可结束");
     assert!(status.success(), "锁释放后写者应完成");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn superfloppy_dry_run_previews_and_leaves_the_image_unchanged() {
+    if support::process::external("mke2fs", "table-cli-mke2fs-probe")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        // 无 e2fsprogs 的环境无法构造 superfloppy 镜像；发版测试环境必须带 mke2fs。
+        eprintln!("skipping superfloppy dry-run: mke2fs is not installed");
+        return;
+    }
+    let scene = custom_scene("superfloppy-dry-run", |image| {
+        std::fs::File::create(image)
+            .and_then(|file| file.set_len(8 << 20))
+            .expect("创建 8 MiB 镜像");
+        let status = support::process::external("mke2fs", "table-cli-mke2fs")
+            .args(["-F", "-q", "-t", "ext4", "-b", "1024"])
+            .arg(image)
+            .arg("4096")
+            .status()
+            .expect("运行 mke2fs");
+        assert!(status.success(), "mke2fs 应成功");
+    });
+    let before = std::fs::read(&scene.image).expect("镜像可读");
+    let before_sha = format!("{:x}", Sha256::digest(&before));
+    let (code, stdout, stderr) = run(
+        &["resize", &scene.image, "grow", "--dry-run", "--yes"],
+        &scene.state,
+    );
+    assert_eq!(code, 0, "superfloppy --dry-run 应只预览：{stderr}");
+    assert!(
+        stdout.contains("(dry run: no bytes were written)"),
+        "必须输出 dry-run 预览：{stdout}"
+    );
+    assert!(stdout.contains("grow filesystem"), "{stdout}");
+    let after = std::fs::read(&scene.image).expect("镜像可读");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&after)),
+        before_sha,
+        "dry-run 不得改变镜像字节"
+    );
+    assert_eq!(after, before);
+    assert!(!scene.record_dir.exists(), "dry-run 不得创建记录目录");
+}
+
+#[test]
+fn last_selector_addresses_the_same_partition_as_an_explicit_number() {
+    let reversed = build_gpt_image(16 << 20, &[(12288, 20479), (4096, 6143)]);
+    let gpt_last = custom_scene("last-gpt-last", |image| {
+        std::fs::write(image, &reversed).expect("GPT 镜像可写");
+    });
+    let gpt_one = custom_scene("last-gpt-one", |image| {
+        std::fs::write(image, &reversed).expect("GPT 镜像可写");
+    });
+    let resize_gpt = |scene: &Scene, selector: &str| {
+        run(
+            &[
+                "resize",
+                &format!("{}:{selector}", scene.image),
+                "--end",
+                "20600",
+                "--no-fs",
+                "--dry-run",
+            ],
+            &scene.state,
+        )
+    };
+    let (code_last, stdout_last, stderr_last) = resize_gpt(&gpt_last, "last");
+    let (code_one, stdout_one, stderr_one) = resize_gpt(&gpt_one, "1");
+    assert_eq!(
+        code_last, 0,
+        ":last 应选中末端最靠后的条目 1：{stderr_last}"
+    );
+    assert_eq!(code_one, 0, "{stderr_one}");
+    assert_eq!(stdout_last, stdout_one, ":last 与 :1 的预览必须逐字一致");
+    assert!(stdout_last.contains("partition #1"), "{stdout_last}");
+    assert!(
+        stdout_last.contains("12288..20479 -> 12288..20600"),
+        "{stdout_last}"
+    );
+    assert_eq!(
+        std::fs::read(&gpt_last.image).expect("镜像可读"),
+        std::fs::read(&gpt_one.image).expect("镜像可读"),
+        "dry-run 不得改写镜像"
+    );
+
+    for (scene, selector) in [(&gpt_last, "last"), (&gpt_one, "1")] {
+        let (code, _stdout, stderr) = run(
+            &[
+                "resize",
+                &format!("{}:{selector}", scene.image),
+                "--end",
+                "20600",
+                "--no-fs",
+                "--yes",
+            ],
+            &scene.state,
+        );
+        assert_eq!(code, 0, "resize {selector}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read(&gpt_last.image).expect("镜像可读"),
+        std::fs::read(&gpt_one.image).expect("镜像可读"),
+        "resize :last 与 :1 必须写入同一份字节"
+    );
+
+    for (scene, selector) in [(&gpt_last, "last"), (&gpt_one, "1")] {
+        let (code, _stdout, stderr) = run(
+            &["delete", &format!("{}:{selector}", scene.image), "--yes"],
+            &scene.state,
+        );
+        assert_eq!(code, 0, "delete {selector}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read(&gpt_last.image).expect("镜像可读"),
+        std::fs::read(&gpt_one.image).expect("镜像可读"),
+        "delete :last 与 :1 必须得到同一份字节"
+    );
+
+    let mbr = build_mbr_with_logical();
+    let mbr_last = custom_scene("last-mbr-last", |image| {
+        std::fs::write(image, &mbr).expect("MBR 镜像可写");
+    });
+    let mbr_one = custom_scene("last-mbr-one", |image| {
+        std::fs::write(image, &mbr).expect("MBR 镜像可写");
+    });
+    let resize_mbr = |scene: &Scene, selector: &str| {
+        run(
+            &[
+                "resize",
+                &format!("{}:{selector}", scene.image),
+                "--end",
+                "3100",
+                "--no-fs",
+                "--dry-run",
+            ],
+            &scene.state,
+        )
+    };
+    let (code_last, stdout_last, stderr_last) = resize_mbr(&mbr_last, "last");
+    let (code_one, stdout_one, stderr_one) = resize_mbr(&mbr_one, "1");
+    assert_eq!(code_last, 0, "MBR :last 应落在主槽 1：{stderr_last}");
+    assert_eq!(code_one, 0, "{stderr_one}");
+    assert_eq!(
+        stdout_last, stdout_one,
+        "MBR :last 与 :1 的预览必须逐字一致"
+    );
+    assert!(stdout_last.contains("partition #1"), "{stdout_last}");
+    assert!(
+        stdout_last.contains("2048..3071 -> 2048..3100"),
+        "{stdout_last}"
+    );
+
+    for (scene, selector) in [(&mbr_last, "last"), (&mbr_one, "1")] {
+        let (code, _stdout, stderr) = run(
+            &[
+                "resize",
+                &format!("{}:{selector}", scene.image),
+                "--end",
+                "3100",
+                "--no-fs",
+                "--yes",
+            ],
+            &scene.state,
+        );
+        assert_eq!(code, 0, "MBR resize {selector}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read(&mbr_last.image).expect("镜像可读"),
+        std::fs::read(&mbr_one.image).expect("镜像可读"),
+        "MBR resize :last 与 :1 必须写入同一份字节"
+    );
+
+    for (scene, selector) in [(&mbr_last, "last"), (&mbr_one, "1")] {
+        let (code, _stdout, stderr) = run(
+            &[
+                "set",
+                &format!("{}:{selector}", scene.image),
+                "type",
+                "0x07",
+                "--yes",
+            ],
+            &scene.state,
+        );
+        assert_eq!(code, 0, "set type {selector}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read(&mbr_last.image).expect("镜像可读"),
+        std::fs::read(&mbr_one.image).expect("镜像可读"),
+        "MBR set type :last 与 :1 必须得到同一份字节"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_primary_array_location_overflow_falls_back_to_the_backup_in_every_capture() {
+    let scene = custom_scene("array-location", |image| {
+        std::fs::write(image, vec![0u8; 8 << 20]).expect("空白镜像可写");
+    });
+    let (code, _stdout, stderr) = run(&["new", &scene.image, "--yes"], &scene.state);
+    assert_eq!(code, 0, "建 GPT 应成功：{stderr}");
+    let (code, _stdout, stderr) = run(
+        &[
+            "add",
+            &scene.image,
+            "1M",
+            "--type-guid",
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            "--yes",
+        ],
+        &scene.state,
+    );
+    assert_eq!(code, 0, "加分区应成功：{stderr}");
+
+    let valid = std::fs::read(&scene.image).expect("镜像可读");
+    let mut broken = valid.clone();
+    broken[512 + 72..512 + 80].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+    repair_header_crc(&mut broken, 512);
+    std::fs::write(&scene.image, &broken).expect("损坏主数组位置可写");
+
+    let (code, stdout, stderr) = run(&["layout", &scene.image, "--json"], &scene.state);
+    assert_eq!(code, 0, "layout 应回退备份：{stderr}");
+    assert!(stdout.contains("\"num\":1"), "{stdout}");
+    assert!(stdout.contains("\"damaged\":true"), "{stdout}");
+
+    let (code, _stdout, stderr) = run(
+        &[
+            "resize",
+            &format!("{}:1", scene.image),
+            "--end",
+            "4096",
+            "--no-fs",
+            "--dry-run",
+        ],
+        &scene.state,
+    );
+    assert_eq!(
+        code, 3,
+        "可解析主头的数组不可读时观察判 Unknown 隐藏项，写判定必须一致按占用未知拒绝：{stderr}"
+    );
+    assert!(
+        !stderr.contains("GPT entry array offset overflows"),
+        "采集不得再因数组位置溢出报 Unreadable：{stderr}"
+    );
+    assert!(
+        stderr.contains("partition usage is incomplete"),
+        "拒绝理由必须来自 observe 的 GptView（隐藏条目未知）：{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&scene.image).expect("镜像可读"),
+        broken,
+        "dry-run 不得改写镜像"
+    );
+
+    let (code, _stdout, stderr) = run(
+        &[
+            "set",
+            &format!("{}:1", scene.image),
+            "name",
+            "renamed",
+            "--yes",
+        ],
+        &scene.state,
+    );
+    assert_eq!(code, 3, "set 必须与观察一致按占用未知拒绝：{stderr}");
+    assert!(
+        !stderr.contains("GPT entry array offset overflows"),
+        "采集不得再因数组位置溢出报 Unreadable：{stderr}"
+    );
+    assert!(
+        stderr.contains("partition usage is incomplete"),
+        "拒绝理由必须来自 observe 的 GptView（隐藏条目未知）：{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&scene.image).expect("镜像可读"),
+        broken,
+        "拒绝时不得改写镜像"
+    );
+
+    let mut double_damaged = valid;
+    double_damaged[512 + 16] ^= 0xFF;
+    let last = double_damaged.len() - 512;
+    double_damaged[last + 16] ^= 0xFF;
+    let damaged_scene = custom_scene("double-damaged", |image| {
+        std::fs::write(image, &double_damaged).expect("双副本损坏镜像可写");
+    });
+    let before = std::fs::read(&damaged_scene.image).expect("镜像可读");
+    let (code, _stdout, stderr) = run(
+        &[
+            "resize",
+            &format!("{}:1", damaged_scene.image),
+            "--end",
+            "4096",
+            "--no-fs",
+            "--dry-run",
+        ],
+        &damaged_scene.state,
+    );
+    assert_eq!(code, 3, "双副本损坏必须拒绝：{stderr}");
+    let (code, _stdout, stderr) = run(
+        &[
+            "set",
+            &format!("{}:1", damaged_scene.image),
+            "name",
+            "x",
+            "--yes",
+        ],
+        &damaged_scene.state,
+    );
+    assert_eq!(code, 3, "双副本损坏必须拒绝：{stderr}");
+    assert_eq!(
+        std::fs::read(&damaged_scene.image).expect("镜像可读"),
+        before,
+        "拒绝时不得改镜像"
+    );
 }

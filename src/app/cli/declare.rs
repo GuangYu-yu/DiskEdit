@@ -60,11 +60,12 @@ pub enum TargetSuffix {
     Partition,
 }
 
-/// 形态判定项：某个旗标出现，或某个位置参数等于字面量。
+/// 形态判定项：某个旗标出现、某个位置参数等于字面量，或目标后缀形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selector {
     Flag(&'static str),
     Positional { index: usize, literal: &'static str },
+    Target(TargetSuffix),
 }
 
 impl Selector {
@@ -73,6 +74,7 @@ impl Selector {
         match self {
             Self::Flag(flag) => format!("flag:{flag}"),
             Self::Positional { index, literal } => format!("pos:{index}={literal}"),
+            Self::Target(target) => format!("target:{}", target_name(target)),
         }
     }
 }
@@ -84,7 +86,8 @@ pub struct Variant {
     pub syntax: &'static str,
     /// 形态自己的选项；命令级公共选项另见 [`CommandDef::common_options`]。
     pub options: &'static [&'static str],
-    /// 全部成立才命中；空表示"没有判别项"。
+    /// 导出到命令面 JSON 的判别项，用来唯一区分同一命令的各形态；运行时由
+    /// 解析器按实际参数分流。空表示没有判别项。
     pub selects: &'static [Selector],
     pub target: TargetSuffix,
     /// 无判别项命中时采用这一形态；每个命令至多一个。
@@ -343,14 +346,20 @@ pub const COMMANDS: &[CommandDef] = &[
             variant(
                 "<TARGET>:N --fs-only --yes",
                 &["--fs-only"],
-                &[Selector::Flag("--fs-only")],
+                &[
+                    Selector::Flag("--fs-only"),
+                    Selector::Target(TargetSuffix::Partition),
+                ],
                 TargetSuffix::Partition,
                 false,
             ),
             variant(
                 "<MOUNTPOINT> [BYTES] --fs-only --yes",
                 &["--fs-only"],
-                &[Selector::Flag("--fs-only")],
+                &[
+                    Selector::Flag("--fs-only"),
+                    Selector::Target(TargetSuffix::Whole),
+                ],
                 TargetSuffix::Whole,
                 false,
             ),
@@ -759,6 +768,30 @@ mod tests {
         let syntax = add.variants[0].syntax;
         assert!(syntax.contains("SIZE --type-guid G "), "{syntax}");
         assert!(!syntax.contains("[--type-guid G]"), "{syntax}");
+    }
+
+    #[test]
+    fn exported_selectors_distinguish_every_variant() {
+        let document: serde_json::Value =
+            serde_json::from_str(&surface_json()).expect("命令面应是合法 JSON");
+        for command in document["commands"].as_array().expect("commands 数组") {
+            let name = command["name"].as_str().expect("命令名");
+            let mut seen: Vec<Vec<String>> = Vec::new();
+            for variant in command["variants"].as_array().expect("variants 数组") {
+                let selectors: Vec<String> = variant["selectors"]
+                    .as_array()
+                    .expect("selectors 数组")
+                    .iter()
+                    .map(|selector| selector.as_str().expect("选择器为字符串").to_owned())
+                    .collect();
+                assert!(
+                    !seen.contains(&selectors),
+                    "{name} 的形态 `{}` 与其他形态共享同一组 selectors：{selectors:?}",
+                    variant["syntax"].as_str().unwrap_or_default()
+                );
+                seen.push(selectors);
+            }
+        }
     }
 
     #[test]

@@ -559,16 +559,19 @@ pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
     let extras = &tokens.positionals[2..];
     let (value, state) = match key {
         SetKey::Name | SetKey::Label | SetKey::Type => {
-            if extras.is_empty() || extras.len() > 2 {
+            if extras.is_empty() {
                 return Err(UsageError::new(format!(
                     "`set {}` needs a value",
                     key.as_str()
                 )));
             }
-            (
-                extras[0].clone(),
-                extras.get(1).cloned().unwrap_or_default(),
-            )
+            if extras.len() > 1 {
+                return Err(UsageError::new(format!(
+                    "`set {}` takes no state argument — only `set flag` does",
+                    key.as_str()
+                )));
+            }
+            (extras[0].clone(), String::new())
         }
         SetKey::Uuid => {
             if extras.len() > 1 {
@@ -1549,6 +1552,46 @@ mod tests {
         ])
         .expect("合法");
         assert!(matches!(request.command(), Command::Move(m) if m.chunk == Some(8 << 20)));
+    }
+
+    #[test]
+    fn set_value_properties_take_exactly_one_value_argument() {
+        for (key, value) in [("name", "x"), ("label", "x"), ("type", "0x83")] {
+            let request = parse_words(&["set", "disk.img:1", key, value, "--yes"])
+                .unwrap_or_else(|error| panic!("`set {key}` 的单值形式应通过：{error:?}"));
+            assert_eq!(request.command().entry_name(), "set");
+
+            for extra in ["off", ""] {
+                let error = parse_words(&["set", "disk.img:1", key, value, extra, "--yes"])
+                    .expect_err("状态位置参数必须按用法错误拒绝");
+                assert!(
+                    error.message.contains("takes no state argument"),
+                    "`set {key}` 的拒绝文案应点名多余状态参数：{}",
+                    error.message
+                );
+            }
+            let error = parse_words(&["set", "disk.img:1", key, "--yes"])
+                .expect_err("缺少取值必须按用法错误拒绝");
+            assert!(
+                error.message.contains("needs a value"),
+                "`set {key}` 缺值文案应保持：{}",
+                error.message
+            );
+        }
+
+        assert!(
+            parse_words(&["set", "disk.img:1", "flag", "hidden", "on", "--yes"]).is_ok(),
+            "`set flag` 仍需恰好两段状态参数"
+        );
+        for words in [
+            &["set", "disk.img:1", "flag", "hidden", "--yes"][..],
+            &["set", "disk.img:1", "flag", "hidden", "on", "off", "--yes"][..],
+        ] {
+            assert!(
+                parse_words(words).is_err(),
+                "`set flag` 的状态参数数量不对必须拒绝：{words:?}"
+            );
+        }
     }
 
     #[test]

@@ -10,7 +10,6 @@ use diskedit_core::table::PRIMARY_HEADER_LBA;
 use diskedit_core::table::create::{MBR_SECTOR_BYTES, PmbrSize, pmbr_size_state};
 use diskedit_core::table::gpt::entries::PartitionEntry;
 use diskedit_core::table::gpt::header::GptHeader;
-use diskedit_core::table::gpt::parse::entry_array_span;
 use diskedit_core::table::gpt::parse::{self, GptEvidence, GptState};
 
 use crate::platform::{
@@ -24,7 +23,7 @@ use super::snapshot::{
     opened_partition_node, partition_facts_for_view, record_state,
 };
 use super::table::{self, TableView};
-use super::{Command, PartitionSelector, Request, SetKey, SetRequest};
+use super::{Command, Request, SetKey, SetRequest};
 
 /// 可编辑的表事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +104,6 @@ pub fn capture_edit<
             handle.as_ref(),
             target.bytes,
             sector_size,
-            Some(&view),
         )?),
         TableView::Mbr(_) => Some(capture_mbr(handle.as_ref(), target.bytes, sector_size)?),
         TableView::Damaged { .. } | TableView::None => None,
@@ -177,10 +175,7 @@ fn affected_partition_usage<P: MountControl + OccupancyProbe + ?Sized>(
         | Command::Release { .. }
         | Command::New { .. } => return None,
     };
-    let partition = match selector {
-        PartitionSelector::Number(number) => view.find(number),
-        PartitionSelector::Last => view.last(),
-    }?;
+    let partition = view.resolve_selector(selector)?;
     capture_affected_partition(platform, target, partition.number, partition.base_bytes)
 }
 
@@ -190,11 +185,7 @@ fn set_tools<P: ToolRunner + ?Sized>(
     set: &SetRequest,
     platform: &P,
 ) -> Vec<(Program, bool)> {
-    let partition = match set.partition {
-        PartitionSelector::Number(number) => view.find(number),
-        PartitionSelector::Last => view.last(),
-    };
-    let Some(partition) = partition else {
+    let Some(partition) = view.resolve_selector(set.partition) else {
         return Vec::new();
     };
     let program = match set.key {
@@ -211,7 +202,6 @@ pub(super) fn capture_gpt_view(
     handle: &dyn TargetHandle,
     total_bytes: u64,
     sector_size: u64,
-    view: Option<&TableView>,
 ) -> Result<TableFacts, CaptureError> {
     if sector_size == 0 {
         return Err(CaptureError::Unreadable {
@@ -238,24 +228,23 @@ pub(super) fn capture_gpt_view(
         }
         (primary, backup) => (primary.ok(), backup.ok()),
     };
-    // 每份条目数组都按它自己的头字段定位与定长；头不可解析时那份数组不参与判定。
-    let observed_arrays = match view {
-        Some(TableView::Gpt(view)) => Some(view.entry_arrays),
-        _ => None,
+    // 每份条目数组都按它自己的头字段定位与定长，并使用与只读观察相同的读取
+    // 判据：头本身不可解析或数组几何不可信时交出空数组，由分类判为这一份
+    // 损坏并尝试另一份副本，而不是单独中止整表采集。
+    let read_array = |header: &GptHeader| {
+        table::read_declared_array(handle, Some(header), sector_size).map_err(|error| {
+            CaptureError::Unreadable {
+                why: error.to_string(),
+            }
+        })
     };
-    let primary_array = match (&primary_shape, observed_arrays.and_then(|arrays| arrays[0])) {
-        (Some(header), Some(region)) if entry_array_region(header, sector_size) == Some(region) => {
-            read_region(handle, region)?
-        }
-        (Some(header), _) => read_entry_array(handle, header, sector_size)?,
-        (None, _) => Vec::new(),
+    let primary_array = match &primary_shape {
+        Some(header) => read_array(header)?,
+        None => Vec::new(),
     };
-    let backup_array = match (&backup_shape, observed_arrays.and_then(|arrays| arrays[1])) {
-        (Some(header), Some(region)) if entry_array_region(header, sector_size) == Some(region) => {
-            read_region(handle, region)?
-        }
-        (Some(header), _) => read_entry_array(handle, header, sector_size)?,
-        (None, _) => Vec::new(),
+    let backup_array = match &backup_shape {
+        Some(header) => read_array(header)?,
+        None => Vec::new(),
     };
     let lba0 = read_region(
         handle,
@@ -289,60 +278,6 @@ pub(super) fn capture_gpt_view(
             why: "the GPT disappeared while it was being read".to_owned(),
         }),
     }
-}
-
-fn entry_array_region(header: &GptHeader, sector_size: u64) -> Option<Region> {
-    let span = entry_array_span(
-        header.number_of_partition_entries,
-        header.size_of_partition_entry,
-        sector_size,
-    )
-    .ok()?;
-    let bytes = span.checked_mul(sector_size)?;
-    let start = header.partition_entry_lba.checked_mul(sector_size)?;
-    Region::sized(start, bytes).ok()
-}
-
-/// 按头字段读取一份条目数组：位置与长度都取自该副本自己的头。
-///
-/// 头给出的区间越出介质时不在这里报错，而是交出空数组让分类判为这一份损坏——
-/// 另一份副本仍可能可用，不能因为一份头不可信就放弃整张表。
-fn read_entry_array(
-    handle: &dyn TargetHandle,
-    header: &GptHeader,
-    sector_size: u64,
-) -> Result<Vec<u8>, CaptureError> {
-    let span = entry_array_span(
-        header.number_of_partition_entries,
-        header.size_of_partition_entry,
-        sector_size,
-    )
-    .map_err(|error| CaptureError::Unreadable {
-        why: format!("GPT entry array: {error}"),
-    })?;
-    let bytes = span
-        .checked_mul(sector_size)
-        .ok_or_else(|| CaptureError::Unreadable {
-            why: "GPT entry array size overflows".to_owned(),
-        })?;
-    let start = header
-        .partition_entry_lba
-        .checked_mul(sector_size)
-        .ok_or_else(|| CaptureError::Unreadable {
-            why: "GPT entry array offset overflows".to_owned(),
-        })?;
-    let Some(end) = start.checked_add(bytes) else {
-        return Ok(Vec::new());
-    };
-    if end > handle.len() {
-        return Ok(Vec::new());
-    }
-    read_region(
-        handle,
-        Region::sized(start, bytes).map_err(|_| CaptureError::Unreadable {
-            why: "GPT entry array does not fit the target address space".to_owned(),
-        })?,
-    )
 }
 
 pub(super) fn capture_mbr(
@@ -380,12 +315,273 @@ fn sector(lba: u64, sector_size: u64) -> Region {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::observe::TargetSpec;
+    use crate::app::observe::{PartitionSelector, TargetSpec};
     use crate::platform::TargetIo;
     use crate::platform::testing::{FakePlatform, SECTOR};
+    use diskedit_core::fs::{Program, ProgramKind};
     use diskedit_core::table::Guid;
     use diskedit_core::table::create::gpt_content;
+    use diskedit_core::table::edit::{GptTable, new_entry};
+    use diskedit_core::table::gpt::entries::PartitionEntry;
+    use diskedit_core::table::gpt::parse::HeaderIssue;
     use diskedit_core::table::mbr::primary::MBR_ENTRY_BASE;
+
+    fn gpt_image(total_bytes: u64, entries: &[(u64, u64)], magic: &[(u64, &[u8])]) -> Vec<u8> {
+        let sector = SECTOR as u64;
+        let content = gpt_content(total_bytes, sector, Guid([9; 16])).expect("GPT 内容可生成");
+        let mut bytes = vec![0u8; total_bytes as usize];
+        for segment in &content.segments {
+            let start = usize::try_from(segment.region.start()).expect("起点可表示");
+            let end = usize::try_from(segment.region.end()).expect("终点可表示");
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let header =
+            GptHeader::parse(&bytes[sector as usize..(sector as usize) * 2]).expect("主头可解析");
+        let mut all = vec![PartitionEntry::EMPTY; header.number_of_partition_entries as usize];
+        for (index, &(start, end)) in entries.iter().enumerate() {
+            all[index] = new_entry(
+                start,
+                end,
+                Guid([0x83; 16]),
+                Guid([index as u8 + 1; 16]),
+                "",
+            );
+        }
+        let table = GptTable {
+            header,
+            entries: all.clone(),
+            sector_size: sector,
+            total_bytes,
+        };
+        for segment in table.segments(&all).expect("GPT 表段可生成") {
+            let start = usize::try_from(segment.region.start()).expect("起点可表示");
+            let end = usize::try_from(segment.region.end()).expect("终点可表示");
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        for &(offset, magic) in magic {
+            let start = offset as usize;
+            bytes[start..start + magic.len()].copy_from_slice(magic);
+        }
+        bytes
+    }
+
+    fn repair_header_crc(bytes: &mut [u8], at: usize) {
+        let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("头长度")) as usize;
+        bytes[at + 16..at + 20].fill(0);
+        let crc = diskedit_core::table::crc32(&bytes[at..at + size]);
+        bytes[at + 16..at + 20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn label_last_request() -> Request {
+        Request::new(
+            TargetSpec::new("memory", Some(PartitionSelector::Last)),
+            Command::Set(SetRequest {
+                partition: PartitionSelector::Last,
+                key: SetKey::Label,
+                value: "label".to_owned(),
+                state: String::new(),
+                random: false,
+                type_guid: None,
+            }),
+        )
+        .with_sector_size(Some(SECTOR as u64))
+        .with_confirmation(true)
+    }
+
+    fn assert_last_label_selects_partition_one(bytes: Vec<u8>, offset: u64) {
+        let platform =
+            FakePlatform::with_target(bytes.clone()).with_content_occupancy(Occupancy::Idle);
+        let request = label_last_request();
+        let snapshot = capture_edit(&platform, &request).expect("现场应可采集");
+        let usage = snapshot.partition_usage.as_ref().expect("应有分区使用事实");
+        assert_eq!(usage.number(), 1, "占用事实必须取自末端最靠后的分区 1");
+        let PartitionUsageFacts::ImageContent { offset: actual, .. } = usage else {
+            panic!("镜像分区应得到内容占用事实：{usage:?}");
+        };
+        assert_eq!(*actual, offset);
+        assert_eq!(
+            snapshot.tools,
+            vec![(Program::from_kind(ProgramKind::Tune2fs), true)],
+            "内容属性程序必须按同一个分区的内容选择"
+        );
+        let decision = crate::app::decide::command::edit::set(&snapshot, &request);
+        let crate::app::decide::Decision::Execute { plan, .. } = decision else {
+            panic!("空闲目标上的 set label :last 应生成计划：{decision:?}");
+        };
+        assert!(
+            matches!(
+                &plan.steps()[0].kind,
+                crate::app::decide::StepKind::SetProperty { partition: 1, .. }
+            ),
+            "写入号也必须与占用/程序选中的是同一个分区：{:?}",
+            plan.steps()
+        );
+
+        let occupied = FakePlatform::with_target(bytes).with_content_occupancy(Occupancy::Used {
+            evidence: "mounted from a loop device".to_owned(),
+        });
+        let snapshot = capture_edit(&occupied, &request).expect("占用现场应可采集");
+        assert_eq!(
+            snapshot
+                .partition_usage
+                .as_ref()
+                .map(PartitionUsageFacts::number),
+            Some(1)
+        );
+        let decision = crate::app::decide::command::edit::set(&snapshot, &request);
+        assert!(
+            matches!(
+                decision,
+                crate::app::decide::Decision::Refuse(crate::app::decide::Refusal::Occupied { .. })
+            ),
+            ":last 选中的分区被占用时必须拒绝：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn last_selector_is_consistent_on_a_gpt_whose_entry_order_differs_from_extent_order() {
+        let total = 16 << 20;
+        let first = (12288u64, 20479u64);
+        let second = (4096u64, 6143u64);
+        let ext = [0x53u8, 0xEF];
+        let fat = *b"FAT32   ";
+        let bytes = gpt_image(
+            total,
+            &[first, second],
+            &[
+                (first.0 * 512 + 0x438, ext.as_slice()),
+                (second.0 * 512 + 0x52, fat.as_slice()),
+            ],
+        );
+        assert_last_label_selects_partition_one(bytes, first.0 * 512);
+    }
+
+    fn mbr_with_logical_partition() -> Vec<u8> {
+        let total_lba = 8192usize;
+        let mut bytes = vec![0u8; total_lba * SECTOR];
+        let put = |bytes: &mut [u8], offset: usize, kind: u8, start: u32, sectors: u32| {
+            bytes[offset + 4] = kind;
+            bytes[offset + 8..offset + 12].copy_from_slice(&start.to_le_bytes());
+            bytes[offset + 12..offset + 16].copy_from_slice(&sectors.to_le_bytes());
+        };
+        put(&mut bytes, MBR_ENTRY_BASE, 0x83, 2048, 1024);
+        put(&mut bytes, MBR_ENTRY_BASE + 16, 0x05, 4096, 2048);
+        let ebr = 4096 * SECTOR;
+        put(&mut bytes, ebr + MBR_ENTRY_BASE + 16, 0x83, 1, 512);
+        bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+        bytes[ebr + 510..ebr + 512].copy_from_slice(&[0x55, 0xAA]);
+        let ext = [0x53u8, 0xEF];
+        let fat = *b"FAT32   ";
+        let primary = 2048 * SECTOR;
+        bytes[primary + 0x438..primary + 0x43A].copy_from_slice(&ext);
+        let logical = 4097 * SECTOR;
+        bytes[logical + 0x52..logical + 0x5A].copy_from_slice(&fat);
+        bytes
+    }
+
+    #[test]
+    fn last_selector_on_an_mbr_with_logical_partitions_stays_on_the_primary_table() {
+        let bytes = mbr_with_logical_partition();
+        assert_last_label_selects_partition_one(bytes, 2048 * (SECTOR as u64));
+    }
+
+    fn gpt_with_broken_primary_array_location() -> Vec<u8> {
+        let total = 4 << 20;
+        let mut bytes = gpt_image(total, &[(2048, 4095)], &[]);
+        let primary = SECTOR;
+        bytes[primary + 72..primary + 80].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        repair_header_crc(&mut bytes, primary);
+        bytes
+    }
+
+    #[test]
+    fn capture_matches_observation_when_the_primary_array_location_overflows() {
+        let total = 4 << 20;
+        let bytes = gpt_with_broken_primary_array_location();
+        let platform = FakePlatform::with_target(bytes);
+        let handle = platform
+            .open_target_read_only(std::path::Path::new("memory"))
+            .expect("内存目标可打开");
+        let view = table::observe(handle.as_ref(), Some(SECTOR as u64), None)
+            .expect("观察应回退到备份 GPT");
+        let TableView::Gpt(view) = view else {
+            panic!("观察结果应为 GPT 视图：{view:?}");
+        };
+        assert!(
+            view.issues.contains(&HeaderIssue::PrimaryUnreadable),
+            "{:?}",
+            view.issues
+        );
+        assert_eq!(view.partitions.len(), 1);
+        let facts = capture_gpt_view(handle.as_ref(), total, SECTOR as u64)
+            .expect("主头数组位置溢出不应让采集失败：应与观察一致回退备份");
+        let TableFacts::Gpt { entries, state, .. } = facts else {
+            panic!("应得到 GPT 事实");
+        };
+        assert!(matches!(
+            state,
+            GptState::NeedsRepair {
+                cause: HeaderIssue::PrimaryUnreadable
+            }
+        ));
+        let live: Vec<_> = entries
+            .iter()
+            .filter(|entry| !entry.partition_type_guid.is_zero())
+            .collect();
+        assert_eq!(live.len(), view.partitions.len());
+        assert_eq!(live[0].starting_lba, view.partitions[0].first_lba);
+        assert_eq!(live[0].ending_lba, view.partitions[0].last_lba);
+    }
+
+    #[test]
+    fn capture_edit_collects_backup_facts_when_the_primary_array_location_overflows() {
+        let bytes = gpt_with_broken_primary_array_location();
+        let platform = FakePlatform::with_target(bytes).with_content_occupancy(Occupancy::Idle);
+        let request = Request::new(
+            TargetSpec::new("memory", Some(PartitionSelector::Number(1))),
+            Command::Delete {
+                partition: PartitionSelector::Number(1),
+            },
+        )
+        .with_sector_size(Some(SECTOR as u64))
+        .with_confirmation(true);
+        let snapshot = capture_edit(&platform, &request).expect("编辑采集应由备份副本成功");
+        let Some(TableFacts::Gpt { entries, .. }) = snapshot.facts else {
+            panic!("应得到 GPT 编辑事实");
+        };
+        let live = entries
+            .iter()
+            .filter(|entry| !entry.partition_type_guid.is_zero())
+            .count();
+        assert_eq!(live, 1);
+        let TableView::Gpt(view) = &snapshot.view else {
+            panic!("视图应为 GPT");
+        };
+        assert_eq!(live, view.partitions.len());
+    }
+
+    #[test]
+    fn capture_still_refuses_two_unusable_gpt_copies() {
+        let total = 4 << 20;
+        let mut bytes = gpt_with_broken_primary_array_location();
+        let backup_header = (total as usize) - SECTOR;
+        bytes[backup_header + 16] ^= 0xFF;
+        let platform = FakePlatform::with_target(bytes);
+        let handle = platform
+            .open_target_read_only(std::path::Path::new("memory"))
+            .expect("内存目标可打开");
+        assert!(
+            matches!(
+                table::observe(handle.as_ref(), Some(SECTOR as u64), None),
+                Ok(TableView::Damaged { .. })
+            ),
+            "双副本损坏必须仍观察为 Damaged"
+        );
+        assert!(
+            capture_gpt_view(handle.as_ref(), total, SECTOR as u64).is_err(),
+            "双副本损坏时采集必须拒绝"
+        );
+    }
 
     /// 现场采集的数组位置来自头字段：有效的规范 GPT 能被完整读出。
     #[test]
@@ -405,7 +601,7 @@ mod tests {
             .expect("内存目标可打开");
         let TableFacts::Gpt {
             header, entries, ..
-        } = capture_gpt_view(handle.as_ref(), total, sector_size, None).expect("应读出 GPT")
+        } = capture_gpt_view(handle.as_ref(), total, sector_size).expect("应读出 GPT")
         else {
             panic!("应得到 GPT 事实");
         };

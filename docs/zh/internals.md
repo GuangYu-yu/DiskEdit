@@ -219,4 +219,4 @@ loop 节点可能陈旧：占用判定优先用 `LOOP_GET_STATUS64` 返回的 `(
 | `--start` | LBA\|end\|align | 起始 LBA；仅 `add`、`move` 与 `copy` 接受。对 `add` 可省略（能容纳 SIZE 的第一个空洞）；`move` 与 `copy` 必须给出，也接受 `end`；`align` 只有 `move` 接受（从当前起点向上取整到下一个 1 MiB 边界）。`resize` 只改变末端——搬移是 `move` |
 | `--table` | gpt\|mbr | `new` 创建的分区表类型 |
 | `--type-guid` | GUID\|0xNN | `add` 必需：GPT 取类型 GUID 文本，MBR 取两位十六进制类型字节，没有默认值；省略时即使 `--dry-run` 也拒绝。用于 `set flag` 时，显式选择器随旗标修改类型，省略则保留现有类型 |
-| `--yes` | — | 写入前的确认闸门：`new`、`add`、`delete`、`move`、`copy`、`resize`、`mkfs`、`set`、`undo`、`replay` 与 `release` 要求给出，缺失时在解析阶段以退出码 2 退出；其他命令（`layout`、`records list/verify/show`、`check`）不接受 |
+| `--yes` | — | 写入前的确认闸门：`new`、`add`、`delete`、`move`、`copy`、`resize`、`mkfs`、`set`、`undo`、`replay` 与 `release` 要求给出，缺失时在解析阶段以退出码 2 退出；`add`/`resize` 的 `--dry-run` 形态不需要确认；其他命令（`layout`、`records list/verify/show`、`check`）不接受 |

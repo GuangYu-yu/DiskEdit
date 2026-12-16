@@ -655,7 +655,7 @@ pub fn add_mbr(
             limit: MBR_LBA_MAX,
         });
     }
-    reject_mbr_geometry(lba0, total_lba)?;
+    reject_mbr_geometry(lba0, Some(total_lba))?;
     let mut out = lba0.to_vec();
     let mut first_empty = None;
     for index in 0..4usize {
@@ -705,18 +705,9 @@ pub fn add_mbr(
 /// 在 LBA0 上清掉一条主分区记录。
 pub fn delete_mbr(lba0: &[u8], number: u32) -> Result<Vec<u8>, EditError> {
     primary_slot(number)?;
+    reject_mbr_geometry(lba0, None)?;
     let index = slot_index(number);
-    let record = mbr_record(lba0, index)?;
-    let current = record.part_type;
-    if current == 0 {
-        return Err(EditError::PartitionEmpty(number));
-    }
-    if current == TYPE_PROTECTIVE {
-        return Err(EditError::ProtectiveTypeByte);
-    }
-    if MBR_CONTAINER_TYPES.contains(&current) {
-        return Err(EditError::ContainerTypeByte(current));
-    }
+    require_live_mbr(lba0, number, index)?;
     let mut out = lba0.to_vec();
     let offset = MBR_ENTRY_BASE + index * MBR_ENTRY_BYTES;
     out[offset..offset + MBR_ENTRY_BYTES].fill(0);
@@ -726,15 +717,10 @@ pub fn delete_mbr(lba0: &[u8], number: u32) -> Result<Vec<u8>, EditError> {
 /// 改一条 MBR 记录的类型字节。
 pub fn set_mbr_type(lba0: &[u8], number: u32, os_type: u8) -> Result<Vec<u8>, EditError> {
     primary_slot(number)?;
+    reject_mbr_geometry(lba0, None)?;
     check_mbr_add_type(os_type)?;
     let index = slot_index(number);
-    let current = require_live_mbr(lba0, number, index)?;
-    if current == TYPE_PROTECTIVE {
-        return Err(EditError::ProtectiveTypeByte);
-    }
-    if MBR_CONTAINER_TYPES.contains(&current) {
-        return Err(EditError::ContainerTypeByte(current));
-    }
+    require_live_mbr(lba0, number, index)?;
     let mut out = lba0.to_vec();
     out[MBR_ENTRY_BASE + index * MBR_ENTRY_BYTES + 4] = os_type;
     Ok(out)
@@ -743,12 +729,9 @@ pub fn set_mbr_type(lba0: &[u8], number: u32, os_type: u8) -> Result<Vec<u8>, Ed
 /// 置位/清除 boot 标志；置位时清掉其他三条记录的同一字节。
 pub fn set_mbr_boot(lba0: &[u8], number: u32, on: bool) -> Result<Vec<u8>, EditError> {
     primary_slot(number)?;
+    reject_mbr_geometry(lba0, None)?;
     let index = slot_index(number);
-    let current = require_live_mbr(lba0, number, index)?;
-    // 扩展容器记录不是可引导分区：置 boot 只对主分区成立（参考 libfdisk 同口径拒绝）。
-    if MBR_CONTAINER_TYPES.contains(&current) {
-        return Err(EditError::ContainerTypeByte(current));
-    }
+    require_live_mbr(lba0, number, index)?;
     let mut out = lba0.to_vec();
     if on {
         for other in 0..4usize {
@@ -771,13 +754,7 @@ pub fn resize_mbr(
 ) -> Result<Vec<u8>, EditError> {
     primary_slot(number)?;
     let index = slot_index(number);
-    let current = require_live_mbr(lba0, number, index)?;
-    if MBR_CONTAINER_TYPES.contains(&current) {
-        return Err(EditError::ContainerTypeByte(current));
-    }
-    if current == TYPE_PROTECTIVE {
-        return Err(EditError::ProtectiveTypeByte);
-    }
+    require_live_mbr(lba0, number, index)?;
     if total_lba < 2 || start < 1 || start > end || end >= total_lba {
         return Err(EditError::OutOfRange {
             start,
@@ -793,7 +770,7 @@ pub fn resize_mbr(
             limit: MBR_LBA_MAX,
         });
     }
-    reject_mbr_geometry(lba0, total_lba)?;
+    reject_mbr_geometry(lba0, Some(total_lba))?;
     // 邻接自守（与 add_mbr 同判据）：其余槽位任一与新区间重叠即拒绝，且必须挡在
     // 返回新 LBA0 之前——决定层在写盘前只凭这里的结果放行。
     for other in 0..4usize {
@@ -823,6 +800,7 @@ pub fn resize_mbr(
 /// 切换 visible ↔ hidden 类型码；已在目标态时返回 `None`。
 pub fn set_mbr_hidden(lba0: &[u8], number: u32, on: bool) -> Result<Option<Vec<u8>>, EditError> {
     primary_slot(number)?;
+    reject_mbr_geometry(lba0, None)?;
     let index = slot_index(number);
     let current = require_live_mbr(lba0, number, index)?;
     if MBR_HIDDEN_PAIRS.iter().any(|&(visible, hidden)| {
@@ -848,7 +826,7 @@ pub fn set_mbr_hidden(lba0: &[u8], number: u32, on: bool) -> Result<Option<Vec<u
 /// 容器的半开区间 `[start, start + size)` 内，因此无需把扩展容器之后的盘尾
 /// 一并划为已用。
 pub fn mbr_used_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, EditError> {
-    reject_mbr_geometry(lba0, total_lba)?;
+    reject_mbr_geometry(lba0, Some(total_lba))?;
     let mut used = Vec::new();
     for index in 0..4usize {
         let record = mbr_record(lba0, index)?;
@@ -865,7 +843,7 @@ pub fn mbr_used_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, E
 /// 能进入 `last_usable` 的损伤核对；其盘内部分只在重叠避让视图中保留。
 /// 在用记录的越界仍由 [`crate::table::mbr::primary::validate_entries`] 严格拒绝。
 pub fn mbr_live_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, EditError> {
-    reject_mbr_geometry(lba0, total_lba)?;
+    reject_mbr_geometry(lba0, Some(total_lba))?;
     let mut live = Vec::new();
     for index in 0..4usize {
         let record = mbr_record(lba0, index)?;
@@ -877,14 +855,25 @@ pub fn mbr_live_ranges(lba0: &[u8], total_lba: u64) -> Result<Vec<(u64, u64)>, E
 }
 
 /// 写准入与占用读取共用的主 MBR 几何闸；解析层的纯 `parse` 仍只负责字节解码。
-fn reject_mbr_geometry(lba0: &[u8], total_lba: u64) -> Result<(), EditError> {
+///
+/// `total_lba` 未知（只改单字段的入口没有容器总扇区数）时跳过越容器边界判定，
+/// 但仍拒绝条目间的重叠、零长度、地址空间溢出与超出 32 位 LBA 的区间。
+fn reject_mbr_geometry(lba0: &[u8], total_lba: Option<u64>) -> Result<(), EditError> {
     let mut entries = [MbrEntry::default(); 4];
     for (index, entry) in entries.iter_mut().enumerate() {
         *entry = mbr_record(lba0, index)?;
     }
-    crate::table::mbr::primary::validate_entries(&entries, Some(total_lba)).map_err(|error| {
+    for entry in entries.iter().filter(|entry| !entry.is_empty()) {
+        let end = u64::from(entry.start_lba) + u64::from(entry.size_lba);
+        if end > u64::from(u32::MAX) + 1 {
+            return Err(EditError::UnusableTable(
+                "an MBR entry exceeds the 32-bit LBA address space",
+            ));
+        }
+    }
+    crate::table::mbr::primary::validate_entries(&entries, total_lba).map_err(|error| {
         let why = if matches!(error, TableError::MbrInvalidEntry { .. }) {
-            "an MBR entry has a zero length or an overflowing LBA range"
+            "an MBR entry has a zero length or an overflowing LBA range; repair the damaged MBR geometry or clear the slot with external partitioning tools"
         } else if matches!(error, TableError::MbrBeyondContainer { .. }) {
             "an MBR entry extends beyond the container"
         } else if matches!(error, TableError::MbrOverlappingEntries { .. }) {
@@ -896,12 +885,15 @@ fn reject_mbr_geometry(lba0: &[u8], total_lba: u64) -> Result<(), EditError> {
     })
 }
 
-/// MBR 的 `:last`：末端最靠后的主分区，扩展容器除外。
+/// MBR 的 `:last`：末端最靠后的主分区，扩展容器与保护记录除外。
 pub fn mbr_last_live(lba0: &[u8]) -> Result<Option<u32>, EditError> {
     let mut best: Option<(u64, u32)> = None;
     for index in 0..4usize {
         let record = mbr_record(lba0, index)?;
-        if record.is_empty() || MBR_CONTAINER_TYPES.contains(&record.part_type) {
+        if record.is_empty()
+            || record.part_type == TYPE_PROTECTIVE
+            || MBR_CONTAINER_TYPES.contains(&record.part_type)
+        {
             continue;
         }
         let end = u64::from(record.start_lba)
@@ -953,6 +945,12 @@ fn require_live_mbr(lba0: &[u8], number: u32, index: usize) -> Result<u8, EditEr
         return Err(EditError::UnusableTable(
             "the entry has a type byte but zero sectors; repair the damaged MBR geometry or clear the slot with external partitioning tools",
         ));
+    }
+    if record.part_type == TYPE_PROTECTIVE {
+        return Err(EditError::ProtectiveTypeByte);
+    }
+    if MBR_CONTAINER_TYPES.contains(&record.part_type) {
+        return Err(EditError::ContainerTypeByte(record.part_type));
     }
     Ok(record.part_type)
 }
@@ -1362,10 +1360,83 @@ mod tests {
 
     #[test]
     fn mbr_boot_flag_moves_between_slots() {
-        let lba0 = mbr_bytes(&[(0x83, 2048, 1024), (0x83, 4096, 1024)]);
-        let with_boot = set_mbr_boot(&lba0, 2, true).expect("应可置位");
+        let mut lba0 = mbr_bytes(&[(0x83, 2048, 1024), (0x83, 4096, 1024), (0x83, 6144, 1024)]);
+        lba0[MBR_ENTRY_BASE] = 0x80;
+        lba0[MBR_ENTRY_BASE + MBR_ENTRY_BYTES] = 0x80;
+        let with_boot = set_mbr_boot(&lba0, 3, true).expect("应可置位");
         assert_eq!(with_boot[MBR_ENTRY_BASE], 0);
-        assert_eq!(with_boot[MBR_ENTRY_BASE + 16], 0x80);
+        assert_eq!(with_boot[MBR_ENTRY_BASE + MBR_ENTRY_BYTES], 0);
+        assert_eq!(with_boot[MBR_ENTRY_BASE + 2 * MBR_ENTRY_BYTES], 0x80);
+    }
+
+    #[test]
+    fn protective_record_is_not_an_editable_boot_or_hidden_target() {
+        let mut lba0 = mbr_bytes(&[(TYPE_PROTECTIVE, 1, 100), (0x83, 200, 20)]);
+        lba0[MBR_ENTRY_BASE] = 0x80;
+        let original = lba0.clone();
+        assert_eq!(
+            set_mbr_boot(&lba0, 1, true),
+            Err(EditError::ProtectiveTypeByte)
+        );
+        assert_eq!(
+            set_mbr_boot(&lba0, 1, false),
+            Err(EditError::ProtectiveTypeByte)
+        );
+        assert_eq!(
+            set_mbr_hidden(&lba0, 1, true),
+            Err(EditError::ProtectiveTypeByte)
+        );
+        assert_eq!(lba0, original);
+    }
+
+    #[test]
+    fn mbr_last_live_skips_protective_record() {
+        let mixed = mbr_bytes(&[(TYPE_PROTECTIVE, 1, 1000), (0x83, 2000, 100)]);
+        assert_eq!(mbr_last_live(&mixed), Ok(Some(2)));
+        let only_protective = mbr_bytes(&[(TYPE_PROTECTIVE, 1, 1000)]);
+        assert_eq!(mbr_last_live(&only_protective), Ok(None));
+    }
+
+    #[test]
+    fn damaged_mbr_geometry_blocks_single_field_edits() {
+        let cases: Vec<(Vec<u8>, u32)> = vec![
+            // 目标槽 3 正常，前两条重叠。
+            (
+                mbr_bytes(&[(0x83, 100, 20), (0x83, 110, 20), (0x83, 400, 10)]),
+                3,
+            ),
+            // 目标槽 2 正常，槽 1 零长度。
+            (mbr_bytes(&[(0x83, 100, 0), (0x83, 400, 10)]), 2),
+            // 目标槽 2 正常，槽 1 越过 32 位 LBA 地址空间。
+            (mbr_bytes(&[(0x83, u32::MAX - 4, 16), (0x83, 400, 10)]), 2),
+        ];
+        for (lba0, number) in cases {
+            assert!(
+                matches!(delete_mbr(&lba0, number), Err(EditError::UnusableTable(_))),
+                "delete_mbr 应拒绝几何损伤的表"
+            );
+            assert!(
+                matches!(
+                    set_mbr_type(&lba0, number, 0x83),
+                    Err(EditError::UnusableTable(_))
+                ),
+                "set_mbr_type 应拒绝几何损伤的表"
+            );
+            assert!(
+                matches!(
+                    set_mbr_boot(&lba0, number, true),
+                    Err(EditError::UnusableTable(_))
+                ),
+                "set_mbr_boot 应拒绝几何损伤的表"
+            );
+            assert!(
+                matches!(
+                    set_mbr_hidden(&lba0, number, true),
+                    Err(EditError::UnusableTable(_))
+                ),
+                "set_mbr_hidden 应拒绝几何损伤的表"
+            );
+        }
     }
 
     #[test]

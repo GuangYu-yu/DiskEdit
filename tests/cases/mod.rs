@@ -960,9 +960,9 @@ pub const CASES: &[Case] = &[
             "off",
             "--yes",
         ],
-        exit: 3,
+        exit: 2,
         stdout: "",
-        stderr: "refused:",
+        stderr: "takes no state argument",
     },
     Case {
         name: "set name refuses an empty value",

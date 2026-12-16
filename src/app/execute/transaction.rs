@@ -193,6 +193,8 @@ pub struct RecordSession<'a> {
     body: Option<RecordBody>,
     /// 当前记录的完整帧序列。
     frames: Vec<Frame>,
+    /// 最近一次写入或读到的记录字节；删除记录前据此回读比对。
+    written: Option<Vec<u8>>,
     registered: bool,
     /// 记录由本会话新建；续跑读到的记录为假，不能被当成"本次尚未开始"的证据。
     fresh: bool,
@@ -269,6 +271,7 @@ impl<'a> RecordSession<'a> {
         let mut pending_irreversible = Vec::new();
         let mut body = None;
         let mut frames = Vec::new();
+        let mut written = None;
         let mut fresh = true;
         let mut completed_irreversible = false;
         if let Some(bytes) =
@@ -277,6 +280,7 @@ impl<'a> RecordSession<'a> {
         {
             let decoded =
                 record::decode(&bytes).map_err(|error| ExecError::Record(error.to_string()))?;
+            written = Some(bytes);
             // 记录目录按身份派生，但记录内容仍要自证归属：末帧未终结只说明"没做完"，
             // 不说明它是本目标的记录。指向别的载体时拒绝，不能把它当作本目标的原像。
             if !decoded.body.target.matches(identity) {
@@ -381,6 +385,7 @@ impl<'a> RecordSession<'a> {
             current_intent: None,
             body,
             frames,
+            written,
             registered: false,
             fresh,
             completed_irreversible,
@@ -663,9 +668,11 @@ impl<'a> RecordSession<'a> {
         if !self.fresh || !self.registered {
             return Ok(());
         }
-        self.platform
-            .remove_record(&self.file)
-            .map_err(ExecError::from)?;
+        let expected = self.written.as_deref().ok_or_else(|| {
+            ExecError::Record("no record bytes were written for this session".to_owned())
+        })?;
+        super::undo::remove_record_if_matches(self.platform, &self.file, expected)?;
+        self.written = None;
         self.registered = false;
         self.pending = None;
         self.pending_intent = None;
@@ -715,12 +722,14 @@ impl<'a> RecordSession<'a> {
         Ok(())
     }
 
-    fn persist(&self, body: &RecordBody, frames: &[Frame]) -> Result<(), ExecError> {
+    fn persist(&mut self, body: &RecordBody, frames: &[Frame]) -> Result<(), ExecError> {
         let encoded =
             record::encode(body, frames).map_err(|error| ExecError::Record(error.to_string()))?;
         self.platform
             .write_record(&self.file, &encoded)
-            .map_err(ExecError::from)
+            .map_err(ExecError::from)?;
+        self.written = Some(encoded);
+        Ok(())
     }
 
     /// 本步原像已落盘，可以写目标字节。
@@ -759,9 +768,17 @@ impl<'a> RecordSession<'a> {
         if let Err(error) = self.record_frame(FrameKind::Committed, true, false, Vec::new()) {
             return Commit::Unfinished(error);
         }
-        match self.platform.remove_record(&self.file) {
-            Ok(()) => Commit::Clean,
-            Err(error) => Commit::RecordLeft(ExecError::from(error)),
+        let Some(expected) = self.written.as_deref() else {
+            return Commit::RecordLeft(ExecError::Record(
+                "no record bytes were written for this session".to_owned(),
+            ));
+        };
+        match super::undo::remove_record_if_matches(self.platform, &self.file, expected) {
+            Ok(()) => {
+                self.written = None;
+                Commit::Clean
+            }
+            Err(error) => Commit::RecordLeft(error),
         }
     }
 

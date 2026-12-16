@@ -9,7 +9,7 @@ use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::{Probe, ResizeRequest, SizeSpec};
 
 use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
-use super::super::super::report_value::{Report, ResizePreview};
+use super::super::super::report_value::ResizePreview;
 use super::super::super::{Decision, PartitionUsageFacts, Refusal};
 
 use super::filesystem::FsGeometry;
@@ -379,20 +379,6 @@ pub(super) fn pv_online_decide(
         Ok(None) => return refuse("the online PV chain produced no step"),
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    if resize.dry_run {
-        return super::super::super::report_value::decision(
-            Report::Resize(ResizePreview {
-                partition: number,
-                start_lba: start,
-                old_end_lba: old_end,
-                new_end_lba: new_end,
-                sector_size: sector,
-                filesystem: Some(partition.content),
-                grow: true,
-            }),
-            vec![Step::new(StepKind::Inspect, Vec::new())],
-        );
-    }
     let mut segments = match table.resized(number, start, new_end, &[]) {
         Ok(segments) => segments,
         Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
@@ -418,9 +404,20 @@ pub(super) fn pv_online_decide(
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    let preview = ResizePreview {
+        partition: number,
+        start_lba: start,
+        old_end_lba: old_end,
+        new_end_lba: new_end,
+        sector_size: sector,
+        filesystem: Some(partition.content),
+        grow: true,
+    };
     finish(
         snapshot,
+        resize,
         plan,
+        preview,
         format!(
             "resized LVM2 PV partition #{number} online to LBA {start}..{new_end} (verify with: diskedit layout {})",
             snapshot.target.display

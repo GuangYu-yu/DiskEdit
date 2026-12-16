@@ -39,12 +39,13 @@ pub enum TableFormat {
 
 /// 目标后缀 `:N` 与 `:last` 的解析结果。
 ///
-/// `:last` 的选择发生在判定层：解析器只保留用户的选择，不猜目标上的分区数。
+/// 解析器只保留用户的选择，不猜目标上的分区数；采集与判定都经
+/// `TableView::resolve_selector` 落到同一个分区。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionSelector {
     /// 明确的分区号，1 起。
     Number(u32),
-    /// 目标上的最后一个分区。
+    /// 末端 LBA 最靠后的可操作分区：GPT 为已定义条目，MBR 为 1..=4 主槽中非扩展容器的记录。
     Last,
 }
 

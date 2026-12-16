@@ -13,7 +13,9 @@ use crate::app::recovery::ONLINE_FS_INTENT_PREFIX;
 use std::path::Path;
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::fs::{ContentKind, FsKind, Program, online_grow, online_shrink, profile};
+use diskedit_core::fs::{
+    ContentKind, FsKind, Program, catalog, online_grow, online_shrink, profile,
+};
 
 use super::verify::{SizeDirection, verify_size};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
@@ -160,7 +162,7 @@ pub(crate) fn execute_online_step(
     let result = if native {
         run_online_native(platform, &online, program, &args)
     } else {
-        run_online_carrier(platform, &online)
+        run_online_carrier(platform, &online, plan.identity(), total_bytes)
     };
     match result {
         Ok(()) => {
@@ -461,8 +463,10 @@ pub(super) fn verify_online_size(
 pub(super) fn run_online_carrier(
     platform: &dyn Platform,
     online: &Online<'_>,
+    planned_identity: Fingerprint,
+    known_len: u64,
 ) -> Result<(), (ExecError, bool)> {
-    use crate::platform::{OnlineRequest, PlatformError};
+    use crate::platform::PlatformError;
     if online.shrink {
         return Err((
             ExecError::Unsupported(
@@ -485,7 +489,29 @@ pub(super) fn run_online_carrier(
         ));
     };
     let sector_size = target_sector_size(platform, online.disk).map_err(|error| (error, false))?;
-    let request = OnlineRequest {
+    let request = online_carrier_request(online, planned_identity, known_len, sector_size);
+    match carrier.online_grow(&request) {
+        Ok(report) => match check_online_report(online.filesystem, online.bytes, &report) {
+            Ok(()) => Ok(()),
+            Err(why) => Err((ExecError::Postcondition(why), true)),
+        },
+        Err(PlatformError::NotSupported(why)) => Err((ExecError::Unsupported(why), false)),
+        Err(error @ PlatformError::CarrierNotStarted(_)) => {
+            Err((ExecError::Platform(error), false))
+        }
+        // 来宾已经启动过：目标可能已被改动，按"已写、待恢复"报告。
+        Err(error) => Err((ExecError::Postcondition(error.to_string()), true)),
+    }
+}
+
+/// 宿主→载体的在线扩容请求：携带计划身份与已知长度，供载体重开路径时核验。
+fn online_carrier_request(
+    online: &Online<'_>,
+    planned_identity: Fingerprint,
+    known_len: u64,
+    sector_size: u64,
+) -> crate::platform::OnlineRequest {
+    crate::platform::OnlineRequest {
         mount_point: online.mount_point.to_path_buf(),
         device: online.device.to_path_buf(),
         disk: online.disk.to_path_buf(),
@@ -493,42 +519,390 @@ pub(super) fn run_online_carrier(
         filesystem: online.filesystem,
         bytes: online.bytes,
         sector_size,
-    };
-    match carrier.online_grow(&request) {
-        Ok(report) => match (report.blocks, report.block_size) {
-            (Some(blocks), Some(block_size)) => {
-                let total = blocks.saturating_mul(block_size);
-                if total > online.bytes || online.bytes - total >= block_size {
-                    return Err((
-                        ExecError::Postcondition(format!(
-                            "the guest reports a {total}-byte filesystem, not the expected {} bytes",
-                            online.bytes
-                        )),
-                        true,
-                    ));
-                }
-                Ok(())
-            }
-            _ => Err((
-                ExecError::Postcondition(
-                    "the guest gave no filesystem geometry after the online grow".to_owned(),
-                ),
-                true,
-            )),
-        },
-        Err(PlatformError::NotSupported(why)) => Err((ExecError::Unsupported(why), false)),
-        // 来宾已经启动过：目标可能已被改动，按"已写、待恢复"报告。
-        Err(error) => Err((ExecError::Postcondition(error.to_string()), true)),
+        planned_identity,
+        known_len,
     }
+}
+
+/// 载体回执的几何是否足以证明扩容到位。
+///
+/// 档案登记了只读尺寸探针的族必须给出完整几何并核对到目标字节数；没有探针的族
+/// 在工具成功后允许 `(None, None)`，给出几何时同样核对；只给一侧或数值对不上
+/// 都按失败处理。
+fn check_online_report(
+    filesystem: FsKind,
+    expected: u64,
+    report: &crate::platform::OnlineReport,
+) -> Result<(), String> {
+    let geometry = match (report.blocks, report.block_size) {
+        (Some(blocks), Some(block_size)) => Some((blocks, block_size)),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "the guest gave an incomplete filesystem geometry after the online grow".to_owned(),
+            );
+        }
+    };
+    let has_probe = catalog::profile(ContentKind::Filesystem(filesystem))
+        .size_readback
+        .probe()
+        .is_some();
+    match geometry {
+        None if has_probe => {
+            Err("the guest gave no filesystem geometry after the online grow".to_owned())
+        }
+        None => Ok(()),
+        Some((blocks, block_size)) => check_online_geometry(expected, blocks, block_size),
+    }
+}
+
+fn check_online_geometry(expected: u64, blocks: u64, block_size: u64) -> Result<(), String> {
+    let total = blocks.saturating_mul(block_size);
+    if total > expected || expected - total >= block_size {
+        return Err(format!(
+            "the guest reports a {total}-byte filesystem, not the expected {expected} bytes"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, online_grow, profile};
 
     use super::*;
+    use crate::platform::PlatformError;
+
+    mod carrier_stub {
+        use std::path::{Path, PathBuf};
+        use std::time::Duration;
+
+        use diskedit_core::fingerprint::Fingerprint;
+        use diskedit_core::fs::Program;
+
+        use crate::platform::{
+            Carrier, DeviceMatch, HostEnvironment, LoopBinding, MountControl, MountFacts,
+            Occupancy, OccupancyProbe, OnlineReport, OnlineRequest, PartitionMount, Platform,
+            PlatformError, PlatformResult, PlatformRole, RecordEntry, RecordListing, RecordStore,
+            StateLock, TargetHandle, TargetIo, TargetKind, ToolRun, ToolRunner,
+        };
+
+        fn unsupported<T>() -> PlatformResult<T> {
+            Err(PlatformError::not_supported("stub platform"))
+        }
+
+        struct StubTarget;
+
+        impl TargetHandle for StubTarget {
+            fn path(&self) -> &Path {
+                Path::new("disk0")
+            }
+
+            fn len(&self) -> u64 {
+                64 << 20
+            }
+
+            fn kind(&self) -> TargetKind {
+                TargetKind::File
+            }
+
+            fn raw_fd(&self) -> Option<i32> {
+                None
+            }
+
+            fn sector_size(&self) -> Option<u64> {
+                Some(512)
+            }
+
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {
+                Ok(0)
+            }
+
+            fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+                unsupported()
+            }
+
+            fn barrier(&mut self) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn refresh_partitions(&mut self) -> PlatformResult<()> {
+                Ok(())
+            }
+        }
+
+        struct NotStartedCarrier;
+
+        impl Carrier for NotStartedCarrier {
+            fn online_grow(&self, _request: &OnlineRequest) -> PlatformResult<OnlineReport> {
+                Err(PlatformError::carrier_not_started(
+                    "the reopened target is not the object the plan was made for; no guest write was started",
+                ))
+            }
+        }
+
+        pub(super) struct CarrierErrorPlatform;
+
+        impl PlatformRole for CarrierErrorPlatform {}
+
+        impl RecordStore for CarrierErrorPlatform {
+            fn state_root(&self) -> Option<PathBuf> {
+                None
+            }
+
+            fn is_directory(&self, _path: &Path) -> bool {
+                false
+            }
+
+            fn list_record_entries(
+                &self,
+                _root: &Path,
+                _name: &str,
+            ) -> PlatformResult<RecordListing> {
+                unsupported()
+            }
+
+            fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
+                unsupported()
+            }
+
+            fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+                unsupported()
+            }
+
+            fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
+                unsupported()
+            }
+
+            fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
+                unsupported()
+            }
+
+            fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+                unsupported()
+            }
+        }
+
+        impl ToolRunner for CarrierErrorPlatform {
+            fn run(
+                &self,
+                _program: Program,
+                _args: &[String],
+                _deadline: Duration,
+            ) -> PlatformResult<ToolRun> {
+                unsupported()
+            }
+
+            fn check_arguments(&self, _program: Program) -> &'static [&'static str] {
+                &[]
+            }
+
+            fn tool_available(&self, _program: Program) -> bool {
+                false
+            }
+
+            fn tool_name(&self, _program: Program) -> &'static str {
+                "unavailable"
+            }
+
+            fn entropy(&self, _len: usize) -> PlatformResult<Vec<u8>> {
+                unsupported()
+            }
+        }
+
+        impl TargetIo for CarrierErrorPlatform {
+            fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                unsupported()
+            }
+
+            fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                Ok(Box::new(StubTarget))
+            }
+
+            fn open_target_direct(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                unsupported()
+            }
+
+            fn path_kind(&self, _path: &Path) -> TargetKind {
+                TargetKind::File
+            }
+
+            fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
+                Ok(false)
+            }
+
+            fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+                unsupported()
+            }
+
+            fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
+                DeviceMatch::Unknown("stub".to_owned())
+            }
+        }
+
+        impl OccupancyProbe for CarrierErrorPlatform {
+            fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
+                unsupported()
+            }
+
+            fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
+                Ok(None)
+            }
+
+            fn content_occupancy_at(
+                &self,
+                _path: &Path,
+                _offset: u64,
+            ) -> PlatformResult<Occupancy> {
+                unsupported()
+            }
+        }
+
+        impl MountControl for CarrierErrorPlatform {
+            fn filesystem_ready(&self, _path: &Path) -> bool {
+                false
+            }
+
+            fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
+                unsupported()
+            }
+
+            fn verify_online_mount_device(
+                &self,
+                _facts: &MountFacts,
+                _disk_rdev: Option<u64>,
+            ) -> PlatformResult<()> {
+                unsupported()
+            }
+
+            fn partition_mount(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+            ) -> PlatformResult<PartitionMount> {
+                unsupported()
+            }
+
+            fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+                unsupported()
+            }
+
+            fn resize_partition_live(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+                _start_bytes: u64,
+                _len_bytes: u64,
+                _expected: Fingerprint,
+            ) -> PlatformResult<()> {
+                unsupported()
+            }
+
+            fn kernel_partition(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+            ) -> PlatformResult<Option<(u64, u64)>> {
+                unsupported()
+            }
+
+            fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+                unsupported()
+            }
+
+            fn bind_loop(
+                &self,
+                _path: &Path,
+                _offset: u64,
+                _len: u64,
+            ) -> PlatformResult<LoopBinding> {
+                unsupported()
+            }
+
+            fn verify_loop_binding(
+                &self,
+                _binding: &LoopBinding,
+                _target: &Path,
+                _expected_target: Fingerprint,
+                _offset: u64,
+                _len: u64,
+            ) -> PlatformResult<()> {
+                unsupported()
+            }
+
+            fn open_verified_partition(
+                &self,
+                _disk: &Path,
+                _expected_disk_rdev: Option<u64>,
+                _partition: u32,
+                _start: u64,
+                _len: u64,
+            ) -> PlatformResult<PathBuf> {
+                unsupported()
+            }
+
+            fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+                unsupported()
+            }
+        }
+
+        impl HostEnvironment for CarrierErrorPlatform {
+            fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
+                Ok(Some(Box::new(NotStartedCarrier)))
+            }
+
+            fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
+                unsupported()
+            }
+        }
+
+        impl Platform for CarrierErrorPlatform {}
+    }
+
+    #[test]
+    fn a_carrier_rejection_before_guest_start_is_not_a_written_target() {
+        use crate::app::execute::{ExecutionState, FailureKind};
+
+        let platform = carrier_stub::CarrierErrorPlatform;
+        let online = online_step_facts(FsKind::Ext, false);
+        let identity = Fingerprint::strong([0x42; 32]);
+        let (error, started) = run_online_carrier(&platform, &online, identity, 64 << 20)
+            .expect_err("载体启动前拒绝必须返回错误");
+        assert!(!started, "载体启动前核验失败不得视为来宾已写目标");
+        let ExecError::Platform(PlatformError::CarrierNotStarted(why)) = &error else {
+            panic!("应为 Platform(CarrierNotStarted): {error:?}");
+        };
+        assert!(why.contains("no guest write was started"), "{why}");
+
+        let outcome = crate::app::execute::failure(error, started);
+        assert_eq!(
+            outcome.state(),
+            ExecutionState::Unwritten,
+            "启动前拒绝应撤回未启动记录并按未写报告：{outcome:?}"
+        );
+        assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
+        assert!(
+            outcome
+                .reason()
+                .is_some_and(|reason| reason.contains("no guest write was started")),
+            "{:?}",
+            outcome.reason()
+        );
+    }
 
     /// 一个在线步骤的现场事实；路径都是常量，生命周期足够跑完用例。
     fn online_step_facts(filesystem: FsKind, shrink: bool) -> Online<'static> {
@@ -626,5 +1000,106 @@ mod tests {
                 "{filesystem:?} 的拒绝理由过短"
             );
         }
+    }
+
+    #[test]
+    fn the_carrier_request_carries_the_planned_identity_and_known_length() {
+        let facts = online_step_facts(FsKind::Ext, false);
+        let identity = Fingerprint::strong([0x42; 32]);
+        let request = online_carrier_request(&facts, identity, 64 << 20, 4096);
+
+        assert_eq!(request.mount_point, PathBuf::from("/mnt"));
+        assert_eq!(request.device, PathBuf::from("dev0"));
+        assert_eq!(request.disk, PathBuf::from("disk0"));
+        assert_eq!(request.partition, 1);
+        assert_eq!(request.filesystem, FsKind::Ext);
+        assert_eq!(request.bytes, 64 << 20);
+        assert_eq!(request.sector_size, 4096);
+        assert!(request.planned_identity.matches(identity));
+        assert_eq!(request.planned_identity.bytes(), identity.bytes());
+        assert_eq!(request.known_len, 64 << 20);
+
+        // 编译期构造断言：载体入口请求必须同时携带计划身份与已知长度。
+        let literal = crate::platform::OnlineRequest {
+            mount_point: PathBuf::from("/mnt"),
+            device: PathBuf::from("dev0"),
+            disk: PathBuf::from("disk0"),
+            partition: 1,
+            filesystem: FsKind::Ext,
+            bytes: 64 << 20,
+            sector_size: 4096,
+            planned_identity: identity,
+            known_len: 64 << 20,
+        };
+        assert_eq!(literal, request);
+    }
+
+    #[test]
+    fn carrier_geometry_is_checked_exhaustively_by_filesystem_family() {
+        let expected = 64 << 20u64;
+        let block_size = 4096u64;
+        let report = |blocks: Option<u64>, block_size: Option<u64>| crate::platform::OnlineReport {
+            blocks,
+            block_size,
+        };
+        let full = report(Some(expected / block_size), Some(block_size));
+        let absent = report(None, None);
+        let too_large = report(Some(expected / block_size + 1), Some(block_size));
+        let too_small = report(Some(expected / block_size - 1), Some(block_size));
+        let only_blocks = report(Some(expected / block_size), None);
+        let only_size = report(None, Some(block_size));
+
+        for filesystem in FsKind::ALL {
+            assert_eq!(
+                check_online_report(filesystem, expected, &full),
+                Ok(()),
+                "{filesystem:?} 的完整几何应通过"
+            );
+            for (name, wrong) in [
+                ("too large", &too_large),
+                ("too small", &too_small),
+                ("only blocks", &only_blocks),
+                ("only block size", &only_size),
+            ] {
+                assert!(
+                    check_online_report(filesystem, expected, wrong).is_err(),
+                    "{filesystem:?} 的 {name} 几何必须失败"
+                );
+            }
+            let requires_geometry = catalog::profile(ContentKind::Filesystem(filesystem))
+                .size_readback
+                .probe()
+                .is_some();
+            let missing = check_online_report(filesystem, expected, &absent);
+            if requires_geometry {
+                let why = missing.expect_err("登记了只读尺寸探针的族缺几何必须失败");
+                assert!(
+                    why.contains("no filesystem geometry"),
+                    "{filesystem:?}: {why}"
+                );
+            } else {
+                assert_eq!(
+                    missing,
+                    Ok(()),
+                    "{filesystem:?} 无只读尺寸探针时无几何回读应判成功"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_tolerance_accepts_only_a_partial_final_block_shortfall() {
+        let expected = 3 * 4096 + 2048;
+        let report = |blocks: u64| crate::platform::OnlineReport {
+            blocks: Some(blocks),
+            block_size: Some(4096),
+        };
+
+        assert_eq!(
+            check_online_report(FsKind::Ext, expected, &report(3)),
+            Ok(())
+        );
+        assert!(check_online_report(FsKind::Ext, expected, &report(2)).is_err());
+        assert!(check_online_report(FsKind::Ext, expected, &report(4)).is_err());
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod attrs;
 pub mod catalog;
+pub mod geometry;
 pub mod profile;
 pub mod program;
 
@@ -13,6 +14,9 @@ pub use catalog::{
     ShrinkFloor, ShrinkPrecondition, SizeParse, SizeReadback, Step, Support, UMOUNT_STEP,
     UuidParse, UuidRead, UuidWrite, Verb, lvm_observation_programs, mkfs_invocation, online_grow,
     online_shrink, profile,
+};
+pub use geometry::{
+    ext_geometry, leading_field, ntfs_cluster_size, ntfs_current_size, probe_geometry, xfs_geometry,
 };
 pub use profile::{ContentKind, FsKind, MkfsKind};
 pub use program::{Access, Determinism, LvmArgumentError, LvmPositional, Program, ProgramKind};

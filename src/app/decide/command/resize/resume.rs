@@ -24,6 +24,28 @@ pub(super) enum ContentStage {
     Unverifiable,
 }
 
+/// 内容尺寸相对请求目标的三态关系；FS 与 PV 共用这一判据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentRelation {
+    Below,
+    At,
+    Above,
+}
+
+/// 唯一的内容尺寸关系谓词。
+///
+/// 超过目标边界是无容差的 `Above`；未超过且距目标不足一个分配单位（FS 为块/簇，
+/// PV 为 extent）为 `At`；其余为 `Below`。
+fn content_relation(bytes: u64, target: u64, unit: u64) -> ContentRelation {
+    if bytes > target {
+        ContentRelation::Above
+    } else if target - bytes < unit.max(1) {
+        ContentRelation::At
+    } else {
+        ContentRelation::Below
+    }
+}
+
 /// 纯判据：当前内容尺寸是否已经到达请求边界。
 pub(super) fn content_stage(
     content: Option<&Result<ContentSize, String>>,
@@ -34,13 +56,11 @@ pub(super) fn content_stage(
     };
     match observed {
         Ok(ContentSize::Filesystem { bytes, unit }) => {
-            if filesystem_reached(*bytes, *unit, target_bytes) {
-                ContentStage::Complete
-            } else if *bytes < target_bytes {
-                ContentStage::Missing
-            } else {
+            match content_relation(*bytes, target_bytes, *unit) {
+                ContentRelation::At => ContentStage::Complete,
+                ContentRelation::Below => ContentStage::Missing,
                 // 超过请求分区边界不是“多长了一点”：可能读错对象或外部改过。
-                ContentStage::Unverifiable
+                ContentRelation::Above => ContentStage::Unverifiable,
             }
         }
         Ok(ContentSize::Pv(current)) => pv_stage(current, target_bytes),
@@ -48,11 +68,11 @@ pub(super) fn content_stage(
     }
 }
 
-fn filesystem_reached(bytes: u64, unit: u64, target: u64) -> bool {
-    bytes <= target && target - bytes < unit.max(1)
-}
-
 /// PV 的数据区按 extent 分配；尾部元数据与对齐余量不要求 `pv_size == 分区字节数`。
+///
+/// 采集层 `capture_lvm` 以分区字节数绑定 loop 设备并读取 PV 报表，正常情形
+/// `pv_size <= 分区字节数`；该报表来自外部工具，越界值仍按 `Above` 判为不可证明，
+/// 不当作已完成。
 fn pv_stage(current: &LvmCurrent, target_bytes: u64) -> ContentStage {
     if current.pv_pe_count == 0 {
         return ContentStage::Unverifiable;
@@ -61,14 +81,14 @@ fn pv_stage(current: &LvmCurrent, target_bytes: u64) -> ContentStage {
     if extent == 0 {
         return ContentStage::Unverifiable;
     }
-    let available = current.pv_size;
-    if available >= target_bytes || target_bytes - available < extent {
-        ContentStage::Complete
-    } else if current.dev_size < target_bytes {
-        // 设备/内核视图尚未达到目标时，不能把“PV 比分区小”误判为只需 pvresize。
-        ContentStage::Unverifiable
-    } else {
-        ContentStage::Missing
+    match content_relation(current.pv_size, target_bytes, extent) {
+        ContentRelation::At => ContentStage::Complete,
+        ContentRelation::Above => ContentStage::Unverifiable,
+        ContentRelation::Below if current.dev_size < target_bytes => {
+            // 设备/内核视图尚未达到目标时，不能把“PV 比分区小”误判为只需 pvresize。
+            ContentStage::Unverifiable
+        }
+        ContentRelation::Below => ContentStage::Missing,
     }
 }
 
@@ -111,24 +131,35 @@ pub(super) fn kernel_view_is_current(
     Ok(true)
 }
 
-/// FS 已越过当前表边界时，任何扩缩计划都可能按旧几何再次改写它；交人工检查。
+/// 内容（FS 或 PV）已越过当前表边界时，任何扩缩计划都可能按旧几何再次改写它；
+/// 交人工检查。
 pub(super) fn filesystem_exceeds_current(
     snapshot: &ResizeSnapshot,
     current_bytes: u64,
 ) -> Option<Refusal> {
-    let Some(Ok(ContentSize::Filesystem { bytes, .. })) = snapshot.content_size.as_ref() else {
-        return None;
-    };
-    if *bytes <= current_bytes {
-        return None;
+    match snapshot.content_size.as_ref() {
+        Some(Ok(ContentSize::Filesystem { bytes, .. })) if *bytes > current_bytes => {
+            Some(Refusal::RecoveryRefused {
+                why: format!(
+                    "the partition table currently exposes {current_bytes} bytes, but the \
+                     filesystem still reports {bytes} bytes above that boundary; do not shrink \
+                     or grow it again from stale geometry — inspect the table and filesystem \
+                     manually"
+                ),
+            })
+        }
+        Some(Ok(ContentSize::Pv(current))) if current.pv_size > current_bytes => {
+            Some(Refusal::RecoveryRefused {
+                why: format!(
+                    "the partition table currently exposes {current_bytes} bytes, but the PV \
+                     still reports a pv_size of {} bytes above that boundary; do not shrink or \
+                     grow it again from stale geometry — inspect the table and PV manually",
+                    current.pv_size
+                ),
+            })
+        }
+        _ => None,
     }
-    Some(Refusal::RecoveryRefused {
-        why: format!(
-            "the partition table currently exposes {current_bytes} bytes, but the filesystem \
-             still reports {bytes} bytes above that boundary; do not shrink or grow it again \
-             from stale geometry — inspect the table and filesystem manually"
-        ),
-    })
 }
 
 /// 表事务还持有可回放原像时，必须先结清表写入，不能直接接管剩余内容阶段。
@@ -451,31 +482,20 @@ pub(super) fn grow_remaining(
     } else {
         vec![step]
     };
-    if resize.dry_run {
-        let preview_steps = steps.clone();
-        if let Err(refusal) =
-            super::write_content_resume_plan(snapshot, preview_steps, identity, snapshot.stamp)
-        {
-            return Decision::Refuse(refusal);
-        }
-        let old_end = geometry
-            .start_lba
-            .checked_add(geometry.new_bytes / geometry.sector)
-            .and_then(|sectors| sectors.checked_sub(1))
-            .unwrap_or(geometry.start_lba);
-        return super::super::super::report_value::decision(
-            crate::app::decide::Report::Resize(crate::app::decide::report_value::ResizePreview {
-                partition: geometry.number,
-                start_lba: geometry.start_lba,
-                old_end_lba: old_end,
-                new_end_lba: old_end,
-                sector_size: geometry.sector,
-                filesystem: snapshot.selected.as_ref().map(|p| p.content),
-                grow: true,
-            }),
-            vec![Step::new(crate::app::decide::StepKind::Inspect, Vec::new())],
-        );
-    }
+    let old_end = geometry
+        .start_lba
+        .checked_add(geometry.new_bytes / geometry.sector)
+        .and_then(|sectors| sectors.checked_sub(1))
+        .unwrap_or(geometry.start_lba);
+    let preview = crate::app::decide::report_value::ResizePreview {
+        partition: geometry.number,
+        start_lba: geometry.start_lba,
+        old_end_lba: old_end,
+        new_end_lba: old_end,
+        sector_size: geometry.sector,
+        filesystem: snapshot.selected.as_ref().map(|p| p.content),
+        grow: true,
+    };
     let plan = match super::write_content_resume_plan(snapshot, steps, identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
@@ -490,7 +510,7 @@ pub(super) fn grow_remaining(
     } else {
         note
     };
-    super::finish(snapshot, plan, note)
+    super::finish(snapshot, resize, plan, preview, note)
 }
 
 fn pv_online_held(snapshot: &ResizeSnapshot) -> bool {
@@ -589,6 +609,133 @@ mod tests {
         let mut invalid = current;
         invalid.pv_pe_count = 0;
         assert_eq!(pv_stage(&invalid, 2048 * 512), ContentStage::Unverifiable);
+    }
+
+    #[test]
+    fn pv_content_stage_matches_the_filesystem_above_below_at_relation() {
+        let target = 2048 * 512;
+        let at = LvmCurrent {
+            dev_size: target,
+            pv_size: target,
+            pv_pe_count: 2048,
+        };
+        assert_eq!(pv_stage(&at, target), ContentStage::Complete);
+        assert_eq!(
+            pv_stage(&at, target - 2048),
+            ContentStage::Unverifiable,
+            "PV 超出请求边界时不能当作已完成"
+        );
+
+        let within_extent = LvmCurrent {
+            dev_size: target,
+            pv_size: target - 256,
+            pv_pe_count: 2048,
+        };
+        assert_eq!(pv_stage(&within_extent, target), ContentStage::Complete);
+
+        let below = LvmCurrent {
+            dev_size: target,
+            pv_size: 1024 * 512,
+            pv_pe_count: 1024,
+        };
+        assert_eq!(pv_stage(&below, target), ContentStage::Missing);
+
+        let above = LvmCurrent {
+            dev_size: 3072 * 512,
+            pv_size: 3072 * 512,
+            pv_pe_count: 2048,
+        };
+        assert_eq!(
+            pv_stage(&above, target),
+            ContentStage::Unverifiable,
+            "PV 的 pv_size 大于目标时必须按不可证明拒绝，不能落 Complete"
+        );
+        assert_eq!(
+            content_stage(Some(&Ok(ContentSize::Pv(above))), target),
+            ContentStage::Unverifiable
+        );
+        assert_eq!(
+            content_stage(Some(&Ok(ContentSize::Pv(below))), target),
+            ContentStage::Missing
+        );
+        assert_eq!(
+            content_stage(Some(&Ok(ContentSize::Pv(at))), target),
+            ContentStage::Complete
+        );
+    }
+
+    fn stage_snapshot(content: Option<Result<ContentSize, String>>) -> ResizeSnapshot {
+        ResizeSnapshot {
+            target: crate::app::observe::TargetFacts {
+                display: "disk.img".to_owned(),
+                path: std::path::PathBuf::from("disk.img"),
+                bytes: 2048 * 512,
+                kind: crate::platform::TargetKind::File,
+                sector_size: 512,
+                identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
+                is_partition_node: Some(false),
+            },
+            occupancy: crate::platform::Occupancy::Idle,
+            record: crate::app::observe::records::RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            prior: PriorState::Absent,
+            view: crate::app::observe::table::TableView::Mbr(crate::app::observe::table::MbrView {
+                sector_size: 512,
+                partitions: Vec::new(),
+                damage: None,
+                stamp_regions: Vec::new(),
+            }),
+            facts: None,
+            whole_content: None,
+            stamp: [0; 32],
+            is_partition_node: false,
+            selector: None,
+            selected: None,
+            tools: Vec::new(),
+            lvm: None,
+            online: None,
+            kernel_partition: None,
+            content_size: content,
+            partition_usage: None,
+            table_partitions: crate::app::observe::Probe::Known(Vec::new()),
+            relocation_usage: Vec::new(),
+            min_bytes: None,
+        }
+    }
+
+    #[test]
+    fn filesystem_exceeds_current_also_refuses_a_pv_above_the_partition() {
+        let current_bytes = 2048 * 512;
+        let above = LvmCurrent {
+            dev_size: 3072 * 512,
+            pv_size: 3072 * 512,
+            pv_pe_count: 2048,
+        };
+        let snapshot = stage_snapshot(Some(Ok(ContentSize::Pv(above))));
+        let refusal = filesystem_exceeds_current(&snapshot, current_bytes)
+            .expect("pv_size 大于当前分区字节时必须拒绝");
+        let Refusal::RecoveryRefused { why } = refusal else {
+            panic!("应按恢复拒绝处理：{refusal:?}");
+        };
+        assert!(why.contains("PV"), "{why}");
+        assert!(why.contains("pv_size"), "{why}");
+
+        for pv_size in [current_bytes, current_bytes - 512] {
+            let snapshot = stage_snapshot(Some(Ok(ContentSize::Pv(LvmCurrent {
+                dev_size: current_bytes,
+                pv_size,
+                pv_pe_count: 2048,
+            }))));
+            assert!(
+                filesystem_exceeds_current(&snapshot, current_bytes).is_none(),
+                "pv_size {pv_size} 未越过当前分区边界，不应在这里拒绝"
+            );
+        }
     }
 
     fn remaining_step() -> Step {

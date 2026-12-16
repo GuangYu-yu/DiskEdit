@@ -8,7 +8,7 @@ use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::{Command, FilesystemSnapshot, Request, ResizeRequest, SizeSpec};
 
 use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
-use super::super::super::report_value::{Report, ResizePreview};
+use super::super::super::report_value::ResizePreview;
 use super::super::super::{Decision, Refusal};
 
 use super::table::{EndContext, editable, free_right, resolve_end, table_step};
@@ -354,20 +354,6 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(value) => value,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    if resize.dry_run {
-        return super::super::super::report_value::decision(
-            Report::Resize(ResizePreview {
-                partition: number,
-                start_lba: start,
-                old_end_lba: old_end,
-                new_end_lba: new_end,
-                sector_size: sector,
-                filesystem: Some(partition.content),
-                grow: !shrink,
-            }),
-            vec![Step::new(StepKind::Inspect, Vec::new())],
-        );
-    }
     let mut segments = match table.resized(number, start, new_end, &[]) {
         Ok(segments) => segments,
         Err(why) => return Decision::Refuse(Refusal::TableDamaged { why }),
@@ -425,9 +411,20 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    let preview = ResizePreview {
+        partition: number,
+        start_lba: start,
+        old_end_lba: old_end,
+        new_end_lba: new_end,
+        sector_size: sector,
+        filesystem: Some(partition.content),
+        grow: !shrink,
+    };
     finish(
         snapshot,
+        resize,
         plan,
+        preview,
         format!(
             "resized partition #{number} online to LBA {start}..{new_end} (verify with: diskedit layout {})",
             snapshot.target.display
@@ -483,6 +480,11 @@ pub fn decide_filesystem(snapshot: &FilesystemSnapshot, request: &Request) -> De
     if resize.no_fs {
         return Decision::Refuse(Refusal::TableEdit {
             why: "--fs-only and --no-fs are mutually exclusive".to_owned(),
+        });
+    }
+    if resize.dry_run {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "`resize --fs-only` does not accept --dry-run".to_owned(),
         });
     }
     if resize.partition.is_some() {
@@ -763,6 +765,14 @@ mod tests {
     }
 
     fn request(partition: Option<PartitionSelector>, no_fs: bool) -> Request {
+        request_with_dry_run(partition, no_fs, false)
+    }
+
+    fn request_with_dry_run(
+        partition: Option<PartitionSelector>,
+        no_fs: bool,
+        dry_run: bool,
+    ) -> Request {
         Request::new(
             TargetSpec::new("disk.img", partition),
             Command::Resize(ResizeRequest {
@@ -777,7 +787,7 @@ mod tests {
                 lv: None,
                 no_fs,
                 fs_only: true,
-                dry_run: false,
+                dry_run,
             }),
         )
     }
@@ -851,5 +861,31 @@ mod tests {
             plan.steps()[0].kind,
             StepKind::GrowFilesystem { partition: 1, .. }
         ));
+    }
+
+    #[test]
+    fn fs_only_rejects_dry_run_instead_of_planning_execution() {
+        let snapshot = snapshot(
+            ContentKind::Filesystem(FsKind::Ext),
+            vec![(Program::from_kind(ProgramKind::Resize2fs), true)],
+        );
+        let decision = decide_filesystem(
+            &snapshot,
+            &request_with_dry_run(Some(PartitionSelector::Number(1)), false, true),
+        );
+        let Decision::Refuse(Refusal::TableEdit { why }) = decision else {
+            panic!("--fs-only --dry-run 必须拒绝而不是产出执行计划");
+        };
+        assert!(
+            why.contains("`resize --fs-only` does not accept --dry-run"),
+            "{why}"
+        );
+
+        let Decision::Execute { .. } = decide_filesystem(
+            &snapshot,
+            &request_with_dry_run(Some(PartitionSelector::Number(1)), false, false),
+        ) else {
+            panic!("非 dry-run 的 fs-only 计划应保持原有执行行为");
+        };
     }
 }

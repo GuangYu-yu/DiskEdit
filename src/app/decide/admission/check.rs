@@ -15,7 +15,7 @@ use super::super::{Decision, Refusal, Step, StepKind};
 pub fn decide(snapshot: &Snapshot, selector: PartitionSelector) -> Decision {
     let number = match selector {
         PartitionSelector::Number(number) => number,
-        PartitionSelector::Last => match snapshot.table.last() {
+        PartitionSelector::Last => match snapshot.table.resolve_selector(selector) {
             Some(partition) => partition.number,
             None => return Decision::Refuse(Refusal::TableMissing),
         },

@@ -78,7 +78,7 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
     let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size, &view)?;
     let selector = selector_of(request.command());
     let selected = selector
-        .and_then(|selector| resolve(&view, selector))
+        .and_then(|selector| view.resolve_selector(selector))
         .map(PartitionFacts::from);
     // 设备形态逐项采集分区使用；镜像按分区起点读内容。读不到就是 `Unknown`，
     // 判定层据此拒绝。
@@ -223,13 +223,6 @@ impl From<&PartitionView> for PartitionFacts {
             bytes: partition.bytes,
             content: partition.content,
         }
-    }
-}
-
-fn resolve(view: &TableView, selector: PartitionSelector) -> Option<&PartitionView> {
-    match selector {
-        PartitionSelector::Number(number) => view.find(number),
-        PartitionSelector::Last => view.last(),
     }
 }
 

@@ -39,6 +39,8 @@ pub(crate) struct Session<'a> {
     _lock: Box<dyn StateLock>,
     body: RecordBody,
     frames: Vec<Frame>,
+    /// 最近一次写入或读到的记录字节；删除记录前据此回读比对。
+    written: Option<Vec<u8>>,
     mint: Mint,
     session: SessionId,
     minted: Vec<u64>,
@@ -85,17 +87,24 @@ impl<'a> Session<'a> {
         let existing = crate::app::observe::records::read_bytes(platform, &file)
             .map_err(|error| (ExecError::from(error), false))?;
         if let Some(bytes) = existing.filter(|bytes| !bytes.is_empty()) {
-            // 旧追加格式的残尾与长度字段损坏在字节上不可区分（见 D-TAIL）；这里
-            // 按可续跑残尾处理。本会话只接收已由判定层确认可续跑的搬移记录——能否续跑由
-            // `observe::new::prior_from_decoded` / `record::recover` 用
-            // `record::torn_tail_is_resumable` 拦截；搬移块重写幂等，故此处直接从
-            // 最后完整帧续跑。
             let decoded = record::decode_prefix(&bytes).map_err(|error| {
                 (
                     ExecError::Record(format!("the existing record is unreadable: {error}")),
                     false,
                 )
             })?;
+            // 残尾是否可续跑按恢复器、判定层共用的唯一判据判定：不可续跑的残尾整条
+            // 交人工，不从最后一个完整帧续跑（残尾之后可能还隐藏着完整帧，包括提交帧）。
+            if decoded.trailing > 0 && !record::torn_tail_is_resumable(&decoded.frames) {
+                return Err((
+                    ExecError::Record(
+                        "the existing record has an incomplete trailing frame that is not \
+                         resumable; inspect it manually"
+                            .to_owned(),
+                    ),
+                    false,
+                ));
+            }
             if !decoded.body.target.matches(identity) {
                 return Err((
                     ExecError::Record("the record targets a different device".to_owned()),
@@ -181,6 +190,7 @@ impl<'a> Session<'a> {
                     _lock: lock,
                     body,
                     frames,
+                    written: Some(bytes),
                     mint: Mint::new(),
                     session: SessionId::next(),
                     minted: Vec::new(),
@@ -222,6 +232,7 @@ impl<'a> Session<'a> {
                 _lock: lock,
                 body,
                 frames,
+                written: Some(encoded),
                 mint: Mint::new(),
                 session: SessionId::next(),
                 minted: Vec::new(),
@@ -346,9 +357,21 @@ impl<'a> Session<'a> {
         if let Err((error, _)) = self.record_frame(frame) {
             return Commit::Unfinished(error);
         }
-        match self.platform.remove_record(&self.file) {
-            Ok(()) => Commit::Clean,
-            Err(error) => Commit::RecordLeft(ExecError::from(error)),
+        let Some(expected) = self.written.as_deref() else {
+            return Commit::RecordLeft(ExecError::Record(
+                "no record bytes were written for this session".to_owned(),
+            ));
+        };
+        match crate::app::execute::undo::remove_record_if_matches(
+            self.platform,
+            &self.file,
+            expected,
+        ) {
+            Ok(()) => {
+                self.written = None;
+                Commit::Clean
+            }
+            Err(error) => Commit::RecordLeft(error),
         }
     }
 
@@ -377,6 +400,7 @@ impl<'a> Session<'a> {
             .write_record(&self.file, &encoded)
             .map_err(|error| (ExecError::from(error), false))?;
         self.frames = frames;
+        self.written = Some(encoded);
         Ok(())
     }
 }
@@ -456,6 +480,9 @@ fn progress_of(intent: &[u8]) -> (u64, [u8; 16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::testing::{FakePlatform, IDENTITY};
+
+    const PLAN: [u8; 32] = [0x66; 32];
 
     fn frame(seq: u32, kind: FrameKind) -> Frame {
         Frame {
@@ -466,6 +493,130 @@ mod tests {
             intent: Vec::new(),
             regions: Vec::new(),
         }
+    }
+
+    fn relocation_spec(resumable: bool) -> Vec<u8> {
+        RelocationSpec {
+            resumable,
+            source_lba: 1,
+            sectors: 2,
+            dest_lba: 4,
+            chunk: 512,
+            sector_size: 512,
+            disk_len: 8 * 512,
+        }
+        .encode()
+    }
+
+    fn progress_frame(seq: u32, cursor: u64) -> Frame {
+        let mut intent = cursor.to_le_bytes().to_vec();
+        intent.extend([0xAB; 16]);
+        Frame {
+            seq,
+            kind: FrameKind::Progress,
+            completed: true,
+            irreversible: true,
+            intent,
+            regions: Vec::new(),
+        }
+    }
+
+    fn record_path() -> PathBuf {
+        PathBuf::from("/state")
+            .join("images")
+            .join(hex16(IDENTITY))
+            .join(RECORD_FILE)
+    }
+
+    fn store(memory: &FakePlatform, bytes: Vec<u8>) {
+        memory.files.lock().unwrap().insert(record_path(), bytes);
+    }
+
+    fn record_bytes(spec: &[u8], frames: &[Frame]) -> Vec<u8> {
+        let disk_len = RelocationSpec::decode(spec).expect("规格可解码").disk_len;
+        let body = RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(disk_len),
+            plan_digest: PLAN,
+        };
+        record::encode(&body, frames).expect("记录可编码")
+    }
+
+    fn relocation_frames(spec: &[u8]) -> Vec<Frame> {
+        vec![
+            Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: spec.to_vec(),
+                regions: Vec::new(),
+            },
+            progress_frame(1, 3),
+        ]
+    }
+
+    /// 不足一帧前缀的残片；其后的完整帧会被 `decode_prefix` 计进残尾。
+    fn torn_frame(frame: Frame) -> Vec<u8> {
+        let encoded = record::encode_frame(&frame).expect("帧可编码");
+        encoded[..4].to_vec()
+    }
+
+    #[test]
+    fn a_torn_tail_on_a_non_resumable_relocation_is_refused_before_resuming() {
+        let spec = relocation_spec(false);
+        let frames = relocation_frames(&spec);
+        let mut bytes = record_bytes(&spec, &frames);
+        // 残尾之后还藏着一条完整提交帧：按前缀续跑看不到它。
+        bytes.extend_from_slice(&torn_frame(progress_frame(2, 5)));
+        bytes.extend_from_slice(
+            &record::encode_frame(&frame(3, FrameKind::Committed)).expect("提交帧可编码"),
+        );
+        let memory = FakePlatform::default();
+        store(&memory, bytes.clone());
+
+        let (error, wrote) = match Session::prepare(&memory, IDENTITY, PLAN, &spec) {
+            Ok(_) => panic!("不可续跑的残尾记录必须拒绝"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, ExecError::Record(_)), "{error:?}");
+        assert!(error.to_string().contains("incomplete trailing"), "{error}");
+        assert!(!wrote);
+        assert_eq!(
+            memory.files.lock().unwrap().get(&record_path()),
+            Some(&bytes),
+            "拒绝后原记录必须逐字节保留"
+        );
+    }
+
+    #[test]
+    fn a_torn_tail_on_a_resumable_relocation_resumes_from_the_last_complete_progress() {
+        let spec = relocation_spec(true);
+        let frames = relocation_frames(&spec);
+        let mut bytes = record_bytes(&spec, &frames);
+        bytes.extend_from_slice(&torn_frame(progress_frame(2, 5)));
+        let memory = FakePlatform::default();
+        store(&memory, bytes);
+
+        let (session, resume) =
+            Session::prepare(&memory, IDENTITY, PLAN, &spec).expect("可续跑残尾应放行");
+
+        assert_eq!(resume, Some((3, [0xAB; 16])));
+        assert!(session.adopted());
+    }
+
+    #[test]
+    fn a_complete_non_resumable_relocation_still_resumes() {
+        let spec = relocation_spec(false);
+        let frames = relocation_frames(&spec);
+        let memory = FakePlatform::default();
+        store(&memory, record_bytes(&spec, &frames));
+
+        let (_session, resume) =
+            Session::prepare(&memory, IDENTITY, PLAN, &spec).expect("完整记录应可续跑");
+
+        assert_eq!(resume, Some((3, [0xAB; 16])));
     }
 
     #[test]

@@ -435,15 +435,8 @@ fn reference() -> String {
                 out.push_str(&format!("{PROGRAM} {} {}\n", command.name, variant.syntax));
             }
             out.push_str("```\n\n| property | value | options |\n|---|---|---|\n");
-            let suffix = match command.variants[0].target {
-                TargetSuffix::Any => "with or without a suffix",
-                TargetSuffix::Whole => "no partition suffix",
-                TargetSuffix::Partition => "`:N` or `:last` required",
-            };
-            let confirm = match command.effect {
-                Effect::Write => "required (`--yes`)",
-                Effect::ReadOnly => "none",
-            };
+            let suffix = suffix_summary(command);
+            let confirm = confirmation_summary(command);
             out.push_str(&format!(
                 "| {suffix} | {confirm} | {} |\n",
                 options_of(command)
@@ -455,6 +448,47 @@ fn reference() -> String {
         out.push_str(&format!("| `{option}` | {value} | {description} |\n"));
     }
     out
+}
+
+/// 全部形态的后缀要求：相同则写单句，不同则按形态列全差异。
+fn suffix_summary(command: &declare::CommandDef) -> String {
+    let phrase = |target: TargetSuffix| match target {
+        TargetSuffix::Any => "with or without a suffix",
+        TargetSuffix::Whole => "no partition suffix",
+        TargetSuffix::Partition => "`:N` or `:last` required",
+    };
+    let mut kinds: Vec<TargetSuffix> = Vec::new();
+    for variant in command.variants {
+        if !kinds.contains(&variant.target) {
+            kinds.push(variant.target);
+        }
+    }
+    if let [kind] = kinds.as_slice() {
+        return phrase(*kind).to_owned();
+    }
+    let parts: Vec<&str> = kinds.iter().map(|kind| phrase(*kind)).collect();
+    format!("varies by form: {}", parts.join("; "))
+}
+
+/// 确认要求：写命令若任一形态支持 `--dry-run`，同时写明该形态不需要确认。
+fn confirmation_summary(command: &declare::CommandDef) -> String {
+    match command.effect {
+        Effect::ReadOnly => "none".to_owned(),
+        Effect::Write => {
+            let dry_run_variants = command
+                .variants
+                .iter()
+                .filter(|variant| variant.options.contains(&"--dry-run"))
+                .count();
+            if dry_run_variants == 0 {
+                "required (`--yes`)".to_owned()
+            } else if dry_run_variants == command.variants.len() {
+                "required (`--yes`); `--dry-run` needs no confirmation".to_owned()
+            } else {
+                "required (`--yes`); `--dry-run` forms need no confirmation".to_owned()
+            }
+        }
+    }
 }
 
 fn options_of(command: &declare::CommandDef) -> String {
@@ -781,18 +815,25 @@ fn main() {
     }
 }
 
-/// `--write` 落盘流程：先写生成物，再读回双语对算对照表，最后落对照表。
-fn write_docs(root: &std::path::Path) {
-    for (relative, text) in files() {
-        std::fs::write(root.join(relative), text).expect("写生成文档");
-    }
+/// 在内存中算出全部落盘内容：先渲染生成物，再核对双语对并算出对照表。
+///
+/// 双语校验失败会在返回前 panic；调用方尚未触碰目标目录。
+fn rendered_docs(root: &std::path::Path) -> Vec<(String, String)> {
+    let generated = files();
+    let mut output: Vec<(String, String)> = generated
+        .iter()
+        .map(|(relative, text)| ((*relative).to_owned(), text.clone()))
+        .collect();
+    let lookup = |relative: &str| -> String {
+        if let Some((_, text)) = generated.iter().find(|(path, _)| *path == relative) {
+            return text.clone();
+        }
+        std::fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("读取双语对 {relative} 失败: {error}"))
+    };
     let texts: Vec<(String, String, String, String)> = BILINGUAL_PAIRS
         .iter()
-        .map(|(en, zh)| {
-            let en_text = std::fs::read_to_string(root.join(en)).expect("读取英文文档");
-            let zh_text = std::fs::read_to_string(root.join(zh)).expect("读取中文文档");
-            (en.to_string(), en_text, zh.to_string(), zh_text)
-        })
+        .map(|(en, zh)| ((*en).to_owned(), lookup(en), (*zh).to_owned(), lookup(zh)))
         .collect();
     let refs: Vec<(&str, &str, &str, &str)> = texts
         .iter()
@@ -800,8 +841,15 @@ fn write_docs(root: &std::path::Path) {
             (en.as_str(), en_text.as_str(), zh.as_str(), zh_text.as_str())
         })
         .collect();
-    let catalogue = i18n_catalogue(&refs);
-    std::fs::write(root.join(I18N_CATALOGUE), catalogue).expect("写对照表");
+    output.push((I18N_CATALOGUE.to_owned(), i18n_catalogue(&refs)));
+    output
+}
+
+/// `--write` 落盘流程：先在内存算完全部生成物与对照表，全部成功后再逐文件写入。
+fn write_docs(root: &std::path::Path) {
+    for (relative, text) in rendered_docs(root) {
+        std::fs::write(root.join(relative), text).expect("写生成文档");
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +880,168 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn temporary_docs_root(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时钟晚于纪元")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "diskedit-docsgen-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("临时目录可建");
+        root
+    }
+
+    struct RemoveRoot(std::path::PathBuf);
+
+    impl Drop for RemoveRoot {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn copy_directory(source: &std::path::Path, destination: &std::path::Path) {
+        std::fs::create_dir_all(destination).expect("目标目录可建");
+        for entry in std::fs::read_dir(source).expect("源目录可枚举") {
+            let entry = entry.expect("目录项可读");
+            let path = entry.path();
+            let target = destination.join(entry.file_name());
+            if path.is_dir() {
+                copy_directory(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).expect("文档可复制");
+            }
+        }
+    }
+
+    fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn walk(
+            base: &std::path::Path,
+            directory: &std::path::Path,
+            out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(directory).expect("目录可枚举") {
+                let entry = entry.expect("目录项可读");
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.insert(
+                        path.strip_prefix(base).expect("条目位于根下").to_path_buf(),
+                        std::fs::read(&path).expect("文件可读"),
+                    );
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn seed_bilingual_docs(root: &std::path::Path) {
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        copy_directory(&repository.join("docs/en"), &root.join("docs/en"));
+        copy_directory(&repository.join("docs/zh"), &root.join("docs/zh"));
+    }
+
+    fn assert_unchanged(
+        tag: &str,
+        before: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        after: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        let mut differences = Vec::new();
+        for (path, bytes) in before {
+            match after.get(path) {
+                None => differences.push(format!("{} 被删除", path.display())),
+                Some(other) if other != bytes => {
+                    differences.push(format!("{} 被改写", path.display()))
+                }
+                Some(_) => {}
+            }
+        }
+        for path in after.keys().filter(|path| !before.contains_key(*path)) {
+            differences.push(format!("{} 被新增", path.display()));
+        }
+        assert!(
+            differences.is_empty(),
+            "{tag} 校验失败时目标目录必须零写入：{differences:?}"
+        );
+    }
+
+    #[test]
+    fn write_docs_leaves_the_tree_untouched_when_bilingual_validation_fails() {
+        for (tag, missing_option_row) in
+            [("missing-option-row", true), ("paragraph-mismatch", false)]
+        {
+            let root = temporary_docs_root(tag);
+            let _cleanup = RemoveRoot(root.clone());
+            seed_bilingual_docs(&root);
+            // 磁盘上的生成物故意过期：一旦写盘发生，前后快照就会不同。
+            std::fs::write(root.join("docs/en/reference.md"), "stale reference\n")
+                .expect("占位文件可写");
+            std::fs::write(root.join("docs/zh/capability-matrix.md"), "stale matrix\n")
+                .expect("占位文件可写");
+            if missing_option_row {
+                let path = root.join("docs/zh/reference.md");
+                let text = std::fs::read_to_string(&path).expect("中文参考可读");
+                let mut removed = false;
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|line| {
+                        if !removed && line.starts_with("| `--alias`") {
+                            removed = true;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                assert!(removed, "夹具应含 `--alias` 选项行");
+                std::fs::write(&path, format!("{}\n", kept.join("\n"))).expect("缺行夹具可写");
+            } else {
+                let path = root.join("docs/zh/internals.md");
+                let mut text = std::fs::read_to_string(&path).expect("中文 internals 可读");
+                text.push_str("\n额外的未译段落。\n");
+                std::fs::write(&path, text).expect("段落夹具可写");
+            }
+            let before = snapshot(&root);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_docs(&root);
+            }));
+            assert!(result.is_err(), "{tag} 的校验失败应阻止写盘");
+            assert_unchanged(tag, &before, &snapshot(&root));
+            assert!(!root.join(I18N_CATALOGUE).exists(), "{tag} 不得写出对照表");
+        }
+    }
+
+    #[test]
+    fn write_docs_is_idempotent_and_matches_generated_files() {
+        let root = temporary_docs_root("idempotent");
+        let _cleanup = RemoveRoot(root.clone());
+        seed_bilingual_docs(&root);
+
+        write_docs(&root);
+        let first = snapshot(&root);
+        for (relative, text) in files() {
+            let actual = first
+                .get(&std::path::PathBuf::from(relative))
+                .unwrap_or_else(|| panic!("生成物 {relative} 应落盘"));
+            assert_eq!(
+                String::from_utf8(actual.clone()).expect("生成物为 UTF-8"),
+                text,
+                "{relative} 应等于生成器输出"
+            );
+        }
+        assert!(
+            first.contains_key(&std::path::PathBuf::from(I18N_CATALOGUE)),
+            "对照表应落盘"
+        );
+
+        write_docs(&root);
+        assert_eq!(snapshot(&root), first, "再次运行 --write 应逐字节不变");
     }
 
     /// 手写文档里引用的记录布局必须与代码常量逐字一致：改了常量却漏改文档，

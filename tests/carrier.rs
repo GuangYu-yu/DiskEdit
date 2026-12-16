@@ -18,12 +18,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use diskedit::platform::TargetIo;
 #[cfg(target_os = "linux")]
 use diskedit::platform::remove_tree_best_effort;
 use diskedit::platform::{HostEnvironment, OnlineRequest, host};
-// `TargetIo` 只被 Linux 专属用例的方法调用带进作用域；macOS 上没有那些用例。
-#[cfg(target_os = "linux")]
-use diskedit::platform::TargetIo;
 use diskedit_core::fs::FsKind;
 use diskedit_core::write::WriteRequest;
 
@@ -135,6 +133,12 @@ fn the_carrier_grows_a_mounted_filesystem_without_the_host_capability() {
     let image = image();
     let before = ext_blocks(&image).expect("初始 ext 文件系统可读");
 
+    let planned_identity = platform
+        .identity(&image)
+        .unwrap_or_else(|error| panic!("the image identity must be readable: {error}"));
+    let known_len = std::fs::metadata(&image)
+        .unwrap_or_else(|error| panic!("the image length must be readable: {error}"))
+        .len();
     let request = OnlineRequest {
         mount_point: PathBuf::from("/mnt"),
         device: PathBuf::from("/dev/vda1"),
@@ -143,6 +147,8 @@ fn the_carrier_grows_a_mounted_filesystem_without_the_host_capability() {
         filesystem: FsKind::Ext,
         bytes: PARTITION_SECTORS * SECTOR,
         sector_size: SECTOR,
+        planned_identity,
+        known_len,
     };
     let report = carrier
         .online_grow(&request)

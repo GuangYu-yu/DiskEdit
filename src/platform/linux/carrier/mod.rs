@@ -12,7 +12,9 @@ pub mod worker;
 
 use std::os::fd::RawFd;
 
-use crate::platform::{Carrier, DiskWriteRequest, OnlineReport, OnlineRequest, PlatformResult};
+use crate::platform::{
+    Carrier, DiskWriteRequest, OnlineReport, OnlineRequest, PlatformError, PlatformResult,
+};
 
 /// 载体 bundle 的环境变量名。
 pub const BUNDLE_ENV: &str = "DISKEDIT_VM_BUNDLE";
@@ -36,7 +38,21 @@ struct VmCarrier {
 
 impl Carrier for VmCarrier {
     fn online_grow(&self, request: &OnlineRequest) -> PlatformResult<OnlineReport> {
-        let disk = session::Disk::open(&request.disk)?;
+        let disk = session::Disk::open_verified(
+            &request.disk,
+            request.planned_identity,
+            request.known_len,
+        )
+        .map_err(|error| match error {
+            PlatformError::NotSupported(_) => error,
+            other @ (PlatformError::Io { .. }
+            | PlatformError::RecordStateUncertain { .. }
+            | PlatformError::Parse(_)
+            | PlatformError::NotApplicable(_)
+            | PlatformError::CarrierNotStarted(_)) => {
+                PlatformError::carrier_not_started(other.to_string())
+            }
+        })?;
         let mut guest =
             session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())?;
         let report = guest.online_grow(request)?;

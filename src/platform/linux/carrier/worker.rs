@@ -7,9 +7,7 @@ use std::ffi::OsString;
 use std::io::{BufReader, IsTerminal, stdin, stdout};
 use std::path::Path;
 
-use diskedit_core::fs::{
-    ContentKind, FsKind, MOUNT_STEP, ProbeTarget, UMOUNT_STEP, online_grow, profile,
-};
+use diskedit_core::fs::{ContentKind, MOUNT_STEP, ProbeTarget, UMOUNT_STEP, catalog, online_grow};
 use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 use serde_json::Value;
 
@@ -282,16 +280,9 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
         )),
         Ok(Some(args)) => match platform.run(step.program, &args, crate::platform::TOOL_DEADLINE) {
             Ok(run) if run.succeeded() => {
-                if request.filesystem == FsKind::Ext {
-                    match read_ext_geometry(platform, &device_text, request.bytes) {
-                        Ok(report) => Reply::Applied(report),
-                        Err(cause) => Reply::Failed(cause),
-                    }
-                } else {
-                    Reply::Applied(crate::platform::OnlineReport {
-                        blocks: None,
-                        block_size: None,
-                    })
+                match read_geometry(platform, content, &device_text, &mount_text) {
+                    Ok(report) => Reply::Applied(report),
+                    Err(cause) => Reply::Failed(cause),
                 }
             }
             Ok(run) => Reply::Failed(format!(
@@ -352,65 +343,48 @@ fn unmount_failure(reply: &Reply, unmount_error: &str, mount_text: &str) -> Stri
     format!("{prefix}: {unmount_error}{step_error}; mount point: {mount_text}")
 }
 
-/// 回读 ext 的块几何；没长到目标字节数时按失败报告。
-fn read_ext_geometry(
+/// 按档案登记的只读尺寸探针回读块几何；没有探针的族不回报几何。
+fn read_geometry(
     platform: &dyn Platform,
+    content: ContentKind,
     device: &str,
-    expected: u64,
+    mount: &str,
 ) -> Result<crate::platform::OnlineReport, String> {
-    let Some((program, flags, _, ProbeTarget::Device)) =
-        profile(ContentKind::Filesystem(FsKind::Ext))
-            .size_readback
-            .probe()
+    let Some((program, flags, parse, target)) = catalog::profile(content).size_readback.probe()
     else {
-        return Err("the ext size probe is not registered".to_owned());
+        return Ok(crate::platform::OnlineReport {
+            blocks: None,
+            block_size: None,
+        });
+    };
+    let path = match target {
+        ProbeTarget::Device => device,
+        ProbeTarget::MountPoint => mount,
     };
     let mut args: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
-    args.push(device.to_owned());
+    args.push(path.to_owned());
     let run = platform
         .run(program, &args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| error.to_string())?;
     if !run.succeeded() {
         return Err(format!(
-            "dumpe2fs {}: {}",
+            "{} {}: {}",
+            platform.tool_name(program),
             run.outcome_text(),
             run.stderr.trim()
         ));
     }
-    let (blocks, block_size) = ext_geometry(&run.stdout)
-        .ok_or_else(|| "dumpe2fs did not report the filesystem geometry".to_owned())?;
-    let total = blocks
-        .checked_mul(block_size)
-        .ok_or_else(|| "the filesystem geometry overflows".to_owned())?;
-    if total > expected || expected - total >= block_size {
-        return Err(format!(
-            "the filesystem is {total} bytes, not the expected {expected} bytes rounded to its \
-             {block_size}-byte blocks"
-        ));
-    }
+    let (blocks, block_size) = diskedit_core::fs::geometry::probe_geometry(parse, &run.stdout)
+        .ok_or_else(|| {
+            format!(
+                "{} did not report the filesystem geometry",
+                platform.tool_name(program)
+            )
+        })?;
     Ok(crate::platform::OnlineReport {
         blocks: Some(blocks),
         block_size: Some(block_size),
     })
-}
-
-fn ext_geometry(stdout: &str) -> Option<(u64, u64)> {
-    let mut count = None;
-    let mut size = None;
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("Block count:") {
-            count = rest
-                .split_whitespace()
-                .next()
-                .and_then(|text| text.parse().ok());
-        } else if let Some(rest) = line.strip_prefix("Block size:") {
-            size = rest
-                .split_whitespace()
-                .next()
-                .and_then(|text| text.parse().ok());
-        }
-    }
-    count.zip(size)
 }
 
 /// 会话号：只用来发现宿主与来宾接错通道。

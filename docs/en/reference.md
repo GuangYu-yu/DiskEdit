@@ -108,7 +108,7 @@ DiskEdit resize <MOUNTPOINT> [BYTES] --fs-only --yes
 
 | property | value | options |
 |---|---|---|
-| with or without a suffix | required (`--yes`) | `--alias`, `--align`, `--allow-move`, `--chunk`, `--dry-run`, `--end`, `--fs-only`, `--grow-lv`, `--grow-to-end`, `--lv`, `--no-fs`, `--sector-size`, `--yes` |
+| varies by form: with or without a suffix; `:N` or `:last` required; no partition suffix | required (`--yes`); `--dry-run` forms need no confirmation | `--alias`, `--align`, `--allow-move`, `--chunk`, `--dry-run`, `--end`, `--fs-only`, `--grow-lv`, `--grow-to-end`, `--lv`, `--no-fs`, `--sector-size`, `--yes` |
 
 ### `move`
 
@@ -210,7 +210,7 @@ DiskEdit add <TARGET> SIZE --type-guid G [--start LBA] [--align A] [--part-numbe
 
 | property | value | options |
 |---|---|---|
-| no partition suffix | required (`--yes`) | `--alias`, `--align`, `--dry-run`, `--name`, `--part-number`, `--sector-size`, `--start`, `--type-guid`, `--yes` |
+| no partition suffix | required (`--yes`); `--dry-run` needs no confirmation | `--alias`, `--align`, `--dry-run`, `--name`, `--part-number`, `--sector-size`, `--start`, `--type-guid`, `--yes` |
 
 ## options
 

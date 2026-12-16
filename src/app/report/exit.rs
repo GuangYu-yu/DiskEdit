@@ -41,11 +41,19 @@ pub fn exit_of_process(status: CliExit) -> u8 {
     }
 }
 
+/// 成功终态：写入完成，或目标写入已按记录原像完整回滚。
+pub fn is_success_state(state: ExecutionState) -> bool {
+    matches!(
+        state,
+        ExecutionState::Committed | ExecutionState::RolledBack
+    )
+}
+
 /// 一次执行结果对应的退出码。
 pub fn exit_of(outcome: &Outcome) -> u8 {
     match outcome.state() {
         // report-contract: RC-ROLLBACK-SUCCESS
-        ExecutionState::Committed | ExecutionState::RolledBack => SUCCESS,
+        state if is_success_state(state) => SUCCESS,
         ExecutionState::CommittedUnsynced | ExecutionState::NeedsRecovery => PARTIAL,
         ExecutionState::Armed => PARTIAL,
         ExecutionState::Unwritten => match outcome.failure() {
@@ -55,6 +63,7 @@ pub fn exit_of(outcome: &Outcome) -> u8 {
             Some(FailureKind::NeedsRecovery) => PARTIAL,
             Some(FailureKind::Internal) | None => INTERNAL,
         },
+        ExecutionState::Committed | ExecutionState::RolledBack => SUCCESS,
     }
 }
 
@@ -183,6 +192,20 @@ mod tests {
         ] {
             let outcome = Outcome::for_test(state, None, None);
             assert_eq!(exit_of(&outcome), expected, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn success_states_cover_committed_and_rolled_back_only() {
+        assert!(is_success_state(ExecutionState::Committed));
+        assert!(is_success_state(ExecutionState::RolledBack));
+        for state in [
+            ExecutionState::CommittedUnsynced,
+            ExecutionState::NeedsRecovery,
+            ExecutionState::Armed,
+            ExecutionState::Unwritten,
+        ] {
+            assert!(!is_success_state(state), "{state:?}");
         }
     }
 

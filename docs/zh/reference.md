@@ -107,7 +107,7 @@ DiskEdit resize <MOUNTPOINT> [BYTES] --fs-only --yes
 
 | 属性 | 取值 | 选项 |
 |---|---|---|
-| 带或不带后缀 | 必须（`--yes`） | `--sector-size`, `--yes`, `--alias`, `--allow-move`, `--chunk`, `--grow-lv`, `--lv`, `--no-fs`, `--fs-only`, `--dry-run`, `--end`, `--grow-to-end`, `--align` |
+| 随形态而定：带或不带后缀；必须带 `:N` 或 `:last`；不带分区后缀 | 必须（`--yes`）；`--dry-run` 形态不需要确认 | `--sector-size`, `--yes`, `--alias`, `--allow-move`, `--chunk`, `--grow-lv`, `--lv`, `--no-fs`, `--fs-only`, `--dry-run`, `--end`, `--grow-to-end`, `--align` |
 
 ### `move`
 
@@ -209,7 +209,7 @@ DiskEdit add <TARGET> SIZE --type-guid G [--start LBA] [--align A] [--part-numbe
 
 | 属性 | 取值 | 选项 |
 |---|---|---|
-| 不带分区后缀 | 必须（`--yes`） | `--sector-size`, `--yes`, `--alias`, `--start`, `--align`, `--part-number`, `--name`, `--type-guid`, `--dry-run` |
+| 不带分区后缀 | 必须（`--yes`）；`--dry-run` 不需要确认 | `--sector-size`, `--yes`, `--alias`, `--start`, `--align`, `--part-number`, `--name`, `--type-guid`, `--dry-run` |
 
 ## 选项
 
