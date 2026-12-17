@@ -172,14 +172,75 @@ fn exported_surface_has_the_documented_shape() {
         assert!(!variants.is_empty(), "{} 没有形态", command["name"]);
         for variant in variants {
             assert!(variant["syntax"].is_string());
-            assert!(variant["options"].is_array());
+            let options: BTreeSet<&str> = variant["options"]
+                .as_array()
+                .expect("options 数组")
+                .iter()
+                .map(|option| option.as_str().expect("选项名"))
+                .collect();
             assert!(variant["selectors"].is_array());
             assert!(matches!(
                 variant["target"].as_str(),
                 Some("Any" | "Whole" | "Partition")
             ));
             assert!(variant["default"].is_boolean());
-            assert!(variant["syntax_only_options"].is_array());
+            let syntax_only: Vec<&str> = variant["syntax_only_options"]
+                .as_array()
+                .expect("syntax_only_options 数组")
+                .iter()
+                .map(|option| option.as_str().expect("选项名"))
+                .collect();
+            for option in &syntax_only {
+                assert!(
+                    !options.contains(option),
+                    "{} 的 syntax_only_options 不得与已接受选项 {option} 重叠：{variant}",
+                    command["name"]
+                );
+            }
+            let domains = variant["value_domains"]
+                .as_object()
+                .expect("value_domains 对象");
+            for (option, domain) in domains {
+                assert!(
+                    options.contains(option.as_str()),
+                    "{} 的 value_domains 含未接受选项 {option}",
+                    command["name"]
+                );
+                assert!(
+                    domain.as_str().is_some_and(|text| !text.trim().is_empty()),
+                    "{} 的 value_domains[{option}] 不得为空：{domain}",
+                    command["name"]
+                );
+            }
+            if command["name"] == "layout" {
+                assert!(options.contains("--sector-size"));
+                assert!(
+                    !syntax_only.contains(&"--sector-size"),
+                    "layout 的公共选项 --sector-size 不是 syntax-only：{variant}"
+                );
+                assert!(
+                    !domains.contains_key("--json"),
+                    "开关 --json 不应带取值域：{variant}"
+                );
+            }
+            if command["name"] == "add" {
+                assert_eq!(
+                    domains.get("--start").and_then(serde_json::Value::as_str),
+                    Some("LBA")
+                );
+            }
+            if command["name"] == "copy" {
+                assert_eq!(
+                    domains.get("--start").and_then(serde_json::Value::as_str),
+                    Some("LBA|end")
+                );
+            }
+            if command["name"] == "move" {
+                assert_eq!(
+                    domains.get("--start").and_then(serde_json::Value::as_str),
+                    Some("LBA|end|align")
+                );
+            }
         }
     }
 }

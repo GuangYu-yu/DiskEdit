@@ -5,7 +5,7 @@
 
 use crate::app::decide::Refusal;
 use crate::app::execute::diagnose::DiagnoseResult;
-use crate::app::execute::{ExecutionState, FailureKind, Outcome};
+use crate::app::execute::{ExecutionState, FailureKind, Outcome, RecoveryResult};
 
 /// 成功：未写目标且未建记录，或记录已清理且视图已同步，或完整回滚并归档。
 pub const SUCCESS: u8 = 0;
@@ -49,8 +49,23 @@ pub fn is_success_state(state: ExecutionState) -> bool {
     )
 }
 
+/// 恢复动作结果到退出码的穷举映射。
+pub fn exit_of_recovery(result: RecoveryResult) -> u8 {
+    match result {
+        RecoveryResult::RolledBack
+        | RecoveryResult::Replayed
+        | RecoveryResult::Released { .. }
+        | RecoveryResult::AlreadyCommitted => SUCCESS,
+        RecoveryResult::Absent | RecoveryResult::Changed => REFUSED,
+        RecoveryResult::NeedsRecovery => PARTIAL,
+    }
+}
+
 /// 一次执行结果对应的退出码。
 pub fn exit_of(outcome: &Outcome) -> u8 {
+    if let Some(result) = outcome.recovery() {
+        return exit_of_recovery(result);
+    }
     match outcome.state() {
         // report-contract: RC-ROLLBACK-SUCCESS
         state if is_success_state(state) => SUCCESS,
@@ -167,6 +182,36 @@ mod tests {
     use diskedit_core::fs::ProgramKind;
 
     use super::*;
+
+    #[test]
+    fn every_recovery_result_has_one_code() {
+        for (result, expected) in [
+            (RecoveryResult::RolledBack, SUCCESS),
+            (RecoveryResult::Replayed, SUCCESS),
+            (
+                RecoveryResult::Released {
+                    discard_replay: false,
+                },
+                SUCCESS,
+            ),
+            (
+                RecoveryResult::Released {
+                    discard_replay: true,
+                },
+                SUCCESS,
+            ),
+            (RecoveryResult::AlreadyCommitted, SUCCESS),
+            (RecoveryResult::Absent, REFUSED),
+            (RecoveryResult::Changed, REFUSED),
+            (RecoveryResult::NeedsRecovery, PARTIAL),
+        ] {
+            assert_eq!(exit_of_recovery(result), expected, "{result:?}");
+        }
+        assert_eq!(exit_of(&Outcome::recovery_absent("gone")), REFUSED);
+        assert_eq!(exit_of(&Outcome::recovery_changed("changed")), REFUSED);
+        assert_eq!(exit_of(&Outcome::replayed()), SUCCESS);
+        assert_eq!(exit_of(&Outcome::released(true)), SUCCESS);
+    }
 
     #[test]
     fn every_unwritten_failure_has_one_code() {

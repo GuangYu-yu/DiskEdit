@@ -21,8 +21,8 @@ use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
 use crate::app::decide::admission::usage::UsageReading;
 use crate::app::decide::{GeometryExpectation, OccupancyScope, StepKind};
-use crate::app::observe::table;
-use crate::app::observe::{PartitionUsageFacts, Probe};
+use crate::app::observe::table::{self, ObserveError};
+use crate::app::observe::{GeometryContext, PartitionUsageFacts, Probe};
 use crate::platform::{Occupancy, Platform, PlatformError, TargetHandle};
 
 /// 写前重验通过后铸造的凭据。
@@ -251,13 +251,24 @@ pub(super) fn table_before_preimage_gate(
     )
 }
 
-/// 原像登记后、写表前只重核身份与占用；表快照已在登记前核过，或由续跑原像授权。
+/// 原像登记后、真正写第一笔表字节前再次核对身份、占用与表快照。
+///
+/// 新事务传入完整复核（`resumed_preimage = false`），把登记窗口内发生的外部改动
+/// 挡在写盘之前；已有续跑原像时旧 stamp/几何不再成立，由调用方紧接着按记录
+/// 原像/后像再次核对当前表字节。
 pub(super) fn table_before_write_gate(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
     handle: &dyn TargetHandle,
+    check: Option<TablePreimageCheck<'_>>,
 ) -> Result<GatePass, ExecError> {
+    let table = check.and_then(|check| {
+        (!check.resumed_preimage).then_some(PlanTableCheck {
+            baseline: check.baseline,
+            data_regions: check.data_regions,
+        })
+    });
     gate_inner(
         platform,
         plan,
@@ -267,7 +278,7 @@ pub(super) fn table_before_write_gate(
             step_index: None,
         },
         Phase::TableAndData,
-        None,
+        table,
     )
 }
 
@@ -554,18 +565,13 @@ fn read_stamp_part(handle: &dyn TargetHandle, offset: u64, len: u64) -> Result<V
     Ok(bytes)
 }
 
-/// 表后内容阶段沿用计划口径；建表等没有旧几何列表的计划可由表步取得同一值。
-fn planned_sector_size(plan: &ConfirmedPlan) -> Result<u64, ExecError> {
-    if let Some(context) = plan.context()
-        && let GeometryExpectation::Compare(sector, _)
-        | GeometryExpectation::TableAlreadySatisfied(sector, _) = context.geometry()
-    {
-        if *sector == 0 {
-            return Err(ExecError::InvalidPlan(
-                "the planned geometry has no logical sector size".to_owned(),
-            ));
+/// 表后内容阶段沿用计划几何携带的扇区；没有扇区上下文的恢复计划再从表步取同一值。
+pub(super) fn planned_sector_size(plan: &ConfirmedPlan) -> Result<u64, ExecError> {
+    if let Some(context) = plan.context() {
+        let sector = context.geometry().sector_size();
+        if sector != 0 {
+            return Ok(sector);
         }
-        return Ok(*sector);
     }
     plan.steps()
         .iter()
@@ -594,17 +600,28 @@ fn observe_planned_table(
             "the planned table has no logical sector size".to_owned(),
         ));
     }
-    let view = table::observe(handle, Some(planned_sector), handle.sector_size())?;
-    let observed = view.sector_size().ok_or_else(|| {
+    let geometry = GeometryContext::planned(planned_sector)
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+    let observed = match table::observe(handle, &geometry) {
+        Ok(observed) => observed,
+        Err(ObserveError::Platform(error)) => return Err(ExecError::from(error)),
+        Err(ObserveError::AmbiguousSector { .. }) => {
+            return Err(ExecError::IdentityChanged(
+                "the partition table geometry is ambiguous under the planned sector size"
+                    .to_owned(),
+            ));
+        }
+    };
+    let observed_sector = observed.view.sector_size().ok_or_else(|| {
         ExecError::IdentityChanged("the current table does not expose its sector size".to_owned())
     })?;
-    if observed != planned_sector {
+    if observed_sector != planned_sector {
         return Err(ExecError::IdentityChanged(format!(
-            "the partition table is read with {observed}-byte sectors, not the planned \
+            "the partition table is read with {observed_sector}-byte sectors, not the planned \
              {planned_sector}-byte geometry"
         )));
     }
-    Ok(view)
+    Ok(observed.view)
 }
 
 /// 重读分区表，逐个核对计划记录的受影响分区起点与长度。
@@ -618,7 +635,7 @@ fn verify_geometry(
             (*sector_size, geometry)
         }
         // 新表没有旧表项可比；不要求当前表为 `None`，整表摘要已覆盖任何外部改动。
-        GeometryExpectation::NewTable | GeometryExpectation::NotApplicable => return Ok(()),
+        GeometryExpectation::NewTable(_) | GeometryExpectation::NotApplicable(_) => return Ok(()),
     };
     let view = observe_planned_table(handle, planned_sector)?;
     let sector_size = planned_sector;
@@ -839,7 +856,7 @@ pub(super) fn verify_occupancy(
                 | crate::app::decide::StepKind::ShrinkFilesystemOnline { .. }
         )
     });
-    let observed = reprobe(platform, target, snapshot.scope.clone()).map_err(|error| {
+    let observed = reprobe(platform, target, handle, snapshot.scope.clone()).map_err(|error| {
         ExecError::IdentityChanged(format!("the target's usage could not be probed: {error}"))
     })?;
     match UsageReading::of(&observed) {
@@ -902,7 +919,11 @@ fn verify_partition_occupancy(
                 *offset
             };
             let occupancy = Probe::from_result(
-                platform.content_occupancy_at(target, offset),
+                platform.occupancy_attached_to(
+                    target,
+                    handle,
+                    crate::platform::OccupancyRequest::Content { offset },
+                ),
                 "the partition content usage",
             );
             if occupancy_is_unknown(&occupancy) {
@@ -925,12 +946,15 @@ fn verify_partition_occupancy(
             }
             Ok(())
         }
-        // 节点缺失时不打开设备节点；挂载与 swap 仍按同一口径复核。
+        // 节点缺失时不打开设备节点；挂载、swap 与按内核拓扑探测的分区占用仍按
+        // 同一口径复核，节点缺失不能豁免 holders/成员关系检查。
         PartitionUsageFacts::DeviceNodeAbsent {
             number,
             mount: planned_mount,
             swap_active: planned_swap,
+            occupancy: planned_occupancy,
         } => {
+            verify_target_path_binding(platform, target, handle)?;
             let mount = Probe::from_result(
                 platform.partition_mount(target, *number),
                 "the partition mount state",
@@ -939,7 +963,11 @@ fn verify_partition_occupancy(
                 platform.swap_active(target, *number),
                 "the partition swap state",
             );
-            if is_unknown(&mount) || is_unknown(&swap_active) {
+            let occupancy = Probe::from_result(
+                platform.partition_occupancy(target, *number),
+                "the partition usage",
+            );
+            if is_unknown(&mount) || is_unknown(&swap_active) || occupancy_is_unknown(&occupancy) {
                 return Err(ExecError::IdentityChanged(format!(
                     "partition #{number} usage is unknown before the write"
                 )));
@@ -954,10 +982,22 @@ fn verify_partition_occupancy(
                     "partition #{number} swap usage changed after planning"
                 )));
             }
+            if phase == Phase::ContentAfterTable {
+                if !probe_is_idle(&occupancy)
+                    && !same_non_idle_occupancy(&occupancy, planned_occupancy)
+                {
+                    return Err(ExecError::IdentityChanged(format!(
+                        "partition #{number} usage is not compatible with the planned content phase"
+                    )));
+                }
+            } else if occupancy != *planned_occupancy {
+                return Err(ExecError::IdentityChanged(format!(
+                    "partition #{number} usage changed after planning"
+                )));
+            }
             match platform.partition_device(target, *number) {
                 Ok(device) => {
-                    let occupancy =
-                        Probe::from_result(platform.occupancy(&device), "the partition usage");
+                    let occupancy = partition_device_occupancy(platform, &device, *number)?;
                     if occupancy_is_unknown(&occupancy) || !probe_is_idle(&occupancy) {
                         return Err(ExecError::IdentityChanged(format!(
                             "partition #{number} device node appeared and is not idle before the write"
@@ -980,6 +1020,7 @@ fn verify_partition_occupancy(
             swap_active: planned_swap,
             occupancy: planned_occupancy,
         } => {
+            verify_target_path_binding(platform, target, handle)?;
             let mount = Probe::from_result(
                 platform.partition_mount(target, *number),
                 "the partition mount state",
@@ -988,12 +1029,10 @@ fn verify_partition_occupancy(
                 platform.swap_active(target, *number),
                 "the partition swap state",
             );
-            let occupancy = Probe::from_result(
-                platform
-                    .partition_device(target, *number)
-                    .and_then(|device| platform.occupancy(&device)),
-                "the partition usage",
-            );
+            let occupancy = match platform.partition_device(target, *number) {
+                Ok(device) => partition_device_occupancy(platform, &device, *number)?,
+                Err(error) => Probe::from_result(Err(error), "the partition usage"),
+            };
             if is_unknown(&mount) || is_unknown(&swap_active) || occupancy_is_unknown(&occupancy) {
                 return Err(ExecError::IdentityChanged(format!(
                     "partition #{number} usage is unknown before the write"
@@ -1058,22 +1097,139 @@ fn occupancy_is_unknown(probe: &Probe<Occupancy>) -> bool {
     }
 }
 
+/// 打开的目标路径必须仍解析到同一对象；无法证明时拒绝后续按路径的挂载探测。
+fn verify_target_path_binding(
+    platform: &dyn crate::platform::TargetIo,
+    target: &Path,
+    handle: &dyn TargetHandle,
+) -> Result<(), ExecError> {
+    let opened = match handle.identity() {
+        Ok(identity) => identity,
+        Err(PlatformError::NotSupported(_)) => {
+            return Err(ExecError::IdentityChanged(
+                "the opened target cannot attest its identity for partition probes".to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(ExecError::IdentityChanged(format!(
+                "the opened target identity could not be read: {error}"
+            )));
+        }
+    };
+    let current = match platform.identity(target) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Err(ExecError::IdentityChanged(format!(
+                "the target path identity could not be verified before partition probes: {error}"
+            )));
+        }
+    };
+    if !same_identity(opened, current) {
+        return Err(ExecError::IdentityChanged(
+            "the target path no longer resolves to the opened target".to_owned(),
+        ));
+    }
+    // 无强身份的块设备可用句柄的内核设备号绑定路径：重开同一路径必须给出同一设备号。
+    let reopened = match platform.open_target_read_only(target) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return Err(ExecError::IdentityChanged(format!(
+                "the target path could not be reopened for partition probing: {error}"
+            )));
+        }
+    };
+    let reopened_identity = match reopened.identity() {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Err(ExecError::IdentityChanged(format!(
+                "the reopened target identity could not be read: {error}"
+            )));
+        }
+    };
+    if handle.block_device_number() != reopened.block_device_number()
+        || !same_identity(opened, reopened_identity)
+    {
+        return Err(ExecError::IdentityChanged(
+            "the target path no longer resolves to the opened target device".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// 两个身份是否描述同一对象：强身份要求双方都强且匹配；否则只接受相同的不可用/声明状态。
+fn same_identity(left: Fingerprint, right: Fingerprint) -> bool {
+    if left.try_strong().is_some() || right.try_strong().is_some() {
+        left.accepts(Some(right))
+    } else {
+        left.strength() == right.strength()
+            && left.is_declared() == right.is_declared()
+            && left.bytes() == right.bytes()
+    }
+}
+
+/// 对已由端口核验的分区节点重新打开并绑定到该句柄探测占用。
+fn partition_device_occupancy(
+    platform: &dyn Platform,
+    device: &Path,
+    number: u32,
+) -> Result<Probe<Occupancy>, ExecError> {
+    let handle = match platform.open_target_read_only(device) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return Ok(Probe::unknown(format!(
+                "partition #{number} device node {device:?} could not be opened for occupancy: {error}"
+            )));
+        }
+    };
+    Ok(Probe::from_result(
+        platform.occupancy_attached_to(
+            device,
+            handle.as_ref(),
+            crate::platform::OccupancyRequest::Target,
+        ),
+        "the partition usage",
+    ))
+}
+
 /// 按计划记录的占用范围重新探测整目标占用。
 fn reprobe(
     platform: &dyn Platform,
     target: &Path,
+    handle: &dyn TargetHandle,
     scope: OccupancyScope,
 ) -> crate::platform::PlatformResult<Occupancy> {
     match scope {
-        OccupancyScope::Target => platform.occupancy(target),
-        OccupancyScope::TargetLvm => platform.occupancy_for_lvm(target),
+        OccupancyScope::Target => platform.occupancy_attached_to(
+            target,
+            handle,
+            crate::platform::OccupancyRequest::Target,
+        ),
+        OccupancyScope::TargetLvm => {
+            platform.occupancy_attached_to(target, handle, crate::platform::OccupancyRequest::Lvm)
+        }
         OccupancyScope::TargetThenPartition { number } => {
-            let base = platform.occupancy_for_lvm(target)?;
+            let base = platform.occupancy_attached_to(
+                target,
+                handle,
+                crate::platform::OccupancyRequest::Lvm,
+            )?;
             if !UsageReading::of(&base).admits() {
                 return Ok(base);
             }
+            verify_target_path_binding(platform, target, handle).map_err(|error| {
+                if let ExecError::Platform(error) = error {
+                    error
+                } else {
+                    PlatformError::parse(error.to_string())
+                }
+            })?;
             let device = platform.partition_device(target, number)?;
-            platform.occupancy(&device)
+            let partition_handle = platform.open_target_read_only(&device)?;
+            platform.occupancy_attached_to(
+                &device,
+                partition_handle.as_ref(),
+                crate::platform::OccupancyRequest::Target,
+            )
         }
     }
 }
@@ -1127,7 +1283,7 @@ mod tests {
                 partition: None,
                 extra_partitions: Vec::new(),
             },
-            GeometryExpectation::NotApplicable,
+            GeometryExpectation::NotApplicable(512),
         );
         let identity = if identity.is_declared() {
             crate::app::decide::WriteIdentity::Declared(
@@ -1143,6 +1299,29 @@ mod tests {
             crate::app::decide::Plan::write(vec![step], identity, context).expect("计划可构造");
         let current = Observation::known(identity.inner(), Source::new("test"));
         confirm(plan, true, &current).expect("确认成立")
+    }
+
+    #[test]
+    fn occupancy_recheck_uses_the_handle_bound_probe_not_the_reopened_path() {
+        let identity = Fingerprint::strong([0x42; 32]);
+        let plan = confirmed_plan(identity);
+        let platform = FakePlatform::with_target(vec![0; 4096]);
+        *platform.occupancy.lock().unwrap() = Some(Occupancy::Idle);
+        *platform.attached_occupancy.lock().unwrap() = Some(Occupancy::Used {
+            evidence: "the opened handle is held by another user".to_owned(),
+        });
+        let handle = platform
+            .open_target(Path::new("memory"))
+            .expect("内存目标句柄");
+        let error = verify_occupancy(
+            &platform,
+            Path::new("memory"),
+            &plan,
+            handle.as_ref(),
+            Phase::TableAndData,
+        )
+        .expect_err("路径重开得到空闲不能替代已打开句柄上的占用复核");
+        assert!(matches!(error, ExecError::IdentityChanged(_)), "{error:?}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! 这里只做纯计算：字节从哪里来（观察层）、写到哪（步骤区间）、什么情况下
 //! 不写（拒绝成因）。磁盘 GUID 已由观察层从宿主随机源取好。
 
-use diskedit_core::table::create::{self, PmbrSize, TableProbe};
+use diskedit_core::table::create::{self, Lba0Layout, PmbrSize, TableProbe};
 
 use crate::app::observe::new::NewSnapshot;
 use crate::app::observe::table::TableView;
@@ -56,14 +56,24 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         TableFormat::Gpt => create::Format::Gpt,
         TableFormat::Mbr => create::Format::Mbr,
     };
-    if let Err(error) =
-        create::check_capacity(capacity, snapshot.target.bytes, snapshot.target.sector_size)
-    {
+    if let Err(error) = create::check_capacity(
+        capacity,
+        snapshot.target.bytes,
+        snapshot.target.sector_size(),
+    ) {
         return Decision::Refuse(Refusal::TargetTooSmall {
             why: error.describe(),
         });
     }
 
+    if snapshot.table.divergence_blocker().is_some()
+        && let Some(refusal) = crate::app::decide::admission::table::admit_table_write(
+            &snapshot.table,
+            &snapshot.partition_usage,
+        )
+    {
+        return Decision::Refuse(refusal);
+    }
     let recognized = matches!(
         snapshot.table,
         TableView::Gpt { .. } | TableView::Mbr { .. } | TableView::Damaged { .. }
@@ -101,7 +111,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         Err(block) => return Decision::Refuse(block.into_refusal()),
     };
 
-    let total_lba = match sectors_floor(snapshot.target.bytes, snapshot.target.sector_size) {
+    let total_lba = match sectors_floor(snapshot.target.bytes, snapshot.target.sector_size()) {
         Some(total_lba) => total_lba,
         None => {
             return Decision::Refuse(Refusal::GeometryUnknown {
@@ -134,7 +144,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         StepKind::WriteTable {
             format,
             intent: crate::app::decide::TableWriteIntent::Create,
-            segment_size: snapshot.target.sector_size,
+            segment_size: snapshot.target.sector_size(),
             stamp: snapshot.stamp,
             segments,
         },
@@ -156,7 +166,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
             partition: None,
             extra_partitions: partition_usage.to_vec(),
         },
-        GeometryExpectation::NewTable,
+        GeometryExpectation::NewTable(snapshot.target.sector_size()),
     );
     match Plan::write(vec![step], strong, context) {
         Ok(mut plan) => {
@@ -169,7 +179,12 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
                 ) {
                     Ok(resumed) => {
                         if resumed {
-                            plan.mark_resumed_scene();
+                            let Some(bytes) = snapshot.record.bytes.as_deref() else {
+                                return Decision::Refuse(Refusal::RecordConflict {
+                                    path: record_path(snapshot),
+                                });
+                            };
+                            plan.mark_resumed_scene(bytes);
                         }
                     }
                     Err(refusal) => return Decision::Refuse(refusal),
@@ -197,7 +212,7 @@ fn write_snapshot(
 ) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
     let regions = crate::app::observe::new::new_stamp_regions(
         snapshot.target.bytes,
-        snapshot.target.sector_size,
+        snapshot.target.sector_size(),
         &snapshot.table,
         &snapshot.captured,
     )
@@ -218,37 +233,96 @@ fn build_segments(
         TableFormat::Gpt => {
             let content = create::gpt_content(
                 snapshot.target.bytes,
-                snapshot.target.sector_size,
+                snapshot.target.sector_size(),
                 snapshot.disk_guid,
             )
             .map_err(|error| Refusal::GeometryUnknown {
                 why: error.to_string(),
             })?;
             let lba0 = lba0_bytes(snapshot);
-            if let Some(lba0) = &lba0
-                && let PmbrSize::Inconsistent = create::pmbr_size_state(
-                    lba0,
-                    snapshot.target.bytes,
-                    snapshot.target.sector_size,
-                )
-            {
-                return Err(Refusal::PmbrInconsistent {
-                    why: "the protective MBR size exceeds both sector-size interpretations"
-                        .to_owned(),
-                });
+            let mut replace_ordinary_mbr = false;
+            if let Some(lba0) = &lba0 {
+                match create::lba0_layout(lba0) {
+                    Lba0Layout::Hybrid => {
+                        return Err(Refusal::TableDamaged {
+                            why: "the existing MBR is a hybrid or foreign layout (protective \
+                                  0xEE record with other non-empty slots) and cannot be \
+                                  replaced without erasing them"
+                                .to_owned(),
+                        });
+                    }
+                    Lba0Layout::OrdinaryMbr => {
+                        // 普通 MBR 只有在 --overwrite-data 覆盖门放行且当前表本身是
+                        // 未受损的已识别 MBR 时才允许清空旧槽建立 GPT。
+                        if !matches!(
+                            snapshot.table,
+                            TableView::Mbr(ref view) if view.damage.is_none()
+                        ) {
+                            return Err(Refusal::TableDamaged {
+                                why: "the existing MBR is damaged or foreign and cannot be \
+                                      replaced safely; inspect the table before creating a new one"
+                                    .to_owned(),
+                            });
+                        }
+                        replace_ordinary_mbr = true;
+                    }
+                    Lba0Layout::ProtectiveOrBlank => {
+                        match create::pmbr_size_state(
+                            lba0,
+                            snapshot.target.bytes,
+                            snapshot.target.sector_size(),
+                        ) {
+                            PmbrSize::Inconsistent => {
+                                return Err(Refusal::PmbrInconsistent {
+                                    why: "the protective MBR size exceeds both sector-size \
+                                          interpretations"
+                                        .to_owned(),
+                                });
+                            }
+                            PmbrSize::NonProtective => {
+                                return Err(Refusal::TableDamaged {
+                                    why: "the protective MBR layout is neither blank nor pure \
+                                          protective and cannot be normalized"
+                                        .to_owned(),
+                                });
+                            }
+                            PmbrSize::Normal | PmbrSize::NeedsRepair { .. } => {}
+                        }
+                    }
+                }
             }
             let content = match &lba0 {
+                Some(lba0) if replace_ordinary_mbr => {
+                    content.replacing_existing_mbr(lba0, total_lba)
+                }
                 Some(lba0) => content.with_protective(lba0, total_lba),
                 None => content,
             };
-            Ok(content
+            let mut segments: Vec<TableSegment> = content
                 .segments
                 .into_iter()
                 .map(|segment| TableSegment {
                     region: segment.region,
                     bytes: segment.bytes,
                 })
-                .collect())
+                .collect();
+            for sheet in &snapshot.captured {
+                if !snapshot.signature_sites.contains(&sheet.region.start()) {
+                    continue;
+                }
+                if sheet.bytes.iter().all(|&byte| byte == 0)
+                    || segments
+                        .iter()
+                        .any(|segment| segment.region.contains_offset(sheet.region.start()))
+                {
+                    continue;
+                }
+                segments.push(TableSegment {
+                    region: sheet.region,
+                    bytes: vec![0u8; sheet.bytes.len()],
+                });
+            }
+            Ok(segments)
         }
         TableFormat::Mbr => {
             let mut segments = Vec::with_capacity(snapshot.captured.len());
@@ -267,7 +341,7 @@ fn build_segments(
                     });
                 }
                 let bytes = if captured.region.start() == 0 {
-                    create::new_mbr_lba0(&captured.bytes, snapshot.target.sector_size)
+                    create::new_mbr_lba0(&captured.bytes, snapshot.target.sector_size())
                 } else {
                     // 清零长度取自同一份已读回字节，且上面已与计划区间逐字节核对。
                     vec![0u8; captured.bytes.len()]

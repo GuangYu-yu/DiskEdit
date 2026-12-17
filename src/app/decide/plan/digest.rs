@@ -142,12 +142,14 @@ fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind, include_stamp: bool
             start_lba,
             sectors,
             chunk,
+            ntfs_hidden,
         } => {
             encoder.u32(*source);
             encoder.u64(*source_lba);
             encoder.u64(*start_lba);
             encoder.u64(*sectors);
             encoder.u64(*chunk);
+            encoder.u8(u8::from(*ntfs_hidden));
         }
         StepKind::MovePartition {
             partition,
@@ -340,6 +342,7 @@ mod tests {
                 start_lba: 0,
                 sectors: 1,
                 chunk: 1,
+                ntfs_hidden: false,
             },
             StepKind::MovePartition {
                 partition: 1,

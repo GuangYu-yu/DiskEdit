@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-use super::undo::{prepare, remove_record_if_matches};
-use super::{ExecError, Outcome, failure};
+use super::undo::{prepare, recovery_failure, remove_record_if_matches};
+use super::{ExecError, Outcome};
 use crate::app::decide::ConfirmedPlan;
 use crate::app::observe::RecoverMode;
 use crate::platform::{Platform, PlatformError};
@@ -18,7 +18,7 @@ const ABANDONED_PREFIX: &str = "record.";
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
     match execute(platform, target, plan) {
         Ok(outcome) => outcome,
-        Err((error, wrote)) => failure(error, wrote),
+        Err((error, wrote)) => recovery_failure(error, wrote),
     }
 }
 
@@ -46,7 +46,10 @@ fn execute(
     let identity = plan.identity();
     let site = prepare(platform, target, plan)?;
     let Some(bytes) = site.bytes else {
-        return Ok(Outcome::completed());
+        return Ok(Outcome::recovery_absent(format!(
+            "not executed: no recovery record at {} under the lock",
+            site.file.display()
+        )));
     };
     let total_bytes = platform
         .open_target_read_only(target)
@@ -111,7 +114,7 @@ fn release(
             true,
         ),
     })?;
-    Ok(Outcome::completed())
+    Ok(Outcome::released(discard_replay))
 }
 
 enum AbandonError {
@@ -223,7 +226,7 @@ mod tests {
         }
     }
 
-    fn release_plan() -> ConfirmedPlan {
+    fn release_plan(bytes: &[u8]) -> ConfirmedPlan {
         let step = Step::new(
             StepKind::RecoverRecords {
                 mode: RecoverMode::Release {
@@ -242,6 +245,7 @@ mod tests {
             vec![step],
             IDENTITY.try_strong().expect("强身份"),
             occupancy,
+            crate::app::decide::RecordBinding::for_record(IDENTITY, bytes),
         )
         .expect("写计划需要强身份");
         let current = diskedit_core::evidence::Observation::known(
@@ -273,7 +277,7 @@ mod tests {
             .fail_next_write_uncertain
             .store(true, Ordering::SeqCst);
 
-        let outcome = run(&memory, Path::new("memory"), &release_plan());
+        let outcome = run(&memory, Path::new("memory"), &release_plan(&record));
 
         assert_eq!(
             outcome.state(),
@@ -310,7 +314,7 @@ mod tests {
         put(&memory, &record_path(), record.clone());
         memory.fail_next_write.store(true, Ordering::SeqCst);
 
-        let outcome = run(&memory, Path::new("memory"), &release_plan());
+        let outcome = run(&memory, Path::new("memory"), &release_plan(&record));
 
         assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
         assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
@@ -474,6 +478,23 @@ mod tests {
             self.inner.occupancy_for_lvm(path)
         }
 
+        fn occupancy_attached_to(
+            &self,
+            path: &Path,
+            handle: &dyn crate::platform::TargetHandle,
+            request: crate::platform::OccupancyRequest,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.occupancy_attached_to(path, handle, request)
+        }
+
+        fn partition_occupancy(
+            &self,
+            disk: &Path,
+            number: u32,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.partition_occupancy(disk, number)
+        }
+
         fn minimum_content_bytes(
             &self,
             path: &Path,
@@ -634,7 +655,7 @@ mod tests {
             replacement: replacement.clone(),
         };
 
-        let outcome = run(&platform, Path::new("memory"), &release_plan());
+        let outcome = run(&platform, Path::new("memory"), &release_plan(&record));
 
         assert_eq!(
             outcome.state(),
@@ -667,13 +688,71 @@ mod tests {
     }
 
     #[test]
+    fn a_record_replaced_after_confirmation_is_not_archived_or_removed() {
+        let original = vec![0xAAu8; SECTOR];
+        let memory = FakePlatform::with_target(vec![0x55u8; SECTOR]);
+        let record = record_bytes(&memory, &[first_preimage_frame(&original)]);
+        put(&memory, &record_path(), record.clone());
+        let plan = release_plan(&record);
+        let replacement = b"replacement-record".to_vec();
+        put(&memory, &record_path(), replacement.clone());
+
+        let outcome = run(&memory, Path::new("memory"), &plan);
+
+        assert_eq!(
+            outcome.recovery(),
+            Some(crate::app::execute::RecoveryResult::Changed),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.state(), ExecutionState::Unwritten);
+        assert_eq!(get(&memory, &record_path()), Some(replacement));
+        assert_eq!(
+            get(&memory, &record_path().with_file_name("record.1.abandoned")),
+            None
+        );
+        assert!(!memory.events.lock().unwrap().contains(&"record-remove"));
+        assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
+    }
+
+    #[test]
+    fn a_record_missing_under_the_lock_is_reported_absent_without_archive() {
+        let original = vec![0xAAu8; SECTOR];
+        let memory = FakePlatform::with_target(vec![0x55u8; SECTOR]);
+        let record = record_bytes(&memory, &[first_preimage_frame(&original)]);
+        put(&memory, &record_path(), record.clone());
+        let plan = release_plan(&record);
+        memory.files.lock().unwrap().remove(&record_path());
+
+        let outcome = run(&memory, Path::new("memory"), &plan);
+
+        assert_eq!(
+            outcome.recovery(),
+            Some(crate::app::execute::RecoveryResult::Absent),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.state(), ExecutionState::Unwritten);
+        assert!(
+            outcome
+                .reason()
+                .is_some_and(|why| why.contains("not executed")),
+            "{:?}",
+            outcome.reason()
+        );
+        assert_eq!(
+            get(&memory, &record_path().with_file_name("record.1.abandoned")),
+            None
+        );
+        assert_eq!(memory.target_bytes().as_slice(), &[0x55u8; SECTOR]);
+    }
+
+    #[test]
     fn an_unchanged_record_is_archived_and_removed() {
         let original = vec![0xAAu8; SECTOR];
         let memory = FakePlatform::with_target(vec![0x55u8; SECTOR]);
         let record = record_bytes(&memory, &[first_preimage_frame(&original)]);
         put(&memory, &record_path(), record.clone());
 
-        let outcome = run(&memory, Path::new("memory"), &release_plan());
+        let outcome = run(&memory, Path::new("memory"), &release_plan(&record));
 
         assert_eq!(outcome.state(), ExecutionState::Committed, "{outcome:?}");
         assert_eq!(get(&memory, &record_path()), None);

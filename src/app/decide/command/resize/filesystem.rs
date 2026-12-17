@@ -33,6 +33,7 @@ pub(super) fn filesystem_step(
     shrink: bool,
     geometry: &FsGeometry,
     tools: &[(Program, bool)],
+    online_carrier: Option<&crate::app::observe::CarrierStatus>,
 ) -> Result<Option<Step>, Refusal> {
     if no_fs {
         if shrink {
@@ -54,7 +55,12 @@ pub(super) fn filesystem_step(
         let profile = catalog::profile(content);
         match profile.support(verb) {
             Support::Tools(_) => {
-                for program in profile.required_programs(verb) {
+                let kind = StepKind::RebuildSwap {
+                    partition: geometry.number,
+                    start_bytes: 0,
+                    bytes: geometry.new_bytes,
+                };
+                for program in kind.required_programs() {
                     if !tools
                         .iter()
                         .any(|(known, available)| *known == program && *available)
@@ -112,6 +118,19 @@ pub(super) fn filesystem_step(
     };
     let verb = if shrink { Verb::Shrink } else { Verb::Grow };
     let profile = catalog::profile(content);
+    let kind = if shrink {
+        StepKind::ShrinkFilesystem {
+            partition: geometry.number,
+            filesystem,
+            bytes: geometry.new_bytes,
+        }
+    } else {
+        StepKind::GrowFilesystem {
+            partition: geometry.number,
+            filesystem,
+            bytes: geometry.new_bytes,
+        }
+    };
     match profile.support(verb) {
         Support::Tools(steps) => {
             for step in steps {
@@ -122,12 +141,16 @@ pub(super) fn filesystem_step(
                         ),
                     })?;
             }
-            for program in profile.required_programs(verb) {
-                if !tools
-                    .iter()
-                    .any(|(known, available)| *known == program && *available)
-                {
-                    return Err(Refusal::ToolMissing { program });
+            if let Some(carrier) = online_carrier {
+                online_filesystem(content, geometry.number, tools, carrier)?;
+            } else {
+                for program in kind.required_programs() {
+                    if !tools
+                        .iter()
+                        .any(|(known, available)| *known == program && *available)
+                    {
+                        return Err(Refusal::ToolMissing { program });
+                    }
                 }
             }
         }
@@ -155,25 +178,15 @@ pub(super) fn filesystem_step(
         diskedit_core::region::Region::sized(base, device_len).map_err(|_| Refusal::TableEdit {
             why: "the filesystem region does not fit the target".to_owned(),
         })?;
-    let kind = if shrink {
-        StepKind::ShrinkFilesystem {
-            partition: geometry.number,
-            filesystem,
-            bytes,
-        }
-    } else {
-        StepKind::GrowFilesystem {
-            partition: geometry.number,
-            filesystem,
-            bytes,
-        }
-    };
     Ok(Some(Step::new(kind, vec![region])))
 }
 
 /// 已挂载分区的几何调整：只吃右侧连续空闲、必须带文件系统步；收缩只对档案
 /// 提供在线收缩方式的族开放。
 pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decision {
+    if let Some(refusal) = super::table_admission(snapshot) {
+        return Decision::Refuse(refusal);
+    }
     let Some(online) = &snapshot.online else {
         return refuse("resize reached the online path without mount facts");
     };
@@ -223,7 +236,7 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let sector = snapshot.target.sector_size;
+    let sector = snapshot.target.sector_size();
     if sector == 0 {
         return Decision::Refuse(Refusal::GeometryUnknown {
             why: "the logical sector size is unknown".to_owned(),
@@ -242,20 +255,29 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Err(refusal) => return Decision::Refuse(refusal),
     };
     let free = free_right(&table.used_ranges(), old_end, last_usable);
-    let new_end = match resolve_end(
-        resize,
-        EndContext {
-            start,
-            old_end,
-            current,
-            free,
-            sector,
-            last_usable,
-            grow_ceiling: None,
+    let bound_end =
+        match super::bound_resize_target(snapshot, resize, number, start, old_end, current, sector)
+        {
+            Ok(bound) => bound,
+            Err(refusal) => return Decision::Refuse(refusal),
+        };
+    let new_end = match bound_end {
+        Some(end) => end,
+        None => match resolve_end(
+            resize,
+            EndContext {
+                start,
+                old_end,
+                current,
+                free,
+                sector,
+                last_usable,
+                grow_ceiling: None,
+            },
+        ) {
+            Ok(end) => end,
+            Err(refusal) => return Decision::Refuse(refusal),
         },
-    ) {
-        Ok(end) => end,
-        Err(refusal) => return Decision::Refuse(refusal),
     };
     if let Some(refusal) = super::resume::filesystem_exceeds_current(snapshot, current) {
         return Decision::Refuse(refusal);
@@ -323,7 +345,12 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         }
         filesystem
     } else {
-        match online_filesystem(partition.content, number, &snapshot.tools) {
+        match online_filesystem(
+            partition.content,
+            number,
+            &snapshot.tools,
+            &snapshot.carrier,
+        ) {
             Ok(filesystem) => filesystem,
             Err(refusal) => return Decision::Refuse(refusal),
         }
@@ -411,6 +438,22 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    let plan = match super::attach_resize_binding(
+        plan,
+        resize,
+        super::ResizeBindingGeometry {
+            partition: number,
+            sector,
+            start_lba: start,
+            old_end_lba: old_end,
+            old_bytes: current,
+            target_end_lba: new_end,
+            target_bytes: bytes,
+        },
+    ) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
     let preview = ResizePreview {
         partition: number,
         start_lba: start,
@@ -432,11 +475,13 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
     )
 }
 
-/// 在线扩容可用的文件系统族与工具；没有在线工具的内容类别如实拒绝。
+/// 在线扩容可用的文件系统族与工具；本地工具缺失时只有已校验的 VM 载体加宿主
+/// 独立回读探针可以放行，否则如实拒绝。
 pub(super) fn online_filesystem(
     content: ContentKind,
     number: u32,
     tools: &[(Program, bool)],
+    carrier: &crate::app::observe::CarrierStatus,
 ) -> Result<diskedit_core::fs::FsKind, Refusal> {
     use diskedit_core::fs::OnlineGrow;
     let Some(filesystem) = content.filesystem() else {
@@ -456,13 +501,11 @@ pub(super) fn online_filesystem(
         });
     };
     match catalog::online_grow(content) {
-        OnlineGrow::Device(step) | OnlineGrow::MountPoint(step) => {
-            let program = step.program;
-            if !tools
-                .iter()
-                .any(|(known, available)| *known == program && *available)
-            {
-                return Err(Refusal::ToolMissing { program });
+        OnlineGrow::Device(_) | OnlineGrow::MountPoint(_) => {
+            if let Some(refusal) = super::super::super::plan::step::online_grow_host_refusal(
+                filesystem, tools, carrier,
+            ) {
+                return Err(refusal);
             }
             Ok(filesystem)
         }
@@ -636,27 +679,10 @@ pub(super) fn filesystem_online(
         }
     }
     let content = selected.content;
-    let Some(filesystem) = content.filesystem() else {
-        return Decision::Refuse(Refusal::ContentUnsupported {
-            what: format!("resize --fs-only {}", content.as_str()),
-            why: "this content kind carries no filesystem to resize".to_owned(),
-        });
+    let filesystem = match online_filesystem(content, number, &snapshot.tools, &snapshot.carrier) {
+        Ok(filesystem) => filesystem,
+        Err(refusal) => return Decision::Refuse(refusal),
     };
-    match catalog::profile(content).support(Verb::Grow) {
-        Support::Tools(_) => {}
-        Support::Unsupported(why) => {
-            return Decision::Refuse(Refusal::ContentUnsupported {
-                what: format!("resize --fs-only {}", content.as_str()),
-                why: why.to_owned(),
-            });
-        }
-        Support::NotApplicable => {
-            return Decision::Refuse(Refusal::ContentUnsupported {
-                what: format!("resize --fs-only {}", content.as_str()),
-                why: "this content kind carries no filesystem to resize".to_owned(),
-            });
-        }
-    }
     if let Some(step) = catalog::online_grow(content).step()
         && let Err(error) = step.validate_size_args(selected.bytes)
     {
@@ -664,8 +690,26 @@ pub(super) fn filesystem_online(
             why: format!("the filesystem target size cannot be passed exactly: {error}"),
         });
     }
-    if let Some((program, _)) = snapshot.tools.iter().find(|(_, available)| !available) {
-        return Decision::Refuse(Refusal::ToolMissing { program: *program });
+    let kind = StepKind::GrowFilesystemOnline {
+        mount_point: mount_point.clone(),
+        device: device.clone(),
+        disk: disk.clone(),
+        partition: number,
+        filesystem,
+        bytes: selected.bytes,
+    };
+    for program in super::super::super::plan::step::host_required_programs(
+        &kind,
+        &snapshot.tools,
+        &snapshot.carrier,
+    ) {
+        if !snapshot
+            .tools
+            .iter()
+            .any(|(known, available)| *known == program && *available)
+        {
+            return Decision::Refuse(Refusal::ToolMissing { program });
+        }
     }
     let Ok(fingerprint) = command_fs::identity(snapshot) else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
@@ -680,17 +724,7 @@ pub(super) fn filesystem_online(
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let step = Step::new(
-        StepKind::GrowFilesystemOnline {
-            mount_point,
-            device,
-            disk,
-            partition: number,
-            filesystem,
-            bytes: selected.bytes,
-        },
-        vec![region],
-    );
+    let step = Step::new(kind, vec![region]);
     command_fs::finish(
         snapshot,
         command_fs::write_plan(snapshot, vec![step], identity, snapshot.stamp),
@@ -712,10 +746,18 @@ mod tests {
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::fs::{ContentKind, FsKind};
 
+    fn ext_grow_tools(resize_available: bool) -> Vec<(Program, bool)> {
+        vec![
+            (Program::from_kind(ProgramKind::E2fsck), true),
+            (Program::from_kind(ProgramKind::Resize2fs), resize_available),
+            (Program::from_kind(ProgramKind::Dumpe2fs), true),
+        ]
+    }
+
     fn snapshot(content: ContentKind, tools: Vec<(Program, bool)>) -> FilesystemSnapshot {
         let partition = PartitionFacts {
             number: 1,
-            base_bytes: 0,
+            base_bytes: 2048 * 512,
             bytes: 4096,
             content,
         };
@@ -723,11 +765,11 @@ mod tests {
             sector_size: 512,
             partitions: vec![PartitionView {
                 number: 1,
-                first_lba: 0,
-                last_lba: 7,
+                first_lba: 2048,
+                last_lba: 2055,
                 type_text: "83".to_owned(),
                 name: String::new(),
-                base_bytes: 0,
+                base_bytes: 2048 * 512,
                 bytes: 4096,
                 content,
             }],
@@ -740,7 +782,11 @@ mod tests {
                 path: "disk.img".into(),
                 bytes: 1 << 20,
                 kind: TargetKind::File,
-                sector_size: 512,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(Fingerprint::strong([0x11; 32])),
                 is_partition_node: Some(false),
             },
@@ -761,6 +807,7 @@ mod tests {
             partition_usage: None,
             mount: None,
             stamp: [0; 32],
+            carrier: crate::app::observe::CarrierStatus::Absent,
         }
     }
 
@@ -831,10 +878,7 @@ mod tests {
 
     #[test]
     fn a_missing_grow_tool_is_refused_before_any_region_work() {
-        let snapshot = snapshot(
-            ContentKind::Filesystem(FsKind::Ext),
-            vec![(Program::from_kind(ProgramKind::Resize2fs), false)],
-        );
+        let snapshot = snapshot(ContentKind::Filesystem(FsKind::Ext), ext_grow_tools(false));
         assert!(matches!(
             decide_filesystem(
                 &snapshot,
@@ -847,10 +891,7 @@ mod tests {
 
     #[test]
     fn a_supported_filesystem_with_its_tool_plans_a_grow() {
-        let snapshot = snapshot(
-            ContentKind::Filesystem(FsKind::Ext),
-            vec![(Program::from_kind(ProgramKind::Resize2fs), true)],
-        );
+        let snapshot = snapshot(ContentKind::Filesystem(FsKind::Ext), ext_grow_tools(true));
         let Decision::Execute { plan, .. } = decide_filesystem(
             &snapshot,
             &request(Some(PartitionSelector::Number(1)), false),
@@ -864,11 +905,112 @@ mod tests {
     }
 
     #[test]
-    fn fs_only_rejects_dry_run_instead_of_planning_execution() {
-        let snapshot = snapshot(
-            ContentKind::Filesystem(FsKind::Ext),
-            vec![(Program::from_kind(ProgramKind::Resize2fs), true)],
+    fn mountpoint_form_obeys_the_online_grow_capability_table_at_plan_time() {
+        use crate::app::observe::{Command, Request, TargetSpec};
+        use crate::platform::MountFacts;
+
+        let mut snapshot = snapshot(ContentKind::Filesystem(FsKind::F2fs), Vec::new());
+        snapshot.mount = Some(MountFacts::Mounted {
+            mount_point: std::path::PathBuf::from("/mnt"),
+            device: std::path::PathBuf::from("/dev/sda1"),
+            disk: std::path::PathBuf::from("/dev/sda"),
+            partition: 1,
+        });
+        let request = Request::new(
+            TargetSpec::new("/mnt", None),
+            Command::Resize(ResizeRequest {
+                partition: None,
+                size: None,
+                end: None,
+                grow_to_end: false,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs: false,
+                fs_only: false,
+                dry_run: false,
+            }),
         );
+        let decision = decide_filesystem(&snapshot, &request);
+        assert!(
+            matches!(
+                &decision,
+                Decision::Refuse(Refusal::ContentUnsupported { why, .. })
+                    if why.contains("online")
+            ),
+            "档案没有在线扩容方式的族必须在计划期拒绝：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn mountpoint_online_grow_uses_the_carrier_only_with_host_readback() {
+        use crate::app::observe::{CarrierStatus, Command, Request, TargetSpec};
+        use crate::platform::MountFacts;
+
+        let mounted = |snapshot: &mut FilesystemSnapshot, carrier, tools| {
+            snapshot.target.bytes = 8 << 20;
+            snapshot.tools = tools;
+            snapshot.carrier = carrier;
+            snapshot.mount = Some(MountFacts::Mounted {
+                mount_point: std::path::PathBuf::from("/mnt"),
+                device: std::path::PathBuf::from("/dev/sda1"),
+                disk: std::path::PathBuf::from("/dev/sda"),
+                partition: 1,
+            });
+        };
+        let request = Request::new(
+            TargetSpec::new("/mnt", None),
+            Command::Resize(ResizeRequest {
+                partition: None,
+                size: None,
+                end: None,
+                grow_to_end: true,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs: false,
+                fs_only: false,
+                dry_run: false,
+            }),
+        );
+
+        let mut state = snapshot(ContentKind::Filesystem(FsKind::Ext), Vec::new());
+        mounted(&mut state, CarrierStatus::Available, ext_grow_tools(false));
+        let Decision::Execute { plan, .. } = decide_filesystem(&state, &request) else {
+            panic!("挂载点形态下载体已校验且宿主可回读时应允许在线扩容");
+        };
+        assert!(matches!(
+            plan.steps()[0].kind,
+            StepKind::GrowFilesystemOnline { .. }
+        ));
+
+        let mut missing_readback = ext_grow_tools(false);
+        missing_readback
+            .retain(|(program, _)| *program != Program::from_kind(ProgramKind::Dumpe2fs));
+        let mut state = snapshot(ContentKind::Filesystem(FsKind::Ext), Vec::new());
+        mounted(&mut state, CarrierStatus::Available, missing_readback);
+        assert!(matches!(
+            decide_filesystem(&state, &request),
+            Decision::Refuse(Refusal::ToolMissing { program })
+                if program == Program::from_kind(ProgramKind::Dumpe2fs)
+        ));
+
+        let mut state = snapshot(ContentKind::Filesystem(FsKind::Ext), Vec::new());
+        mounted(&mut state, CarrierStatus::Absent, ext_grow_tools(false));
+        assert!(matches!(
+            decide_filesystem(&state, &request),
+            Decision::Refuse(Refusal::ToolMissing { program })
+                if program == Program::from_kind(ProgramKind::Resize2fs)
+        ));
+    }
+
+    #[test]
+    fn fs_only_rejects_dry_run_instead_of_planning_execution() {
+        let snapshot = snapshot(ContentKind::Filesystem(FsKind::Ext), ext_grow_tools(true));
         let decision = decide_filesystem(
             &snapshot,
             &request_with_dry_run(Some(PartitionSelector::Number(1)), false, true),

@@ -3,8 +3,8 @@
 //! 目标身份、长度代次、载荷 CRC 与帧序列全部核对后才允许自动动作。恢复器不看
 //! 时钟、不读目标，结果只由记录字节与当前指纹决定。
 
-use super::codec::{decode_body, push_frame};
-use super::frame::{Frame, FrameError, FrameKind};
+use super::codec::{decode_body, push_frame, validate_preimage_order};
+use super::frame::{Frame, FrameError, FrameKind, trailing_is_single_truncated_frame};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
 use super::length_generation;
 use super::relocation::torn_tail_is_resumable;
@@ -66,6 +66,8 @@ pub enum ManualReason {
     /// 与 [`Self::Frames`] 分开列出：这条形态证明记录里没有任何操作证据，
     /// 调用方要按命令分流（`release` 可直接放弃，undo/replay 仍拒绝）。
     NoIntentFrame,
+    /// 多个可回滚原像代次重叠，无法证明唯一应用顺序。
+    OverlappingPreimages,
     /// 帧前缀自身不自洽。
     Frames(String),
 }
@@ -98,6 +100,9 @@ impl std::fmt::Display for ManualReason {
                 f.write_str("record's length generation does not match the target")
             }
             Self::NoIntentFrame => f.write_str("the record contains no intent frame"),
+            Self::OverlappingPreimages => {
+                f.write_str("the record's preimage generations overlap without a provable order")
+            }
             Self::Frames(why) => f.write_str(why),
         }
     }
@@ -177,21 +182,26 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> Disposition {
     if crate::table::crc32(&available[..declared]) != header.payload_crc {
         return needs_manual(ManualReason::PayloadCrc);
     }
-    let (frames, trailing) = match parse_frames(available) {
+    let (frames, tail) = match parse_frames(available) {
         Ok(value) => value,
         Err(why) => return needs_manual(ManualReason::Frames(why)),
     };
-    if trailing > 0 {
-        // accepted-residual: D-TAIL — 头部声明的前缀整体受载荷 CRC 保护；头长度
-        // 只覆盖初始前缀的记录还解析声明长度之后的字节，这部分不在载荷 CRC 范围内：
-        // 一帧的长度字段损坏与写到一半的残尾在字节上不可区分。只有可续跑的搬移记录从
-        // 最后一个完整帧续跑（拷贝重做是幂等的），残尾之后的完整帧（包括提交帧）
-        // 不会被看到；其他记录遇到残尾整条转人工。
-        if torn_tail_is_resumable(&frames) {
+    if validate_preimage_order(&frames).is_err() {
+        return needs_manual(ManualReason::OverlappingPreimages);
+    }
+    if let Some(tail) = tail {
+        // accepted-residual: D-TAIL — 声明长度之后的字节不在载荷 CRC 范围内；只有
+        // 物理 EOF 恰好一个合法帧被截断的普通残尾可按记录类型续跑。
+        // 只接受物理 EOF 恰好一个合法帧被截断的普通残尾：可续跑搬移记录从最后一
+        // 个完整帧续跑（拷贝重做幂等）；残尾中藏有完整帧、长度字段不自洽或记录
+        // 类型不可续跑时整条转人工并保留记录。
+        if torn_tail_is_resumable(&frames) && trailing_is_single_truncated_frame(tail) {
             return Disposition::Resume { frames };
         }
         return needs_manual(ManualReason::Frames(
-            "the record has an incomplete trailing frame".to_owned(),
+            "the record has trailing bytes that are not one truncated frame after its last \
+             complete frame"
+                .to_owned(),
         ));
     }
     match frames.last() {
@@ -213,14 +223,14 @@ pub fn recover(bytes: &[u8], expected: RecoveryExpectation) -> Disposition {
 ///
 /// 坏 CRC、未知类型或非法帧使整条记录转人工；末尾不足一帧的残片只计入残尾，
 /// 由恢复层按记录类型决定能否从最后一个完整帧续跑。
-fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, usize), String> {
+fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, Option<&[u8]>), String> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut offset = BODY_LEN;
     while offset < payload.len() {
         let parsed = Frame::parse(&payload[offset..]);
         let (frame, used) = match parsed {
             Ok(parsed) => parsed,
-            Err(FrameError::Incomplete) => return Ok((frames, payload.len() - offset)),
+            Err(FrameError::Incomplete) => return Ok((frames, Some(&payload[offset..]))),
             Err(error) => {
                 return Err(match &error {
                     FrameError::CrcMismatch { .. } => {
@@ -238,6 +248,8 @@ fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, usize), String> {
                     | FrameError::PreimageLengthMismatch
                     | FrameError::PostimageLengthMismatch
                     | FrameError::PreimageTooLarge
+                    | FrameError::ZeroLengthPreimage
+                    | FrameError::RegionOverlap
                     | FrameError::RegionGeometry { .. }
                     | FrameError::RegionDigestMismatch => error.to_string(),
                 });
@@ -246,7 +258,7 @@ fn parse_frames(payload: &[u8]) -> Result<(Vec<Frame>, usize), String> {
         push_frame(&mut frames, frame).map_err(|error| error.to_string())?;
         offset += used;
     }
-    Ok((frames, 0))
+    Ok((frames, None))
 }
 
 fn needs_manual(why: ManualReason) -> Disposition {
@@ -285,6 +297,7 @@ mod tests {
     }
 
     fn frame(seq: u32, kind: FrameKind, completed: bool) -> Frame {
+        let data = vec![seq as u8; 1024];
         Frame {
             seq,
             kind,
@@ -292,10 +305,10 @@ mod tests {
             irreversible: false,
             intent: b"step".to_vec(),
             regions: vec![Preimage {
-                offset: 2048,
+                offset: 2048 + u64::from(seq) * 1024,
                 len: 1024,
-                digest: seal::content_digest16(&[]),
-                data: Vec::new(),
+                digest: seal::content_digest16(&data),
+                data,
                 after: Vec::new(),
             }],
         }
@@ -443,10 +456,10 @@ mod tests {
                 irreversible: false,
                 intent: Vec::new(),
                 regions: vec![Preimage {
-                    offset: 2048,
+                    offset: 6144,
                     len: 1024,
-                    digest: seal::content_digest16(&[]),
-                    data: Vec::new(),
+                    digest: seal::content_digest16(&[0x22; 1024]),
+                    data: vec![0x22; 1024],
                     after: Vec::new(),
                 }],
             },
@@ -816,6 +829,34 @@ mod tests {
             | Disposition::Foreign { .. }
             | Disposition::Manual { .. } => panic!("expected replay from the last complete frame"),
         }
+    }
+
+    #[test]
+    fn a_complete_frame_hidden_behind_a_torn_tail_needs_manual_recovery() {
+        let intent = intent_frame(resumable_spec());
+        let progress = progress_frame(1);
+        let mut bytes = bytes_with(&[intent, progress]);
+        let mut tail = appended(&frame(2, FrameKind::Progress, true));
+        tail.truncate(tail.len() - 1);
+        let commit = Frame {
+            seq: 2,
+            kind: FrameKind::Committed,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: Vec::new(),
+        };
+        tail.extend_from_slice(&appended(&commit));
+        bytes.extend_from_slice(&tail);
+        assert!(
+            matches!(
+                recover(&bytes, expectation(TARGET)),
+                Disposition::Manual {
+                    why: ManualReason::Frames(_)
+                }
+            ),
+            "残尾之后藏有完整提交帧时不得按前缀续跑"
+        );
     }
 
     #[test]

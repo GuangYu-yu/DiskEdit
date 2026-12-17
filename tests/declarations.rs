@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use diskedit::app::cli::declare::{Arity, COMMANDS, OPTIONS};
+
 mod support;
 /// 报告契约：ID、源码锚点文件与中英文文档必须同时存在。
 const REPORT_CONTRACTS: &[(&str, &str)] = &[
@@ -80,6 +82,7 @@ const RESIDUALS: &[(&str, &[&str])] = &[
     ("D-ENV-WSL", &["src/platform/mod.rs"]),
     ("D-ENV-ROOT", &["src/platform/mod.rs"]),
     ("D-ENV-QEMU", &["src/platform/mod.rs"]),
+    ("D-GUEST-SCOPE", &["src/platform/linux/carrier/mod.rs"]),
 ];
 
 #[test]
@@ -138,4 +141,49 @@ fn code_markers_match_the_residual_declarations() {
 fn read_internals(base: &Path, relative: &str) -> String {
     std::fs::read_to_string(base.join(relative))
         .unwrap_or_else(|error| panic!("读取 {relative} 失败: {error}"))
+}
+
+/// 双语参考的选项表与形态语法必须来自同一份声明：声明有、译文漏，或取值域/形态
+/// 与声明不一致，都在这里红。
+#[test]
+fn both_references_cover_declared_options_variants_and_domains() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let documents = [
+        (
+            "docs/en/reference.md",
+            read_internals(base, "docs/en/reference.md"),
+        ),
+        (
+            "docs/zh/reference.md",
+            read_internals(base, "docs/zh/reference.md"),
+        ),
+    ];
+    for (path, text) in &documents {
+        let normalized = text.replace("\\|", "|");
+        for definition in OPTIONS {
+            let row = normalized
+                .lines()
+                .find(|line| line.starts_with(&format!("| `{}` |", definition.name)))
+                .unwrap_or_else(|| panic!("{path} 缺少选项行 {}", definition.name));
+            match definition.domain.arity() {
+                Arity::Switch => assert!(
+                    row.contains("| — |"),
+                    "{path} 的 {} 取值列应为 —：{row}",
+                    definition.name
+                ),
+                Arity::Value => assert!(
+                    row.contains(&format!("| `{}` |", definition.domain.display())),
+                    "{path} 的 {} 取值列应为 {}：{row}",
+                    definition.name,
+                    definition.domain.display()
+                ),
+            }
+        }
+        for command in COMMANDS {
+            for variant in command.variants {
+                let form = format!("DiskEdit {} {}", command.name, variant.syntax);
+                assert!(normalized.contains(&form), "{path} 缺少声明形态 `{form}`");
+            }
+        }
+    }
 }

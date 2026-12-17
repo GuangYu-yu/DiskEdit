@@ -32,6 +32,7 @@ pub const BASIC_DATA_TYPE_GUID: Guid = Guid([
 pub const MBR_LBA_MAX: u64 = u32::MAX as u64;
 
 /// 扩展容器类型；本实现不管理逻辑分区，这三个字节在读写两侧都按结构语义对待。
+/// 受支持的扩展容器类型清单（0x05、0x0F、0x85）；清单外类型字节不按容器解释。
 pub const MBR_CONTAINER_TYPES: [u8; 3] = [TYPE_EXTENDED, TYPE_EXTENDED_LBA, TYPE_EXTENDED_LINUX];
 
 /// MBR 的可见/隐藏类型码对照；映射取自 util-linux pt-mbr-partnames.h。
@@ -714,6 +715,13 @@ pub fn delete_mbr(lba0: &[u8], number: u32) -> Result<Vec<u8>, EditError> {
     Ok(out)
 }
 
+/// 读一条在用 MBR 记录的类型字节；调用方用它把最终类型写进成功提示。
+pub fn mbr_partition_type(lba0: &[u8], number: u32) -> Result<u8, EditError> {
+    primary_slot(number)?;
+    reject_mbr_geometry(lba0, None)?;
+    require_live_mbr(lba0, number, slot_index(number))
+}
+
 /// 改一条 MBR 记录的类型字节。
 pub fn set_mbr_type(lba0: &[u8], number: u32, os_type: u8) -> Result<Vec<u8>, EditError> {
     primary_slot(number)?;
@@ -1185,6 +1193,26 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn every_supported_extended_container_type_is_excluded_from_primary_edits() {
+        for kind in MBR_CONTAINER_TYPES {
+            let lba0 = mbr_bytes(&[(kind, 100, 100)]);
+            assert!(mbr_used_ranges(&lba0, 1024).is_ok(), "容器自身仍参与避让");
+            assert!(
+                delete_mbr(&lba0, 1).is_err(),
+                "0x{kind:02X} 容器不能按普通主槽删除"
+            );
+            assert!(
+                set_mbr_type(&lba0, 1, 0x83).is_err(),
+                "0x{kind:02X} 容器不能被改写类型"
+            );
+            assert!(
+                resize_mbr(&lba0, 1, 100, 199, 1024).is_err(),
+                "0x{kind:02X} 容器不能被当普通主分区收缩/扩容"
+            );
+        }
     }
 
     #[test]

@@ -233,8 +233,14 @@ fn a_noncanonical_backup_is_used_when_the_primary_header_is_missing() {
         .open_target_read_only(std::path::Path::new(&path))
         .expect("镜像应可只读打开");
     assert_eq!(handle.kind(), TargetKind::File);
-    let table =
-        observe(handle.as_ref(), Some(SECTOR as u64), None).expect("非 canonical 备份应可观察");
+    let geometry = diskedit::app::observe::GeometryContext::resolve_override(
+        handle.as_ref(),
+        Some(SECTOR as u64),
+    )
+    .expect("测试几何应可解析");
+    let table = observe(handle.as_ref(), &geometry)
+        .expect("非 canonical 备份应可观察")
+        .view;
     let TableView::Gpt(view) = &table else {
         panic!("应回退到备份 GPT");
     };

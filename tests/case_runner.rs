@@ -235,19 +235,42 @@ fn add_delete_and_set_rewrite_both_copies() {
     assert_eq!(code, 0);
     assert!(!stdout.contains("\"num\":3"), "{stdout}");
 
-    let (code, stdout, stderr) = run_argv(&["add", &mbr, "512K", "--type-guid", "0x83", "--yes"]);
+    let (code, stdout, stderr) = run_argv(&[
+        "add",
+        &mbr,
+        "512K",
+        "--type-guid",
+        "0x83",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "MBR 新增应成功：{stderr}");
     assert!(stdout.contains("added partition #2"), "{stdout}");
-    let (code, stdout, _) = run_argv(&["layout", &mbr, "--json"]);
+    let (code, stdout, _) = run_argv(&["layout", &mbr, "--json", "--sector-size", "512"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"num\":2"), "{stdout}");
 
-    let (code, stdout, stderr) =
-        run_argv(&["set", &format!("{mbr}:1"), "flag", "boot", "on", "--yes"]);
+    let (code, stdout, stderr) = run_argv(&[
+        "set",
+        &format!("{mbr}:1"),
+        "flag",
+        "boot",
+        "on",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "MBR 启动标志应成功：{stderr}");
     assert!(stdout.contains("flag boot=on"), "{stdout}");
 
-    let (code, stdout, stderr) = run_argv(&["delete", &format!("{mbr}:2"), "--yes"]);
+    let (code, stdout, stderr) = run_argv(&[
+        "delete",
+        &format!("{mbr}:2"),
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "MBR 删除应成功：{stderr}");
     assert!(stdout.contains("deleted partition #2"), "{stdout}");
 
@@ -941,8 +964,14 @@ fn resize_refuses_a_target_without_a_table_or_a_missing_partition() {
         "{stderr}"
     );
 
-    let (code, _stdout, stderr) =
-        run_argv(&["resize", "target/fixtures/s1/mbr.img:9", "32M", "--yes"]);
+    let (code, _stdout, stderr) = run_argv(&[
+        "resize",
+        "target/fixtures/s1/mbr.img:9",
+        "32M",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 3, "缺失分区应拒绝：{stderr}");
     assert!(stderr.contains("does not exist"), "{stderr}");
 }
@@ -1324,6 +1353,7 @@ impl SwapRecordScene {
             TargetSpec::new(self.image.clone(), Some(PartitionSelector::Number(1))),
             Command::Resize(resize),
         )
+        .with_sector_size(Some(512))
         .with_confirmation(true);
         let platform = diskedit::platform::host();
         let snapshot = capture_resize(&platform, &request).expect("真实只读采集旧表现场");
@@ -1570,6 +1600,7 @@ fn superfloppy_resize_grows_the_filesystem_and_refuses_unextendable_requests() {
         vec!["resize", image.as_str(), "grow", "--no-fs", "--yes"],
         vec!["resize", image.as_str(), "grow", "--allow-move", "--yes"],
         vec!["resize", image.as_str(), "grow", "--chunk", "2", "--yes"],
+        vec!["resize", image.as_str(), "grow", "--align", "mib", "--yes"],
         vec!["resize", image.as_str(), "grow", "--grow-lv", "--yes"],
     ] {
         let (code, _, stderr) = run_argv(&argv);
@@ -1684,7 +1715,7 @@ fn two_partition_gpt(image: &str) {
 /// 时接受原样，任何表写都把 PMBR 重写为规范的单一 0xEE 全覆盖记录。
 #[cfg(target_os = "linux")]
 #[test]
-fn a_hybrid_mbr_is_read_as_is_and_normalized_only_on_a_table_write() {
+fn a_hybrid_mbr_is_read_as_is_and_preserved_on_table_write() {
     fixtures::prepare();
     let directory = "target/fixtures/sa3-hybrid";
     std::fs::create_dir_all(directory).expect("夹具目录可建");
@@ -1721,22 +1752,15 @@ fn a_hybrid_mbr_is_read_as_is_and_normalized_only_on_a_table_write() {
     );
 
     let (code, _, stderr) = run_argv(&["set", &format!("{image}:1"), "name", "hybrid", "--yes"]);
-    assert_eq!(code, 0, "表写应成功：{stderr}");
-    let after = std::fs::read(&image).expect("读取镜像");
-    assert_eq!(after[446 + 4], 0xEE, "表写应把保护 MBR 重写为 0xEE");
-    assert_eq!(
-        &after[446 + 8..446 + 12],
-        &1u32.to_le_bytes(),
-        "保护记录从 LBA 1 开始"
-    );
-    assert_eq!(
-        &after[446 + 12..446 + 16],
-        &u32::try_from(total - 1).unwrap().to_le_bytes(),
-        "保护记录覆盖整盘"
-    );
+    assert_eq!(code, 3, "混合 MBR 不能被自动规范化清槽：{stderr}");
     assert!(
-        after[462..510].iter().all(|&byte| byte == 0),
-        "混合条目应在规范化时清除"
+        stderr.contains("hybrid MBR") || stderr.contains("extra partition slots"),
+        "拒绝应说明混合 MBR 槽位会被保留：{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&image).expect("读取镜像"),
+        before,
+        "拒绝时混合 MBR 与 GPT 字节都必须保持原样"
     );
 }
 

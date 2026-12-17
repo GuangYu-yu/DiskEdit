@@ -4,7 +4,6 @@
 //! 计，MBR 条目以容器的大小计。这里把两者的换算各留在产生它的那一层。
 
 use diskedit_core::fs::ContentKind;
-use diskedit_core::geometry::SectorSize;
 use diskedit_core::region::{Region, RegionSet};
 use diskedit_core::table::create::MBR_SECTOR_BYTES;
 use diskedit_core::table::gpt::entries::PartitionEntry;
@@ -17,18 +16,10 @@ use diskedit_core::table::{Guid, MAX_ENTRIES, PRIMARY_HEADER_LBA, TableError};
 use crate::platform::{PlatformError, PlatformResult, TargetHandle, probe};
 
 use super::PartitionSelector;
+use super::geometry::GeometryContext;
 
 /// MBR 引导记录的字段与签名位于前 512 字节；分区 LBA 按容器的逻辑扇区换算。
 const MBR_FORMAT_BYTES: u64 = MBR_SECTOR_BYTES as u64;
-
-/// 没有用户值也没有内核值时的候选顺序：512 最常见，其后是 1 MiB 对齐下常见的
-/// 4096、2048、1024。四个值都取自 [`SectorSize::ALLOWED`]，不另立一份集合。
-const DEFAULT_CANDIDATES: [u64; 4] = [
-    SectorSize::ALLOWED[0],
-    SectorSize::ALLOWED[3],
-    SectorSize::ALLOWED[2],
-    SectorSize::ALLOWED[1],
-];
 
 /// 一个分区在目标上的视图。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +92,18 @@ impl GptView {
             .copied()
             .find(|issue| matches!(issue, HeaderIssue::EntrySizeNotMultiple { .. }))
     }
+
+    /// 未采纳副本带有当前视图未覆盖/无法认证的条目时拒绝写表。
+    ///
+    /// 仅元数据差异但 LBA 闭区间已被当前视图覆盖时 `unadopted_entries` 为假，仍由
+    /// 修复流程合并；这里是“写回会丢弃未采纳分区”的硬边界。
+    pub fn divergence_blocker(&self) -> Option<String> {
+        self.unadopted_entries.then(|| {
+            "the GPT copies disagree or an unadopted copy defines partition extents missing \
+             from the current view; refusing to rewrite the table and drop unadopted partitions"
+                .to_owned()
+        })
+    }
 }
 
 /// MBR 视图。
@@ -132,11 +135,20 @@ impl TableView {
     /// 写命令必须拒绝的几何问题；`Damaged` 由调用方的前置分支单独处理。
     pub fn write_blocker(&self) -> Option<String> {
         match self {
-            Self::Gpt(view) => view
-                .write_blocker()
-                .map(|issue| format!("GPT geometry cannot be written: {issue:?}")),
+            Self::Gpt(view) => view.divergence_blocker().or_else(|| {
+                view.write_blocker()
+                    .map(|issue| format!("GPT geometry cannot be written: {issue:?}"))
+            }),
             Self::Mbr(view) => view.damage.clone(),
             Self::None | Self::Damaged { .. } => None,
+        }
+    }
+
+    /// 未采纳副本带有当前视图漏掉的已定义分区区间时的统一写前拒绝原因。
+    pub fn divergence_blocker(&self) -> Option<String> {
+        match self {
+            Self::Gpt(view) => view.divergence_blocker(),
+            Self::Mbr(_) | Self::None | Self::Damaged { .. } => None,
         }
     }
 
@@ -212,45 +224,252 @@ enum GptRead {
     Damaged(String),
 }
 
-/// 观察目标的表；`preferred` 是用户显式给出的逻辑块大小。
-///
-/// 单个候选读取失败不影响其余候选：已有可用 GPT 时直接返回；没有可用表时，
-/// 真实读取错误不能被其他候选的“无 GPT 签名”掩盖。读成功但内容判为损坏的
-/// 候选仍记进 `damaged`，与读取失败分开。
-pub fn observe(
-    handle: &dyn TargetHandle,
-    preferred: Option<u64>,
-    kernel_sector: Option<u64>,
-) -> PlatformResult<TableView> {
-    let len = handle.len();
-    let candidates = candidate_sizes(preferred, kernel_sector, len);
-    let mut damaged: Option<(u64, String)> = None;
-    let mut failures: Vec<(u64, PlatformError)> = Vec::new();
-    for sector_size in &candidates {
-        match read_gpt(handle, *sector_size) {
-            Ok(GptRead::Hit(view)) => return Ok(TableView::Gpt(view)),
-            Ok(GptRead::Absent) => {}
-            Ok(GptRead::Damaged(why)) => damaged = Some((*sector_size, why)),
-            Err(error) => failures.push((*sector_size, error)),
+/// 一次表观察的结果：表视图与据此更新后的唯一几何上下文。
+#[derive(Clone, Debug)]
+pub struct ObservedTable {
+    pub view: TableView,
+    pub geometry: GeometryContext,
+}
+
+/// 表观察失败：宿主读失败或候选扇区下几何无法唯一确定。
+#[derive(Debug)]
+pub enum ObserveError {
+    Platform(PlatformError),
+    /// 多个候选扇区产生互相矛盾的可用表几何，必须由显式 `--sector-size` 或人工检查裁定。
+    AmbiguousSector {
+        candidates: Vec<u64>,
+    },
+}
+
+impl From<PlatformError> for ObserveError {
+    fn from(error: PlatformError) -> Self {
+        Self::Platform(error)
+    }
+}
+
+impl std::fmt::Display for ObserveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Platform(error) => write!(f, "{error}"),
+            Self::AmbiguousSector { candidates } => {
+                let list = candidates
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "the partition table geometry is ambiguous across candidate sector sizes ({list} bytes); \
+                     pass --sector-size with the target's logical sector size or inspect the image manually"
+                )
+            }
         }
     }
-    if !failures.is_empty() {
-        return Err(candidates_unreadable(handle, &failures));
+}
+
+struct CandidateRead {
+    sector_size: u64,
+    gpt: Result<GptRead, PlatformError>,
+    mbr: Result<MbrRead, PlatformError>,
+}
+
+/// 按几何上下文的候选集合观察目标的表。
+///
+/// 平台报告或显式请求的权威候选一旦识别出 GPT 或可用 MBR 就直接采用；其余情况下
+/// 枚举全部候选，只有唯一一致的标族几何才被接受。多个候选给出不同几何或 GPT 与
+/// MBR 互相矛盾时返回 [`ObserveError::AmbiguousSector`]，不按首个候选静默解释。
+pub fn observe(
+    handle: &dyn TargetHandle,
+    geometry: &GeometryContext,
+) -> Result<ObservedTable, ObserveError> {
+    let candidates = geometry.candidates();
+    if candidates.is_empty() {
+        return Ok(ObservedTable {
+            view: TableView::None,
+            geometry: geometry.clone(),
+        });
     }
-    let Some(mbr_sector_size) = candidates.first().copied() else {
-        return Ok(TableView::None);
-    };
-    match read_mbr(handle, mbr_sector_size)? {
-        MbrRead::View(view) => Ok(TableView::Mbr(view)),
-        MbrRead::Absent => Ok(match damaged {
-            Some((sector_size, why)) => TableView::Damaged { sector_size, why },
-            None => TableView::None,
-        }),
-        MbrRead::Damaged(why) => Ok(TableView::Damaged {
-            sector_size: mbr_sector_size,
-            why,
-        }),
+    let authoritative = geometry.authoritative_sector();
+    let mut reads = Vec::with_capacity(candidates.len());
+    for &sector_size in candidates {
+        let gpt = read_gpt(handle, sector_size);
+        let mbr = read_mbr(handle, sector_size);
+        if authoritative == Some(sector_size) {
+            if let Ok(GptRead::Hit(view)) = &gpt {
+                return Ok(ObservedTable {
+                    view: TableView::Gpt(view.clone()),
+                    geometry: geometry.clone().observed(Some(sector_size), true),
+                });
+            }
+            if let Ok(MbrRead::View(view)) = &mbr {
+                return Ok(ObservedTable {
+                    view: TableView::Mbr(view.clone()),
+                    geometry: geometry.clone().observed(Some(sector_size), true),
+                });
+            }
+        }
+        reads.push(CandidateRead {
+            sector_size,
+            gpt,
+            mbr,
+        });
     }
+
+    let mut gpt_hits: Vec<(u64, GptView)> = Vec::new();
+    let mut gpt_damaged: Vec<(u64, String)> = Vec::new();
+    let mut gpt_failures: Vec<(u64, PlatformError)> = Vec::new();
+    let mut mbr_views: Vec<(u64, MbrView)> = Vec::new();
+    let mut mbr_damaged: Vec<(u64, String)> = Vec::new();
+    let mut authoritative_mbr_error: Option<PlatformError> = None;
+    for read in reads {
+        match read.gpt {
+            Ok(GptRead::Hit(view)) => gpt_hits.push((read.sector_size, view)),
+            Ok(GptRead::Absent) => {}
+            Ok(GptRead::Damaged(why)) => gpt_damaged.push((read.sector_size, why)),
+            Err(error) => gpt_failures.push((read.sector_size, error)),
+        }
+        match read.mbr {
+            Ok(MbrRead::View(view)) => mbr_views.push((read.sector_size, view)),
+            Ok(MbrRead::Absent) => {}
+            Ok(MbrRead::Damaged(why)) => mbr_damaged.push((read.sector_size, why)),
+            Err(error) if authoritative == Some(read.sector_size) => {
+                authoritative_mbr_error = Some(error);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if gpt_hits.len() > 1 {
+        return Err(ObserveError::AmbiguousSector {
+            candidates: gpt_hits.iter().map(|(sector, _)| *sector).collect(),
+        });
+    }
+    if let Some((sector, view)) = gpt_hits.pop() {
+        if let Some((other, _)) = mbr_views.iter().find(|(candidate, mbr)| {
+            *candidate != sector && mbr.damage.is_none() && !mbr.partitions.is_empty()
+        }) {
+            return Err(ObserveError::AmbiguousSector {
+                candidates: vec![sector, *other],
+            });
+        }
+        return Ok(ObservedTable {
+            view: TableView::Gpt(view),
+            geometry: geometry.clone().observed(Some(sector), true),
+        });
+    }
+
+    let usable_mbr: Vec<&(u64, MbrView)> = mbr_views
+        .iter()
+        .filter(|(_, view)| view.damage.is_none() || !view.partitions.is_empty())
+        .collect();
+    let distinct = distinct_mbr_geometries(&usable_mbr);
+    if distinct.len() > 1 {
+        return Err(ObserveError::AmbiguousSector {
+            candidates: usable_mbr.iter().map(|(sector, _)| *sector).collect(),
+        });
+    }
+    if let Some((geometry_signature, _)) = distinct.first() {
+        let empty = geometry_signature.0.is_none() && geometry_signature.1.is_empty();
+        let chosen = if empty {
+            usable_mbr
+                .iter()
+                .find(|(sector, _)| *sector == geometry.sector_size())
+                .or_else(|| usable_mbr.first())
+                .expect("至少有一个可用 MBR 候选")
+        } else {
+            usable_mbr.first().expect("至少有一个可用 MBR 候选")
+        };
+        let (sector, view) = (**chosen).clone();
+        return Ok(ObservedTable {
+            view: TableView::Mbr(view),
+            geometry: geometry.clone().observed(Some(sector), !empty),
+        });
+    }
+
+    if gpt_damaged.len() > 1 {
+        return Err(ObserveError::AmbiguousSector {
+            candidates: gpt_damaged.iter().map(|(sector, _)| *sector).collect(),
+        });
+    }
+    if let Some((sector, why)) = mbr_damaged
+        .iter()
+        .find(|(sector, _)| *sector == geometry.sector_size())
+        .or_else(|| mbr_damaged.first())
+        .cloned()
+    {
+        return Ok(ObservedTable {
+            view: TableView::Damaged {
+                sector_size: sector,
+                why,
+            },
+            geometry: geometry.clone().observed(Some(sector), false),
+        });
+    }
+    if let Some((sector, why)) = gpt_damaged.pop() {
+        return Ok(ObservedTable {
+            view: TableView::Damaged {
+                sector_size: sector,
+                why,
+            },
+            geometry: geometry.clone().observed(Some(sector), true),
+        });
+    }
+    // 所有候选只剩带 damage 且没有可列分区的 MBR 视图时，仍报告带损伤的 MBR
+    // 现场（例如唯一记录起点为 0），而不是折叠成“没有表”。
+    if let Some((sector, view)) = mbr_views
+        .iter()
+        .find(|(sector, _)| *sector == geometry.sector_size())
+        .or_else(|| mbr_views.first())
+    {
+        return Ok(ObservedTable {
+            view: TableView::Mbr(view.clone()),
+            geometry: geometry.clone().observed(Some(*sector), false),
+        });
+    }
+    if let Some(error) = authoritative_mbr_error {
+        return Err(ObserveError::Platform(error));
+    }
+    if !gpt_failures.is_empty() {
+        return Err(ObserveError::Platform(candidates_unreadable(
+            handle,
+            &gpt_failures,
+        )));
+    }
+    Ok(ObservedTable {
+        view: TableView::None,
+        geometry: geometry.clone().observed(None, false),
+    })
+}
+
+type MbrPartitionExtent = (u32, u64, u64, u64, String);
+type MbrGeometrySignature = (Option<String>, Vec<MbrPartitionExtent>);
+
+/// 不同 MBR 候选的几何签名；分区列表与损伤结论都参与比较，同一个候选扇区集合
+/// 里“一边有损伤、一边没有”也是互相矛盾的几何，必须交显式扇区裁定。空表且无
+/// 损伤的候选不因容器扇区不同被当成冲突。
+fn distinct_mbr_geometries(views: &[&(u64, MbrView)]) -> Vec<(MbrGeometrySignature, u64)> {
+    let mut distinct: Vec<(MbrGeometrySignature, u64)> = Vec::new();
+    for (sector, view) in views {
+        let signature = (
+            view.damage.clone(),
+            view.partitions
+                .iter()
+                .map(|partition| {
+                    (
+                        partition.number,
+                        partition.first_lba,
+                        partition.base_bytes,
+                        partition.bytes,
+                        partition.type_text.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        if !distinct.iter().any(|(known, _)| *known == signature) {
+            distinct.push((signature, *sector));
+        }
+    }
+    distinct
 }
 
 /// 全部候选都读取失败时的错误：逐个列出试过的候选与其失败原因。
@@ -270,21 +489,6 @@ fn candidates_unreadable(
             format!("no GPT candidate could be read, tried {tried}"),
         ),
     )
-}
-
-/// 尝试的顺序：用户值、内核值、[`DEFAULT_CANDIDATES`]；去重且只保留目标能容纳的。
-fn candidate_sizes(preferred: Option<u64>, kernel: Option<u64>, len: u64) -> Vec<u64> {
-    let mut sizes = Vec::new();
-    for size in preferred
-        .into_iter()
-        .chain(kernel)
-        .chain(DEFAULT_CANDIDATES)
-    {
-        if SectorSize::new(size).is_ok() && len >= size && !sizes.contains(&size) {
-            sizes.push(size);
-        }
-    }
-    sizes
 }
 
 /// LBA 到字节偏移；乘法回绕按结构化错误返回，不静默截断。
@@ -891,6 +1095,11 @@ fn logical_entry_damage(entry: &ExtendedLogical, total_lba: u64) -> Option<Strin
 }
 
 fn mbr_range_damage(part_type: u8, start: u64, sectors: u64, total_lba: u64) -> Option<String> {
+    if start == 0 {
+        return Some(format!(
+            "MBR entry of type 0x{part_type:02X} starts at LBA 0, which is the table sector"
+        ));
+    }
     let Some(end) = start.checked_add(sectors) else {
         return Some(format!(
             "MBR entry of type 0x{part_type:02X} has an overflowing LBA range"
@@ -1000,6 +1209,17 @@ mod tests {
     use super::*;
     use diskedit_core::table::mbr::primary::{MBR_ENTRY_BASE, MBR_ENTRY_BYTES};
 
+    fn geometry_for(handle: &dyn TargetHandle, preferred: Option<u64>) -> GeometryContext {
+        GeometryContext::resolve_override(handle, preferred).expect("测试几何应可解析")
+    }
+
+    fn observed_view(
+        handle: &dyn TargetHandle,
+        preferred: Option<u64>,
+    ) -> Result<TableView, ObserveError> {
+        observe(handle, &geometry_for(handle, preferred)).map(|observed| observed.view)
+    }
+
     #[test]
     fn reserved_gpt_header_damage_is_detected() {
         let mut header = vec![0u8; 512];
@@ -1028,14 +1248,30 @@ mod tests {
     }
 
     #[test]
-    fn candidate_order_is_preferred_then_kernel_then_defaults() {
+    fn explicit_sector_has_no_fallback_candidates_and_image_default_enumerates_allowed_set() {
+        fn handle(bytes: usize) -> Recording {
+            Recording {
+                bytes: vec![0u8; bytes],
+                reads: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+        let explicit = handle(1 << 20);
+        let geometry =
+            GeometryContext::resolve_override(&explicit, Some(4096)).expect("显式几何应可解析");
+        assert_eq!(geometry.candidates(), &[4096]);
+        assert_eq!(geometry.sector_size(), 4096);
         assert_eq!(
-            candidate_sizes(Some(4096), Some(512), 1 << 20),
-            vec![4096, 512, 2048, 1024]
+            geometry.source(),
+            crate::app::observe::SectorSource::ExplicitRequest
         );
+
+        let fallback = handle(4096);
+        let geometry =
+            GeometryContext::resolve_override(&fallback, None).expect("镜像几何应可解析");
+        assert_eq!(geometry.candidates(), &[512, 1024, 2048, 4096]);
         assert_eq!(
-            candidate_sizes(None, None, 4096),
-            vec![512, 4096, 2048, 1024]
+            geometry.source(),
+            crate::app::observe::SectorSource::ImageDefault
         );
     }
 
@@ -1216,7 +1452,7 @@ mod tests {
         let handle = platform
             .open_target_read_only(std::path::Path::new("memory"))
             .expect("内存目标可打开");
-        let observed = observe(handle.as_ref(), Some(512), None).expect("观察不应失败");
+        let observed = observed_view(handle.as_ref(), Some(512)).expect("观察不应失败");
         let TableView::Mbr(view) = observed else {
             panic!("混合保护 MBR 应得到带 damage 的 MBR 视图：{observed:?}");
         };
@@ -1295,7 +1531,7 @@ mod tests {
     #[test]
     fn observe_uses_the_preferred_sector_size_for_mbr() {
         let handle = mbr_image_sector(&[(0x83, 34, 100)], 2048, 4096);
-        let view = observe(&handle, Some(4096), None).expect("观察不应失败");
+        let view = observed_view(&handle, Some(4096)).expect("观察不应失败");
         let TableView::Mbr(view) = view else {
             panic!("应得到 MBR 视图，实际为 {view:?}");
         };
@@ -1545,7 +1781,7 @@ mod tests {
             reads: std::cell::RefCell::new(Vec::new()),
         };
 
-        let TableView::Gpt(view) = observe(&handle, Some(512), None).expect("观察不应失败")
+        let TableView::Gpt(view) = observed_view(&handle, Some(512)).expect("观察不应失败")
         else {
             panic!("主头缺少签名时仍须读取盘末备份，而不是返回 None");
         };
@@ -1626,7 +1862,7 @@ mod tests {
             bytes: image,
             reads: std::cell::RefCell::new(Vec::new()),
         };
-        let TableView::Gpt(view) = observe(&handle, Some(512), None).expect("观察不应失败")
+        let TableView::Gpt(view) = observed_view(&handle, Some(512)).expect("观察不应失败")
         else {
             panic!("主备头均可解析时应得到主视图");
         };
@@ -1817,7 +2053,7 @@ mod tests {
             bytes: image,
             reads: std::cell::RefCell::new(Vec::new()),
         };
-        let TableView::Gpt(view) = observe(&handle, Some(512), None).expect("主副本应可用")
+        let TableView::Gpt(view) = observed_view(&handle, Some(512)).expect("主副本应可用")
         else {
             panic!("主副本应被选中");
         };
@@ -1887,7 +2123,7 @@ mod tests {
         };
         assert!(matches!(read_gpt(&handle, 512), Ok(GptRead::Damaged(_))));
 
-        let observed = observe(&handle, Some(512), None).expect("读取本身不应失败");
+        let observed = observed_view(&handle, Some(512)).expect("读取本身不应失败");
         assert!(
             matches!(observed, TableView::Damaged { .. }),
             "保护 MBR 下双副本损坏必须是 Damaged：{observed:?}"
@@ -1907,7 +2143,7 @@ mod tests {
         };
         assert!(matches!(read_gpt(&handle, 512), Ok(GptRead::Damaged(_))));
         assert!(matches!(
-            observe(&handle, Some(512), None),
+            observed_view(&handle, Some(512)),
             Ok(TableView::Damaged { .. })
         ));
     }
@@ -1920,8 +2156,90 @@ mod tests {
         };
         assert!(matches!(read_gpt(&handle, 512), Ok(GptRead::Absent)));
         assert!(matches!(
-            observe(&handle, Some(512), None),
+            observed_view(&handle, Some(512)),
             Ok(TableView::None)
         ));
+    }
+
+    #[test]
+    fn ambiguous_mbr_candidates_are_refused_unless_the_sector_is_explicit() {
+        let handle = mbr_image_sector(&[(0x83, 34, 100)], 2048, 4096);
+        let geometry = GeometryContext::resolve_override(&handle, None).expect("镜像几何可解析");
+        let error = observe(&handle, &geometry).expect_err("4K MBR 在候选下不唯一必须拒绝");
+        let ObserveError::AmbiguousSector { candidates } = error else {
+            panic!("应报告候选扇区歧义：{error:?}");
+        };
+        assert!(candidates.contains(&512), "{candidates:?}");
+        assert!(candidates.contains(&4096), "{candidates:?}");
+
+        let geometry =
+            GeometryContext::resolve_override(&handle, Some(4096)).expect("显式几何可解析");
+        let observed = observe(&handle, &geometry).expect("显式扇区应唯一确定 MBR");
+        assert_eq!(
+            observed.geometry.source(),
+            super::super::SectorSource::ExplicitRequest
+        );
+        let TableView::Mbr(view) = observed.view else {
+            panic!("应得到 MBR 视图");
+        };
+        assert_eq!(view.sector_size, 4096);
+        assert_eq!(view.partitions[0].first_lba, 34);
+        assert_eq!(view.partitions[0].base_bytes, 34 * 4096);
+    }
+
+    #[test]
+    fn explicit_sector_resolves_a_512_mbr_that_would_otherwise_be_ambiguous() {
+        let handle = mbr_image(&[(0x83, 2048, 1024)], 8192);
+        let geometry = GeometryContext::resolve_override(&handle, None).expect("镜像几何可解析");
+        assert!(matches!(
+            observe(&handle, &geometry),
+            Err(ObserveError::AmbiguousSector { .. })
+        ));
+        let geometry =
+            GeometryContext::resolve_override(&handle, Some(512)).expect("显式几何可解析");
+        let observed = observe(&handle, &geometry).expect("显式 512 应读出 MBR");
+        let TableView::Mbr(view) = observed.view else {
+            panic!("应得到 MBR 视图");
+        };
+        assert_eq!(view.sector_size, 512);
+        assert_eq!(view.partitions[0].base_bytes, 2048 * 512);
+    }
+
+    #[test]
+    fn empty_mbr_keeps_the_image_default_sector_without_claiming_a_unique_probe() {
+        let handle = mbr_image(&[], 8192);
+        let geometry = GeometryContext::resolve_override(&handle, None).expect("镜像几何可解析");
+        let observed = observe(&handle, &geometry).expect("空 MBR 没有分区几何冲突");
+        assert_eq!(observed.geometry.sector_size(), 512);
+        assert_eq!(
+            observed.geometry.source(),
+            super::super::SectorSource::ImageDefault
+        );
+        let TableView::Mbr(view) = observed.view else {
+            panic!("应得到空 MBR 视图");
+        };
+        assert!(view.partitions.is_empty());
+    }
+    #[test]
+    fn damaged_mbr_candidates_do_not_share_a_geometry_signature_with_clean_ones() {
+        let clean = MbrView {
+            sector_size: 512,
+            partitions: Vec::new(),
+            damage: None,
+            stamp_regions: Vec::new(),
+        };
+        let damaged = MbrView {
+            sector_size: 4096,
+            partitions: Vec::new(),
+            damage: Some("MBR entry claims a range outside the container".to_owned()),
+            stamp_regions: Vec::new(),
+        };
+        let views = [(512u64, clean), (4096, damaged)];
+        let refs: Vec<&(u64, MbrView)> = views.iter().collect();
+        assert_eq!(
+            distinct_mbr_geometries(&refs).len(),
+            2,
+            "损伤结论不同的 MBR 候选必须被视为不同几何而不是同一空表"
+        );
     }
 }

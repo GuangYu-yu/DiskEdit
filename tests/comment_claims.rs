@@ -9,7 +9,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use diskedit::app::cli::declare::OPTIONS;
+use diskedit::app::cli::declare;
 use support::{WalkOptions, comment_text, relative_path, root_src_and_crate_srcs};
 
 /// 注释里出现、但不属于本工具声明面的旗标登记表。
@@ -100,7 +100,10 @@ fn extract_flags(line: &str) -> Vec<String> {
 
 /// 声明面旗标集合，取自 [`OPTIONS`] 单一来源。
 fn declared_flags() -> BTreeSet<&'static str> {
-    OPTIONS.iter().map(|(name, _)| *name).collect()
+    declare::OPTIONS
+        .iter()
+        .map(|definition| definition.name)
+        .collect()
 }
 
 /// 登记旗标集合。

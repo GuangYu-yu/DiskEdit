@@ -8,6 +8,90 @@ use super::profile::{ContentKind, FsKind, MkfsKind};
 use super::program::Program;
 use crate::geometry::{ArithmeticError, bytes_to_units_exact};
 
+/// 目标操作数或字面值不能安全交给外部工具。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperandError {
+    /// 目标为空或句柄没有路径。
+    Empty,
+    /// 包含控制字符，会破坏 argv 或输出语法。
+    ControlCharacter,
+    /// 目标路径不是有效的 UTF-8，无法原样转交外部程序。
+    NotUtf8,
+}
+
+impl std::fmt::Display for OperandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the tool target operand is empty"),
+            Self::ControlCharacter => {
+                f.write_str("the tool target operand contains a control character")
+            }
+            Self::NotUtf8 => f.write_str("the tool target path is not valid UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for OperandError {}
+
+/// 把路径转成工具操作数；非 UTF-8 路径直接拒绝而不是有损替换。
+pub fn path_operand(path: &std::path::Path) -> Result<String, OperandError> {
+    let text = path.to_str().ok_or(OperandError::NotUtf8)?;
+    target_operand(text)
+}
+
+/// 把设备或挂载点渲染为工具操作数：拒绝空值与控制字符，并确保以 `-` 开头的相对
+/// 路径不会被工具当作选项解析（加 `./` 前缀不改变其指向的文件）。
+pub fn target_operand(value: &str) -> Result<String, OperandError> {
+    if value.is_empty() {
+        return Err(OperandError::Empty);
+    }
+    if value.chars().any(char::is_control) {
+        return Err(OperandError::ControlCharacter);
+    }
+    if value.starts_with('-') {
+        return Ok(format!("./{value}"));
+    }
+    Ok(value.to_owned())
+}
+
+/// 把调用方给出的字面值（卷标、UUID 文本）渲染为参数：逐字保留，只拒绝控制字符。
+pub fn literal_operand(value: &str) -> Result<String, OperandError> {
+    if value.chars().any(char::is_control) {
+        return Err(OperandError::ControlCharacter);
+    }
+    Ok(value.to_owned())
+}
+
+/// 步骤模板展开失败：尺寸换算不整或目标操作数不安全。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpandError {
+    Arithmetic(ArithmeticError),
+    Operand(OperandError),
+}
+
+impl std::fmt::Display for ExpandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Arithmetic(error) => error.fmt(f),
+            Self::Operand(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ExpandError {}
+
+impl From<ArithmeticError> for ExpandError {
+    fn from(error: ArithmeticError) -> Self {
+        Self::Arithmetic(error)
+    }
+}
+
+impl From<OperandError> for ExpandError {
+    fn from(error: OperandError) -> Self {
+        Self::Operand(error)
+    }
+}
+
 /// 步骤参数：固定文本，或执行时按操作数代入。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arg {
@@ -82,7 +166,7 @@ impl Step {
         device: Option<&str>,
         mount: Option<&str>,
         bytes: u64,
-    ) -> Result<Option<Vec<String>>, ArithmeticError> {
+    ) -> Result<Option<Vec<String>>, ExpandError> {
         let ArgSpec::Template(args) = self.args else {
             return Ok(None);
         };
@@ -91,11 +175,11 @@ impl Step {
             out.push(match arg {
                 Arg::Literal(text) => (*text).to_owned(),
                 Arg::Device => match device {
-                    Some(value) => (*value).to_owned(),
+                    Some(value) => target_operand(value)?,
                     None => return Ok(None),
                 },
                 Arg::MountPoint => match mount {
-                    Some(value) => (*value).to_owned(),
+                    Some(value) => target_operand(value)?,
                     None => return Ok(None),
                 },
                 Arg::Bytes => bytes.to_string(),
@@ -310,6 +394,24 @@ impl LabelReadback {
             Self::Unverified(why) => Some(why),
         }
     }
+
+    /// 展开一次卷标回读 argv：登记的程序、固定旗标与解析策略，加安全校验后的设备。
+    pub fn expand(
+        self,
+        device: &str,
+    ) -> Result<Option<(Program, Vec<String>, LabelParse)>, OperandError> {
+        let Self::Verified {
+            program,
+            flags,
+            parse,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut args: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+        args.push(target_operand(device)?);
+        Ok(Some((program, args, parse)))
+    }
 }
 
 /// 尺寸探针读哪个对象。
@@ -394,6 +496,13 @@ pub struct PropertyTemplate {
     pub args: &'static [PropertyArg],
 }
 
+impl PropertyTemplate {
+    /// 按模板展开一次写入 argv：设备操作数经过统一校验，值逐字保留。
+    pub fn expand(self, device: &str, value: &str) -> Result<Vec<String>, OperandError> {
+        expand_property_args(self.args, device, value)
+    }
+}
+
 /// UUID 写入命令：显式值与生成值各一份参数模板。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UuidWrite {
@@ -402,6 +511,28 @@ pub struct UuidWrite {
     pub explicit: Option<&'static [PropertyArg]>,
     /// 要求目标生成新 UUID；不支持该形式时为 `None`。
     pub generated: Option<&'static [PropertyArg]>,
+}
+
+impl UuidWrite {
+    /// 展开显式 UUID 写入；该内容不支持显式值时返回 `None`。
+    pub fn expand_explicit(
+        self,
+        device: &str,
+        value: &str,
+    ) -> Result<Option<Vec<String>>, OperandError> {
+        match self.explicit {
+            Some(args) => Ok(Some(expand_property_args(args, device, value)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 展开生成新 UUID 的写入；该内容不支持生成值时返回 `None`。
+    pub fn expand_generated(self, device: &str) -> Result<Option<Vec<String>>, OperandError> {
+        match self.generated {
+            Some(args) => Ok(Some(expand_property_args(args, device, "")?)),
+            None => Ok(None),
+        }
+    }
 }
 
 /// UUID 回读输出的解析策略。
@@ -421,6 +552,40 @@ pub struct UuidRead {
     pub program: Program,
     pub args: &'static [PropertyArg],
     pub parse: UuidParse,
+}
+
+impl UuidRead {
+    /// 按模板展开一次回读 argv。
+    pub fn expand(self, device: &str) -> Result<Vec<String>, OperandError> {
+        expand_property_args(self.args, device, "")
+    }
+}
+
+fn expand_property_args(
+    args: &[PropertyArg],
+    device: &str,
+    value: &str,
+) -> Result<Vec<String>, OperandError> {
+    args.iter()
+        .map(|arg| match arg {
+            PropertyArg::Literal(text) => Ok((*text).to_owned()),
+            PropertyArg::Device => target_operand(device),
+            PropertyArg::Value => literal_operand(value),
+        })
+        .collect()
+}
+
+/// 检查工具输出的行语法族。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckGrammar {
+    E2fsck,
+    XfsRepair,
+    BtrfsCheck,
+    NtfsFix,
+    FsckVfat,
+    FsckExfat,
+    /// 没有已接入的检查器；诊断不会用这个语法形成结论。
+    None,
 }
 
 /// 平移后需要随新起点修复的表内附加字段。
@@ -465,6 +630,8 @@ pub struct Profile {
     pub move_repair: MoveRepair,
     /// 收缩前必须满足的占用前提。
     pub shrink_occupancy: ShrinkPrecondition,
+    /// 检查工具输出的行语法族。
+    pub check_output: CheckGrammar,
 }
 
 impl Profile {
@@ -477,28 +644,6 @@ impl Profile {
             Verb::Check => self.check,
             Verb::Mkfs => self.mkfs,
         }
-    }
-
-    /// 执行 `verb` 会调用的程序：步骤程序按序，另含写后尺寸回读探针。
-    ///
-    /// 探针是写后核对的一步，却不在写类序列里（它只读）；预检需要它，所以在这里
-    /// 由同一档案行补齐，避免预检再维护一份"必需程序"清单。
-    pub fn required_programs(&self, verb: Verb) -> Vec<Program> {
-        let mut programs = Vec::new();
-        if let Support::Tools(steps) = self.support(verb) {
-            for step in steps {
-                if !programs.contains(&step.program) {
-                    programs.push(step.program);
-                }
-            }
-        }
-        if matches!(verb, Verb::Grow | Verb::Shrink)
-            && let Some((program, _, _, _)) = self.size_readback.probe()
-            && !programs.contains(&program)
-        {
-            programs.push(program);
-        }
-        programs
     }
 }
 
@@ -519,6 +664,9 @@ const EXT_SHRINK: &[Step] = &[
     template(Program::E2fsck, &[Arg::Literal("-fp"), Arg::Device]),
     template(Program::Resize2fs, &[Arg::Device, Arg::Sectors]),
 ];
+/// ntfsresize(8)（ntfs-3g 2022.10.3）写明：`-f` 在卷被标记为需要检查时仍可继续，
+/// 但会询问确认；重复 `-f -f` 才能在该标记下不询问。ntfsresize 每次实际调整前都会
+/// 把卷标记为需要检查，因此连续调整或非交互执行需要双 `-f`，保留两个旗标有手册依据。
 const NTFS_GROW: &[Step] = &[template(
     Program::Ntfsresize,
     &[Arg::Literal("-f"), Arg::Literal("-f"), Arg::Device],
@@ -727,22 +875,159 @@ const BTRFS_SHRINK_FLOOR: ShrinkFloor = ShrinkFloor::Probed {
 /// LVM PV 链在判定前需要观测的程序集合。
 ///
 /// `grow_lv` 决定是否沿链扩展 LV；`image` 表示目标不是块设备，需先绑定临时 loop。
+fn push_program(programs: &mut Vec<Program>, program: Program) {
+    if !programs.contains(&program) {
+        programs.push(program);
+    }
+}
+
+fn push_steps(programs: &mut Vec<Program>, steps: &[Step]) {
+    for step in steps {
+        push_program(programs, step.program);
+    }
+}
+
+fn steps_need_mount(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step.args {
+        ArgSpec::Template(args) => args.contains(&Arg::MountPoint),
+        ArgSpec::Caller => false,
+    })
+}
+
+fn push_size_readback(programs: &mut Vec<Program>, content: ContentKind) {
+    if let Some((program, _, _, _)) = profile(content).size_readback.probe() {
+        push_program(programs, program);
+    }
+}
+
+/// 建卷步骤会调用的外部程序。
+pub fn mkfs_programs(filesystem: MkfsKind) -> Vec<Program> {
+    let mut programs = Vec::new();
+    if let Some(steps) = profile(filesystem.content()).support(Verb::Mkfs).steps() {
+        push_steps(&mut programs, steps);
+    }
+    programs
+}
+
+/// 离线文件系统扩缩会调用的外部程序：能力步骤、需要挂载时的框架程序与尺寸回读探针。
+pub fn filesystem_resize_programs(filesystem: FsKind, verb: Verb) -> Vec<Program> {
+    let content = ContentKind::Filesystem(filesystem);
+    let row = profile(content);
+    let mut programs = Vec::new();
+    if let Some(steps) = row.support(verb).steps() {
+        push_steps(&mut programs, steps);
+        if steps_need_mount(steps) || row.mount != MountNeed::Never {
+            push_program(&mut programs, MOUNT_STEP.program);
+            push_program(&mut programs, UMOUNT_STEP.program);
+        }
+    }
+    if matches!(verb, Verb::Grow | Verb::Shrink) {
+        push_size_readback(&mut programs, content);
+    }
+    programs
+}
+
+/// 在线文件系统扩缩会调用的外部程序：在线步骤程序与尺寸回读探针。
+pub fn online_filesystem_programs(filesystem: FsKind, shrink: bool) -> Vec<Program> {
+    let content = ContentKind::Filesystem(filesystem);
+    let mut programs = Vec::new();
+    if shrink {
+        if profile(content).shrink.is_supported()
+            && let Some(step) = online_shrink(content)
+        {
+            push_program(&mut programs, step.program);
+        }
+    } else if let Some(step) = online_grow(content).step() {
+        push_program(&mut programs, step.program);
+    }
+    push_size_readback(&mut programs, content);
+    programs
+}
+
+/// 重建 swap 区会调用的外部程序。
+pub fn swap_rebuild_programs() -> Vec<Program> {
+    let mut programs = Vec::new();
+    if let Some(steps) = profile(ContentKind::Swap).support(Verb::Grow).steps() {
+        push_steps(&mut programs, steps);
+    }
+    programs
+}
+
+/// 离线 PV 收缩会调用的外部程序。
+pub fn lvm_shrink_programs() -> Vec<Program> {
+    let mut programs = Vec::new();
+    if let Some(steps) = profile(ContentKind::Lvm2Pv).support(Verb::Shrink).steps() {
+        push_steps(&mut programs, steps);
+    }
+    programs
+}
+
+/// PV 吸收空间（并可选扩 LV）会调用的外部程序。
+pub fn lvm_grow_chain_programs(grow_lv: bool) -> Vec<Program> {
+    let mut programs = lvm_shrink_programs();
+    if grow_lv {
+        push_program(&mut programs, LVM_LV_REPORT.program);
+        push_program(&mut programs, LVM_LV_EXTEND.program);
+    }
+    programs
+}
+
+/// 卷标属性写入与写后回读会调用的外部程序。
+pub fn label_programs(content: ContentKind) -> Vec<Program> {
+    let row = profile(content);
+    let mut programs = Vec::new();
+    if let Some(write) = row.label_write {
+        push_program(&mut programs, write.program);
+    }
+    if let Some((program, _, _)) = row.label_readback.verified() {
+        push_program(&mut programs, program);
+    }
+    programs
+}
+
+/// UUID 属性写入（显式值或生成值）与写后回读会调用的外部程序。
+pub fn uuid_programs(content: ContentKind, generated: bool) -> Vec<Program> {
+    let row = profile(content);
+    let mut programs = Vec::new();
+    if let Some(write) = row.uuid_write {
+        let has_form = if generated {
+            write.generated.is_some()
+        } else {
+            write.explicit.is_some()
+        };
+        if has_form {
+            push_program(&mut programs, write.program);
+        }
+    }
+    if let Some(read) = row.uuid_read {
+        push_program(&mut programs, read.program);
+    }
+    programs
+}
+
 pub const fn lvm_observation_programs(grow_lv: bool, image: bool) -> &'static [Program] {
     match (grow_lv, image) {
-        (false, false) => &[LVM_PV_REPORT.program, LVM_PV_RESIZE.program],
+        (false, false) => &[
+            LVM_PV_REPORT.program,
+            LVM_VG_REPORT.program,
+            LVM_PV_RESIZE.program,
+        ],
         (true, false) => &[
             LVM_PV_REPORT.program,
+            LVM_VG_REPORT.program,
             LVM_PV_RESIZE.program,
             LVM_LV_REPORT.program,
             LVM_LV_EXTEND.program,
         ],
         (false, true) => &[
             LVM_PV_REPORT.program,
+            LVM_VG_REPORT.program,
             LVM_PV_RESIZE.program,
             Program::Losetup,
         ],
         (true, true) => &[
             LVM_PV_REPORT.program,
+            LVM_VG_REPORT.program,
             LVM_PV_RESIZE.program,
             LVM_LV_REPORT.program,
             LVM_LV_EXTEND.program,
@@ -916,6 +1201,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: Some(EXT_UUID_READ),
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::E2fsck,
         },
         ContentKind::Filesystem(FsKind::Xfs) => Profile {
             grow: Support::Tools(XFS_GROW),
@@ -934,6 +1220,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: Some(XFS_UUID_READ),
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::XfsRepair,
         },
         ContentKind::Filesystem(FsKind::Btrfs) => Profile {
             grow: Support::Tools(BTRFS_GROW),
@@ -950,6 +1237,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: Some(BTRFS_UUID_READ),
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::IdleOnly,
+            check_output: CheckGrammar::BtrfsCheck,
         },
         ContentKind::Filesystem(FsKind::F2fs) => Profile {
             grow: Support::Tools(F2FS_GROW),
@@ -968,6 +1256,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
         ContentKind::Filesystem(FsKind::Ntfs) => Profile {
             grow: Support::Tools(NTFS_GROW),
@@ -984,6 +1273,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: Some(NTFS_UUID_READ),
             move_repair: MoveRepair::NtfsHiddenSectors,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::NtfsFix,
         },
         ContentKind::Filesystem(FsKind::Vfat) => Profile {
             grow: Support::Unsupported(
@@ -1002,6 +1292,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::FsckVfat,
         },
         ContentKind::Filesystem(FsKind::Exfat) => Profile {
             grow: Support::Unsupported("exfat grow is not wired to a tool"),
@@ -1018,6 +1309,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::FsckExfat,
         },
         ContentKind::Filesystem(
             FsKind::Squashfs
@@ -1043,6 +1335,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
         ContentKind::Swap => Profile {
             grow: Support::Tools(SWAP_REBUILD),
@@ -1059,6 +1352,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: Some(SWAP_UUID_READ),
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
         ContentKind::Lvm2Pv => Profile {
             grow: Support::NotApplicable,
@@ -1075,6 +1369,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
         ContentKind::Luks => Profile {
             grow: Support::Unsupported(LUKS_GROW),
@@ -1091,6 +1386,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
         ContentKind::BitLocker => Profile {
             grow: Support::Unsupported(BITLOCKER),
@@ -1107,6 +1403,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
         ContentKind::Unknown => Profile {
             grow: Support::Unsupported(UNRECOGNIZED),
@@ -1123,6 +1420,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             uuid_read: None,
             move_repair: MoveRepair::None,
             shrink_occupancy: ShrinkPrecondition::None,
+            check_output: CheckGrammar::None,
         },
     }
 }
@@ -1450,6 +1748,27 @@ mod tests {
     }
 
     #[test]
+    fn target_operands_are_never_parsed_as_tool_options() {
+        let step = EXT_GROW[1];
+        let args = step
+            .expand(Some("-disk.img"), None, 0)
+            .expect("参数模板可展开")
+            .expect("模板步骤产出参数");
+        assert_ne!(args[0], "-disk.img", "目标不得以选项形态交给工具");
+        assert_eq!(args[0], "./-disk.img");
+        assert!(
+            step.expand(Some("bad\npath"), None, 0).is_err(),
+            "目标里的控制字符必须拒绝"
+        );
+        let mount_step = XFS_ONLINE_GROW;
+        let args = mount_step
+            .expand(None, Some("-mnt"), 0)
+            .expect("参数模板可展开")
+            .expect("模板步骤产出参数");
+        assert_eq!(args[0], "./-mnt");
+    }
+
+    #[test]
     fn size_arguments_require_exact_tool_units() {
         let sectors = Step::caller(Program::Resize2fs);
         assert_eq!(sectors.expand(Some("dev"), None, 1024), Ok(None));
@@ -1460,10 +1779,10 @@ mod tests {
         );
         assert_eq!(
             step.expand(Some("dev"), None, 1023),
-            Err(ArithmeticError::UnalignedBytes {
+            Err(ExpandError::Arithmetic(ArithmeticError::UnalignedBytes {
                 bytes: 1023,
                 unit: 512
-            })
+            }))
         );
         assert_eq!(
             BTRFS_ONLINE_SHRINK.expand(Some("dev"), Some("/mnt"), 231_936),

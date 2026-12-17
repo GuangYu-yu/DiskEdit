@@ -50,11 +50,15 @@ pub fn decide(snapshot: &Snapshot, selector: PartitionSelector) -> Decision {
     let target = if snapshot.target.kind.is_block_device() {
         CheckTarget::PartitionDevice {
             disk: snapshot.target.path.clone(),
+            disk_identity: snapshot.target.identity,
             number,
+            start: partition.base_bytes,
+            len: partition.bytes,
         }
     } else {
         CheckTarget::ImageRegion {
             path: snapshot.target.path.clone(),
+            identity: snapshot.target.identity,
             offset: partition.base_bytes,
             len: partition.bytes,
         }

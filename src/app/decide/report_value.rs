@@ -201,17 +201,93 @@ pub struct CheckQuery {
 }
 
 /// 检查目标在宿主上的形态。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum CheckTarget {
     /// 整盘块设备上的第 N 个分区，执行前解析为分区设备节点。
-    PartitionDevice { disk: PathBuf, number: u32 },
+    PartitionDevice {
+        disk: PathBuf,
+        /// 快照时整盘的稳定身份；必须与执行时打开的整盘一致。
+        disk_identity: Option<diskedit_core::fingerprint::Fingerprint>,
+        number: u32,
+        /// 快照表中该分区的字节起点与长度；执行时内核分区几何必须一致。
+        start: u64,
+        len: u64,
+    },
     /// 镜像内的一段：执行前绑定为临时块设备。
     ImageRegion {
         path: PathBuf,
+        /// 快照时镜像文件的稳定身份；绑定后必须与 loop 承载对象一致。
+        identity: Option<diskedit_core::fingerprint::Fingerprint>,
         offset: u64,
         len: u64,
     },
 }
+
+fn same_snapshot_identity(
+    left: Option<diskedit_core::fingerprint::Fingerprint>,
+    right: Option<diskedit_core::fingerprint::Fingerprint>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.strength() == right.strength()
+                && left.is_declared() == right.is_declared()
+                && left.bytes() == right.bytes()
+        }
+        _ => false,
+    }
+}
+
+impl PartialEq for CheckTarget {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::PartitionDevice {
+                    disk: left_disk,
+                    disk_identity: left_identity,
+                    number: left_number,
+                    start: left_start,
+                    len: left_len,
+                },
+                Self::PartitionDevice {
+                    disk: right_disk,
+                    disk_identity: right_identity,
+                    number: right_number,
+                    start: right_start,
+                    len: right_len,
+                },
+            ) => {
+                left_disk == right_disk
+                    && same_snapshot_identity(*left_identity, *right_identity)
+                    && left_number == right_number
+                    && left_start == right_start
+                    && left_len == right_len
+            }
+            (
+                Self::ImageRegion {
+                    path: left_path,
+                    identity: left_identity,
+                    offset: left_offset,
+                    len: left_len,
+                },
+                Self::ImageRegion {
+                    path: right_path,
+                    identity: right_identity,
+                    offset: right_offset,
+                    len: right_len,
+                },
+            ) => {
+                left_path == right_path
+                    && same_snapshot_identity(*left_identity, *right_identity)
+                    && left_offset == right_offset
+                    && left_len == right_len
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CheckTarget {}
 
 /// 把一份只读判定包装成 `Report` 决策。
 pub fn decision(report: Report, steps: Vec<Step>) -> super::Decision {

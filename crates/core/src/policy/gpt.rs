@@ -164,6 +164,8 @@ impl RepairAction {
 pub enum RepairError {
     /// 保护 MBR 的 SizeInLBA 比两个合法取值都大：可能是更大盘的截断副本。
     ProtectiveMbrInconsistent,
+    /// 保护 MBR 槽位不是纯保护布局（混合 MBR/外来槽位），规范化会破坏它们。
+    ProtectiveMbrNotPure,
     /// 容器容不下备份数组与备份头。
     ContainerTooSmall,
     /// 既有分区越出修复后的可用区上界。
@@ -178,6 +180,10 @@ impl fmt::Display for RepairError {
             Self::ProtectiveMbrInconsistent => f.write_str(
                 "protective MBR SizeInLBA exceeds the container — refusing auto-repair \
                  (use sgdisk/parted)",
+            ),
+            Self::ProtectiveMbrNotPure => f.write_str(
+                "protective MBR carries extra partition slots (hybrid MBR) — refusing to \
+                 normalize it and erase those slots",
             ),
             Self::ContainerTooSmall => f.write_str(
                 "the container is too small for the GPT backup metadata — refusing auto-repair",
@@ -215,6 +221,9 @@ pub fn repair_action(
 ) -> Result<RepairAction, RepairError> {
     if pmbr == PmbrSize::Inconsistent {
         return Err(RepairError::ProtectiveMbrInconsistent);
+    }
+    if pmbr == PmbrSize::NonProtective {
+        return Err(RepairError::ProtectiveMbrNotPure);
     }
     let rewrites_pmbr = matches!(pmbr, PmbrSize::NeedsRepair { .. });
     if let GptState::NeedsRepair {
@@ -453,6 +462,10 @@ mod tests {
         assert_eq!(
             repair_action(&base, &[], valid, PmbrSize::Inconsistent, 2000, 512),
             Err(RepairError::ProtectiveMbrInconsistent)
+        );
+        assert_eq!(
+            repair_action(&base, &[], valid, PmbrSize::NonProtective, 2000, 512),
+            Err(RepairError::ProtectiveMbrNotPure)
         );
     }
 

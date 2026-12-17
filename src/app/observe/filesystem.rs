@@ -3,11 +3,14 @@
 //! 外部程序能否运行是宿主事实，与分区内容一起一次采齐；判定层据此给出
 //! `ToolMissing`，而不是等执行时才发现。这里不决定任何做法，只如实记录。
 
-use diskedit_core::fs::{ContentKind, MOUNT_STEP, MountNeed, Program, UMOUNT_STEP, Verb, catalog};
+use diskedit_core::fs::{
+    ContentKind, Program, Verb, filesystem_resize_programs, mkfs_programs,
+    online_filesystem_programs,
+};
 
 use crate::platform::{
-    MountControl, MountFacts, Occupancy, OccupancyProbe, RecordStore, TargetIo, TargetKind,
-    ToolRunner,
+    HostEnvironment, MountControl, MountFacts, Occupancy, OccupancyProbe, RecordStore, TargetIo,
+    TargetKind, ToolRunner,
 };
 
 use super::new::{PriorState, prior_state, stamp_of};
@@ -17,7 +20,7 @@ use super::snapshot::{
     open_target, opened_partition_node, record_state,
 };
 use super::table::{self, PartitionView, TableView};
-use super::{Command, PartitionSelector, Request};
+use super::{CarrierStatus, Command, PartitionSelector, Request};
 
 /// 所选分区在目标上的事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,13 +52,17 @@ pub struct FilesystemSnapshot {
     pub mount: Option<MountFacts>,
     /// 计划期整张分区表的摘要；执行端在首个写步骤前按表视图区间重算并比对。
     pub stamp: [u8; 32],
+    /// 宿主 VM 载体的可用状态；在线扩容缺少本地工具时判定层据此决定是否交给载体。
+    pub carrier: CarrierStatus,
 }
 
 /// 采集文件系统命令的现场。
 ///
 /// 目标是一个目录时先把它反查成挂载事实，再以所在整盘为现场：这样在线形态与
 /// 离线形态消费同一份分区事实。
-pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized>(
+pub fn capture<
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + HostEnvironment + ?Sized,
+>(
     platform: &P,
     request: &Request,
 ) -> Result<FilesystemSnapshot, CaptureError> {
@@ -66,16 +73,17 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
     }
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-            why: error.to_string(),
-        })?;
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
+    let view = observed.view;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     let is_partition_node = opened_partition_node(&target)?;
     let prior = prior_state(&record);
-    let sector_size = handle.sector_size().unwrap_or(target.sector_size);
-    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size, &view)?;
+    let stamp = stamp_of(handle.as_ref(), handle.len(), target.sector_size(), &view)?;
     let selector = selector_of(request.command());
     let selected = selector
         .and_then(|selector| view.resolve_selector(selector))
@@ -85,27 +93,12 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
     let partition_usage = selected.as_ref().and_then(|partition| {
         capture_affected_partition(platform, &target, partition.number, partition.base_bytes)
     });
-    let mut tools: Vec<(Program, bool)> = required_programs(request.command(), selected.as_ref())
+    let tools: Vec<(Program, bool)> = required_programs(request.command(), selected.as_ref())
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
         .collect();
-    // 档案标注需要挂载完成 resize（扩或缩）的家族，还要证明挂载与卸载程序可用；
-    // 哪些族需要挂载由档案的 mount 列给出，不在这里手写族清单。
-    if matches!(request.command(), Command::Resize(resize) if resize.fs_only)
-        && let Some(partition) = &selected
-        && catalog::profile(partition.content).mount != MountNeed::Never
-    {
-        for program in [MOUNT_STEP.program, UMOUNT_STEP.program] {
-            if !tools.iter().any(|(known, _)| *known == program) {
-                tools.push((program, platform.tool_available(program)));
-            }
-        }
-    }
     Ok(FilesystemSnapshot {
-        target: TargetFacts {
-            sector_size,
-            ..target
-        },
+        target,
         view,
         record,
         occupancy,
@@ -117,6 +110,7 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
         partition_usage,
         mount: None,
         stamp,
+        carrier: super::capture_carrier(platform),
     })
 }
 
@@ -125,7 +119,7 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolR
 /// 在线形态的目标本来就挂载着，占用闸不适用；这里只如实记录"它挂在哪里、是哪
 /// 个分区的文件系统"。
 fn capture_mounted<
-    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + HostEnvironment + ?Sized,
 >(
     platform: &P,
     request: &Request,
@@ -169,19 +163,29 @@ fn capture_mounted<
                 why: error.to_string(),
             })?;
     }
-    let view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-            why: error.to_string(),
-        })?;
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
+    let view = observed.view;
     let record = record_state(platform, &target)?;
     let prior = prior_state(&record);
     let selected = view.find(number).map(PartitionFacts::from);
-    let sector_size = handle.sector_size().unwrap_or(target.sector_size);
-    let stamp = stamp_of(handle.as_ref(), handle.len(), sector_size, &view)?;
+    let stamp = stamp_of(handle.as_ref(), handle.len(), target.sector_size(), &view)?;
     let tools = selected
         .as_ref()
         .map_or_else(Vec::new, |partition| {
-            catalog::profile(partition.content).required_programs(Verb::Grow)
+            let Some(filesystem) = partition.content.filesystem() else {
+                return Vec::new();
+            };
+            let mut programs = online_filesystem_programs(filesystem, false);
+            for program in online_filesystem_programs(filesystem, true) {
+                if !programs.contains(&program) {
+                    programs.push(program);
+                }
+            }
+            programs
         })
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
@@ -202,6 +206,7 @@ fn capture_mounted<
         partition_usage: None,
         mount: Some(facts),
         stamp,
+        carrier: super::capture_carrier(platform),
     })
 }
 
@@ -212,7 +217,12 @@ pub(super) fn open_disk<P: TargetIo + ?Sized>(
     disk: &std::path::Path,
     request: &Request,
 ) -> Result<TargetFacts, CaptureError> {
-    open_path(platform, disk, request.alias(), request.sector_size())
+    open_path(
+        platform,
+        disk,
+        request.alias(),
+        super::GeometryContext::requested_override(request),
+    )
 }
 
 impl From<&PartitionView> for PartitionFacts {
@@ -250,11 +260,14 @@ fn selector_of(command: &Command) -> Option<PartitionSelector> {
 /// 该命令所选能力需要的程序；能力不支持时为空。
 fn required_programs(command: &Command, selected: Option<&PartitionFacts>) -> Vec<Program> {
     match command {
-        Command::Mkfs { filesystem, .. } => {
-            catalog::profile(filesystem.content()).required_programs(Verb::Mkfs)
-        }
+        Command::Mkfs { filesystem, .. } => mkfs_programs(*filesystem),
         Command::Resize(resize) if resize.fs_only => selected.map_or_else(Vec::new, |partition| {
-            catalog::profile(partition.content).required_programs(Verb::Grow)
+            partition
+                .content
+                .filesystem()
+                .map_or_else(Vec::new, |filesystem| {
+                    filesystem_resize_programs(filesystem, Verb::Grow)
+                })
         }),
         Command::Layout { .. }
         | Command::RecordsList { .. }

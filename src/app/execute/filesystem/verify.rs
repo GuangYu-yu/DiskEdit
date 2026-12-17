@@ -7,7 +7,7 @@ use crate::app::execute::ExecError;
 use std::path::Path;
 
 use diskedit_core::fs::{
-    ContentKind, FsKind, ProbeTarget, Program, SizeParse, SizeReadback, catalog,
+    ContentKind, FsKind, ProbeTarget, Program, SizeParse, SizeReadback, catalog, path_operand,
 };
 
 use crate::app::observe::content::{
@@ -35,6 +35,42 @@ pub(super) fn verify_size(
     expected: u64,
     direction: SizeDirection,
 ) -> Result<(), ExecError> {
+    let (run, parse) = run_size_probe(platform, kind, device, mounted)?;
+    match parse {
+        SizeParse::ExtGeometry => verify_ext_size(&run, expected),
+        SizeParse::NtfsVolume => verify_ntfs_size(&run, expected, direction),
+        SizeParse::BtrfsSuperblock => {
+            verify_btrfs_size(&run, expected, direction == SizeDirection::Shrink)
+        }
+        SizeParse::XfsDataGeometry => verify_xfs_size(&run, expected),
+    }
+}
+
+/// 用族档案登记的只读探针读回当前文件系统几何 `(blocks, block_size)`。
+///
+/// 语法解析来自纯核的 [`diskedit_core::fs::geometry::probe_geometry`]，与来宾
+/// 报表共用同一份解析，供宿主独立核对载体回报。
+pub(super) fn read_size_geometry(
+    platform: &dyn Platform,
+    kind: FsKind,
+    device: &Path,
+    mounted: Option<&Path>,
+) -> Result<(u64, u64), ExecError> {
+    let (run, parse) = run_size_probe(platform, kind, device, mounted)?;
+    diskedit_core::fs::geometry::probe_geometry(parse, &run.stdout).ok_or_else(|| {
+        ExecError::Postcondition(format!(
+            "the {} size probe did not report a usable filesystem geometry",
+            kind.as_str()
+        ))
+    })
+}
+
+fn run_size_probe(
+    platform: &dyn Platform,
+    kind: FsKind,
+    device: &Path,
+    mounted: Option<&Path>,
+) -> Result<(ToolRun, SizeParse), ExecError> {
     let profile = catalog::profile(ContentKind::Filesystem(kind));
     let readback: SizeReadback = profile.size_readback;
     let Some((program, flags, parse, target)) = readback.probe() else {
@@ -55,16 +91,9 @@ pub(super) fn verify_size(
         .iter()
         .map(|flag| (*flag).to_owned())
         .collect::<Vec<_>>();
-    args.push(probe_path.display().to_string());
+    args.push(path_operand(probe_path).map_err(|error| ExecError::InvalidPlan(error.to_string()))?);
     let run = probe(platform, program, &args)?;
-    match parse {
-        SizeParse::ExtGeometry => verify_ext_size(&run, expected),
-        SizeParse::NtfsVolume => verify_ntfs_size(&run, expected, direction),
-        SizeParse::BtrfsSuperblock => {
-            verify_btrfs_size(&run, expected, direction == SizeDirection::Shrink)
-        }
-        SizeParse::XfsDataGeometry => verify_xfs_size(&run, expected),
-    }
+    Ok((run, parse))
 }
 
 /// 运行一次只读探针；退出码非零即按"探针失败"报错，不解析半截输出。
@@ -129,6 +158,11 @@ pub(super) fn verify_ext_size(run: &ToolRun, expected: u64) -> Result<(), ExecEr
     let (count, size) = ext_geometry(&run.stdout).ok_or_else(|| {
         ExecError::Postcondition("the filesystem probe did not report the geometry".to_owned())
     })?;
+    if count == 0 || size == 0 {
+        return Err(ExecError::Postcondition(
+            "the filesystem probe reported zero blocks or a zero block size".to_owned(),
+        ));
+    }
     let total = count
         .checked_mul(size)
         .ok_or_else(|| ExecError::Postcondition("the filesystem geometry overflows".to_owned()))?;
@@ -146,6 +180,11 @@ pub(super) fn verify_xfs_size(run: &ToolRun, expected: u64) -> Result<(), ExecEr
     let (blocks, block_size) = xfs_geometry(&run.stdout).ok_or_else(|| {
         ExecError::Postcondition("the XFS probe did not report the data geometry".to_owned())
     })?;
+    if blocks == 0 || block_size == 0 {
+        return Err(ExecError::Postcondition(
+            "the XFS probe reported zero blocks or a zero block size".to_owned(),
+        ));
+    }
     let total = blocks
         .checked_mul(block_size)
         .ok_or_else(|| ExecError::Postcondition("the filesystem geometry overflows".to_owned()))?;
@@ -172,7 +211,11 @@ pub(super) fn verify_btrfs_size(
     let unit = leading_field(&run.stdout, "sectorsize").ok_or_else(|| {
         ExecError::Postcondition("the btrfs superblock probe did not report sectorsize".to_owned())
     })?;
-    let unit = unit.max(1);
+    if total == 0 || unit == 0 {
+        return Err(ExecError::Postcondition(
+            "the btrfs superblock probe reported a zero size or sectorsize".to_owned(),
+        ));
+    }
     if shrink {
         if total > expected {
             return Err(ExecError::Postcondition(format!(
@@ -203,6 +246,11 @@ pub(super) fn verify_ntfs_size(
             "the ntfs info probe did not report \"Current volume size\"".to_owned(),
         )
     })?;
+    if total == 0 {
+        return Err(ExecError::Postcondition(
+            "the ntfs info probe reported a zero volume size".to_owned(),
+        ));
+    }
     if direction == SizeDirection::Shrink {
         if total > expected {
             return Err(ExecError::Postcondition(format!(

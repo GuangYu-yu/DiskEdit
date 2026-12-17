@@ -150,7 +150,7 @@ pub use plan::confirmed::{ConfirmedPlan, confirm};
 pub use plan::identity::{DeclaredIdentity, WriteIdentity};
 pub use plan::refusal::Refusal;
 pub use plan::step::{Access, PropertyValue, Step, StepKind, TableWriteIntent};
-pub use plan::{GeometryExpectation, Plan, WriteContext};
+pub use plan::{GeometryExpectation, Plan, RecordBinding, WriteContext};
 pub use report_value::Report;
 
 use diskedit_core::fingerprint::Fingerprint;

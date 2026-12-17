@@ -8,11 +8,15 @@ use std::path::Path;
 
 use diskedit_core::write::WriteRequest;
 
+use diskedit_core::table::create;
+use diskedit_core::table::create::signature_sites;
+
 use super::digest::{Digest, digest, read_region};
 use super::transaction::RecordSession;
 use super::{ExecError, Outcome, WriteChannel, failure};
 use crate::app::decide::plan::step::TableSegment;
-use crate::app::decide::{ConfirmedPlan, Step, StepKind};
+use crate::app::decide::{ConfirmedPlan, Step, StepKind, TableWriteIntent};
+use crate::app::observe::TableFormat;
 use crate::platform::{Platform, TargetHandle};
 
 /// 读原像与摘要时分段大小。
@@ -44,19 +48,16 @@ pub(super) fn execute_plan(
         matches!(kind, StepKind::WriteTable { .. })
     })?;
     let step = &plan.steps()[step_index];
-    let (segment_size, intent, segments) = table_parts(step)?;
+    let table_write = table_parts(step)?;
+    let format = table_write.format;
+    let segment_size = table_write.segment_size;
+    let intent = table_write.intent;
+    let segments = table_write.segments;
+    let pending_stage = pending_content_intent(plan, platform, step_index)?;
     match super::filesystem::ensure_block_capability(platform, target) {
         Ok(()) => {}
         Err(error @ ExecError::Unsupported(_)) if refresh => {
-            return execute_via_carrier(
-                platform,
-                target,
-                plan,
-                segment_size,
-                intent,
-                segments,
-                error,
-            );
+            return execute_via_carrier(platform, target, plan, table_write, error, pending_stage);
         }
         Err(error) => return Err((error, false)),
     }
@@ -69,7 +70,7 @@ pub(super) fn execute_plan(
             false,
         ));
     }
-    let mut session = RecordSession::prepare_for_plan(platform, plan, handle.len())
+    let mut session = RecordSession::prepare_for_plan(platform, target, plan, handle.len())
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的意图帧与原像，而这只说明本次要写什么。
@@ -118,9 +119,25 @@ pub(super) fn execute_plan(
 
     let step_number = u64::try_from(step_index).expect("步骤号可表示");
     let token = session.token(step_number, &step.regions).map_err(fail)?;
-    // 原像与意图帧已经落盘；真正写第一笔表字节之前再核身份与占用。
-    let pass = super::preflight::table_before_write_gate(platform, target, plan, handle.as_ref())
-        .map_err(fail)?;
+    // 原像与意图帧已经落盘；真正写第一笔表字节之前再核身份、占用与表快照，
+    // 把登记窗口内的外部改动挡在写盘之前。
+    let pass = super::preflight::table_before_write_gate(
+        platform,
+        target,
+        plan,
+        handle.as_ref(),
+        Some(super::preflight::TablePreimageCheck {
+            resumed_preimage,
+            baseline: None,
+            data_regions: &[],
+        }),
+    )
+    .map_err(fail)?;
+    if resumed_preimage {
+        session
+            .verify_resumed_table(handle.as_ref(), &registered)
+            .map_err(fail)?;
+    }
     let mut channel = WriteChannel::new(
         handle.as_mut(),
         &pass,
@@ -145,10 +162,20 @@ pub(super) fn execute_plan(
     }
     let durable = channel.finish().map_err(|error| (error, wrote))?;
     drop(channel);
+    if intent == TableWriteIntent::Create.record_tag() {
+        verify_create_postcondition(handle.as_ref(), format, segment_size)
+            .map_err(|error| (error, wrote || record_left.get()))?;
+    }
 
-    session
-        .commit(&durable)
-        .into_exec(wrote || record_left.get())?;
+    if let Some(content_intent) = pending_stage {
+        session
+            .commit_stage_handoff(&content_intent)
+            .map_err(|error| (error, true))?;
+    } else {
+        session
+            .commit(&durable)
+            .into_exec(wrote || record_left.get())?;
+    }
     // 记录已提交；内核视图同步失败属于"持久状态已达成但视图未同步"。
     if !refresh {
         return Ok(None);
@@ -166,11 +193,16 @@ fn execute_via_carrier(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
-    segment_size: u64,
-    intent: &[u8],
-    segments: &[TableSegment],
+    table_write: TableWrite<'_>,
     unsupported: ExecError,
+    pending_stage: Option<Vec<u8>>,
 ) -> Result<Option<String>, (ExecError, bool)> {
+    let TableWrite {
+        format,
+        segment_size,
+        intent,
+        segments,
+    } = table_write;
     let carrier = match platform.carrier() {
         Ok(Some(carrier)) => carrier,
         Ok(None) => return Err((unsupported, false)),
@@ -185,7 +217,7 @@ fn execute_via_carrier(
             false,
         ));
     }
-    let mut session = RecordSession::prepare_for_plan(platform, plan, handle.len())
+    let mut session = RecordSession::prepare_for_plan(platform, target, plan, handle.len())
         .map_err(|error| (error, false))?;
     // 与离线路径同一口径：登记返回后还要把本次可能留下的未终结记录计入。
     let continued = session.resumed();
@@ -221,9 +253,24 @@ fn execute_via_carrier(
     session
         .verify_resumed_table(handle.as_ref(), &registered)
         .map_err(fail)?;
-    // 载体写的是同一块盘的字节：交出前再核身份与占用；快照已在原像前复核。
-    let _pass = super::preflight::table_before_write_gate(platform, target, plan, handle.as_ref())
-        .map_err(fail)?;
+    // 载体写的是同一块盘的字节：交出前再核身份、占用与表快照。
+    let _pass = super::preflight::table_before_write_gate(
+        platform,
+        target,
+        plan,
+        handle.as_ref(),
+        Some(super::preflight::TablePreimageCheck {
+            resumed_preimage,
+            baseline: None,
+            data_regions: &[],
+        }),
+    )
+    .map_err(fail)?;
+    if resumed_preimage {
+        session
+            .verify_resumed_table(handle.as_ref(), &registered)
+            .map_err(fail)?;
+    }
 
     let writes: Vec<WriteRequest> = segments
         .iter()
@@ -248,7 +295,17 @@ fn execute_via_carrier(
         .map(|segment| (segment.region, digest(&segment.bytes)))
         .collect();
     super::write::verify_digests(handle.as_ref(), &expected).map_err(|error| (error, true))?;
-    session.commit(&durable).into_exec(true)?;
+    if intent == TableWriteIntent::Create.record_tag() {
+        verify_create_postcondition(handle.as_ref(), format, segment_size)
+            .map_err(|error| (error, true))?;
+    }
+    if let Some(content_intent) = pending_stage {
+        session
+            .commit_stage_handoff(&content_intent)
+            .map_err(|error| (error, true))?;
+    } else {
+        session.commit(&durable).into_exec(true)?;
+    }
     match handle.refresh_partitions() {
         // `Some` 在 resize 复合阶段表示“内核未同步，不得继续内容工具”；
         // 成功的载体写表不能返回提示性 Some 而被误当成这个停止信号。
@@ -259,18 +316,159 @@ fn execute_via_carrier(
     }
 }
 
-/// 表写步骤的三元组：扇区大小、意图标签与分段；写前摘要由统一闸自行取用。
-type TableWrite<'a> = (u64, &'static [u8], &'a [TableSegment]);
+/// 建表写后的重新观察：新表头必须可识别，且全部允许扇区布局上的其它旧 GPT
+/// 头签名必须已经消失。失败时关闭事务前返回后置条件错误并保留记录。
+fn verify_create_postcondition(
+    handle: &dyn TargetHandle,
+    format: TableFormat,
+    segment_size: u64,
+) -> Result<(), ExecError> {
+    let total = handle.len();
+    let allowed_headers: Vec<u64> = match format {
+        TableFormat::Gpt => {
+            let layout = create::gpt_layout(total, segment_size).map_err(|error| {
+                ExecError::Postcondition(format!(
+                    "created GPT table cannot be re-observed: {error}"
+                ))
+            })?;
+            vec![
+                layout.primary_header().start(),
+                layout.backup_header().start(),
+            ]
+        }
+        TableFormat::Mbr => Vec::new(),
+    };
+    for offset in signature_sites(total, segment_size) {
+        let mut signature = [0u8; 8];
+        read_exact_at(handle, offset, &mut signature)?;
+        if signature == *b"EFI PART" && !allowed_headers.contains(&offset) {
+            return Err(ExecError::Postcondition(format!(
+                "created table postcondition failed: an old GPT header remains at byte offset {offset}"
+            )));
+        }
+    }
+    match format {
+        TableFormat::Gpt => {
+            for offset in &allowed_headers {
+                let mut signature = [0u8; 8];
+                read_exact_at(handle, *offset, &mut signature)?;
+                if signature != *b"EFI PART" {
+                    return Err(ExecError::Postcondition(format!(
+                        "created GPT table postcondition failed: no GPT header at byte offset {offset}"
+                    )));
+                }
+            }
+        }
+        TableFormat::Mbr => {
+            let mut sector = [0u8; 512];
+            read_exact_at(handle, 0, &mut sector)?;
+            if sector[510..512] != [0x55, 0xAA] {
+                return Err(ExecError::Postcondition(
+                    "created MBR table postcondition failed: boot signature is missing".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_at(
+    handle: &dyn TargetHandle,
+    offset: u64,
+    buffer: &mut [u8],
+) -> Result<(), ExecError> {
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        let at = offset
+            .checked_add(filled as u64)
+            .ok_or_else(|| ExecError::Io("postcondition read offset overflows".to_owned()))?;
+        let read = handle
+            .read_at(at, &mut buffer[filled..])
+            .map_err(ExecError::from)?;
+        if read == 0 {
+            return Err(ExecError::Io(format!(
+                "postcondition read at byte {at} ended early"
+            )));
+        }
+        filled += read;
+    }
+    Ok(())
+}
+
+/// 表提交后仍有待完成的内容阶段时，算出该阶段要写入记录的不可逆意图。
+///
+/// 表阶段提交后记录不删除，而是转成带原请求绑定的阶段交接记录，直到内容阶段
+/// 完成并核验；没有表后内容步骤（纯表、搬迁、收缩）时返回 `None`，按原路径提交清理。
+pub(super) fn pending_content_intent(
+    plan: &ConfirmedPlan,
+    platform: &dyn Platform,
+    table_index: usize,
+) -> Result<Option<Vec<u8>>, (ExecError, bool)> {
+    for (index, step) in plan.steps().iter().enumerate().skip(table_index + 1) {
+        let invalid = |why: String| (ExecError::InvalidPlan(why), false);
+        match &step.kind {
+            StepKind::GrowFilesystem { .. } | StepKind::RebuildSwap { .. } => {
+                let intent = plan
+                    .bound_stage_intent(index, crate::app::recovery::FS_INTENT)
+                    .map_err(invalid)?;
+                return Ok(Some(intent));
+            }
+            StepKind::LvmGrowChain { .. } => {
+                let intent = plan
+                    .bound_stage_intent(index, crate::app::recovery::LVM_INTENT)
+                    .map_err(invalid)?;
+                return Ok(Some(intent));
+            }
+            StepKind::GrowFilesystemOnline { .. } => {
+                let base = super::filesystem::online_base_intent(platform, plan, index)
+                    .map_err(|error| (error, false))?;
+                let intent = plan.bound_stage_intent(index, &base).map_err(invalid)?;
+                return Ok(Some(intent));
+            }
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::WriteTable { .. }
+            | StepKind::SetProperty { .. }
+            | StepKind::MakeFilesystem { .. }
+            | StepKind::ShrinkFilesystem { .. }
+            | StepKind::ShrinkFilesystemOnline { .. }
+            | StepKind::LvmPvShrink { .. }
+            | StepKind::CopyPartition { .. }
+            | StepKind::MovePartition { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => {}
+        }
+    }
+    Ok(None)
+}
+
+/// 表写步骤：格式、扇区大小、意图标签与分段；写前摘要由统一闸自行取用。
+#[derive(Clone, Copy)]
+struct TableWrite<'a> {
+    format: TableFormat,
+    segment_size: u64,
+    intent: &'static [u8],
+    segments: &'a [TableSegment],
+}
 type OnlineCheck<'a> = dyn Fn(&dyn TargetHandle) -> Result<(), ExecError> + 'a;
 
 fn table_parts(step: &Step) -> Result<TableWrite<'_>, (ExecError, bool)> {
     match &step.kind {
         StepKind::WriteTable {
+            format,
             intent,
             segment_size,
             segments,
             ..
-        } => Ok((*segment_size, intent.record_tag(), segments)),
+        } => Ok(TableWrite {
+            format: *format,
+            segment_size: *segment_size,
+            intent: intent.record_tag(),
+            segments,
+        }),
         StepKind::Inspect
         | StepKind::Check { .. }
         | StepKind::ListRecords

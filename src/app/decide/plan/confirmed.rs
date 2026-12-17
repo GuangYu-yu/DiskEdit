@@ -5,6 +5,7 @@
 use diskedit_core::evidence::Observation;
 use diskedit_core::fingerprint::Fingerprint;
 
+use super::binding::RecordBinding;
 use super::model::{ExecutionShape, Plan, WriteContext};
 use super::refusal::Refusal;
 use super::step::Step;
@@ -25,7 +26,9 @@ pub struct ConfirmedPlan {
     identity: Fingerprint,
     shape: ExecutionShape,
     context: Option<WriteContext>,
+    resize_binding: Option<Vec<u8>>,
     resumed_scene: bool,
+    record_binding: Option<RecordBinding>,
 }
 
 impl ConfirmedPlan {
@@ -66,14 +69,21 @@ impl ConfirmedPlan {
     ///
     /// 完整 resize 计划的记录体仍绑定完整摘要；其 FS/PV 意图帧从第一次建立起就
     /// 携带该单个步骤的摘要，供表提交后的剩余阶段核对。步骤下标由执行器的唯一
-    /// 内容步骤检查给出。
-    pub(crate) fn bound_stage_intent(&self, step_index: usize, base: &[u8]) -> Vec<u8> {
-        let step = &self.steps[step_index];
+    /// 内容步骤检查给出；核对失败按无效计划返回，不只依赖调试断言。
+    pub(crate) fn bound_stage_intent(
+        &self,
+        step_index: usize,
+        base: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let step = self.steps.get(step_index).ok_or_else(|| {
+            format!("the content step index {step_index} is outside the confirmed plan")
+        })?;
         let digest = super::digest::stage_request_digest(self.identity, std::slice::from_ref(step));
-        if let Some(resume) = self.stage_resume {
-            debug_assert_eq!(
-                resume, digest,
-                "resume stage digest must bind the same step"
+        if let Some(resume) = self.stage_resume
+            && resume != digest
+        {
+            return Err(
+                "the confirmed stage resume digest does not bind the requested step".to_owned(),
             );
         }
         let old_bytes =
@@ -82,7 +92,12 @@ impl ConfirmedPlan {
             } else {
                 0
             };
-        crate::app::recovery::bind_stage_intent_parts(base, digest, self.full_request, old_bytes)
+        Ok(crate::app::recovery::bind_stage_intent_parts(
+            base,
+            digest,
+            self.full_request,
+            old_bytes,
+        ))
     }
 
     pub fn identity(&self) -> Fingerprint {
@@ -98,8 +113,18 @@ impl ConfirmedPlan {
         self.shape
     }
 
+    /// 首次判定绑定的 `resize` 阶段意图帧；执行层把它写进首个记录并在表提交后保留。
+    pub(crate) fn resize_binding(&self) -> Option<&[u8]> {
+        self.resize_binding.as_deref()
+    }
+
     pub(crate) fn resumed_scene(&self) -> bool {
         self.resumed_scene
+    }
+
+    /// 确认时绑定的记录字节、身份与解析区间。
+    pub(crate) fn record_binding(&self) -> Option<&RecordBinding> {
+        self.record_binding.as_ref()
     }
 
     /// 执行器守卫测试的输入；生产确认值只能由 [`confirm`] 产出。
@@ -114,7 +139,9 @@ impl ConfirmedPlan {
             identity: Fingerprint::strong([0x42; 32]),
             shape,
             context: None,
+            resize_binding: None,
             resumed_scene: false,
+            record_binding: None,
         }
     }
 }
@@ -149,6 +176,8 @@ pub fn confirm(
     let request = plan.request_digest();
     let record_original = plan.record_original_digest();
     let resumed_scene = plan.resumed_scene();
+    let resize_binding = plan.resize_binding().map(<[u8]>::to_vec);
+    let record_binding = plan.record_binding().cloned();
     Ok(ConfirmedPlan {
         steps: plan.steps().to_vec(),
         request,
@@ -158,6 +187,8 @@ pub fn confirm(
         identity: planned,
         shape: plan.shape(),
         context: plan.context().cloned(),
+        resize_binding,
         resumed_scene,
+        record_binding,
     })
 }

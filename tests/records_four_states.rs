@@ -23,7 +23,11 @@ fn snapshot(bytes: Option<Vec<u8>>, unavailable: Option<&str>) -> RecordSnapshot
             path: "disk.img".into(),
             bytes: 4 * 1024 * 1024,
             kind: TargetKind::File,
-            sector_size: 512,
+            geometry: diskedit::app::observe::GeometryContext::fixed(
+                512,
+                diskedit::app::observe::SectorSource::ImageDefault,
+            )
+            .expect("测试扇区应合法"),
             identity: Some(TARGET),
             is_partition_node: None,
         },
@@ -131,6 +135,22 @@ fn an_incomplete_directory_walk_keeps_discovered_rows_and_marks_the_report() {
         "纯判定函数不替未知遍历故障编造条目错误；CLI 在有遍历错误文本时另行保留它"
     );
     assert_eq!(report.scanned, Some(Path::new("state").to_path_buf()));
+}
+
+#[test]
+fn list_keeps_an_empty_record_file_as_damage_instead_of_absent() {
+    let report = listed(records::list(
+        &snapshot(Some(Vec::new()), None),
+        Some("state".into()),
+    ));
+    let Report::Records(report) = report else {
+        panic!("空文件应形成记录报告：{report:?}");
+    };
+    assert_eq!(report.records.len(), 1, "空记录文件不是没有记录");
+    assert_eq!(
+        report.records[0].state,
+        diskedit::app::decide::report_value::RecordEntryState::Damaged
+    );
 }
 
 #[test]

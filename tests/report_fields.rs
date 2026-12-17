@@ -3,8 +3,17 @@
 use std::collections::BTreeSet;
 
 use diskedit::app::decide::report_value::{LayoutLabel, LayoutPartition, LayoutReport};
+use diskedit::app::decide::{
+    GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Step, StepKind, WriteContext,
+    confirm,
+};
 use diskedit::app::report::{LayoutField, json, text};
-use diskedit_core::fs::ContentKind;
+use diskedit::platform::Occupancy;
+use diskedit_core::evidence::{Observation, Source};
+use diskedit_core::fingerprint::Fingerprint;
+use diskedit_core::fs::{ContentKind, FsKind};
+use diskedit_core::region::Region;
+use diskedit_core::table::TableSnapshot;
 
 fn sample() -> LayoutReport {
     LayoutReport {
@@ -49,4 +58,87 @@ fn layout_json_and_text_cover_every_defined_field() {
             field.name()
         );
     }
+}
+
+#[test]
+fn recovery_result_text_and_exit_code_cover_every_state() {
+    use diskedit::app::execute::{ExecutionState, FailureKind, Outcome, RecoveryResult};
+    use diskedit::app::report::exit::{PARTIAL, REFUSED, SUCCESS, exit_of_recovery};
+    use diskedit::app::report::text::recovery_result;
+
+    let cases = [
+        (RecoveryResult::RolledBack, SUCCESS, "rolled back"),
+        (RecoveryResult::Replayed, SUCCESS, "replayed"),
+        (
+            RecoveryResult::Released {
+                discard_replay: false,
+            },
+            SUCCESS,
+            "archived",
+        ),
+        (
+            RecoveryResult::Released {
+                discard_replay: true,
+            },
+            SUCCESS,
+            "waived",
+        ),
+        (
+            RecoveryResult::AlreadyCommitted,
+            SUCCESS,
+            "already committed",
+        ),
+        (RecoveryResult::Absent, REFUSED, "not executed"),
+        (RecoveryResult::Changed, REFUSED, "re-verify"),
+        (RecoveryResult::NeedsRecovery, PARTIAL, "did not complete"),
+    ];
+    for (result, code, needle) in cases {
+        assert_eq!(exit_of_recovery(result), code, "{result:?}");
+        let text = recovery_result(result, Some("cause"));
+        assert!(text.contains(needle), "{result:?}: {text}");
+    }
+    let replay = recovery_result(RecoveryResult::Replayed, None);
+    assert!(!replay.contains("rolled back"), "{replay}");
+    let absent = Outcome::recovery_absent("not executed: gone");
+    assert_eq!(absent.state(), ExecutionState::Unwritten);
+    assert_eq!(absent.failure(), Some(FailureKind::Refused));
+}
+
+#[test]
+fn an_unprobed_filesystem_grow_reports_tool_success_without_independent_verification() {
+    let identity = Fingerprint::strong([0x31; 32]);
+    let region = Region::sized(0, 4096).expect("区间");
+    let step = Step::new(
+        StepKind::GrowFilesystem {
+            partition: 1,
+            filesystem: FsKind::F2fs,
+            bytes: 4096,
+        },
+        vec![region],
+    );
+    let snapshot = TableSnapshot::from_digest([0; 32], vec![region]);
+    let context = WriteContext::new(
+        snapshot,
+        OccupancySnapshot {
+            scope: OccupancyScope::Target,
+            occupancy: Occupancy::Idle,
+            partition: None,
+            extra_partitions: Vec::new(),
+        },
+        GeometryExpectation::NotApplicable(512),
+    );
+    let plan = Plan::write(vec![step], identity.try_strong().expect("强身份"), context)
+        .expect("计划可构造");
+    let current = Observation::known(identity, Source::new("test"));
+    let plan = confirm(plan, true, &current).expect("计划可确认");
+
+    let note = text::success_verification_note(&plan).expect("必须附验证边界");
+    assert!(
+        note.contains("tool reported success"),
+        "必须明说只是工具自报成功：{note}"
+    );
+    assert!(
+        note.contains("not independently verified"),
+        "必须与已核验完成分开：{note}"
+    );
 }

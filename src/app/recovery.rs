@@ -4,7 +4,7 @@
 //! 记录后也必须重跑同一准入判据。这里只做纯记录分类，不接触目标、文件系统或
 //! 平台；两层因此不会各持一份记录规则或意图标签。
 
-use diskedit_core::record::{Disposition, Frame, ManualReason};
+use diskedit_core::record::{Disposition, Frame, FrameKind, ManualReason};
 
 /// 离线文件系统改写写入意图帧的固定标签。
 pub(crate) const FS_INTENT: &[u8] = b"filesystem";
@@ -110,6 +110,142 @@ pub(crate) fn recorded_stage_old_bytes(intent: Option<&[u8]>) -> Option<u64> {
 /// 记录中保存的原完整计划摘要；附件缺失时返回 `None`。
 pub(crate) fn recorded_stage_original(intent: Option<&[u8]>) -> Option<[u8; 32]> {
     split_stage_intent(intent?).map(|(_, binding)| binding.original)
+}
+
+/// 跨阶段 `resize` 意图绑定的帧前缀。
+const RESIZE_STAGE_BINDING_PREFIX: &[u8] = b"resize-stage-binding-v1:";
+
+/// 首次判定时持久化的 `resize` 阶段意图绑定。
+///
+/// 记录表提交后仍保留它，直到内容阶段完成并核验：同一 `argv` 重跑必须继续朝这里
+/// 绑定的绝对目标收尾，不能按已经变大的当前分区尺寸重新解释相对尺寸。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResizeStageBinding {
+    /// 原始请求原意的规范摘要（相对/绝对尺寸、旗标与所选分区）。
+    pub request: [u8; 32],
+    /// 首次完整计划的请求摘要；必须与记录体 `plan_digest` 一致。
+    pub operation: [u8; 32],
+    pub partition: u32,
+    pub sector_size: u64,
+    pub start_lba: u64,
+    pub old_end_lba: u64,
+    pub old_bytes: u64,
+    pub target_end_lba: u64,
+    pub target_bytes: u64,
+    pub grow: bool,
+}
+
+/// 绑定载荷的固定字节数：两个摘要、分区号、六个 u64、方向位。
+const RESIZE_BINDING_BYTES: usize = 32 * 2 + 4 + 8 * 6 + 1;
+
+/// 编码阶段意图绑定；字段自洽性在编码前就地核对。
+pub(crate) fn encode_resize_stage_binding(binding: &ResizeStageBinding) -> Option<Vec<u8>> {
+    let ResizeStageBinding {
+        request,
+        operation,
+        partition,
+        sector_size,
+        start_lba,
+        old_end_lba,
+        old_bytes,
+        target_end_lba,
+        target_bytes,
+        grow,
+    } = *binding;
+    if sector_size == 0 || old_end_lba < start_lba || target_end_lba < start_lba {
+        return None;
+    }
+    let old_sectors = old_end_lba.checked_sub(start_lba)?.checked_add(1)?;
+    if old_sectors.checked_mul(sector_size)? != old_bytes {
+        return None;
+    }
+    let target_sectors = target_end_lba.checked_sub(start_lba)?.checked_add(1)?;
+    if target_sectors.checked_mul(sector_size)? != target_bytes {
+        return None;
+    }
+    if grow != (target_end_lba > old_end_lba) || target_end_lba == old_end_lba {
+        return None;
+    }
+    let mut out = Vec::with_capacity(RESIZE_STAGE_BINDING_PREFIX.len() + RESIZE_BINDING_BYTES);
+    out.extend_from_slice(RESIZE_STAGE_BINDING_PREFIX);
+    out.extend_from_slice(&request);
+    out.extend_from_slice(&operation);
+    out.extend_from_slice(&partition.to_be_bytes());
+    out.extend_from_slice(&sector_size.to_be_bytes());
+    out.extend_from_slice(&start_lba.to_be_bytes());
+    out.extend_from_slice(&old_end_lba.to_be_bytes());
+    out.extend_from_slice(&old_bytes.to_be_bytes());
+    out.extend_from_slice(&target_end_lba.to_be_bytes());
+    out.extend_from_slice(&target_bytes.to_be_bytes());
+    out.push(u8::from(grow));
+    Some(out)
+}
+
+fn decode_resize_stage_binding(payload: &[u8]) -> Option<ResizeStageBinding> {
+    let body = payload.strip_prefix(RESIZE_STAGE_BINDING_PREFIX)?;
+    if body.len() != RESIZE_BINDING_BYTES {
+        return None;
+    }
+    let mut at = 0usize;
+    let take = |at: &mut usize, len: usize| -> Option<&[u8]> {
+        let end = at.checked_add(len)?;
+        let slice = body.get(*at..end)?;
+        *at = end;
+        Some(slice)
+    };
+    let request: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
+    let operation: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
+    let partition = u32::from_be_bytes(take(&mut at, 4)?.try_into().ok()?);
+    let u64_field =
+        |at: &mut usize| -> Option<u64> { Some(u64::from_be_bytes(take(at, 8)?.try_into().ok()?)) };
+    let sector_size = u64_field(&mut at)?;
+    let start_lba = u64_field(&mut at)?;
+    let old_end_lba = u64_field(&mut at)?;
+    let old_bytes = u64_field(&mut at)?;
+    let target_end_lba = u64_field(&mut at)?;
+    let target_bytes = u64_field(&mut at)?;
+    let grow = match take(&mut at, 1)? {
+        [0] => false,
+        [1] => true,
+        _ => return None,
+    };
+    if sector_size == 0 || old_end_lba < start_lba || target_end_lba < start_lba {
+        return None;
+    }
+    let old_sectors = old_end_lba.checked_sub(start_lba)?.checked_add(1)?;
+    if old_sectors.checked_mul(sector_size)? != old_bytes {
+        return None;
+    }
+    let target_sectors = target_end_lba.checked_sub(start_lba)?.checked_add(1)?;
+    if target_sectors.checked_mul(sector_size)? != target_bytes {
+        return None;
+    }
+    if grow != (target_end_lba > old_end_lba) || target_end_lba == old_end_lba {
+        return None;
+    }
+    Some(ResizeStageBinding {
+        request,
+        operation,
+        partition,
+        sector_size,
+        start_lba,
+        old_end_lba,
+        old_bytes,
+        target_end_lba,
+        target_bytes,
+        grow,
+    })
+}
+
+/// 从记录字节中取出最近一条阶段意图绑定；没有绑定或结构不合法时返回 `None`。
+pub(crate) fn recorded_resize_stage_binding(record: Option<&[u8]>) -> Option<ResizeStageBinding> {
+    let decoded = diskedit_core::record::decode(record?).ok()?;
+    decoded
+        .frames
+        .iter()
+        .rev()
+        .filter(|frame| frame.kind == FrameKind::Intent)
+        .find_map(|frame| decode_resize_stage_binding(&frame.intent))
 }
 
 /// 在线文件系统意图是否是一次扩容；只读取附件之前的基础意图，完整意图由执行器生成。
@@ -219,6 +355,7 @@ pub(crate) fn admit_release(
             // 载荷前缀可读、目标身份已核对；能回放的区间数无从枚举。
             ManualReason::PayloadCrc
             | ManualReason::ShortPayload { .. }
+            | ManualReason::OverlappingPreimages
             | ManualReason::Frames(_)
             | ManualReason::GenerationMismatch => {
                 if discard_replay {
@@ -239,9 +376,8 @@ fn replayable_ranges(frames: &[Frame]) -> usize {
     frames
         .iter()
         .filter(|frame| frame.is_restorable_preimage())
-        .flat_map(|frame| &frame.regions)
-        .filter(|preimage| !preimage.data.is_empty())
-        .count()
+        .map(|frame| frame.regions.len())
+        .sum()
 }
 
 #[cfg(test)]

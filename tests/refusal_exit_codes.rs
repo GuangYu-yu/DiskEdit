@@ -283,6 +283,26 @@ fn the_non_success_check_rejects_the_success_code() {
     );
 }
 
+#[test]
+fn resize_direction_and_flag_refusals_keep_their_contract_codes() {
+    let shrink = Refusal::TableEdit {
+        why: "the requested shrink to 0 bytes rounds to zero sectors".to_owned(),
+    };
+    assert_eq!(exit::exit_of_refusal(&shrink), exit::REFUSED);
+    assert_ne!(exit::exit_of_refusal(&shrink), exit::SUCCESS);
+
+    let flag = Refusal::TableEdit {
+        why: "--allow-move cannot be honoured for this resize".to_owned(),
+    };
+    assert_eq!(exit::exit_of_refusal(&flag), exit::REFUSED);
+
+    let unverified = Refusal::RecoveryRefused {
+        why: "content completion cannot be proven; action pending unverified".to_owned(),
+    };
+    assert_eq!(exit::exit_of_refusal(&unverified), exit::REFUSED);
+    assert_ne!(exit::exit_of_refusal(&unverified), exit::SUCCESS);
+}
+
 fn record_non_success_violation(code: u8, name: &str, errors: &mut Vec<String>) {
     if code == exit::SUCCESS {
         errors.push(format!("Refusal::{name} 映射到退出码 {code}（SUCCESS）"));

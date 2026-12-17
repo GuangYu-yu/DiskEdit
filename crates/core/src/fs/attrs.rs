@@ -111,6 +111,19 @@ pub fn label_problem(kind: ContentKind, label: &str) -> Option<String> {
              choose a label without a leading dash"
         ));
     }
+    // 卷标会逐字传给工具并逐字回读比对；控制字符会破坏 argv/输出语法，首尾空白在
+    // 工具回显里与格式填充不可区分，因此都在唯一入口拒绝而不是靠 trim 掩盖差异。
+    if label.chars().any(char::is_control) {
+        return Some(format!(
+            "label {label:?} contains a control character; labels must be single-line text"
+        ));
+    }
+    if label.starts_with(char::is_whitespace) || label.ends_with(char::is_whitespace) {
+        return Some(format!(
+            "label {label:?} starts or ends with whitespace; leading and trailing whitespace \
+             cannot be round-tripped exactly through tool output"
+        ));
+    }
     match kind {
         // ext 超级块卷标字段 s_volume_name[16] 按字节存放，不要求结尾 NUL：填满 16 字节
         // 是合法值，超出即拒绝，不把判决留给工具的参数错误。
@@ -163,6 +176,13 @@ pub fn label_problem(kind: ContentKind, label: &str) -> Option<String> {
                 format!("exfat label exceeds the 11 UTF-16 unit field (got {units} units)")
             })
         }
+        // f2fs volume_name 字段为 512 字节；f2fs-tools 1.16.0 的 mkfs.f2fs 实测接受
+        // 512 字节并按字节长度拒绝 513 字节（带多字节字符的标签也按字节计数）。手册页
+        // 未写上限，故以安装工具的实测边界为准，提前拒绝而非让工具在擦除后失败。
+        ContentKind::Filesystem(FsKind::F2fs) if label.len() > 512 => Some(format!(
+            "f2fs label exceeds the 512-byte volume_name field (got {} bytes)",
+            label.len()
+        )),
         // volume_name[16] 留结尾 NUL，xstrncpy 至多复制 n-1 字节，故 15 字节是上限。
         ContentKind::Swap if label.len() > 15 => Some(format!(
             "swap label exceeds the 15-byte volume_name field (got {} bytes)",
@@ -258,8 +278,45 @@ mod tests {
         assert!(label_problem(ContentKind::Swap, &"x".repeat(15)).is_none());
         assert!(label_problem(ContentKind::Swap, &"x".repeat(16)).is_some());
 
+        assert!(label_problem(ContentKind::Filesystem(FsKind::F2fs), &"x".repeat(512)).is_none());
+        assert!(label_problem(ContentKind::Filesystem(FsKind::F2fs), &"x".repeat(513)).is_some());
+
         // 没有卷标字段的内容不在这里拒绝：能力闸会先把它们拦下。
         assert!(label_problem(ContentKind::Lvm2Pv, "anything").is_none());
+    }
+
+    #[test]
+    fn f2fs_labels_obey_the_installed_tool_byte_limit() {
+        let f2fs = ContentKind::Filesystem(FsKind::F2fs);
+        assert!(label_problem(f2fs, &"x".repeat(512)).is_none());
+        assert!(
+            label_problem(f2fs, &"x".repeat(513)).is_some(),
+            "mkfs.f2fs rejects labels over 512 bytes"
+        );
+        assert!(label_problem(f2fs, "é".repeat(256).as_str()).is_none());
+        assert!(
+            label_problem(f2fs, "é".repeat(257).as_str()).is_some(),
+            "limit is 512 bytes, not characters"
+        );
+    }
+
+    #[test]
+    fn edge_whitespace_and_control_characters_are_refused_in_labels() {
+        for kind in [
+            ContentKind::Filesystem(FsKind::Ext),
+            ContentKind::Filesystem(FsKind::Xfs),
+            ContentKind::Filesystem(FsKind::Btrfs),
+            ContentKind::Filesystem(FsKind::Ntfs),
+            ContentKind::Filesystem(FsKind::Vfat),
+            ContentKind::Filesystem(FsKind::Exfat),
+            ContentKind::Swap,
+        ] {
+            assert!(label_problem(kind, "DATA").is_none(), "{kind:?}");
+            assert!(label_problem(kind, "MY DATA").is_none(), "{kind:?}");
+            assert!(label_problem(kind, " DATA").is_some(), "{kind:?}");
+            assert!(label_problem(kind, "DATA ").is_some(), "{kind:?}");
+            assert!(label_problem(kind, "DA\nTA").is_some(), "{kind:?}");
+        }
     }
 
     #[test]

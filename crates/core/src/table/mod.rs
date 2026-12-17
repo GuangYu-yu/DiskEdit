@@ -9,10 +9,10 @@ pub mod relocate;
 pub mod stamp;
 
 pub use create::{
-    CapacityError, Conflict, Format, GptContent, GptLayout, LabeledRegion, PartitionSpan,
-    PmbrIssue, PmbrSize, Segment, TableProbe, check_capacity, first_conflict, gpt_content,
-    gpt_layout, new_mbr_lba0, pmbr_size_state, protective_mbr_content, regions_blank,
-    signature_sites,
+    CapacityError, Conflict, Format, GptContent, GptLayout, LabeledRegion, Lba0Layout,
+    PartitionSpan, PmbrIssue, PmbrSize, Segment, TableProbe, check_capacity, first_conflict,
+    gpt_content, gpt_layout, lba0_layout, new_mbr_lba0, pmbr_size_state, protective_mbr_content,
+    regions_blank, signature_sites,
 };
 pub use edit::{EditError, GptFlag, GptTable, LbaExtent, MbrFlag, first_fit, fixed_start};
 pub use error::TableError;

@@ -4,12 +4,13 @@
 //! 都留在宿主，这里不读写记录目录，也不决定放置。
 
 use std::ffi::OsString;
-use std::io::{BufReader, IsTerminal, stdin, stdout};
+use std::io::{BufReader, IsTerminal, Read, stdin, stdout};
 use std::path::Path;
 
 use diskedit_core::fs::{ContentKind, MOUNT_STEP, ProbeTarget, UMOUNT_STEP, catalog, online_grow};
 use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::platform::{Platform, TargetIo, host, remove_empty_directory_best_effort};
 
@@ -51,7 +52,12 @@ pub fn run() -> u8 {
     let hello = match protocol::read_frame(&mut input) {
         Ok(frame) if frame.get("type").and_then(Value::as_str) == Some("hello") => frame,
         Ok(frame) => {
-            eprintln!("expected a hello frame, got {:?}", frame.get("type"));
+            let kind = frame
+                .get("type")
+                .and_then(Value::as_str)
+                .map(protocol::sanitize_for_log)
+                .unwrap_or_else(|| "non-string".to_owned());
+            eprintln!("expected a hello frame, got {kind}");
             return 5;
         }
         Err(error) => {
@@ -92,10 +98,23 @@ pub fn run() -> u8 {
         return 3;
     }
 
+    let worker_sha256 = match running_worker_digest() {
+        Ok(digest) => digest,
+        Err(why) => {
+            eprintln!("cannot digest the running worker executable: {why}");
+            return 5;
+        }
+    };
     let sid = session_id();
     if protocol::emit(
         &mut output,
-        &protocol::ready(crate::version::VERSION, disk_size, sector, &sid),
+        &protocol::ready(
+            crate::version::VERSION,
+            disk_size,
+            sector,
+            &sid,
+            &worker_sha256,
+        ),
     )
     .is_err()
     {
@@ -116,21 +135,28 @@ pub fn run() -> u8 {
         }
         match frame.get("type").and_then(Value::as_str) {
             Some("online_grow") => {
-                let reply = match protocol::decode_request(&frame, &sid) {
-                    Ok(request) => grow(&platform, &request),
-                    Err(error) => Reply::Failed(error.to_string()),
+                let request = match protocol::decode_request(&frame, &sid) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return 5;
+                    }
                 };
-                let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
-                if protocol::emit(&mut output, &protocol::result(id, &sid, &reply)).is_err() {
+                let reply = grow(&platform, &request);
+                if protocol::emit(&mut output, &protocol::result(request.id, &sid, &reply)).is_err()
+                {
                     return 5;
                 }
             }
             Some("write_disk") => {
-                let reply = match protocol::decode_write_disk(&frame, &sid, disk_size) {
-                    Ok((_, writes)) => write_segments(&mut *handle, &writes),
-                    Err(error) => Reply::Failed(error.to_string()),
+                let (id, writes) = match protocol::decode_write_disk(&frame, &sid, disk_size) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return 5;
+                    }
                 };
-                let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let reply = write_segments(&mut *handle, &writes, sector);
                 if protocol::emit(&mut output, &protocol::result(id, &sid, &reply)).is_err() {
                     return 5;
                 }
@@ -140,7 +166,7 @@ pub fn run() -> u8 {
                 return 0;
             }
             Some(other) => {
-                eprintln!("unknown frame type {other}");
+                eprintln!("unknown frame type {}", protocol::sanitize_for_log(other));
                 return 5;
             }
             None => return 5,
@@ -148,12 +174,30 @@ pub fn run() -> u8 {
     }
 }
 
+/// 实际运行中的 worker 可执行文件的 SHA-256；从这里给宿主核对 bundle 制品。
+fn running_worker_digest() -> Result<[u8; 32], String> {
+    let mut file = std::fs::File::open("/proc/self/exe")
+        .map_err(|error| format!("/proc/self/exe: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("reading /proc/self/exe: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// 按绝对偏移逐段落盘，屏障并逐段回读，最后让来宾重读分区表。
 fn write_segments(
     handle: &mut dyn crate::platform::TargetHandle,
     writes: &[WriteRequest],
+    sector_size: u64,
 ) -> Reply {
-    let sector_size = handle.sector_size().unwrap_or(512);
     if let Err(error) = validate_batch(writes, DiskLength::Known(handle.len()), Some(sector_size)) {
         return Reply::Failed(error.to_string());
     }
@@ -228,8 +272,16 @@ fn read_back_matches(
     Ok(())
 }
 
-/// 在来宾里把分区上的文件系统撑满分区；先挂载，工具运行后回读，再卸载。
+/// 在来宾里把分区上的文件系统撑满分区；先校验档案与参数，再挂载，工具运行后
+/// 回读，最后卸载。挂载成功之后的所有路径都必须经过统一卸载清理，不提前返回。
 fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
+    let content = ContentKind::Filesystem(request.filesystem);
+    let Some(step) = online_grow(content).step() else {
+        return Reply::Failed(format!(
+            "{} has no online grow program",
+            request.filesystem.as_str()
+        ));
+    };
     let device = match platform.partition_device(Path::new(GUEST_DISK), request.partition) {
         Ok(device) => device,
         Err(error) => return Reply::Failed(error.to_string()),
@@ -238,12 +290,28 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
         Ok(path) => path,
         Err(error) => return Reply::Failed(error.to_string()),
     };
-    let mounted = match platform.run(
+    let mount_text = mount.display().to_string();
+    let device_text = device.display().to_string();
+    let invocation = match step.expand(Some(&device_text), Some(&mount_text), request.bytes) {
+        Err(error) => {
+            remove_empty_directory_best_effort(platform, &mount);
+            return Reply::Failed(format!("invalid resize target: {error}"));
+        }
+        Ok(None) => {
+            remove_empty_directory_best_effort(platform, &mount);
+            return Reply::Failed(format!(
+                "{} has no online grow argument form",
+                request.filesystem.as_str()
+            ));
+        }
+        Ok(Some(args)) => args,
+    };
+    match platform.run(
         MOUNT_STEP.program,
-        &[device.display().to_string(), mount.display().to_string()],
+        &[device_text.clone(), mount_text.clone()],
         crate::platform::TOOL_DEADLINE,
     ) {
-        Ok(run) if run.succeeded() => run,
+        Ok(run) if run.succeeded() => {}
         Ok(run) => {
             remove_empty_directory_best_effort(platform, &mount);
             return Reply::Failed(format!(
@@ -256,43 +324,21 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
             remove_empty_directory_best_effort(platform, &mount);
             return Reply::Failed(error.to_string());
         }
-    };
-    drop(mounted);
-
-    let mount_text = mount.display().to_string();
-    let device_text = device.display().to_string();
-    let content = ContentKind::Filesystem(request.filesystem);
-    let step = match online_grow(content).step() {
-        Some(step) => step,
-        None => {
-            return Reply::Failed(format!(
-                "{} has no online grow program",
-                request.filesystem.as_str()
-            ));
-        }
-    };
-    let invocation = step.expand(Some(&device_text), Some(&mount_text), request.bytes);
-    let reply = match invocation {
-        Err(error) => Reply::Failed(format!("invalid resize target: {error}")),
-        Ok(None) => Reply::Failed(format!(
-            "{} has no online grow argument form",
-            request.filesystem.as_str()
-        )),
-        Ok(Some(args)) => match platform.run(step.program, &args, crate::platform::TOOL_DEADLINE) {
-            Ok(run) if run.succeeded() => {
-                match read_geometry(platform, content, &device_text, &mount_text) {
-                    Ok(report) => Reply::Applied(report),
-                    Err(cause) => Reply::Failed(cause),
-                }
+    }
+    let reply = match platform.run(step.program, &invocation, crate::platform::TOOL_DEADLINE) {
+        Ok(run) if run.succeeded() => {
+            match read_geometry(platform, content, &device_text, &mount_text) {
+                Ok(report) => Reply::Applied(report),
+                Err(cause) => Reply::Failed(cause),
             }
-            Ok(run) => Reply::Failed(format!(
-                "{} {}: {}",
-                platform.tool_name(step.program),
-                run.outcome_text(),
-                run.stderr.trim()
-            )),
-            Err(error) => Reply::Failed(error.to_string()),
-        },
+        }
+        Ok(run) => Reply::Failed(format!(
+            "{} {}: {}",
+            platform.tool_name(step.program),
+            run.outcome_text(),
+            run.stderr.trim()
+        )),
+        Err(error) => Reply::Failed(error.to_string()),
     };
 
     // 临时挂载点只在卸载成功后回收：卸载失败、被信号终止或出错都保留目录，
@@ -502,19 +548,19 @@ mod tests {
         };
         let past = [request(4096, 1)];
         assert!(matches!(
-            write_segments(&mut target, &past),
+            write_segments(&mut target, &past, 512),
             Reply::Failed(_)
         ));
 
         let overflow = [request(u64::MAX, 2)];
         assert!(matches!(
-            write_segments(&mut target, &overflow),
+            write_segments(&mut target, &overflow, 512),
             Reply::Failed(_)
         ));
 
         let inside = [request(0, 512)];
         assert!(matches!(
-            write_segments(&mut target, &inside),
+            write_segments(&mut target, &inside, 512),
             Reply::Applied(_)
         ));
         assert_eq!(target.bytes[0], 0x01);
@@ -527,7 +573,7 @@ mod tests {
             corrupt_readback: false,
         };
         let writes = [request(0, 512), request(4096, 512)];
-        let reply = write_segments(&mut target, &writes);
+        let reply = write_segments(&mut target, &writes, 512);
         assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
         assert_eq!(target.bytes, vec![0u8; 4096], "整批校验必须先于首笔写入");
     }
@@ -539,7 +585,7 @@ mod tests {
             corrupt_readback: false,
         };
         let writes = [request(0, 512), request(256, 512)];
-        let reply = write_segments(&mut target, &writes);
+        let reply = write_segments(&mut target, &writes, 512);
         assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
         assert_eq!(target.bytes, vec![0u8; 4096], "重叠批次也必须先整体拒绝");
     }
@@ -550,7 +596,7 @@ mod tests {
             bytes: vec![0u8; 4096],
             corrupt_readback: true,
         };
-        let reply = write_segments(&mut target, &[request(0, 512)]);
+        let reply = write_segments(&mut target, &[request(0, 512)], 512);
         let Reply::Failed(cause) = reply else {
             panic!("回读不符必须从来宾写出口返回 Failed");
         };

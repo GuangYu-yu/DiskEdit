@@ -2,8 +2,9 @@
 //!
 //! 会话只负责把请求送达来宾并把几何带回来；记录、锁与退出码留在宿主。
 
+use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -49,6 +50,11 @@ impl Disk {
     pub fn raw_fd(&self) -> Option<i32> {
         self.handle.raw_fd()
     }
+
+    /// 已打开句柄报告的逻辑扇区；普通文件没有这一事实时为 `None`。
+    pub fn sector_size(&self) -> Option<u64> {
+        self.handle.sector_size()
+    }
 }
 
 /// 重开路径后的句柄必须重新满足计划身份，并保持已知目标长度。
@@ -91,55 +97,66 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Session {
     guest: Guest,
     sid: String,
+    request: RequestSlot,
+}
+
+/// 一个会话只接受一次请求：第二次请求（并发或串行复用）在发送任何帧之前拒绝。
+#[derive(Default)]
+struct RequestSlot {
+    used: bool,
+}
+
+impl RequestSlot {
+    fn begin(&mut self) -> PlatformResult<()> {
+        if self.used {
+            return Err(PlatformError::parse(
+                "a carrier session accepts only one request; open a new session",
+            ));
+        }
+        self.used = true;
+        Ok(())
+    }
 }
 
 impl Session {
     /// 启动来宾并完成握手；`sector` 声明目标逻辑块大小。
     ///
     /// 会话只借用 `Disk` 已打开的句柄；调用方必须让 `Disk` 活过整个会话。
+    /// 宿主句柄报告的逻辑扇区与声明不符时在启动 QEMU 之前拒绝。
     pub fn open(bundle: &Bundle, disk: &Disk, sector: u64, token: String) -> PlatformResult<Self> {
+        confirm_declared_sector(disk.sector_size(), sector)?;
         let fd = disk.raw_fd().ok_or_else(|| {
             PlatformError::not_supported(
                 "this host's target handle exposes no descriptor for the VM carrier",
             )
         })?;
         let mut guest = Guest::start(&bundle.kernel, &bundle.initramfs, fd, sector, &token)?;
-        expect(&mut guest, "boot", BOOT_TIMEOUT)?;
-        guest.write(&protocol::hello(
-            &token,
-            crate::version::VERSION,
-            disk.len,
-            sector,
-        ))?;
-        let ready = until(&mut guest, "ready", BOOT_TIMEOUT)?;
-        if ready.get("binary_version").and_then(Value::as_str) != Some(crate::version::VERSION) {
-            guest.terminate();
-            return Err(PlatformError::not_supported(
-                "the guest worker version differs from the host",
-            ));
-        }
-        if ready.get("disk_size").and_then(Value::as_u64) != Some(disk.len) {
-            guest.terminate();
-            return Err(PlatformError::parse(
-                "the guest sees a different disk capacity than the host",
-            ));
-        }
-        if ready.get("sector_size").and_then(Value::as_u64) != Some(sector) {
-            guest.terminate();
-            return Err(PlatformError::parse(
-                "the guest sees a different sector size than the host",
-            ));
-        }
-        let sid = ready
-            .get("sid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlatformError::parse("the guest ready frame has no session id"))?
-            .to_owned();
-        Ok(Self { guest, sid })
+        let boot_deadline = Instant::now() + BOOT_TIMEOUT;
+        expect_until(&mut guest, "boot", boot_deadline)?;
+        write_before(
+            &mut guest,
+            &protocol::hello(&token, crate::version::VERSION, disk.len, sector),
+            boot_deadline,
+            Instant::now(),
+        )?;
+        let ready = until_until(&mut guest, "ready", boot_deadline)?;
+        let sid = match verify_ready(&ready, bundle.worker.digest, disk.len, sector) {
+            Ok(sid) => sid,
+            Err(error) => {
+                guest.terminate();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            guest,
+            sid,
+            request: RequestSlot::default(),
+        })
     }
 
     /// 下发在线扩容并等待结果。
     pub fn online_grow(&mut self, request: &OnlineRequest) -> PlatformResult<OnlineReport> {
+        self.request.begin()?;
         let frame = protocol::online_grow(
             0,
             &self.sid,
@@ -148,7 +165,8 @@ impl Session {
             request.bytes,
         );
         self.guest.write(&frame)?;
-        let reply = until(&mut self.guest, "result", RESULT_TIMEOUT)?;
+        let deadline = Instant::now() + RESULT_TIMEOUT;
+        let reply = until_until(&mut self.guest, "result", deadline)?;
         match protocol::decode_result(&reply, 0, &self.sid)? {
             Reply::Applied(report) => Ok(report),
             Reply::Failed(cause) => Err(PlatformError::not_applicable(format!(
@@ -159,9 +177,11 @@ impl Session {
 
     /// 下发整盘离线写入并等待结果。
     pub fn write_disk(&mut self, request: &DiskWriteRequest) -> PlatformResult<()> {
+        self.request.begin()?;
         self.guest
             .write(&protocol::write_disk(0, &self.sid, request.writes()))?;
-        let reply = until(&mut self.guest, "result", RESULT_TIMEOUT)?;
+        let deadline = Instant::now() + RESULT_TIMEOUT;
+        let reply = until_until(&mut self.guest, "result", deadline)?;
         match protocol::decode_result(&reply, 0, &self.sid)? {
             Reply::Applied(_) => Ok(()),
             Reply::Failed(cause) => Err(PlatformError::not_applicable(format!(
@@ -181,26 +201,188 @@ impl Drop for Session {
     }
 }
 
-/// 等待指定类型的一帧；其他帧跳过，每帧等待都受 `timeout` 约束。
-fn until(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<Value> {
+/// 核对来宾的亲时候选：版本、容量、扇区、实际运行 worker 的摘要与会话号。
+///
+/// `ready` 必须报告它自己可执行文件的 SHA-256，并与 bundle 已校验的 worker
+/// 制品摘要逐字节相同；只在宿主清单里核对 side file 不能证明来宾运行的是它。
+fn verify_ready(
+    ready: &Value,
+    worker_digest: [u8; 32],
+    disk_len: u64,
+    sector: u64,
+) -> PlatformResult<String> {
+    if ready.get("binary_version").and_then(Value::as_str) != Some(crate::version::VERSION) {
+        return Err(PlatformError::not_supported(
+            "the guest worker version differs from the host",
+        ));
+    }
+    if ready.get("disk_size").and_then(Value::as_u64) != Some(disk_len) {
+        return Err(PlatformError::parse(
+            "the guest sees a different disk capacity than the host",
+        ));
+    }
+    if ready.get("sector_size").and_then(Value::as_u64) != Some(sector) {
+        return Err(PlatformError::parse(
+            "the guest sees a different sector size than the host",
+        ));
+    }
+    let reported = ready
+        .get("worker_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PlatformError::parse("the guest ready frame has no worker digest"))?;
+    if reported != digest_hex(worker_digest) {
+        return Err(PlatformError::not_supported(
+            "the running guest worker does not match the bundle's worker digest",
+        ));
+    }
+    ready
+        .get("sid")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| PlatformError::parse("the guest ready frame has no session id"))
+}
+
+fn digest_hex(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 宿主句柄报告的逻辑扇区必须与载体声明一致；普通文件没有该事实时不猜。
+fn confirm_declared_sector(actual: Option<u64>, declared: u64) -> PlatformResult<()> {
+    if let Some(actual) = actual
+        && actual != declared
+    {
+        return Err(PlatformError::not_applicable(format!(
+            "the declared logical sector size {declared} differs from the target's \
+             {actual}-byte logical sectors; no guest was started"
+        )));
+    }
+    Ok(())
+}
+
+/// 在同一个绝对截止时间内写出一帧；剩余时间为零时直接按超时失败，不另起写超时。
+fn write_before(
+    guest: &mut Guest,
+    frame: &Value,
+    deadline: Instant,
+    now: Instant,
+) -> PlatformResult<()> {
+    let remaining = remaining_for_write(deadline, now)?;
+    guest.write_within(frame, remaining)
+}
+
+fn remaining_for_write(deadline: Instant, now: Instant) -> PlatformResult<Duration> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err(PlatformError::io(
+            Path::new(protocol::CHANNEL),
+            std::io::Error::new(
+                ErrorKind::TimedOut,
+                "no time remains before the session deadline to write a carrier frame",
+            ),
+        ));
+    }
+    Ok(remaining)
+}
+
+/// 等待指定类型的一帧；其他帧跳过，整次等待共享一个绝对截止时间。
+fn until_until(guest: &mut Guest, wanted: &str, deadline: Instant) -> PlatformResult<Value> {
+    until_with(
+        |remaining| guest.read_within(remaining),
+        wanted,
+        deadline,
+        Instant::now,
+    )
+}
+
+fn until_with(
+    mut read: impl FnMut(Duration) -> PlatformResult<Value>,
+    wanted: &str,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> PlatformResult<Value> {
     loop {
-        let frame = guest.read_within(timeout)?;
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(PlatformError::io(
+                Path::new(protocol::CHANNEL),
+                std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("no carrier frame of type {wanted} before the session deadline"),
+                ),
+            ));
+        }
+        let frame = read(remaining)?;
         if frame.get("type").and_then(Value::as_str) == Some(wanted) {
             return Ok(frame);
         }
     }
 }
 
-fn expect(guest: &mut Guest, wanted: &str, timeout: Duration) -> PlatformResult<()> {
-    until(guest, wanted, timeout).map(|_| ())
+fn expect_until(guest: &mut Guest, wanted: &str, deadline: Instant) -> PlatformResult<()> {
+    until_until(guest, wanted, deadline).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::platform::TargetKind;
+
+    #[test]
+    fn noise_frames_do_not_extend_the_total_deadline() {
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut reads = 0usize;
+        let result = until_with(
+            |remaining| {
+                reads += 1;
+                assert!(remaining <= Duration::from_millis(300));
+                elapsed.set(elapsed.get() + Duration::from_millis(100));
+                Ok(serde_json::json!({ "v": 1, "type": "noise" }))
+            },
+            "ready",
+            start + Duration::from_millis(300),
+            || start + elapsed.get(),
+        );
+        let error = result.expect_err("持续噪声帧不得延长总时限");
+        assert!(error.to_string().contains("deadline"), "{error}");
+        assert_eq!(reads, 3, "总时限 300ms 内只应发生 3 次 100ms 读取");
+    }
+
+    #[test]
+    fn remaining_time_shrinks_after_each_noise_frame() {
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut observed = Vec::new();
+        let result = until_with(
+            |remaining| {
+                observed.push(remaining);
+                elapsed.set(elapsed.get() + Duration::from_millis(50));
+                if observed.len() == 2 {
+                    Ok(serde_json::json!({ "v": 1, "type": "ready" }))
+                } else {
+                    Ok(serde_json::json!({ "v": 1, "type": "noise" }))
+                }
+            },
+            "ready",
+            start + Duration::from_millis(200),
+            || start + elapsed.get(),
+        );
+        assert!(result.is_ok());
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0], Duration::from_millis(200));
+        assert_eq!(observed[1], Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_session_request_slot_accepts_only_one_request() {
+        let mut slot = RequestSlot::default();
+        slot.begin().expect("首次请求可进入");
+        let error = slot.begin().expect_err("同一会话的第二个请求必须拒绝");
+        assert!(error.to_string().contains("only one request"), "{error}");
+    }
 
     struct ReopenedHandle {
         identity: Option<Fingerprint>,
@@ -250,6 +432,16 @@ mod tests {
         fn refresh_partitions(&mut self) -> PlatformResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_declared_sector_that_differs_from_the_target_is_refused_before_launch() {
+        confirm_declared_sector(Some(512), 512).expect("一致的扇区应接受");
+        confirm_declared_sector(Some(4096), 4096).expect("一致的扇区应接受");
+        confirm_declared_sector(None, 512).expect("普通文件没有平台扇区事实时按计划声明");
+        let error =
+            confirm_declared_sector(Some(4096), 512).expect_err("声明扇区与宿主目标不一致必须拒绝");
+        assert!(error.to_string().contains("logical sector size"), "{error}");
     }
 
     #[test]
@@ -319,5 +511,37 @@ mod tests {
         );
         assert!(matches!(error, PlatformError::Io { .. }), "{error:?}");
         assert!(error.to_string().contains("/tmp/image.img"), "{error}");
+    }
+    #[test]
+    fn a_write_with_no_boot_deadline_left_is_a_timeout_not_a_fresh_timeout() {
+        let start = Instant::now();
+        let error = remaining_for_write(start, start).expect_err("截止时间已到不得重新开始写等待");
+        assert!(error.to_string().contains("deadline"), "{error}");
+        let remaining = remaining_for_write(start + Duration::from_millis(250), start)
+            .expect("未到截止时间应返回剩余时间");
+        assert_eq!(remaining, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_running_worker_digest_that_differs_from_the_bundle_is_refused_before_use() {
+        let digest = [0x5a; 32];
+        let frame = protocol::ready(crate::version::VERSION, 8192, 512, "sid-1", &digest);
+        assert_eq!(
+            verify_ready(&frame, digest, 8192, 512).expect("匹配的 worker 摘要应接受"),
+            "sid-1"
+        );
+        let mut wrong = digest;
+        wrong[0] ^= 0xff;
+        let error = verify_ready(&frame, wrong, 8192, 512)
+            .expect_err("实际运行 worker 与 bundle 摘要不符必须拒绝");
+        assert!(error.to_string().contains("worker digest"), "{error}");
+        let mut missing = frame.clone();
+        missing
+            .as_object_mut()
+            .expect("对象")
+            .remove("worker_sha256");
+        let error = verify_ready(&missing, digest, 8192, 512)
+            .expect_err("缺少 worker 摘要的 ready 帧必须拒绝");
+        assert!(error.to_string().contains("no worker digest"), "{error}");
     }
 }

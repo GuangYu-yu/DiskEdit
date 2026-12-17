@@ -214,15 +214,25 @@ pub struct GptContent {
 impl GptContent {
     /// 追加保护 MBR 写段；已合规时不写，无法判读为已合规时写整扇区。
     pub fn with_protective(mut self, lba0: &[u8], total_lba: u64) -> Self {
-        if let Some(mut bytes) = protective_mbr_content(lba0, total_lba) {
-            let region = self.layout.protective();
-            let len = usize::try_from(region.len()).expect("扇区区间自洽");
-            if bytes.len() < len {
-                bytes.resize(len, 0);
-            }
-            self.segments.push(Segment { region, bytes });
+        if let Some(bytes) = protective_mbr_content(lba0, total_lba) {
+            self.push_protective(bytes);
         }
         self
+    }
+
+    /// 显式覆盖已有普通 MBR：保留引导代码，清空四条旧分区槽并写入规范保护记录。
+    pub fn replacing_existing_mbr(mut self, lba0: &[u8], total_lba: u64) -> Self {
+        self.push_protective(protective_mbr_image(lba0, total_lba));
+        self
+    }
+
+    fn push_protective(&mut self, mut bytes: Vec<u8>) {
+        let region = self.layout.protective();
+        let len = usize::try_from(region.len()).expect("扇区区间自洽");
+        if bytes.len() < len {
+            bytes.resize(len, 0);
+        }
+        self.segments.push(Segment { region, bytes });
     }
 }
 
@@ -303,15 +313,9 @@ fn empty_entry() -> PartitionEntry {
     }
 }
 
-/// 候选逻辑块大小：容器值优先，再补 512 / 4096；去重。
+/// 候选逻辑块大小：当前容器值优先，其余取自 [`crate::geometry::SectorSize::ALLOWED`]；去重。
 pub fn candidate_sizes(sector_size: u64) -> Vec<u64> {
-    let mut sizes = vec![sector_size];
-    for size in [512, 4096] {
-        if size != sector_size {
-            sizes.push(size);
-        }
-    }
-    sizes
+    crate::geometry::SectorSize::candidates(&[sector_size])
 }
 
 /// 清掉 LBA0 尾部内嵌的 GPT 签名（可能来自旧表），保留其余字节。
@@ -349,7 +353,7 @@ pub enum PmbrIssue {
     Compat512,
 }
 
-/// 保护 MBR 的三态结论。
+/// 保护 MBR 的规格结论。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PmbrSize {
     Normal,
@@ -358,6 +362,71 @@ pub enum PmbrSize {
     },
     /// 值比两个合法取值都大：可能是更大盘的截断副本，拒绝自动修复。
     Inconsistent,
+    /// LBA0 的额外槽位不是纯保护/空白布局（混合 MBR 或外来非保护记录），
+    /// 自动规范化会清掉它们，因此拒绝重写。
+    NonProtective,
+}
+
+/// 新 GPT 建表时 LBA0 已有内容的布局分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lba0Layout {
+    /// 纯保护 MBR 或四条槽全零的空白布局，可由保护 MBR 规范化逻辑处理。
+    ProtectiveOrBlank,
+    /// 没有保护记录的普通 MBR（四条槽中至少有一条非空）。
+    OrdinaryMbr,
+    /// 保护记录 0xEE 与其它非空槽并存，或保护记录不在首槽的混合/异常布局。
+    Hybrid,
+}
+
+/// 按四条分区槽分类 LBA0 布局；短缓冲无法判读时按混合/异常拒绝。
+pub fn lba0_layout(lba0: &[u8]) -> Lba0Layout {
+    if lba0.len() < MBR_SECTOR_BYTES {
+        return Lba0Layout::Hybrid;
+    }
+    let slots = &lba0[MBR_ENTRY_BASE..MBR_ENTRY_END];
+    let slots = slots.as_chunks::<16>().0;
+    let non_empty: Vec<usize> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| !slot.iter().all(|&byte| byte == 0))
+        .map(|(index, _)| index)
+        .collect();
+    if non_empty.is_empty() {
+        return Lba0Layout::ProtectiveOrBlank;
+    }
+    let protective = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.iter().any(|&byte| byte != 0) && slot[4] == TYPE_PROTECTIVE)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if !protective.is_empty() {
+        if protective == [0] && non_empty == [0] {
+            Lba0Layout::ProtectiveOrBlank
+        } else {
+            Lba0Layout::Hybrid
+        }
+    } else {
+        Lba0Layout::OrdinaryMbr
+    }
+}
+
+/// 只有纯保护 MBR 或四条槽全零的空白 LBA0 才允许自动规范化。
+///
+/// 第一条记录可以是 0xEE 保护记录；其余槽位必须整条为零。任何其它非零槽位都
+/// 按混合 MBR 或外来保护布局保留，不能被“SizeInLBA 不合规”顺手清空。
+fn pmbr_layout_is_normalizable(lba0: &[u8]) -> bool {
+    let slots = &lba0[MBR_ENTRY_BASE..MBR_ENTRY_END];
+    for (index, slot) in slots.as_chunks::<16>().0.iter().enumerate() {
+        if slot.iter().all(|&byte| byte == 0) {
+            continue;
+        }
+        if index == 0 && slot[4] == TYPE_PROTECTIVE {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// 判定保护 MBR 的 SizeInLBA；只读 LBA0 前 512 字节。
@@ -373,6 +442,8 @@ pub fn pmbr_size_state(lba0: &[u8], total_bytes: u64, table_sector_size: u64) ->
     let compat = size_in_lba(total_bytes / 512);
     if size == expected {
         PmbrSize::Normal
+    } else if !pmbr_layout_is_normalizable(lba0) {
+        PmbrSize::NonProtective
     } else if size == compat {
         PmbrSize::NeedsRepair {
             cause: PmbrIssue::Compat512,
@@ -393,6 +464,9 @@ pub fn pmbr_size_state(lba0: &[u8], total_bytes: u64, table_sector_size: u64) ->
 /// 总扇区数为零时无法判读为已合规，按需要重写处理：与 [`pmbr_size_state`] 对
 /// 同一输入判 `Inconsistent` 的口径一致，不能折叠成“已合规、无需写”。
 pub fn protective_mbr_content(lba0: &[u8], total_lba: u64) -> Option<Vec<u8>> {
+    if lba0.len() >= MBR_SECTOR_BYTES && !pmbr_layout_is_normalizable(lba0) {
+        return None;
+    }
     if lba0.len() >= MBR_SECTOR_BYTES && total_lba > 0 {
         let want_size = size_in_lba(total_lba);
         let reserved_zero = lba0[MBR_SECTOR_BYTES..].iter().all(|&byte| byte == 0);
@@ -645,6 +719,29 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_mbr_is_not_normalized_or_wiped() {
+        let mut lba0 = vec![0u8; MBR_SECTOR_BYTES];
+        lba0[MBR_ENTRY_BASE + 4] = TYPE_PROTECTIVE;
+        lba0[MBR_ENTRY_BASE + 8..MBR_ENTRY_BASE + 12].copy_from_slice(&1u32.to_le_bytes());
+        lba0[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&30u32.to_le_bytes());
+        let hybrid = MBR_ENTRY_BASE + 16;
+        lba0[hybrid + 4] = 0x83;
+        lba0[hybrid + 8..hybrid + 12].copy_from_slice(&16u32.to_le_bytes());
+        lba0[hybrid + 12..hybrid + 16].copy_from_slice(&8u32.to_le_bytes());
+        lba0[MBR_SIGNATURE_AT..MBR_SIGNATURE_AT + 2].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(
+            pmbr_size_state(&lba0, 64 * 512, 512),
+            PmbrSize::NonProtective,
+            "混合 MBR 的旧 SizeInLBA 不得触发自动规范化"
+        );
+        assert_eq!(
+            protective_mbr_content(&lba0, 64),
+            None,
+            "混合 MBR 规范化必须保持槽位不变而不是清空四条槽"
+        );
+    }
+
+    #[test]
     fn pmbr_unreadable_inputs_are_not_folded_to_normal() {
         // 短缓冲与零扇区都无法判读 SizeInLBA：按不可自动修复拒绝，而不是静默 Normal。
         assert_eq!(
@@ -747,5 +844,68 @@ mod tests {
         assert!(sites.contains(&512));
         assert!(sites.contains(&((1 << 20) - 512)));
         assert!(sites.contains(&4096));
+    }
+
+    #[test]
+    fn candidate_sizes_cover_the_whole_allowed_sector_set() {
+        let candidates = candidate_sizes(512);
+        for size in crate::geometry::SectorSize::ALLOWED {
+            assert!(
+                candidates.contains(&size),
+                "候选集合遗漏允许扇区 {size}: {candidates:?}"
+            );
+        }
+        let sites = signature_sites(1 << 20, 512);
+        for size in crate::geometry::SectorSize::ALLOWED {
+            assert!(
+                sites.contains(&size),
+                "旧 GPT 站点枚举遗漏 {size} 字节候选：{sites:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_mbr_lba0_clears_every_allowed_embedded_gpt_signature_offset() {
+        let mut lba0 = vec![0u8; 16 * 1024];
+        let offsets = [512usize, 1024, 2048, 4096, 8192];
+        for offset in offsets {
+            lba0[offset..offset + 8].copy_from_slice(b"EFI PART");
+        }
+        let out = new_mbr_lba0(&lba0, 512);
+        for offset in offsets {
+            assert!(
+                out[offset..offset + 8].iter().all(|&byte| byte == 0),
+                "偏移 {offset} 的旧 GPT 签名应被清除"
+            );
+        }
+    }
+    #[test]
+    fn lba0_layout_separates_ordinary_hybrid_and_pure_protective_tables() {
+        let mut ordinary = vec![0u8; MBR_SECTOR_BYTES];
+        ordinary[MBR_ENTRY_BASE + 4] = 0x83;
+        ordinary[MBR_ENTRY_BASE + 8..MBR_ENTRY_BASE + 12].copy_from_slice(&2048u32.to_le_bytes());
+        ordinary[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&1024u32.to_le_bytes());
+        assert_eq!(lba0_layout(&ordinary), Lba0Layout::OrdinaryMbr);
+
+        let mut hybrid = ordinary.clone();
+        hybrid[MBR_ENTRY_BASE..MBR_ENTRY_BASE + 16].fill(0);
+        hybrid[MBR_ENTRY_BASE + 4] = TYPE_PROTECTIVE;
+        hybrid[MBR_ENTRY_BASE + 8..MBR_ENTRY_BASE + 12].copy_from_slice(&1u32.to_le_bytes());
+        hybrid[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&30u32.to_le_bytes());
+        hybrid[MBR_ENTRY_BASE + 16 + 4] = 0x83;
+        hybrid[MBR_ENTRY_BASE + 16 + 8..MBR_ENTRY_BASE + 16 + 12]
+            .copy_from_slice(&16u32.to_le_bytes());
+        hybrid[MBR_ENTRY_BASE + 16 + 12..MBR_ENTRY_BASE + 16 + 16]
+            .copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(lba0_layout(&hybrid), Lba0Layout::Hybrid);
+
+        let mut protective = vec![0u8; MBR_SECTOR_BYTES];
+        protective[MBR_ENTRY_BASE + 4] = TYPE_PROTECTIVE;
+        assert_eq!(lba0_layout(&protective), Lba0Layout::ProtectiveOrBlank);
+        assert_eq!(
+            lba0_layout(&vec![0u8; MBR_SECTOR_BYTES]),
+            Lba0Layout::ProtectiveOrBlank
+        );
+        assert_eq!(lba0_layout(&[0u8; 511]), Lba0Layout::Hybrid);
     }
 }

@@ -109,9 +109,13 @@ fn guest_is_reaped_on_drop_and_bound_to_parent_death() {
         .unwrap_or_else(|| panic!("terminate 必须调用进程组终止 helper：{terminate:?}"));
     let wait = terminate
         .iter()
-        .position(|call| call == "wait")
-        .unwrap_or_else(|| panic!("terminate 必须 wait 回收：{terminate:?}"));
+        .position(|call| call == "wait_bounded")
+        .unwrap_or_else(|| panic!("terminate 必须有界回收子进程：{terminate:?}"));
     assert!(kill < wait, "必须先终止再回收，不能先 wait 挂起");
+    assert!(
+        !terminate.iter().any(|call| call == "wait"),
+        "terminate 不得退化为无界 wait：{terminate:?}"
+    );
 
     let helper = free_function_calls(&syntax, "kill_process_group");
     let group_kill = helper
@@ -144,6 +148,25 @@ fn guest_is_reaped_on_drop_and_bound_to_parent_death() {
 }
 
 /// 载体启动参数不接网络：`-nodefaults` 关掉默认设备，且不出现任何网卡参数。
+/// 来宾回收必须有界：SIGKILL 之后也不能无限 wait 挂住宿主或留下孤儿进程。
+#[test]
+fn guest_termination_reaps_within_a_deadline() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/linux/carrier");
+    let text = read(&root.join("qemu.rs"));
+    assert!(
+        !text.contains("child.wait()"),
+        "终止来宾不得调用无界 wait()"
+    );
+    assert!(
+        text.contains("try_wait"),
+        "回收来宾必须用有界 try_wait 轮询并设截止时间"
+    );
+    assert!(
+        text.contains("REAP_GRACE") || text.contains("KILL_GRACE"),
+        "回收来宾必须有明确的宽限常量"
+    );
+}
+
 #[test]
 fn the_carrier_never_attaches_a_network_device() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/linux/carrier");

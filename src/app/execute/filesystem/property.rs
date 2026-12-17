@@ -5,7 +5,7 @@ use crate::app::execute::ExecError;
 use std::path::Path;
 
 use diskedit_core::fs::{
-    ContentKind, LabelParse, Program, PropertyArg, PropertyTemplate, UuidParse, UuidRead,
+    ContentKind, LabelParse, OperandError, Program, PropertyTemplate, UuidParse, UuidRead,
     UuidWrite, profile,
 };
 
@@ -33,7 +33,9 @@ pub(super) fn set_property(
     if !readback_available(property, content, device) {
         return Err((no_readback_error(property, content), false));
     }
-    let (program, args) = attr_invocation(property, value, content, device).ok_or_else(|| {
+    let invocation = attr_invocation(property, value, content, device)
+        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
+    let (program, args) = invocation.ok_or_else(|| {
         (
             ExecError::InvalidPlan(
                 "this content kind and request form have no attribute tool".to_owned(),
@@ -46,8 +48,10 @@ pub(super) fn set_property(
         verify_label(platform, device, content, value)?;
         return Ok(());
     }
-    let (read_program, read_args) = uuid_read_invocation(content, device)
-        .ok_or_else(|| (no_readback_error(property, content), true))?;
+    let read_invocation = uuid_read_invocation(content, device)
+        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), true))?;
+    let (read_program, read_args) =
+        read_invocation.ok_or_else(|| (no_readback_error(property, content), true))?;
     let run = platform
         .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
         .map_err(|error| (ExecError::from(error), true))?;
@@ -85,11 +89,12 @@ pub(super) fn set_property(
 pub(super) fn readback_available(
     property: ContentProperty,
     content: ContentKind,
-    device: &Path,
+    _device: &Path,
 ) -> bool {
+    let row = profile(content);
     match property {
-        ContentProperty::Label => label_read_invocation(content, device).is_some(),
-        ContentProperty::Uuid => uuid_read_invocation(content, device).is_some(),
+        ContentProperty::Label => row.label_readback.verified().is_some(),
+        ContentProperty::Uuid => row.uuid_read.is_some(),
     }
 }
 
@@ -120,7 +125,9 @@ pub(super) fn verify_label<P: ToolRunner + ?Sized>(
             true,
         ));
     };
-    let Some((read_program, read_args, parse)) = label_read_invocation(content, device) else {
+    let read_invocation = label_read_invocation(content, device)
+        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), true))?;
+    let Some((read_program, read_args, parse)) = read_invocation else {
         return Err((no_readback_error(ContentProperty::Label, content), true));
     };
     let run = platform
@@ -149,7 +156,7 @@ pub(super) fn verify_label<P: ToolRunner + ?Sized>(
             true,
         ));
     };
-    if after.trim() != want.trim() {
+    if after != *want {
         return Err((
             ExecError::Postcondition(format!(
                 "label read back {after:?}, expected {want:?}; the write was not confirmed"
@@ -160,32 +167,44 @@ pub(super) fn verify_label<P: ToolRunner + ?Sized>(
     Ok(())
 }
 
-/// 卷标回读命令：程序、固定旗标与解析策略取自档案，设备节点追加在末尾。
+/// 卷标回读命令：程序、固定旗标与解析策略取自档案，设备节点经统一操作数校验后追加。
 pub(super) fn label_read_invocation(
     content: ContentKind,
     device: &Path,
-) -> Option<(Program, Vec<String>, LabelParse)> {
-    let (program, flags, parse) = profile(content).label_readback.verified()?;
-    let mut args: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
-    args.push(device.display().to_string());
-    Some((program, args, parse))
+) -> Result<Option<(Program, Vec<String>, LabelParse)>, OperandError> {
+    let Some(device) = device.to_str() else {
+        return Err(OperandError::NotUtf8);
+    };
+    profile(content).label_readback.expand(device)
 }
 
 /// 回读输出的唯一解释处：按登记的解析策略取卷标；取不回为 `None`。
+///
+/// 只剥掉工具自身的行格式（前缀、等号后的填充空白与引号），不裁掉卷标本身的首尾
+/// 空格；首尾空白在写入前已被拒绝，回读值必须与请求值逐字相同。
 pub(super) fn label_from_output(parse: LabelParse, text: &str) -> Option<String> {
     match parse {
         LabelParse::Labelled { prefix } => {
             let prefix_lower = prefix.to_ascii_lowercase();
             let line = text
                 .lines()
-                .find(|line| line.trim().to_ascii_lowercase().starts_with(&prefix_lower))?;
-            let rest = line.trim().get(prefix.len()..).unwrap_or("").trim();
+                .map(|line| line.trim_end_matches('\r'))
+                .find(|line| {
+                    line.trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with(&prefix_lower)
+                })?;
+            let rest = line
+                .trim_start()
+                .get(prefix.len()..)
+                .unwrap_or("")
+                .trim_start();
             Some(label_text(rest))
         }
         LabelParse::RawLine => {
             let first = text.lines().find_map(|line| {
-                let trimmed = line.trim();
-                (!trimmed.is_empty()).then(|| label_text(trimmed))
+                let line = line.trim_end_matches('\r');
+                (!line.trim().is_empty()).then(|| label_text(line))
             });
             // 原始行工具空标签就是空白输出；找不到非空行按空标签交回，比对阶段再判一致与否。
             Some(first.unwrap_or_default())
@@ -193,10 +212,9 @@ pub(super) fn label_from_output(parse: LabelParse, text: &str) -> Option<String>
     }
 }
 
-/// 裁掉工具输出里的引号与空白；引号闭合后多出的字段（如同行的 uuid）不属于卷标；
-/// `<none>`/`none` 归一为空标签。
+/// 去掉工具输出里的成对引号（引号闭合后多出的字段如同行的 uuid 不属于卷标）；
+/// `<none>`/`none` 归一为空标签。卷标本身的字符逐字保留。
 pub(super) fn label_text(value: &str) -> String {
-    let value = value.trim();
     let stripped = if let Some(inner) = value.strip_prefix('"') {
         inner.split_once('"').map_or(inner, |(label, _)| label)
     } else if let Some(inner) = value.strip_prefix('\'') {
@@ -204,7 +222,6 @@ pub(super) fn label_text(value: &str) -> String {
     } else {
         value
     };
-    let stripped = stripped.trim();
     if stripped == "<none>" || stripped.eq_ignore_ascii_case("none") {
         String::new()
     } else {
@@ -212,44 +229,38 @@ pub(super) fn label_text(value: &str) -> String {
     }
 }
 
-/// 按档案模板展开属性命令参数；设备节点与调用方值只在模板要求处代入。
-fn property_args(args: &[PropertyArg], device: &Path, value: &str) -> Vec<String> {
-    args.iter()
-        .map(|arg| match arg {
-            PropertyArg::Literal(text) => (*text).to_owned(),
-            PropertyArg::Device => device.display().to_string(),
-            PropertyArg::Value => value.to_owned(),
-        })
-        .collect()
-}
-
-/// 属性写入的完整命令行（含设备）。卷标与 UUID 的模板取自档案。
+/// 属性写入的完整命令行（含设备）。卷标与 UUID 的模板取自档案；设备操作数与
+/// 字面值由纯核模板展开统一校验与逐字代入。
 pub(super) fn attr_invocation(
     property: ContentProperty,
     value: &PropertyValue,
     content: ContentKind,
     device: &Path,
-) -> Option<(Program, Vec<String>)> {
+) -> Result<Option<(Program, Vec<String>)>, OperandError> {
+    let Some(device) = device.to_str() else {
+        return Err(OperandError::NotUtf8);
+    };
     match property {
         ContentProperty::Label => {
             let PropertyValue::Text(label) = value else {
-                return None;
+                return Ok(None);
             };
             let write: Option<PropertyTemplate> = profile(content).label_write;
-            let write = write?;
-            Some((write.program, property_args(write.args, device, label)))
+            let Some(write) = write else {
+                return Ok(None);
+            };
+            Ok(Some((write.program, write.expand(device, label)?)))
         }
         ContentProperty::Uuid => {
             let write: Option<UuidWrite> = profile(content).uuid_write;
-            let write = write?;
-            let args = match value {
-                PropertyValue::Text(uuid) => {
-                    let args = write.explicit?;
-                    (args, uuid.as_str())
-                }
-                PropertyValue::Generate => (write.generated?, ""),
+            let Some(write) = write else {
+                return Ok(None);
             };
-            Some((write.program, property_args(args.0, device, args.1)))
+            let args = match value {
+                PropertyValue::Text(uuid) => write.expand_explicit(device, uuid)?,
+                PropertyValue::Generate => write.expand_generated(device)?,
+            };
+            Ok(args.map(|args| (write.program, args)))
         }
     }
 }
@@ -258,10 +269,15 @@ pub(super) fn attr_invocation(
 pub(super) fn uuid_read_invocation(
     kind: ContentKind,
     device: &Path,
-) -> Option<(Program, Vec<String>)> {
+) -> Result<Option<(Program, Vec<String>)>, OperandError> {
+    let Some(device) = device.to_str() else {
+        return Err(OperandError::NotUtf8);
+    };
     let read: Option<UuidRead> = profile(kind).uuid_read;
-    let read = read?;
-    Some((read.program, property_args(read.args, device, "")))
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    Ok(Some((read.program, read.expand(device)?)))
 }
 
 /// 只读回读一次 UUID；读失败发生在任何写入之前，按"未动过目标"返回。
@@ -270,9 +286,11 @@ pub(super) fn read_uuid<P: ToolRunner + ?Sized>(
     kind: ContentKind,
     device: &Path,
 ) -> Result<String, ExecError> {
-    let (program, args) = uuid_read_invocation(kind, device).ok_or_else(|| {
-        ExecError::Unsupported("this content kind has no uuid readback".to_owned())
-    })?;
+    let (program, args) = uuid_read_invocation(kind, device)
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
+        .ok_or_else(|| {
+            ExecError::Unsupported("this content kind has no uuid readback".to_owned())
+        })?;
     let run = platform
         .run(program, &args, crate::platform::TOOL_DEADLINE)
         .map_err(ExecError::from)?;
@@ -415,7 +433,9 @@ mod tests {
             ),
         ] {
             let (got_program, got_args) =
-                attr_invocation(ContentProperty::Label, &label, kind, device).expect("有工具");
+                attr_invocation(ContentProperty::Label, &label, kind, device)
+                    .expect("操作数安全")
+                    .expect("有工具");
             assert_eq!(got_program, program, "{kind:?}");
             assert_eq!(got_args, args, "{kind:?}");
         }
@@ -427,6 +447,7 @@ mod tests {
                 ContentKind::Filesystem(FsKind::Ext),
                 device
             )
+            .expect("操作数安全")
             .is_none()
         );
     }
@@ -471,12 +492,17 @@ mod tests {
                 vec!["fake1"],
             ),
         ] {
-            let (got_program, got_args, _) =
-                label_read_invocation(kind, device).expect("档案登记了回读出口");
+            let (got_program, got_args, _) = label_read_invocation(kind, device)
+                .expect("操作数安全")
+                .expect("档案登记了回读出口");
             assert_eq!(got_program, program, "{kind:?}");
             assert_eq!(got_args, args, "{kind:?}");
         }
-        assert!(label_read_invocation(ContentKind::Unknown, device).is_none());
+        assert!(
+            label_read_invocation(ContentKind::Unknown, device)
+                .expect("操作数安全")
+                .is_none()
+        );
     }
 
     #[test]
@@ -508,7 +534,9 @@ mod tests {
             (ContentKind::Swap, "LABEL: SWAP\n", "SWAP"),
         ];
         for (kind, stdout, expected) in cases {
-            let (_, _, parse) = label_read_invocation(kind, device).expect("档案登记了回读出口");
+            let (_, _, parse) = label_read_invocation(kind, device)
+                .expect("操作数安全")
+                .expect("档案登记了回读出口");
             assert_eq!(
                 label_from_output(parse, stdout),
                 Some(expected.to_owned()),
@@ -517,11 +545,14 @@ mod tests {
         }
         // 原始行工具的空标签就是空白输出；空串归一为空标签。
         let (_, _, ntfs_parse) =
-            label_read_invocation(ContentKind::Filesystem(FsKind::Ntfs), device).expect("");
+            label_read_invocation(ContentKind::Filesystem(FsKind::Ntfs), device)
+                .expect("操作数安全")
+                .expect("档案登记了回读出口");
         assert_eq!(label_from_output(ntfs_parse, ""), Some(String::new()));
         // 空标签工具回 `<none>`，归一为空串；输出里找不到登记的前缀则解析不出。
-        let (_, _, ext_parse) =
-            label_read_invocation(ContentKind::Filesystem(FsKind::Ext), device).expect("");
+        let (_, _, ext_parse) = label_read_invocation(ContentKind::Filesystem(FsKind::Ext), device)
+            .expect("操作数安全")
+            .expect("档案登记了回读出口");
         assert_eq!(
             label_from_output(ext_parse, "Filesystem volume name:   <none>\n"),
             Some(String::new())
@@ -572,6 +603,26 @@ mod tests {
         );
         assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
         assert_eq!(probe.calls().len(), 2, "不一致也要走写完回读");
+    }
+
+    #[test]
+    fn label_readback_compares_exactly_without_trim_masking() {
+        let probe = label_probe(vec![
+            tool_run(ToolOutcome::Succeeded, ""),
+            tool_run(ToolOutcome::Succeeded, "Filesystem volume name:   DATA\n"),
+        ]);
+        let result = set_property(
+            &probe,
+            Path::new("fake1"),
+            ContentProperty::Label,
+            &PropertyValue::Text("DATA ".to_owned()),
+            ContentKind::Filesystem(FsKind::Ext),
+            None,
+        );
+        assert!(
+            matches!(result, Err((ExecError::Postcondition(_), true))),
+            "read-back must not trim away a whitespace mismatch: {result:?}"
+        );
     }
 
     #[test]
@@ -652,7 +703,9 @@ mod tests {
             ),
         ] {
             let (got_program, got_args) =
-                attr_invocation(ContentProperty::Uuid, value, kind, device).expect("有工具");
+                attr_invocation(ContentProperty::Uuid, value, kind, device)
+                    .expect("操作数安全")
+                    .expect("有工具");
             assert_eq!(got_program, program, "{kind:?}");
             assert_eq!(got_args, args, "{kind:?}");
         }
@@ -664,10 +717,13 @@ mod tests {
                 ContentKind::Filesystem(FsKind::Ntfs),
                 device
             )
+            .expect("操作数安全")
             .is_none()
         );
         assert!(
-            attr_invocation(ContentProperty::Uuid, &generate, ContentKind::Swap, device).is_none()
+            attr_invocation(ContentProperty::Uuid, &generate, ContentKind::Swap, device)
+                .expect("操作数安全")
+                .is_none()
         );
     }
 
@@ -754,9 +810,14 @@ mod tests {
                 PropertyValue::Text("00000000-0000-4000-8000-000000000000".to_owned()),
                 PropertyValue::Generate,
             ] {
-                if attr_invocation(ContentProperty::Uuid, &value, kind, device).is_some() {
+                if attr_invocation(ContentProperty::Uuid, &value, kind, device)
+                    .expect("操作数安全")
+                    .is_some()
+                {
                     assert!(
-                        uuid_read_invocation(kind, device).is_some(),
+                        uuid_read_invocation(kind, device)
+                            .expect("操作数安全")
+                            .is_some(),
                         "{kind:?} 可写 UUID 却没有回读出口"
                     );
                 }
@@ -778,7 +839,9 @@ mod tests {
                     PropertyValue::Text("00000000-0000-4000-8000-000000000000".to_owned())
                 };
                 let declared = uuid_program(kind, generate);
-                match attr_invocation(ContentProperty::Uuid, &value, kind, device) {
+                match attr_invocation(ContentProperty::Uuid, &value, kind, device)
+                    .expect("操作数安全")
+                {
                     Some((program, _)) => {
                         assert_eq!(
                             Some(program),
@@ -805,7 +868,9 @@ mod tests {
         // 读回出口。
         let device = Path::new("fake1");
         let kind = ContentKind::Filesystem(FsKind::Ntfs);
-        let (program, args) = uuid_read_invocation(kind, device).expect("ntfs 必须登记回读出口");
+        let (program, args) = uuid_read_invocation(kind, device)
+            .expect("操作数安全")
+            .expect("ntfs 必须登记回读出口");
         assert_eq!(program, Program::from_kind(ProgramKind::Ntfslabel));
         assert_eq!(args, vec!["-v", "fake1"]);
         let text = "Serial number : 73fb1cfc74d88ec4\nVolume label :  \n";

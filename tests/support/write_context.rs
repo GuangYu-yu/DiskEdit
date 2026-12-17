@@ -61,7 +61,7 @@ pub fn with_occupancy(stamp: impl IntoWriteSnapshot, occupancy: OccupancySnapsho
     WriteContext::new(
         stamp.into_write_snapshot(),
         occupancy,
-        GeometryExpectation::NotApplicable,
+        GeometryExpectation::NotApplicable(512),
     )
 }
 

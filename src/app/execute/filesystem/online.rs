@@ -3,7 +3,6 @@
 //! 本模块只处理在线路径；离线尺寸回读在 [`super::verify`]，搬迁与顺序执行在
 //! [`super::resize`]。
 
-use super::target_sector_size;
 use crate::app::execute::ExecError;
 use crate::app::execute::preflight::verify_identity;
 use crate::app::execute::transaction::RecordSession;
@@ -17,9 +16,11 @@ use diskedit_core::fs::{
     ContentKind, FsKind, Program, catalog, online_grow, online_shrink, profile,
 };
 
-use super::verify::{SizeDirection, verify_size};
+use super::verify::{SizeDirection, read_size_geometry, verify_size};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
-use crate::platform::{MountControl, MountFacts, Platform, TargetHandle, TargetKind, ToolOutcome};
+use crate::platform::{
+    MountControl, MountFacts, Platform, TargetHandle, TargetKind, ToolOutcome, ToolRunner,
+};
 
 pub(super) struct Online<'a> {
     pub(super) mount_point: &'a Path,
@@ -84,7 +85,7 @@ pub(crate) fn execute_online_step(
         .open_target_read_only(online.disk)
         .map_err(|error| (ExecError::from(error), false))?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare_for_plan(platform, plan, total_bytes)
+    let mut session = RecordSession::prepare_for_plan(platform, online.disk, plan, total_bytes)
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
@@ -92,6 +93,7 @@ pub(crate) fn execute_online_step(
     // `prepare` 之后、工具启动之前的失败出口全部走这里：本次没启动工具，但盘上的
     // 续跑记录说明上一次运行可能已经动过目标字节，这时不能再报"目标未改"。
     let fail = |error: ExecError| (error, continued);
+    let planned_sector = super::super::preflight::planned_sector_size(plan).map_err(fail)?;
     let invocation = match online_invocation(&online) {
         Ok(invocation) => invocation,
         Err(error) => return Err(fail(ExecError::InvalidPlan(error.to_string()))),
@@ -122,16 +124,11 @@ pub(crate) fn execute_online_step(
         phase,
     )
     .map_err(fail)?;
-    let (native, tool) = if platform.tool_available(program) {
-        (
-            true,
-            format!("{} {}", platform.tool_name(program), args.join(" ")),
-        )
-    } else {
-        (false, "vm-carrier".to_owned())
-    };
+    let (native, tool) = online_tool_label(platform, program, &args);
     let base = online_intent(plan.identity(), &online, &tool);
-    let intent = plan.bound_stage_intent(step_index, &base);
+    let intent = plan
+        .bound_stage_intent(step_index, &base)
+        .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
     session
         .begin_irreversible(plan.request_digest(), &intent)
         .map_err(fail)?;
@@ -162,7 +159,13 @@ pub(crate) fn execute_online_step(
     let result = if native {
         run_online_native(platform, &online, program, &args)
     } else {
-        run_online_carrier(platform, &online, plan.identity(), total_bytes)
+        run_online_carrier(
+            platform,
+            &online,
+            plan.identity(),
+            total_bytes,
+            planned_sector,
+        )
     };
     match result {
         Ok(()) => {
@@ -196,6 +199,45 @@ pub(crate) fn execute_online_step(
             Err((error, started || continued))
         }
     }
+}
+
+fn online_tool_label<P: ToolRunner + ?Sized>(
+    platform: &P,
+    program: Program,
+    args: &[String],
+) -> (bool, String) {
+    if platform.tool_available(program) {
+        (
+            true,
+            format!("{} {}", platform.tool_name(program), args.join(" ")),
+        )
+    } else {
+        (false, "vm-carrier".to_owned())
+    }
+}
+
+/// 按计划步骤重建在线内容的意图前缀（不含阶段摘要附件）。
+///
+/// 表阶段交接记录与内容阶段执行器共用这一入口，保证同一计划的在线意图逐字节
+/// 一致，重启后 `begin_irreversible` 能认出并复用已有阶段意图。
+pub(crate) fn online_base_intent(
+    platform: &dyn Platform,
+    plan: &ConfirmedPlan,
+    step_index: usize,
+) -> Result<Vec<u8>, ExecError> {
+    let step = plan.steps().get(step_index).ok_or_else(|| {
+        ExecError::InvalidPlan(format!(
+            "the online step index {step_index} is outside the confirmed plan"
+        ))
+    })?;
+    let online = online_facts(step)?;
+    let invocation =
+        online_invocation(&online).map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+    let Some((program, args)) = invocation else {
+        return Err(ExecError::Unsupported(online_refusal(&online)));
+    };
+    let (_, tool) = online_tool_label(platform, program, &args);
+    Ok(online_intent(plan.identity(), &online, &tool))
 }
 
 /// 在线扩缩在记录里的不可逆意图：目标身份、目标字节数、方向与步骤/工具。
@@ -367,7 +409,7 @@ fn verify_online_device(
 /// "档案支持在线扩缩、执行层却没有参数形态"的分叉无法出现。
 pub(super) fn online_invocation(
     online: &Online<'_>,
-) -> Result<Option<(Program, Vec<String>)>, diskedit_core::geometry::ArithmeticError> {
+) -> Result<Option<(Program, Vec<String>)>, diskedit_core::fs::ExpandError> {
     let kind = ContentKind::Filesystem(online.filesystem);
     let step = if online.shrink {
         // 在线收缩要求档案允许收缩，且该内容的在线形态本身存在。
@@ -384,8 +426,8 @@ pub(super) fn online_invocation(
         };
         step
     };
-    let device = online.device.display().to_string();
-    let mount = online.mount_point.display().to_string();
+    let device = diskedit_core::fs::path_operand(online.device)?;
+    let mount = diskedit_core::fs::path_operand(online.mount_point)?;
     // 在线步骤缺少设备/挂载点模板时，与载体侧同一处置：当作档案没有在线参数
     // 形态拒绝，不在执行路径上 panic。
     let Some(args) = step.expand(Some(&device), Some(&mount), online.bytes)? else {
@@ -465,6 +507,7 @@ pub(super) fn run_online_carrier(
     online: &Online<'_>,
     planned_identity: Fingerprint,
     known_len: u64,
+    sector_size: u64,
 ) -> Result<(), (ExecError, bool)> {
     use crate::platform::PlatformError;
     if online.shrink {
@@ -488,10 +531,9 @@ pub(super) fn run_online_carrier(
             false,
         ));
     };
-    let sector_size = target_sector_size(platform, online.disk).map_err(|error| (error, false))?;
     let request = online_carrier_request(online, planned_identity, known_len, sector_size);
     match carrier.online_grow(&request) {
-        Ok(report) => match check_online_report(online.filesystem, online.bytes, &report) {
+        Ok(report) => match confirm_online_completion(platform, online, &report) {
             Ok(()) => Ok(()),
             Err(why) => Err((ExecError::Postcondition(why), true)),
         },
@@ -502,6 +544,35 @@ pub(super) fn run_online_carrier(
         // 来宾已经启动过：目标可能已被改动，按"已写、待恢复"报告。
         Err(error) => Err((ExecError::Postcondition(error.to_string()), true)),
     }
+}
+
+/// 载体回报只是来宾的自报事实；宿主必须用同一档案探针独立读回目标并核对。
+/// guest 帧、宿主读回任一不达标或两者几何不一致都按未完成失败报告。
+fn confirm_online_completion(
+    platform: &dyn Platform,
+    online: &Online<'_>,
+    report: &crate::platform::OnlineReport,
+) -> Result<(), String> {
+    check_online_report(online.filesystem, online.bytes, report)?;
+    let (host_blocks, host_block_size) = read_size_geometry(
+        platform,
+        online.filesystem,
+        online.device,
+        Some(online.mount_point),
+    )
+    .map_err(|error| {
+        format!("the host could not independently read back the grown filesystem: {error}")
+    })?;
+    check_online_geometry(online.bytes, host_blocks, host_block_size)?;
+    if let (Some(blocks), Some(block_size)) = (report.blocks, report.block_size)
+        && (blocks, block_size) != (host_blocks, host_block_size)
+    {
+        return Err(format!(
+            "the guest reported {blocks} blocks of {block_size} bytes but the host read back \
+             {host_blocks} blocks of {host_block_size} bytes"
+        ));
+    }
+    Ok(())
 }
 
 /// 宿主→载体的在线扩容请求：携带计划身份与已知长度，供载体重开路径时核验。
@@ -551,16 +622,24 @@ fn check_online_report(
         None if has_probe => {
             Err("the guest gave no filesystem geometry after the online grow".to_owned())
         }
-        None => Ok(()),
+        None => Err(format!(
+            "{} has no read-back size probe; an online grow cannot be independently verified and is refused",
+            filesystem.as_str()
+        )),
         Some((blocks, block_size)) => check_online_geometry(expected, blocks, block_size),
     }
 }
 
 fn check_online_geometry(expected: u64, blocks: u64, block_size: u64) -> Result<(), String> {
-    let total = blocks.saturating_mul(block_size);
+    if block_size == 0 {
+        return Err("the read-back reports a zero filesystem block size".to_owned());
+    }
+    let total = blocks
+        .checked_mul(block_size)
+        .ok_or_else(|| "the reported filesystem geometry overflows".to_owned())?;
     if total > expected || expected - total >= block_size {
         return Err(format!(
-            "the guest reports a {total}-byte filesystem, not the expected {expected} bytes"
+            "the read-back reports a {total}-byte filesystem, not the expected {expected} bytes"
         ));
     }
     Ok(())
@@ -747,6 +826,19 @@ mod tests {
                 unsupported()
             }
 
+            fn occupancy_attached_to(
+                &self,
+                _path: &Path,
+                _handle: &dyn crate::platform::TargetHandle,
+                _request: crate::platform::OccupancyRequest,
+            ) -> PlatformResult<Occupancy> {
+                unsupported()
+            }
+
+            fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
+                unsupported()
+            }
+
             fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
                 Ok(None)
             }
@@ -880,7 +972,7 @@ mod tests {
         let platform = carrier_stub::CarrierErrorPlatform;
         let online = online_step_facts(FsKind::Ext, false);
         let identity = Fingerprint::strong([0x42; 32]);
-        let (error, started) = run_online_carrier(&platform, &online, identity, 64 << 20)
+        let (error, started) = run_online_carrier(&platform, &online, identity, 64 << 20, 512)
             .expect_err("载体启动前拒绝必须返回错误");
         assert!(!started, "载体启动前核验失败不得视为来宾已写目标");
         let ExecError::Platform(PlatformError::CarrierNotStarted(why)) = &error else {
@@ -1070,21 +1162,36 @@ mod tests {
                 .size_readback
                 .probe()
                 .is_some();
-            let missing = check_online_report(filesystem, expected, &absent);
+            let why = match check_online_report(filesystem, expected, &absent) {
+                Err(why) => why,
+                Ok(()) => panic!("{filesystem:?} 缺几何回读必须失败，不能凭成功回执放行"),
+            };
             if requires_geometry {
-                let why = missing.expect_err("登记了只读尺寸探针的族缺几何必须失败");
                 assert!(
                     why.contains("no filesystem geometry"),
                     "{filesystem:?}: {why}"
                 );
             } else {
-                assert_eq!(
-                    missing,
-                    Ok(()),
-                    "{filesystem:?} 无只读尺寸探针时无几何回读应判成功"
+                assert!(
+                    why.contains("probe") || why.contains("verified"),
+                    "{filesystem:?} 无探针时必须失败关闭：{why}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_online_carrier_report_without_a_readback_probe_fails_closed() {
+        let absent = crate::platform::OnlineReport {
+            blocks: None,
+            block_size: None,
+        };
+        let error = check_online_report(FsKind::F2fs, 64 << 20, &absent)
+            .expect_err("在线路径没有独立读回探针时必须失败关闭，不能凭成功回执放行");
+        assert!(
+            error.contains("probe") || error.contains("verified"),
+            "{error}"
+        );
     }
 
     #[test]

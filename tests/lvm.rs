@@ -92,6 +92,36 @@ fn no_fs_is_refused_on_a_pv() {
 }
 
 #[test]
+fn explicit_shrink_of_a_pv_to_zero_or_before_start_refuses_with_direction() {
+    for (name, args) in [
+        ("shrink-zero.img", vec!["0", "--allow-move", "--yes"]),
+        (
+            "shrink-before-start.img",
+            vec!["--end", "0", "--chunk", "1", "--yes"],
+        ),
+    ] {
+        let path = pv_image(name);
+        let target = format!("{path}:1");
+        let mut argv = vec!["resize", target.as_str()];
+        argv.extend(args);
+        let (code, text) = run(&argv);
+        assert_eq!(code, 3, "{name} 的显式收缩必须按请求拒绝：{text}");
+        assert!(
+            text.contains("shrink"),
+            "{name} 的拒绝必须说明方向（收缩）：{text}"
+        );
+        assert!(
+            !text.contains("nothing to resize"),
+            "{name} 不得被报告为成功 no-op：{text}"
+        );
+        assert!(
+            text.contains("--allow-move") || text.contains("--chunk") || text.contains("zero"),
+            "{name} 必须说明方向或显式旗标：{text}"
+        );
+    }
+}
+
+#[test]
 fn grow_lv_on_a_non_pv_is_refused() {
     let path = pv_image("non-pv.img");
     // 分区 2 是零字节内容，不是 PV。

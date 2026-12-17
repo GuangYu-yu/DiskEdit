@@ -272,6 +272,31 @@ impl diskedit::platform::OccupancyProbe for Memory {
         Ok(self.occupancy.lock().unwrap().clone())
     }
 
+    fn occupancy_attached_to(
+        &self,
+        _path: &Path,
+        _handle: &dyn diskedit::platform::TargetHandle,
+        request: diskedit::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        Ok(match request {
+            diskedit::platform::OccupancyRequest::Content { .. } => {
+                self.content_occupancy.lock().unwrap().clone()
+            }
+            diskedit::platform::OccupancyRequest::Target
+            | diskedit::platform::OccupancyRequest::Lvm => self.occupancy.lock().unwrap().clone(),
+        })
+    }
+
+    fn partition_occupancy(
+        &self,
+        _disk: &std::path::Path,
+        _number: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::Occupancy> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this test host cannot enumerate partition holders",
+        ))
+    }
+
     fn minimum_content_bytes(
         &self,
         _path: &std::path::Path,
@@ -454,7 +479,7 @@ fn table_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::deci
         WriteContext::new(
             stamp_of(bytes),
             occupancy,
-            GeometryExpectation::NotApplicable,
+            GeometryExpectation::NotApplicable(512),
         ),
     )
     .expect("写计划需要强身份");
@@ -537,7 +562,7 @@ fn move_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::decid
         WriteContext::new(
             stamp_of(bytes),
             occupancy,
-            GeometryExpectation::NotApplicable,
+            GeometryExpectation::NotApplicable(512),
         ),
     )
     .expect("写计划需要强身份");
@@ -545,6 +570,105 @@ fn move_plan(bytes: &[u8], occupancy: OccupancySnapshot) -> diskedit::app::decid
     confirm(plan, true, &current).expect("确认应成立")
 }
 
+/// 带剩余文件系统阶段的搬移计划：表提交后必须把记录交给内容阶段。
+fn relocation_with_content_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+    let source_lba = 4;
+    let sectors = 4;
+    let shift = -4i64;
+    let dest_lba = u64::try_from(i128::from(source_lba) + i128::from(shift)).expect("目标 LBA");
+    let source = Region::sized(source_lba * SECTOR, sectors * SECTOR).expect("源区间");
+    let destination = Region::sized(dest_lba * SECTOR, sectors * SECTOR).expect("目标区间");
+    let data = Step::new(
+        StepKind::MovePartition {
+            partition: 1,
+            source_lba,
+            offset_sectors: shift,
+            chunk: 2 * SECTOR,
+            ntfs_hidden: false,
+        },
+        vec![source, destination],
+    );
+    let table_region = Region::sized(12 * SECTOR, SECTOR).expect("表区间");
+    let table = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            format: TableFormat::Mbr,
+            segment_size: SECTOR,
+            stamp: stamp_of(bytes).digest(),
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: vec![0x44; SECTOR as usize],
+            }],
+        },
+        vec![table_region],
+    );
+    let content_region = Region::sized(dest_lba * SECTOR, sectors * SECTOR).expect("内容区间");
+    let content = Step::new(
+        StepKind::GrowFilesystem {
+            partition: 1,
+            filesystem: diskedit_core::fs::FsKind::Ext,
+            bytes: sectors * SECTOR,
+        },
+        vec![content_region],
+    );
+    let plan = Plan::write(
+        vec![data, table, content],
+        IDENTITY.try_strong().expect("强身份"),
+        WriteContext::new(
+            stamp_of(bytes),
+            target_occupancy(),
+            GeometryExpectation::NotApplicable(512),
+        ),
+    )
+    .expect("带内容的搬移计划应成立");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    confirm(plan, true, &current).expect("确认应成立")
+}
+
+#[test]
+fn a_relocation_that_commits_the_table_keeps_the_record_for_the_content_stage() {
+    let bytes = initial_bytes();
+    let memory = Memory::new(bytes.clone());
+    let plan = relocation_with_content_plan(&bytes);
+
+    let outcome = relocate::run(&memory, Path::new("memory"), &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::Committed,
+        "表提交成功即完成表阶段：{:?}",
+        outcome.reason()
+    );
+    let path = PathBuf::from("/state")
+        .join("images")
+        .join(diskedit::app::observe::records::hex16(IDENTITY))
+        .join(diskedit::app::observe::records::RECORD_FILE);
+    let record = memory
+        .files
+        .lock()
+        .unwrap()
+        .get(&path)
+        .cloned()
+        .expect("表提交后有剩余内容阶段时必须保留交接记录");
+    let decoded = diskedit_core::record::decode(&record).expect("交接记录可解码");
+    assert!(
+        decoded.frames.iter().any(
+            |frame| frame.kind == diskedit_core::record::FrameKind::Intent
+                && frame.irreversible
+                && !frame.intent.is_empty()
+        ),
+        "交接记录必须携带不可逆内容阶段意图：{decoded:?}"
+    );
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| !frame.is_restorable_preimage()),
+        "已提交表的原像不得留在交接记录中：{decoded:?}"
+    );
+}
+
+/// 带剩余文件系统阶段的搬移计划：表提交后必须把记录交给内容阶段。
 #[test]
 fn a_target_mounted_after_planning_is_refused_before_the_table_is_written() {
     let bytes = initial_bytes();
@@ -1235,6 +1359,95 @@ mod hidden_gpt_entries {
             "所有请求都是 dry-run/new 判定，不得执行写入"
         );
     }
+
+    fn block_device(bytes: Vec<u8>) -> Memory {
+        let mut memory = Memory::new(bytes);
+        memory.as_block_device();
+        *memory.kernel_numbers.lock().unwrap() = Some(vec![1]);
+        *memory.kernel_geometry.lock().unwrap() = Some((2048 * SECTOR, 2048 * SECTOR));
+        memory
+    }
+
+    fn block_request(command: Command) -> Request {
+        Request::new(TargetSpec::new("memory", None), command).with_confirmation(true)
+    }
+
+    fn assert_divergent_write_refused(case: &str, bytes: &[u8]) {
+        let platform = block_device(bytes.to_vec());
+        let snapshot_bytes = bytes.to_vec();
+
+        let new_request = block_request(Command::New {
+            table: TableFormat::Gpt,
+            overwrite: true,
+        });
+        let snapshot = capture_new(&platform, &new_request).expect("观察应完成");
+        assert!(
+            matches!(new::decide(&snapshot, &new_request), Decision::Refuse(_)),
+            "{case}: 块设备上的主备分歧必须在 new 写前拒绝"
+        );
+
+        let add_request = block_request(Command::Add(AddRequest {
+            size: 512 * SECTOR,
+            start: Some(StartSpec::Lba(HIDDEN_START)),
+            align: Alignment::None,
+            part_number: Some(2),
+            name: None,
+            type_guid: Some(TypeSelector::Guid(Guid([0x83; 16]))),
+            dry_run: true,
+        }));
+        let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
+        assert!(
+            matches!(edit::add(&snapshot, &add_request), Decision::Refuse(_)),
+            "{case}: 块设备上的主备分歧必须在 add 写前拒绝"
+        );
+
+        let delete_request = block_request(Command::Delete {
+            partition: PartitionSelector::Number(1),
+        });
+        let snapshot = capture_edit(&platform, &delete_request).expect("观察应完成");
+        assert!(
+            matches!(
+                edit::delete(&snapshot, &delete_request),
+                Decision::Refuse(_)
+            ),
+            "{case}: 块设备上的主备分歧必须在 delete 写前拒绝"
+        );
+
+        let resize_request = block_request(Command::Resize(ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size: Some(SizeSpec::Grow),
+            end: None,
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: true,
+            fs_only: false,
+            dry_run: true,
+        }));
+        let snapshot = capture_resize(&platform, &resize_request).expect("观察应完成");
+        assert!(
+            matches!(
+                resize::decide(&snapshot, &resize_request),
+                Decision::Refuse(_)
+            ),
+            "{case}: 块设备上的主备分歧必须在 resize 写前拒绝"
+        );
+        assert_eq!(
+            platform.bytes(),
+            snapshot_bytes,
+            "{case}: 拒绝不得改写目标字节"
+        );
+    }
+
+    #[test]
+    fn divergent_gpt_copies_block_table_writes_on_block_devices_too() {
+        // 不同编号的备份独有分区（第 129 项）与同编号移动后的独有区间都必须拒绝。
+        assert_divergent_write_refused("backup-only", &image(129, true));
+        assert_divergent_write_refused("moved-same-index", &moved_same_index_image());
+    }
 }
 
 #[test]
@@ -1248,9 +1461,22 @@ fn a_move_refuses_when_the_target_becomes_busy_after_planning() {
 
     let outcome = relocate::run(&memory, Path::new("memory"), &plan);
 
-    assert_eq!(outcome.state(), ExecutionState::Unwritten);
-    assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "prepare 已把本次意图记录落盘；未写目标字节也不能报未写：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert_eq!(
+        diskedit::app::report::exit::exit_of(&outcome),
+        diskedit::app::report::exit::PARTIAL
+    );
     let reason = outcome.reason().expect("拒绝要带成因");
     assert!(reason.contains("usage changed after planning"), "{reason}");
     assert_eq!(memory.bytes(), bytes, "拒绝时不得写目标字节");
+    assert!(
+        !memory.files.lock().unwrap().is_empty(),
+        "prepare 之后盘上的意图记录必须保留给续跑或恢复"
+    );
 }

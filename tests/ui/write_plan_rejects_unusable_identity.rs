@@ -17,7 +17,7 @@ fn main() {
             partition: None,
             extra_partitions: Vec::new(),
         },
-        GeometryExpectation::NotApplicable,
+        GeometryExpectation::NotApplicable(512),
     );
     let _plan = Plan::write(Vec::new(), Fingerprint::unusable([0x11; 32]), context);
 }

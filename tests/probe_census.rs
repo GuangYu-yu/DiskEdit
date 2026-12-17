@@ -89,19 +89,13 @@ const SITES: &[Site] = &[
         path: "src/app/observe/edit.rs",
         probe: Probe::ToolAvailable,
         form: Form::TupleCollected,
-        anchor: "vec![(program, platform.tool_available(program))]",
-    },
-    Site {
-        path: "src/app/observe/filesystem.rs",
-        probe: Probe::ToolAvailable,
-        form: Form::TupleCollected,
         anchor: ".map(|program| (program, platform.tool_available(program)))",
     },
     Site {
         path: "src/app/observe/filesystem.rs",
         probe: Probe::ToolAvailable,
         form: Form::TupleCollected,
-        anchor: "tools.push((program, platform.tool_available(program)))",
+        anchor: ".map(|program| (program, platform.tool_available(program)))",
     },
     Site {
         path: "src/app/observe/filesystem.rs",

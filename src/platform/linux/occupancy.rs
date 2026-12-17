@@ -9,30 +9,103 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use super::blkdev::{Holders, SYSFS, holders_at_node, holders_in, rdev_sysfs_node};
+use super::blkdev::{
+    Holders, PROC_PARTITIONS, SYSFS, holders_at_node, holders_in, kernel_partition_entries,
+    kernel_partition_number, rdev_sysfs_node,
+};
 use super::procfs::{
-    MountEntry, NamespaceMounts, is_path_source, mount_source_eq, other_mountinfo, own_mountinfo,
-    read_mounts, read_swap_sources, unescape_mount,
+    MountEntry, NamespaceMounts, is_path_source, other_mountinfo, own_mountinfo, read_mounts,
+    read_swap_sources, unescape_mount,
 };
 use super::{LinuxPlatform, hex};
-use crate::platform::{Occupancy, OccupancyProbe, PlatformError, PlatformResult};
+use crate::platform::{
+    Occupancy, OccupancyProbe, OccupancyRequest, PlatformError, PlatformResult, TargetHandle,
+};
 
 impl OccupancyProbe for LinuxPlatform {
     fn occupancy(&self, path: &std::path::Path) -> PlatformResult<Occupancy> {
         let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if metadata.file_type().is_block_device() {
-            block_occupancy(path, &metadata)
+        let object = TargetObject::from_metadata(&metadata);
+        let source = OccupancySource::Path(path);
+        if object.block_device {
+            block_occupancy_from_source(
+                std::path::Path::new(SYSFS),
+                std::path::Path::new(PROC_MOUNTS),
+                std::path::Path::new(PROC_SWAPS),
+                source,
+                object,
+                own_mountinfo,
+                other_mountinfo,
+            )
         } else {
-            image_occupancy(path, &metadata)
+            image_occupancy_source(
+                std::path::Path::new(SYSFS),
+                std::path::Path::new(PROC_SWAPS),
+                source,
+                (object.device, object.inode),
+                false,
+                loop_backing_identity,
+            )
         }
     }
 
     fn occupancy_for_lvm(&self, path: &std::path::Path) -> PlatformResult<Occupancy> {
         let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
-        if metadata.file_type().is_block_device() {
-            return block_occupancy(path, &metadata);
+        let object = TargetObject::from_metadata(&metadata);
+        let source = OccupancySource::Path(path);
+        if object.block_device {
+            return block_occupancy_from_source(
+                std::path::Path::new(SYSFS),
+                std::path::Path::new(PROC_MOUNTS),
+                std::path::Path::new(PROC_SWAPS),
+                source,
+                object,
+                own_mountinfo,
+                other_mountinfo,
+            );
         }
-        image_occupancy_allow_dm(path, &metadata)
+        image_occupancy_source(
+            std::path::Path::new(SYSFS),
+            std::path::Path::new(PROC_SWAPS),
+            source,
+            (object.device, object.inode),
+            true,
+            loop_backing_identity,
+        )
+    }
+
+    fn occupancy_attached_to(
+        &self,
+        _path: &std::path::Path,
+        handle: &dyn TargetHandle,
+        request: OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        let object = TargetObject::from_handle(handle)?;
+        let source = OccupancySource::Handle(handle);
+        if let OccupancyRequest::Content { offset } = request {
+            return btrfs_occupancy_from_source(source, offset, "no btrfs member at this offset");
+        }
+        let allow_dm = matches!(request, OccupancyRequest::Lvm);
+        if object.block_device {
+            block_occupancy_from_source(
+                std::path::Path::new(SYSFS),
+                std::path::Path::new(PROC_MOUNTS),
+                std::path::Path::new(PROC_SWAPS),
+                source,
+                object,
+                own_mountinfo,
+                other_mountinfo,
+            )
+        } else {
+            image_occupancy_source(
+                std::path::Path::new(SYSFS),
+                std::path::Path::new(PROC_SWAPS),
+                source,
+                (object.device, object.inode),
+                allow_dm,
+                loop_backing_identity,
+            )
+        }
     }
 
     fn minimum_content_bytes(&self, path: &std::path::Path) -> PlatformResult<Option<u64>> {
@@ -46,54 +119,262 @@ impl OccupancyProbe for LinuxPlatform {
     ) -> PlatformResult<Occupancy> {
         btrfs_occupancy(path, offset, "no btrfs member at this offset")
     }
-}
 
-fn image_occupancy(
-    path: &std::path::Path,
-    metadata: &std::fs::Metadata,
-) -> PlatformResult<Occupancy> {
-    image_occupancy_with(
-        std::path::Path::new(SYSFS),
-        std::path::Path::new(PROC_SWAPS),
-        path,
-        (metadata.dev(), metadata.ino()),
-        false,
-        loop_backing_identity,
-    )
-}
-
-/// 与 [`image_occupancy`] 相同，但只为 DM 栈持有的 loop 不算占用。
-///
-/// 这是 LVM2 PV 收尾的占用判定：pvresize 只改 PV 元数据，持有该分区的 dm 栈不解析
-/// 这部分字节。其余持有者（未挂载的 md、另一个 loop 等）与挂载仍按占用拒绝。
-fn image_occupancy_allow_dm(
-    path: &std::path::Path,
-    metadata: &std::fs::Metadata,
-) -> PlatformResult<Occupancy> {
-    image_occupancy_with(
-        std::path::Path::new(SYSFS),
-        std::path::Path::new(PROC_SWAPS),
-        path,
-        (metadata.dev(), metadata.ino()),
-        true,
-        loop_backing_identity,
-    )
-}
-
-/// 一个 loop 设备的承载文件；没有承载文件时为空。
-///
-/// 读不出来是环境故障，不能当作"这个 loop 没在用"：那会把占用结论折成空闲。
-fn loop_backing_file(entry: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
-    let text = match std::fs::read_to_string(entry.join("loop/backing_file")) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let target = text.trim();
-    if target.is_empty() {
-        return Ok(None);
+    fn partition_occupancy(
+        &self,
+        disk: &std::path::Path,
+        number: u32,
+    ) -> PlatformResult<Occupancy> {
+        let metadata = std::fs::metadata(disk).map_err(|error| PlatformError::io(disk, error))?;
+        if !metadata.file_type().is_block_device() {
+            return Err(PlatformError::not_applicable(format!(
+                "{} is not a block device; its partition occupancy cannot be probed",
+                disk.display()
+            )));
+        }
+        let directory = rdev_sysfs_node(std::path::Path::new(SYSFS), metadata.rdev())
+            .map_err(|error| PlatformError::io(disk, error))?;
+        if kernel_partition_number(&directory)
+            .map_err(|error| PlatformError::io(&directory, error))?
+            .is_some()
+        {
+            return Err(PlatformError::parse(format!(
+                "{} is a partition, not a whole disk",
+                disk.display()
+            )));
+        }
+        partition_occupancy_in(
+            std::path::Path::new(PROC_PARTITIONS),
+            disk,
+            &directory,
+            number,
+        )
     }
-    Ok(Some(std::path::PathBuf::from("/").join(target)))
+}
+
+/// 按整盘 sysfs 目录定位第 N 个内核分区，读取其 holders 链并在无持有者时按
+/// 磁盘偏移核对多设备 btrfs 成员关系。任何无法定位或读取都返回 `Unknown`。
+fn partition_occupancy_in(
+    proc_partitions: &Path,
+    disk: &Path,
+    disk_directory: &Path,
+    number: u32,
+) -> PlatformResult<Occupancy> {
+    let entries = match kernel_partition_entries(proc_partitions, disk_directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Ok(Occupancy::Unknown {
+                why: format!(
+                    "cannot enumerate the partitions of {} to verify partition #{number}: {error}",
+                    disk_directory.display()
+                ),
+            });
+        }
+    };
+    let matches: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.number == number)
+        .collect();
+    let Some(entry) = matches.first() else {
+        return Ok(Occupancy::Unknown {
+            why: format!(
+                "the kernel lists no partition #{number} under {}",
+                disk_directory.display()
+            ),
+        });
+    };
+    if matches.len() != 1 {
+        return Ok(Occupancy::Unknown {
+            why: format!(
+                "the kernel lists more than one partition #{number} under {}",
+                disk_directory.display()
+            ),
+        });
+    }
+    if entry.directory.parent() != Some(disk_directory) {
+        return Ok(Occupancy::Unknown {
+            why: format!(
+                "partition #{number} at {} is not a direct child of {}",
+                entry.directory.display(),
+                disk_directory.display()
+            ),
+        });
+    }
+    match kernel_partition_number(&entry.directory) {
+        Ok(Some(declared)) if declared == number => {}
+        Ok(Some(declared)) => {
+            return Ok(Occupancy::Unknown {
+                why: format!(
+                    "{} declares partition number {declared}, not {number}",
+                    entry.directory.display()
+                ),
+            });
+        }
+        Ok(None) => {
+            return Ok(Occupancy::Unknown {
+                why: format!("{} has no partition attribute", entry.directory.display()),
+            });
+        }
+        Err(error) => {
+            return Ok(Occupancy::Unknown {
+                why: format!(
+                    "cannot read the partition number of {}: {error}",
+                    entry.directory.display()
+                ),
+            });
+        }
+    }
+    match holders_at_node(&entry.directory) {
+        Ok(found) if !found.complete => Ok(Occupancy::Unknown {
+            why: format!(
+                "the holders chain of partition #{number} exceeds the supported depth; known holders: {}",
+                found.names.join(", ")
+            ),
+        }),
+        Ok(found) if !found.names.is_empty() => {
+            let evidence = format!("held by {}", found.names.join(", "));
+            if found.names.iter().all(|name| name.starts_with("dm-")) {
+                Ok(Occupancy::UsedByDeviceMapper { evidence })
+            } else {
+                Ok(Occupancy::Used { evidence })
+            }
+        }
+        Ok(_) => {
+            let start_path = entry.directory.join("start");
+            let start = match std::fs::read_to_string(&start_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+            {
+                Some(start) => start,
+                None => {
+                    return Ok(Occupancy::Unknown {
+                        why: format!(
+                            "partition #{number} has no readable sysfs start in {}",
+                            start_path.display()
+                        ),
+                    });
+                }
+            };
+            let offset = match start.checked_mul(512) {
+                Some(offset) => offset,
+                None => {
+                    return Ok(Occupancy::Unknown {
+                        why: format!("partition #{number} start {start} overflows bytes"),
+                    });
+                }
+            };
+            btrfs_occupancy(disk, offset, "no holders")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Occupancy::Unknown {
+            why: format!(
+                "cannot locate the holders of partition #{number} at {}: {error}",
+                entry.directory.display()
+            ),
+        }),
+        Err(error) => Ok(Occupancy::Unknown {
+            why: format!(
+                "cannot read the holders of partition #{number} at {}: {error}",
+                entry.directory.display()
+            ),
+        }),
+    }
+}
+
+/// 占用判定所针对的目标对象事实：文件按 `(dev, ino)`，块设备按 `rdev`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetObject {
+    block_device: bool,
+    device: u64,
+    inode: u64,
+    rdev: u64,
+}
+
+impl TargetObject {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        let block_device = metadata.file_type().is_block_device();
+        Self {
+            block_device,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            rdev: metadata.rdev(),
+        }
+    }
+
+    /// 测试构造：已知普通文件的 `(dev, ino)`。
+    fn file(identity: (u64, u64)) -> Self {
+        Self {
+            block_device: false,
+            device: identity.0,
+            inode: identity.1,
+            rdev: 0,
+        }
+    }
+
+    /// 测试构造：已知块设备的 `rdev`。
+    #[cfg(test)]
+    fn block(rdev: u64) -> Self {
+        Self {
+            block_device: true,
+            device: 0,
+            inode: 0,
+            rdev,
+        }
+    }
+
+    /// 已打开句柄的对象事实直接来自 `fstat`，不按可替换路径重新打开。
+    fn from_handle(handle: &dyn TargetHandle) -> PlatformResult<Self> {
+        let fd = handle.raw_fd().ok_or_else(|| {
+            PlatformError::not_supported(
+                "the opened target exposes no descriptor for occupancy rechecks",
+            )
+        })?;
+        // SAFETY: fd 由存活的打开句柄持有，fstat 只写入本地 stat 结构，不关闭描述符。
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return Err(PlatformError::io(handle.path(), io::Error::last_os_error()));
+        }
+        Ok(Self {
+            block_device: (stat.st_mode & libc::S_IFMT) == libc::S_IFBLK,
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+            rdev: stat.st_rdev as u64,
+        })
+    }
+
+    /// `/proc` 中的路径来源是否与本对象指向同一段存储；任一来源读不出都是错误。
+    fn matches_source(&self, source: &str) -> PlatformResult<bool> {
+        let decoded = unescape_mount(source);
+        let path = Path::new(&decoded);
+        if !path.is_absolute() {
+            return Ok(false);
+        }
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        let left_block = metadata.file_type().is_block_device();
+        if left_block != self.block_device {
+            return Ok(false);
+        }
+        Ok(if left_block {
+            metadata.rdev() == self.rdev
+        } else {
+            metadata.dev() == self.device && metadata.ino() == self.inode
+        })
+    }
+}
+
+/// 占用探测读取目标内容的来源：路径探测或已打开句柄。
+#[derive(Clone, Copy)]
+enum OccupancySource<'a> {
+    Path(&'a Path),
+    Handle(&'a dyn TargetHandle),
+}
+
+impl OccupancySource<'_> {
+    fn label(&self) -> &Path {
+        match self {
+            Self::Path(path) => path,
+            Self::Handle(handle) => handle.path(),
+        }
+    }
 }
 
 /// `struct loop_info64` 的完整 UAPI 布局；ioctl 会写入整个结构。
@@ -145,24 +426,11 @@ pub(super) fn loop_status64(file: &File, node: &Path) -> io::Result<Result<LoopI
 enum LoopBacking {
     Unbound,
     Identity(u64, u64),
-    /// 节点不可打开时，仍可从 sysfs 给出的路径取得文件身份。
-    FromBackingPath,
 }
 
 fn loop_backing_identity(name: &str) -> io::Result<LoopBacking> {
     let node = Path::new("/dev").join(name);
-    let file = match File::open(&node) {
-        Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-            ) =>
-        {
-            return Ok(LoopBacking::FromBackingPath);
-        }
-        Err(error) => return Err(error),
-    };
+    let file = File::open(&node)?;
     match loop_status64(&file, &node)? {
         Ok(info) => Ok(LoopBacking::Identity(info.lo_device, info.lo_inode)),
         Err(()) => Ok(LoopBacking::Unbound),
@@ -171,9 +439,14 @@ fn loop_backing_identity(name: &str) -> io::Result<LoopBacking> {
 
 /// 镜像的占用判定：活动 swap、任何 loop 绑定、任何多设备 btrfs 成员都算占用。
 ///
-/// `allow_dm` 时只为 DM 栈持有的 loop 不计入（见 [`image_occupancy_allow_dm`]）。
+/// `allow_dm` 时只为 DM 栈持有的 loop 不计入。
 /// `/proc/swaps` 只列出本进程可见命名空间；其他命名空间里不可见的文件 swap
 /// 不在此来源的覆盖范围内，不能据此声称所有命名空间都已排除。
+///
+/// loop 节点自身打开失败时没有可证明的活动映射身份：sysfs 的 `backing_file`
+/// 只是可替换的路径文本，不能证明当前路径解析出的文件就是 loop 持有的对象；
+/// 读不到节点身份一律 `Unknown`，不按路径回退成空闲。
+#[cfg(test)]
 fn image_occupancy_with(
     sysfs: &std::path::Path,
     swaps_path: &std::path::Path,
@@ -182,6 +455,26 @@ fn image_occupancy_with(
     allow_dm: bool,
     read_loop_identity: impl Fn(&str) -> io::Result<LoopBacking>,
 ) -> PlatformResult<Occupancy> {
+    image_occupancy_source(
+        sysfs,
+        swaps_path,
+        OccupancySource::Path(path),
+        target_identity,
+        allow_dm,
+        read_loop_identity,
+    )
+}
+
+fn image_occupancy_source(
+    sysfs: &std::path::Path,
+    swaps_path: &std::path::Path,
+    source: OccupancySource<'_>,
+    target_identity: (u64, u64),
+    allow_dm: bool,
+    read_loop_identity: impl Fn(&str) -> io::Result<LoopBacking>,
+) -> PlatformResult<Occupancy> {
+    let path = source.label();
+    let target = TargetObject::file(target_identity);
     let swaps = match read_swap_sources(swaps_path) {
         Ok(sources) => sources,
         Err(error) => {
@@ -197,7 +490,7 @@ fn image_occupancy_with(
         if !is_path_source(source) {
             continue;
         }
-        match mount_source_eq(source, path) {
+        match target.matches_source(source) {
             Ok(true) => {
                 return Ok(Occupancy::Used {
                     evidence: "the image file itself is an active swap area".to_owned(),
@@ -246,49 +539,25 @@ fn image_occupancy_with(
             Ok(identity) => identity,
             Err(error) => {
                 return Ok(Occupancy::Unknown {
-                    why: format!("cannot read the backing identity of loop {name}: {error}"),
+                    why: format!(
+                        "cannot read the backing identity of loop {name}: {error}; \
+                         the loop node cannot be proven unrelated to {}",
+                        path.display()
+                    ),
                 });
             }
         };
-        let (backing_identity, backing) = match backing_identity {
+        let backing_identity = match backing_identity {
             LoopBacking::Unbound => continue,
-            LoopBacking::Identity(dev, ino) => ((dev, ino), None),
-            LoopBacking::FromBackingPath => {
-                let backing = match loop_backing_file(&entry.path()) {
-                    Ok(Some(backing)) => backing,
-                    Ok(None) => {
-                        return Ok(Occupancy::Unknown {
-                            why: format!(
-                                "loop node {name} cannot be opened and its sysfs backing_file is \
-                                 missing or empty, so its binding cannot be determined"
-                            ),
-                        });
-                    }
-                    Err(error) => {
-                        return Ok(Occupancy::Unknown {
-                            why: format!("cannot read the loop backing file of {name}: {error}"),
-                        });
-                    }
-                };
-                match std::fs::metadata(&backing) {
-                    Ok(metadata) => ((metadata.dev(), metadata.ino()), Some(backing)),
-                    Err(error) => {
-                        return Ok(Occupancy::Unknown {
-                            why: format!(
-                                "cannot stat the backing file {} of {name}: {error}",
-                                backing.display()
-                            ),
-                        });
-                    }
-                }
-            }
+            LoopBacking::Identity(dev, ino) => (dev, ino),
         };
         if !same_file_identity(target_identity, backing_identity) {
-            // 内核或 backing 文件已给出确切身份；只有不相等才能证明该 loop 与目标无关。
+            // 已打开 loop 节点的内核映射身份是活动绑定的直接事实；只有不相等才能
+            // 证明该 loop 与目标不是同一个文件。
             continue;
         }
-        for source in &swaps {
-            let source_path = unescape_mount(source);
+        for swap in &swaps {
+            let source_path = unescape_mount(swap);
             let decoded_source = std::path::Path::new(&source_path);
             let loop_source = decoded_source == std::path::Path::new(&name)
                 || decoded_source == std::path::Path::new(&format!("/dev/{name}"));
@@ -297,26 +566,23 @@ fn image_occupancy_with(
                     evidence: format!("the image or its loop device {name} is active swap"),
                 });
             }
-            let path_matches = match backing.as_ref() {
-                // `source` 仍是 proc 原始文本；source_path 只用于上面的设备名判断与诊断。
-                Some(backing) if is_path_source(source) => match mount_source_eq(source, backing) {
-                    Ok(matches) => matches,
+            if is_path_source(swap) {
+                match target.matches_source(swap) {
+                    Ok(true) => {
+                        return Ok(Occupancy::Used {
+                            evidence: format!("the image or its loop device {name} is active swap"),
+                        });
+                    }
+                    Ok(false) => {}
                     Err(error) => {
                         return Ok(Occupancy::Unknown {
                             why: format!(
-                                "cannot compare the swap source {source_path} with loop \
-                                     backing {}: {error}",
-                                backing.display()
+                                "cannot compare the swap source {source_path} with {}: {error}",
+                                path.display()
                             ),
                         });
                     }
-                },
-                _ => false,
-            };
-            if path_matches {
-                return Ok(Occupancy::Used {
-                    evidence: format!("the image or its loop device {name} is active swap"),
-                });
+                }
             }
         }
         if !allow_dm {
@@ -354,7 +620,7 @@ fn image_occupancy_with(
             },
         });
     }
-    btrfs_occupancy(path, 0, "the image holds no loop binding")
+    btrfs_occupancy_from_source(source, 0, "the image holds no loop binding")
 }
 
 /// loop 与目标是否指向同一个已打开文件；路径别名和改名不参与比较。
@@ -378,7 +644,15 @@ fn btrfs_occupancy(
     base: u64,
     idle_context: &str,
 ) -> PlatformResult<Occupancy> {
-    match btrfs_membership_at(path, base) {
+    btrfs_occupancy_from_source(OccupancySource::Path(path), base, idle_context)
+}
+
+fn btrfs_occupancy_from_source(
+    source: OccupancySource<'_>,
+    base: u64,
+    idle_context: &str,
+) -> PlatformResult<Occupancy> {
+    match btrfs_membership(source, base) {
         BtrfsMembers::Multi(facts) => Ok(Occupancy::MultiDeviceBtrfsMember {
             evidence: format!(
                 "member {} (device {}) of a {}-device btrfs filesystem {}",
@@ -400,29 +674,6 @@ const PROC_MOUNTS: &str = "/proc/self/mounts";
 /// 本宿主记录活动 swap 的 `/proc` 文件。
 const PROC_SWAPS: &str = "/proc/swaps";
 
-fn block_occupancy(
-    path: &std::path::Path,
-    metadata: &std::fs::Metadata,
-) -> PlatformResult<Occupancy> {
-    block_occupancy_in(std::path::Path::new(SYSFS), path, metadata.rdev())
-}
-
-fn block_occupancy_in(
-    sysfs: &std::path::Path,
-    path: &std::path::Path,
-    rdev: u64,
-) -> PlatformResult<Occupancy> {
-    block_occupancy_from(
-        sysfs,
-        std::path::Path::new(PROC_MOUNTS),
-        std::path::Path::new(PROC_SWAPS),
-        path,
-        rdev,
-        own_mountinfo,
-        other_mountinfo,
-    )
-}
-
 /// 按设备号核对整盘在 own/other mountinfo 中的直接挂载。
 ///
 /// `/proc/self/mounts` 的来源比较需要可 stat 的设备路径；其它命名空间里可能仍挂着
@@ -436,7 +687,7 @@ fn mountinfo_occupancy(
     let target = (u64::from(libc::major(rdev)), u64::from(libc::minor(rdev)));
     for (device, mount_point) in read_own()? {
         if device == target {
-            return Ok(Some(Occupancy::Used {
+            return Ok(Some(Occupancy::Mounted {
                 evidence: format!("mounted from {}", mount_point.display()),
             }));
         }
@@ -447,7 +698,7 @@ fn mountinfo_occupancy(
                 Some(pid) => format!(" (pid {pid})"),
                 None => " (pid unavailable)".to_owned(),
             };
-            return Ok(Some(Occupancy::Used {
+            return Ok(Some(Occupancy::Mounted {
                 evidence: format!(
                     "mounted at {} in another mount namespace{pid}",
                     mount_point.display()
@@ -463,6 +714,7 @@ fn mountinfo_occupancy(
 /// 任一份 `/proc` 文本或命名空间事实读不出来都返回 [`Occupancy::Unknown`]，不能跳过
 /// 继续——跳过会把已挂载或已用作 swap 的设备判成空闲。生产路径固定读本宿主事实；
 /// 参数化只为让读失败路径可被测试直接覆盖。
+#[cfg(test)]
 fn block_occupancy_from(
     sysfs: &std::path::Path,
     mounts_path: &std::path::Path,
@@ -472,6 +724,27 @@ fn block_occupancy_from(
     read_own_mountinfo: impl FnOnce() -> PlatformResult<Vec<MountEntry>>,
     read_other_mountinfo: impl FnOnce() -> PlatformResult<Vec<NamespaceMounts>>,
 ) -> PlatformResult<Occupancy> {
+    block_occupancy_from_source(
+        sysfs,
+        mounts_path,
+        swaps_path,
+        OccupancySource::Path(path),
+        TargetObject::block(rdev),
+        read_own_mountinfo,
+        read_other_mountinfo,
+    )
+}
+
+fn block_occupancy_from_source(
+    sysfs: &std::path::Path,
+    mounts_path: &std::path::Path,
+    swaps_path: &std::path::Path,
+    source: OccupancySource<'_>,
+    target: TargetObject,
+    read_own_mountinfo: impl FnOnce() -> PlatformResult<Vec<MountEntry>>,
+    read_other_mountinfo: impl FnOnce() -> PlatformResult<Vec<NamespaceMounts>>,
+) -> PlatformResult<Occupancy> {
+    let path = source.label();
     let mounts = match read_mounts(mounts_path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -487,9 +760,9 @@ fn block_occupancy_from(
         if !is_path_source(source) {
             continue;
         }
-        match mount_source_eq(source, path) {
+        match target.matches_source(source) {
             Ok(true) => {
-                return Ok(Occupancy::Used {
+                return Ok(Occupancy::Mounted {
                     evidence: format!("mounted from {}", mount.display()),
                 });
             }
@@ -505,7 +778,7 @@ fn block_occupancy_from(
             }
         }
     }
-    match mountinfo_occupancy(rdev, read_own_mountinfo, read_other_mountinfo) {
+    match mountinfo_occupancy(target.rdev, read_own_mountinfo, read_other_mountinfo) {
         Ok(Some(occupancy)) => return Ok(occupancy),
         Ok(None) => {}
         Err(error) => {
@@ -533,7 +806,7 @@ fn block_occupancy_from(
         if !is_path_source(&source) {
             continue;
         }
-        match mount_source_eq(&source, path) {
+        match target.matches_source(&source) {
             Ok(true) => {
                 return Ok(Occupancy::Used {
                     evidence: "active swap area".to_owned(),
@@ -551,7 +824,7 @@ fn block_occupancy_from(
             }
         }
     }
-    let directory = match rdev_sysfs_node(sysfs, rdev) {
+    let directory = match rdev_sysfs_node(sysfs, target.rdev) {
         Ok(directory) => directory,
         Err(error) => {
             return Ok(Occupancy::Unknown {
@@ -584,7 +857,7 @@ fn block_occupancy_from(
         Ok(_) => {
             // 未挂载、无 holders 的多设备 btrfs 成员仍是别人的数据：superblock 记录着
             // 全网设备数，成员数大于 1 时不能当空闲分区盘处理。
-            btrfs_occupancy(path, 0, "no holders")
+            btrfs_occupancy_from_source(source, 0, "no holders")
         }
         // 没有 sysfs 节点：无从判定。
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Occupancy::Unknown {
@@ -657,32 +930,61 @@ enum BtrfsMembers {
 /// 读第一份带魔数的 superblock 副本，连同它在目标里的绝对偏移。
 ///
 /// `base` 是内容在文件里的起点：整盘与分区设备节点为 0，镜像里的分区是分区起始
-/// 字节。第一份副本读不出才算读故障；后面的副本在短设备上越界是正常的，跳过。
-/// `Ok(None)` 表示三份副本都不是 btrfs。
+/// 字节。任一副本读取失败且其余副本都没有 btrfs 魔数时，无法证明目标不是 btrfs：
+/// 返回错误按未知处理，不折成 `Ok(None)`。短设备上落在文件末尾之外的副本由读取
+/// 返回零字节，不属于读错误。`Ok(None)` 只在三份副本都成功读取且均无魔数时返回。
 fn read_btrfs_superblock_at(
     path: &std::path::Path,
     base: u64,
 ) -> Result<Option<(Vec<u8>, u64)>, String> {
-    let file =
-        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    read_btrfs_superblock(OccupancySource::Path(path), base)
+}
+
+fn read_btrfs_superblock(
+    source: OccupancySource<'_>,
+    base: u64,
+) -> Result<Option<(Vec<u8>, u64)>, String> {
+    match source {
+        OccupancySource::Path(path) => {
+            let file = File::open(path)
+                .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+            read_btrfs_superblock_with(path, base, |offset, buffer| {
+                FileExt::read_at(&file, buffer, offset).map_err(|error| error.to_string())
+            })
+        }
+        OccupancySource::Handle(handle) => {
+            read_btrfs_superblock_with(handle.path(), base, |offset, buffer| {
+                handle
+                    .read_at(offset, buffer)
+                    .map_err(|error| error.to_string())
+            })
+        }
+    }
+}
+
+fn read_btrfs_superblock_with(
+    label: &Path,
+    base: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<usize, String>,
+) -> Result<Option<(Vec<u8>, u64)>, String> {
     let mut buffer = vec![0u8; 4096];
-    let mut first_error = None;
-    for (index, offset) in BTRFS_SUPERBLOCK_OFFSETS.into_iter().enumerate() {
+    let mut read_error = None;
+    for offset in BTRFS_SUPERBLOCK_OFFSETS {
         let absolute = base.checked_add(offset).ok_or_else(|| {
             format!(
                 "the btrfs superblock offset of {} overflows at {base}+{offset}",
-                path.display()
+                label.display()
             )
         })?;
-        let read = match FileExt::read_at(&file, &mut buffer, absolute) {
+        let read = match read_at(absolute, &mut buffer) {
             Ok(read) => read,
             Err(error) => {
-                if index == 0 {
-                    first_error = Some(format!(
+                read_error.get_or_insert_with(|| {
+                    format!(
                         "cannot read the btrfs superblock of {} at {absolute}: {error}",
-                        path.display()
-                    ));
-                }
+                        label.display()
+                    )
+                });
                 continue;
             }
         };
@@ -692,7 +994,7 @@ fn read_btrfs_superblock_at(
         buffer.truncate(read);
         return Ok(Some((buffer, absolute)));
     }
-    match first_error {
+    match read_error {
         Some(why) => Err(why),
         None => Ok(None),
     }
@@ -701,8 +1003,8 @@ fn read_btrfs_superblock_at(
 /// 读超级块判断成员身份；读失败或字段不全都是未知，不是"不是 btrfs"。
 ///
 /// `base` 是内容在目标里的起点，含义同 [`read_btrfs_superblock_at`]。
-fn btrfs_membership_at(path: &std::path::Path, base: u64) -> BtrfsMembers {
-    match read_btrfs_superblock_at(path, base) {
+fn btrfs_membership(source: OccupancySource<'_>, base: u64) -> BtrfsMembers {
+    match read_btrfs_superblock(source, base) {
         Err(why) => BtrfsMembers::Unreadable(why),
         Ok(None) => BtrfsMembers::NotBtrfs,
         // 魔数已确认是 btrfs：字段不完整时按未知处理，不推断设备数量。
@@ -711,10 +1013,15 @@ fn btrfs_membership_at(path: &std::path::Path, base: u64) -> BtrfsMembers {
             Some(_) => BtrfsMembers::Single,
             None => BtrfsMembers::Unreadable(format!(
                 "the btrfs superblock of {} at {offset} is too short to hold a device item",
-                path.display()
+                source.label().display()
             )),
         },
     }
+}
+
+#[cfg(test)]
+fn btrfs_membership_at(path: &std::path::Path, base: u64) -> BtrfsMembers {
+    btrfs_membership(OccupancySource::Path(path), base)
 }
 
 /// 单设备 btrfs 的收缩下限：本设备已分配字节数向上取整到扇区。
@@ -788,7 +1095,10 @@ mod tests {
         allow_dm: bool,
     ) -> PlatformResult<Occupancy> {
         image_occupancy_with(sysfs, swaps_path, path, target_identity, allow_dm, |_| {
-            Ok(LoopBacking::FromBackingPath)
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot open the loop node",
+            ))
         })
     }
 
@@ -1052,6 +1362,35 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_btrfs_backup_copies_are_unknown_not_not_btrfs() {
+        let path = Path::new("image.img");
+        let outcome = read_btrfs_superblock_with(path, 0, |offset, buffer| match offset {
+            0x1_0000 => {
+                buffer.fill(0);
+                Ok(4096)
+            }
+            _ => Err("injected backup read failure".to_owned()),
+        });
+        assert!(
+            outcome.is_err(),
+            "第一份副本无魔数且备份副本读失败时不能证明不是 btrfs：{outcome:?}"
+        );
+        let members = match outcome {
+            Ok(None) => BtrfsMembers::NotBtrfs,
+            Ok(Some((superblock, offset))) => match btrfs_facts(&superblock) {
+                Some(facts) if facts.devices > 1 => BtrfsMembers::Multi(facts),
+                Some(_) => BtrfsMembers::Single,
+                None => BtrfsMembers::Unreadable(format!("too short at {offset}")),
+            },
+            Err(why) => BtrfsMembers::Unreadable(why),
+        };
+        assert!(
+            matches!(members, BtrfsMembers::Unreadable(_)),
+            "备份副本读失败必须是 Unknown：{members:?}"
+        );
+    }
+
+    #[test]
     fn an_unreadable_occupancy_source_is_unknown_not_idle() {
         let root = temporary_root("unreadable-occupancy");
         let sysfs = root.join("sysfs");
@@ -1133,6 +1472,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unopenable_loop_with_a_replaced_backing_path_is_unknown_not_idle() {
+        let root = temporary_root("loop-replaced-backing");
+        let sysfs = root.join("sysfs");
+        let loop_node = sysfs.join("block/loop4");
+        std::fs::create_dir_all(loop_node.join("loop")).expect("loop sysfs 可建立");
+        let image = root.join("image.img");
+        std::fs::write(&image, vec![0u8; 4096]).expect("镜像可写");
+        let replacement = root.join("replacement.img");
+        std::fs::write(&replacement, vec![0x55u8; 4096]).expect("替换文件可写");
+        std::fs::write(
+            loop_node.join("loop/backing_file"),
+            replacement.to_string_lossy().as_bytes(),
+        )
+        .expect("替换路径可写");
+        let swaps = root.join("swaps");
+        std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
+        let occupancy =
+            image_occupancy_with(&sysfs, &swaps, &image, file_identity(&image), false, |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cannot open the loop node",
+                ))
+            })
+            .expect("占用结论以 Unknown 返回");
+        assert!(
+            matches!(occupancy, Occupancy::Unknown { .. }),
+            "loop 节点打不开时不得按可替换的 backing 路径把目标判成空闲：{occupancy:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
     fn a_loop_with_the_target_file_identity_is_used() {
         let root = temporary_root("loop-identity-match");
         let sysfs = root.join("sysfs");
@@ -1148,8 +1519,11 @@ mod tests {
         let swaps = root.join("swaps");
         std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
 
-        let occupancy = image_occupancy_from(&sysfs, &swaps, &image, file_identity(&image), false)
-            .expect("可判定");
+        let identity = file_identity(&image);
+        let occupancy = image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+            Ok(LoopBacking::Identity(identity.0, identity.1))
+        })
+        .expect("可判定");
         let Occupancy::Used { evidence } = occupancy else {
             panic!("匹配 dev/ino 的 loop 应判为占用");
         };
@@ -1158,8 +1532,10 @@ mod tests {
         let other = root.join("other.img");
         std::fs::write(&other, vec![0u8; 4096]).expect("另一镜像可写");
         assert!(matches!(
-            image_occupancy_from(&sysfs, &swaps, &other, file_identity(&other), false)
-                .expect("可判定"),
+            image_occupancy_with(&sysfs, &swaps, &other, file_identity(&other), false, |_| {
+                Ok(LoopBacking::Identity(identity.0, identity.1))
+            })
+            .expect("可判定"),
             Occupancy::Idle
         ));
         std::fs::remove_dir_all(&root).expect("清理临时根");
@@ -1208,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unopenable_loop_without_usable_backing_is_unknown_not_unbound() {
+    fn an_unopenable_loop_is_unknown_even_with_a_backing_path() {
         let root = temporary_root("loop-backing-required");
         let sysfs = root.join("sysfs");
         let loop_node = sysfs.join("block/loop3");
@@ -1218,21 +1594,24 @@ mod tests {
         let swaps = root.join("swaps");
         std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
         let identity = file_identity(&image);
-        let probe = |backing_root: &Path| {
-            image_occupancy_with(backing_root, &swaps, &image, identity, false, |_| {
-                Ok(LoopBacking::FromBackingPath)
+        let probe = |kind: io::ErrorKind| {
+            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Err(io::Error::new(kind, "cannot open the loop node"))
             })
             .expect("占用结论以 Unknown 返回")
         };
 
         assert!(
-            matches!(probe(&sysfs), Occupancy::Unknown { .. }),
-            "backing_file 缺失不能当成未绑定"
+            matches!(probe(io::ErrorKind::NotFound), Occupancy::Unknown { .. }),
+            "loop 节点不存在不能当成未绑定"
         );
         std::fs::write(loop_node.join("loop/backing_file"), b"\n").expect("空 backing_file 可写");
         assert!(
-            matches!(probe(&sysfs), Occupancy::Unknown { .. }),
-            "空 backing_file 不能当成未绑定"
+            matches!(
+                probe(io::ErrorKind::PermissionDenied),
+                Occupancy::Unknown { .. }
+            ),
+            "空 backing_file 也不能提供绑定身份"
         );
         std::fs::write(
             loop_node.join("loop/backing_file"),
@@ -1240,8 +1619,11 @@ mod tests {
         )
         .expect("失效 backing 路径可写");
         assert!(
-            matches!(probe(&sysfs), Occupancy::Unknown { .. }),
-            "backing stat 失败不能当成身份不匹配"
+            matches!(
+                probe(io::ErrorKind::PermissionDenied),
+                Occupancy::Unknown { .. }
+            ),
+            "backing path 只是可替换路径，不能代替已打开节点的映射身份"
         );
 
         let unbound = image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
@@ -1335,7 +1717,7 @@ mod tests {
                 vec![((8, 0), PathBuf::from("/mnt/old-mount"))],
             )])
         };
-        let Some(Occupancy::Used { evidence }) =
+        let Some(Occupancy::Mounted { evidence }) =
             mountinfo_occupancy(rdev, own, other).expect("命名空间可读")
         else {
             panic!("other namespace 中同一整盘 dev 必须判为占用");
@@ -1344,7 +1726,7 @@ mod tests {
         assert!(evidence.contains("pid 4242"), "{evidence}");
         assert!(evidence.contains("another mount namespace"), "{evidence}");
 
-        let Some(Occupancy::Used { evidence }) = mountinfo_occupancy(
+        let Some(Occupancy::Mounted { evidence }) = mountinfo_occupancy(
             rdev,
             || Ok(vec![((8, 0), PathBuf::from("/mnt/here"))]),
             || Ok(Vec::new()),
@@ -1377,10 +1759,15 @@ mod tests {
     }
 
     #[test]
-    fn whole_disk_namespace_failure_is_unknown_and_unrelated_dev_continues_to_swap() {
+    fn whole_disk_namespace_failure_is_unknown_and_unrelated_dev_continues_to_holders() {
         let root = temporary_root("block-namespace-rdev");
         let sysfs = root.join("sysfs");
         std::fs::create_dir_all(sysfs.join("block")).expect("空 sysfs 可建立");
+        std::fs::create_dir_all(sysfs.join("devices/sda/holders/md0"))
+            .expect("设备 holders 可建立");
+        std::fs::create_dir_all(sysfs.join("dev/block")).expect("dev/block 可建立");
+        std::os::unix::fs::symlink("../../devices/sda", sysfs.join("dev/block/8:0"))
+            .expect("rdev 链接可建立");
         let mounts = root.join("mounts");
         std::fs::write(&mounts, b"").expect("空 mounts 可写");
         let target = root.join("whole-disk");
@@ -1432,7 +1819,7 @@ mod tests {
                 .expect("占用结论可判定"),
                 Occupancy::Used { .. }
             ),
-            "不相关命名空间挂载应继续检查 swap，并由相同文件身份命中"
+            "不相关命名空间挂载应继续检查后续占用来源，并由相同设备号的 holder 命中"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
@@ -1530,6 +1917,86 @@ mod tests {
             "交换表读不出时必须是未知，不能当成没有占用"
         );
 
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+    fn sysfs_partition_fixture(
+        name: &str,
+        holder: Option<&str>,
+        holders_is_file: bool,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = temporary_root(name);
+        let proc = root.join("proc/partitions");
+        std::fs::create_dir_all(proc.parent().expect("proc 根")).expect("proc 根可建");
+        std::fs::write(
+            &proc,
+            "major minor  #blocks  name\n\n 8 0 10000 sda\n 8 1 4096 sda1\n",
+        )
+        .expect("proc 表可写");
+        let disk_dir = root.join("sys/class/block/sda");
+        let part_dir = disk_dir.join("sda1");
+        std::fs::create_dir_all(&part_dir).expect("分区 sysfs 目录可建");
+        std::fs::write(disk_dir.join("dev"), "8:0\n").expect("整盘 dev 可写");
+        std::fs::write(part_dir.join("dev"), "8:1\n").expect("分区 dev 可写");
+        std::fs::write(part_dir.join("partition"), "1\n").expect("分区号可写");
+        std::fs::write(part_dir.join("start"), "2048\n").expect("分区起点可写");
+        std::fs::write(part_dir.join("size"), "4096\n").expect("分区长度可写");
+        if holders_is_file {
+            std::fs::write(part_dir.join("holders"), "not a directory").expect("坏 holders 可写");
+        } else {
+            std::fs::create_dir_all(part_dir.join("holders")).expect("holders 目录可建");
+            if let Some(holder) = holder {
+                std::fs::create_dir_all(part_dir.join("holders").join(holder))
+                    .expect("holder 目录可建");
+            }
+        }
+        let disk = root.join("disk.img");
+        std::fs::write(&disk, vec![0u8; 1 << 20]).expect("目标文件可写");
+        (root, proc, disk_dir, disk)
+    }
+
+    #[test]
+    fn partition_occupancy_reads_sysfs_holders_without_a_device_node() {
+        let (root, proc, disk_dir, disk) =
+            sysfs_partition_fixture("sysfs-part-dm", Some("dm-0"), false);
+        assert!(matches!(
+            partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("有 holder 应给结论"),
+            Occupancy::UsedByDeviceMapper { .. }
+        ));
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+
+        let (root, proc, disk_dir, disk) =
+            sysfs_partition_fixture("sysfs-part-md", Some("md0"), false);
+        let Occupancy::Used { evidence } =
+            partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("md holder 应拒绝")
+        else {
+            panic!("非 dm holder 必须报告 Used");
+        };
+        assert!(evidence.contains("md0"), "{evidence}");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+
+        let (root, proc, disk_dir, disk) =
+            sysfs_partition_fixture("sysfs-part-unreadable", None, true);
+        assert!(
+            matches!(
+                partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("读不出应给 Unknown"),
+                Occupancy::Unknown { .. }
+            ),
+            "holders 读不出不得折叠成空闲"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+
+        let (root, proc, disk_dir, disk) = sysfs_partition_fixture("sysfs-part-idle", None, false);
+        assert!(matches!(
+            partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("无 holder 且非 btrfs"),
+            Occupancy::Idle
+        ));
+        assert!(
+            matches!(
+                partition_occupancy_in(&proc, &disk, &disk_dir, 9).expect("无此分区应给 Unknown"),
+                Occupancy::Unknown { .. }
+            ),
+            "内核拓扑没有该分区时不得假装空闲"
+        );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

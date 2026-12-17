@@ -104,6 +104,7 @@ struct FaultTarget {
     sector: Option<u64>,
     kind: TargetKind,
     identity: Fingerprint,
+    rdev: Option<u64>,
 }
 
 impl TargetHandle for FaultTarget {
@@ -125,6 +126,9 @@ impl TargetHandle for FaultTarget {
     }
     fn identity(&self) -> PlatformResult<Fingerprint> {
         Ok(self.identity)
+    }
+    fn block_device_number(&self) -> Option<u64> {
+        self.rdev
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
         let call = self.counts.reads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -218,6 +222,16 @@ struct Memory {
     tools_available: bool,
     loop_calls: Mutex<Vec<(u64, u64)>>,
     loop_ready: bool,
+    /// 模拟 loop 活动映射复核失败。
+    loop_verify_error: bool,
+    /// 模拟在线挂载与整盘设备号核对失败。
+    online_mount_error: bool,
+    /// 模拟分区节点拓扑/几何核对失败。
+    partition_verify_error: bool,
+    /// 打开句柄回报的块设备号；`None` 表示内存目标不暴露设备号。
+    block_rdev: Option<u64>,
+    /// 打开句柄回报的另一种身份；用于模拟同分区号但换了设备的整盘。
+    opened_identity: Option<Fingerprint>,
     /// 身份探测读失败：不得折成"没有身份"。
     identity_failure: bool,
     /// 计划与执行之间可改写的目标身份。
@@ -252,6 +266,11 @@ impl Memory {
             tools_available: false,
             loop_calls: Mutex::new(Vec::new()),
             loop_ready: false,
+            loop_verify_error: false,
+            online_mount_error: false,
+            partition_verify_error: false,
+            block_rdev: None,
+            opened_identity: None,
             identity_failure: false,
             identity: Mutex::new(IDENTITY),
             occupancy: Mutex::new(Occupancy::Idle),
@@ -470,7 +489,10 @@ impl diskedit::platform::TargetIo for Memory {
             counts: Arc::clone(&self.counts),
             sector: self.sector,
             kind: self.kind,
-            identity: self.current_identity(),
+            identity: self
+                .opened_identity
+                .unwrap_or_else(|| self.current_identity()),
+            rdev: self.block_rdev,
         }))
     }
 
@@ -486,7 +508,10 @@ impl diskedit::platform::TargetIo for Memory {
             counts: Arc::clone(&self.counts),
             sector: self.sector,
             kind: self.kind,
-            identity: self.current_identity(),
+            identity: self
+                .opened_identity
+                .unwrap_or_else(|| self.current_identity()),
+            rdev: self.block_rdev,
         }))
     }
 
@@ -535,6 +560,31 @@ impl diskedit::platform::OccupancyProbe for Memory {
         Ok(self.occupancy.lock().unwrap().clone())
     }
 
+    fn occupancy_attached_to(
+        &self,
+        path: &Path,
+        _handle: &dyn diskedit::platform::TargetHandle,
+        request: diskedit::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        match request {
+            diskedit::platform::OccupancyRequest::Content { offset } => {
+                self.content_occupancy_at(path, offset)
+            }
+            diskedit::platform::OccupancyRequest::Target
+            | diskedit::platform::OccupancyRequest::Lvm => self.occupancy(path),
+        }
+    }
+
+    fn partition_occupancy(
+        &self,
+        _disk: &std::path::Path,
+        _number: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::Occupancy> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this test host cannot enumerate partition holders",
+        ))
+    }
+
     fn minimum_content_bytes(
         &self,
         _path: &std::path::Path,
@@ -569,6 +619,11 @@ impl diskedit::platform::MountControl for Memory {
         _facts: &diskedit::platform::MountFacts,
         _disk_rdev: Option<u64>,
     ) -> diskedit::platform::PlatformResult<()> {
+        if self.online_mount_error {
+            return Err(PlatformError::parse(
+                "injected online mount device mismatch",
+            ));
+        }
         Ok(())
     }
 
@@ -628,8 +683,12 @@ impl diskedit::platform::MountControl for Memory {
         _offset: u64,
         _len: u64,
     ) -> PlatformResult<()> {
-        if self.loop_ready {
+        if self.loop_ready && !self.loop_verify_error {
             Ok(())
+        } else if self.loop_verify_error {
+            Err(PlatformError::parse(
+                "injected loop binding identity mismatch",
+            ))
         } else {
             Err(PlatformError::not_supported(
                 "this test host cannot verify loop backing identity",
@@ -645,6 +704,11 @@ impl diskedit::platform::MountControl for Memory {
         _start: u64,
         _len: u64,
     ) -> PlatformResult<PathBuf> {
+        if self.partition_verify_error {
+            return Err(PlatformError::parse(
+                "injected partition parent/geometry mismatch",
+            ));
+        }
         Err(PlatformError::not_supported(
             "this test host cannot verify a partition node's rdev and geometry",
         ))
@@ -710,6 +774,7 @@ fn relocation_plan(stamp: TableSnapshot, copy: bool) -> diskedit::app::decide::C
                 start_lba: 0,
                 sectors: 4,
                 chunk: 2 * SECTOR,
+                ntfs_hidden: false,
             },
             vec![destination],
         )
@@ -882,21 +947,25 @@ fn a_step_cannot_mint_a_second_write_token() {
 }
 
 #[test]
-fn a_failed_source_read_changes_nothing_and_reports_no_mutation() {
+fn a_failed_source_read_keeps_the_intent_record_and_reports_partial() {
     // 写前表戳在 8 KiB 目标上只需一次读；第二次读就是数据步的第一个源块。
+    // 意图帧已在 prepare 中落盘，源读失败后记录仍在盘上，不能报未写。
     let (outcome, memory) = run(Faults {
         fail_read: Some(2),
         ..Faults::default()
     });
-    assert_eq!(
-        outcome.state(),
-        ExecutionState::Unwritten,
-        "{:?}",
-        outcome.reason()
-    );
-    assert_eq!(exit_of(&outcome), ENVIRONMENT);
-    // 源读失败发生在首次写之前，目标字节不变。
+    assert_partial(&outcome, "源读失败但意图记录已落盘");
+    // 目标字节在首次写之前保持原样，记录留给恢复流程清理。
     assert_eq!(*memory.target.lock().unwrap(), initial_bytes());
+    let decoded = decode(&read_record(&memory)).expect("失败后意图记录应保留");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind == FrameKind::Intent),
+        "源读失败前只应留下意图帧：{:?}",
+        decoded.frames
+    );
 }
 
 #[test]
@@ -1818,6 +1887,61 @@ fn a_failure_after_new_preimage_registration_leaves_a_recovery_record() {
 }
 
 #[test]
+fn a_create_postcondition_residue_keeps_the_recovery_record_incomplete() {
+    let mut bytes = initial_bytes();
+    bytes[512..520].copy_from_slice(b"EFI PART");
+    let region = Region::sized(0, SECTOR).expect("表区区间可构造");
+    let step = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Create,
+            format: TableFormat::Mbr,
+            segment_size: SECTOR,
+            stamp: stamp_of(&bytes).digest(),
+            segments: vec![TableSegment {
+                region,
+                bytes: vec![0x11u8; SECTOR as usize],
+            }],
+        },
+        vec![region],
+    );
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        WriteContext::new(
+            stamp_of(&bytes),
+            idle_occupancy(),
+            GeometryExpectation::NewTable(SECTOR),
+        ),
+    )
+    .expect("建表计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    let plan = confirm(plan, true, &current).expect("计划可确认");
+    let memory = Memory::new(bytes, Faults::default());
+
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+
+    assert_partial(&outcome, "建表后仍有旧 GPT 头时必须保留恢复记录");
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert!(
+        outcome.reason().is_some_and(|reason| {
+            reason.contains("postcondition failed") && reason.contains("old GPT header")
+        }),
+        "失败原因应来自建表后置观察：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(memory.counts.writes.load(Ordering::SeqCst), 1);
+    let decoded = decode(&read_record(&memory)).expect("记录必须保留且可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Committed),
+        "后置条件失败不得写提交帧：{:?}",
+        decoded.frames
+    );
+}
+
+#[test]
 fn a_clean_run_commits_and_cleans_the_record() {
     let (outcome, memory) = run(Faults::default());
     assert_eq!(
@@ -1961,7 +2085,11 @@ fn table_plan_with_context(
 }
 
 fn table_plan(bytes: &[u8]) -> Plan {
-    table_plan_with_context(bytes, idle_occupancy(), GeometryExpectation::NotApplicable)
+    table_plan_with_context(
+        bytes,
+        idle_occupancy(),
+        GeometryExpectation::NotApplicable(512),
+    )
 }
 
 /// 只含一次表写的已确认计划；表区就是 LBA0。
@@ -1989,6 +2117,39 @@ fn swap_only_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
     .expect("swap 计划可构造");
     let current = Observation::known(IDENTITY, Source::new("test"));
     confirm(plan, true, &current).expect("计划可确认")
+}
+
+#[test]
+fn mkfs_with_an_overlong_f2fs_label_refuses_before_erasing_any_byte() {
+    use diskedit::app::observe::{
+        Command, PartitionSelector, Request, TargetSpec, capture_filesystem,
+    };
+
+    let bytes = mbr_bytes();
+    let before = bytes.clone();
+    let mut memory = Memory::new(bytes, Faults::default());
+    memory.tools_available = true;
+    let request = Request::new(
+        TargetSpec::new("memory", Some(PartitionSelector::Number(1))),
+        Command::Mkfs {
+            partition: Some(PartitionSelector::Number(1)),
+            filesystem: diskedit_core::fs::MkfsKind::F2fs,
+            label: Some("x".repeat(513)),
+        },
+    )
+    .with_confirmation(true);
+    let snapshot = capture_filesystem(&memory, &request).expect("f2fs mkfs 现场可采集");
+    let decision = diskedit::app::decide::command::mkfs::decide(&snapshot, &request);
+    let Decision::Refuse(diskedit::app::decide::Refusal::PropertyRefused { why }) = decision else {
+        panic!("513-byte f2fs label must be refused before planning: {decision:?}");
+    };
+    assert!(why.contains("512"), "{why}");
+    assert_eq!(
+        *memory.target.lock().unwrap(),
+        before,
+        "a refused label must not erase or write any target byte"
+    );
+    assert_eq!(*memory.loop_calls.lock().unwrap(), Vec::new());
 }
 
 /// 带一条 MBR 分区（起点 LBA 8，共 8 扇区）的盘面。
@@ -2109,7 +2270,7 @@ fn admitted_4kn_resize(memory: &Memory) -> diskedit::app::decide::ConfirmedPlan 
     use diskedit::app::observe::capture_resize;
     let request = resize_4kn_request();
     let snapshot = capture_resize(memory, &request).expect("4Kn 现场可采集");
-    assert_eq!(snapshot.target.sector_size, 4096);
+    assert_eq!(snapshot.target.sector_size(), 4096);
     assert_eq!(
         snapshot.selected.as_ref().map(|p| p.content),
         Some(diskedit_core::fs::ContentKind::Swap)
@@ -2482,8 +2643,47 @@ fn a_first_table_registration_reuses_the_verified_snapshot_bytes() {
     assert!(outcome.succeeded(), "{outcome:?}");
     assert_eq!(
         memory.counts.reads.load(Ordering::SeqCst),
-        2,
-        "首次表窗与写后回读各一次；登记原像不得再次读取同一区间"
+        3,
+        "首次表窗、写前复核与写后回读各一次；登记原像不得再次读取同一区间"
+    );
+}
+
+#[test]
+fn a_table_change_after_preimage_registration_is_refused_before_the_first_write() {
+    // 原像帧落盘后、第一笔表字节之前目标表区被外部改写：写前复核必须重新比对
+    // 计划摘要并拒绝，而不是用已经过期的原像继续覆盖外部改动。
+    let bytes = initial_bytes();
+    let plan = table_only_plan(&bytes);
+    let memory = Memory::new(
+        bytes,
+        Faults {
+            corrupt_target_byte_after_state_write: Some((1, 7)),
+            ..Faults::default()
+        },
+    );
+    let outcome = table::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&outcome, "原像登记后的外部表改动必须拒绝写盘");
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains("changed after the plan was made")),
+        "拒绝应来自写前表摘要复核：{:?}",
+        outcome.reason()
+    );
+    assert_eq!(
+        memory.counts.writes.load(Ordering::SeqCst),
+        0,
+        "复核失败前不得写目标字节"
+    );
+    let decoded = decode(&read_record(&memory)).expect("登记后的记录必须保留");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .all(|frame| frame.kind != FrameKind::Committed),
+        "写前复核失败不得写提交帧：{:?}",
+        decoded.frames
     );
 }
 
@@ -2506,7 +2706,11 @@ fn usage_that_changed_since_planning_is_refused_before_writing() {
     let bytes = initial_bytes();
     let current = Observation::known(IDENTITY, Source::new("test"));
     let plan = confirm(
-        table_plan_with_context(&bytes, idle_occupancy(), GeometryExpectation::NotApplicable),
+        table_plan_with_context(
+            &bytes,
+            idle_occupancy(),
+            GeometryExpectation::NotApplicable(512),
+        ),
         true,
         &current,
     )
@@ -2970,10 +3174,17 @@ fn a_pending_record_for_another_target_is_not_adopted() {
     assert_eq!(
         outcome.state(),
         ExecutionState::Unwritten,
-        "{:?}",
+        "指向别的载体的记录不是本目标确认后的并发记录，不得算作本目标待恢复：{:?}",
         outcome.reason()
     );
     assert_eq!(exit_of(&outcome), REFUSED);
+    assert!(
+        outcome
+            .reason()
+            .is_some_and(|reason| reason.contains("targets a different device")),
+        "{:?}",
+        outcome.reason()
+    );
     assert_eq!(
         memory.target.lock().unwrap().as_slice(),
         bytes.as_slice(),
@@ -3204,10 +3415,11 @@ fn an_adopted_move_record_with_only_an_intent_frame_is_not_reported_as_unwritten
     let first = relocate::run(&memory, Path::new("memory"), &plan);
     assert_eq!(
         first.state(),
-        ExecutionState::Unwritten,
-        "首跑没有既有记录可接手，仍如实报未写：{:?}",
+        ExecutionState::NeedsRecovery,
+        "意图帧已落盘，首跑在写前闸失败也不能报未写：{:?}",
         first.reason()
     );
+    assert_eq!(exit_of(&first), PARTIAL);
     let decoded = decode(&read_record(&memory)).expect("记录应可解码");
     assert!(
         decoded
@@ -3541,6 +3753,34 @@ fn online_table_plan(bytes: &[u8], shrink: bool) -> diskedit::app::decide::Confi
 }
 
 #[test]
+fn a_table_handoff_record_write_failure_after_table_write_needs_recovery() {
+    let bytes = initial_bytes();
+    let plan = online_table_plan(&bytes, false);
+    let memory = mounted_online_memory(
+        bytes.clone(),
+        Faults {
+            fail_state_write: Some(2),
+            ..Faults::default()
+        },
+    );
+
+    let outcome = resize::run_online(&memory, &plan);
+
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "表已写入后阶段交接记录写失败必须按待恢复归档：{outcome:?}"
+    );
+    assert_eq!(exit_of(&outcome), PARTIAL);
+    assert_ne!(*memory.target.lock().unwrap(), bytes, "表段应已写入目标");
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+    assert!(
+        memory.files.lock().unwrap().contains_key(&record_path()),
+        "交接失败时表阶段记录仍必须留在盘上供恢复"
+    );
+}
+
+#[test]
 fn an_adopted_record_on_a_compound_online_grow_is_not_refused_when_the_mount_changed() {
     // 复合在线扩容（写表 → 内核视图 → 扩文件系统）的未收尾记录留在盘上时重跑，
     // 挂载点已指向别的分区：挂载/身份复核位于表阶段的记录会话与续跑判定之后，
@@ -3614,6 +3854,7 @@ fn check_interruption_and_inconclusive_exit_are_unavailable_refusals() {
             content: ContentKind::Filesystem(FsKind::Ext),
             target: diskedit::app::decide::report_value::CheckTarget::ImageRegion {
                 path: PathBuf::from("memory"),
+                identity: Some(IDENTITY),
                 offset: 2048 * SECTOR,
                 len: 1024 * SECTOR,
             },
@@ -3640,4 +3881,222 @@ fn check_interruption_and_inconclusive_exit_are_unavailable_refusals() {
             "只读检查不得修改目标字节"
         );
     }
+}
+
+#[test]
+fn check_refuses_when_the_bound_loop_no_longer_matches_the_snapshot_region() {
+    fixtures::prepare();
+    let image = std::fs::read("target/fixtures/s1/ext.img").expect("ext 夹具可读");
+    let mut memory = Memory::new(image, Faults::default());
+    memory.tools_available = true;
+    memory.loop_ready = true;
+    memory.loop_verify_error = true;
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: "No errors detected\n".to_owned(),
+        stderr: String::new(),
+    });
+    let query = diskedit::app::decide::report_value::CheckQuery {
+        program: Program::from_kind(ProgramKind::E2fsck),
+        partition: 1,
+        content: ContentKind::Filesystem(FsKind::Ext),
+        target: diskedit::app::decide::report_value::CheckTarget::ImageRegion {
+            path: PathBuf::from("memory"),
+            identity: Some(IDENTITY),
+            offset: 2048 * SECTOR,
+            len: 1024 * SECTOR,
+        },
+    };
+    let result = diskedit::app::execute::diagnose::run(&memory, &query);
+    assert!(
+        matches!(
+            result,
+            diskedit::app::execute::diagnose::DiagnoseResult::Refused { .. }
+        ),
+        "loop 绑定区间复核失败时不得继续检查并给出 clean 结论：{result:?}"
+    );
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn check_refuses_a_partition_opened_on_a_different_disk_device() {
+    let mut memory = Memory::new(initial_bytes(), Faults::default());
+    memory.tools_available = true;
+    memory.kind = TargetKind::BlockDevice;
+    memory.block_rdev = Some(8 << 8);
+    memory.opened_identity = Some(Fingerprint::strong([0x99; 32]));
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: "No errors detected\n".to_owned(),
+        stderr: String::new(),
+    });
+    let query = diskedit::app::decide::report_value::CheckQuery {
+        program: Program::from_kind(ProgramKind::E2fsck),
+        partition: 1,
+        content: ContentKind::Filesystem(FsKind::Ext),
+        target: diskedit::app::decide::report_value::CheckTarget::PartitionDevice {
+            disk: PathBuf::from("memory"),
+            disk_identity: Some(IDENTITY),
+            number: 1,
+            start: 8 * SECTOR,
+            len: 8 * SECTOR,
+        },
+    };
+    let result = diskedit::app::execute::diagnose::run(&memory, &query);
+    assert!(
+        matches!(
+            result,
+            diskedit::app::execute::diagnose::DiagnoseResult::Refused { .. }
+        ),
+        "同分区号但换了整盘设备时必须拒绝检查：{result:?}"
+    );
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn check_refuses_a_partition_whose_kernel_topology_disagrees() {
+    let mut memory = Memory::new(initial_bytes(), Faults::default());
+    memory.tools_available = true;
+    memory.kind = TargetKind::BlockDevice;
+    memory.block_rdev = Some(8 << 8);
+    memory.partition_verify_error = true;
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: "No errors detected\n".to_owned(),
+        stderr: String::new(),
+    });
+    let query = diskedit::app::decide::report_value::CheckQuery {
+        program: Program::from_kind(ProgramKind::E2fsck),
+        partition: 1,
+        content: ContentKind::Filesystem(FsKind::Ext),
+        target: diskedit::app::decide::report_value::CheckTarget::PartitionDevice {
+            disk: PathBuf::from("memory"),
+            disk_identity: Some(IDENTITY),
+            number: 1,
+            start: 8 * SECTOR,
+            len: 8 * SECTOR,
+        },
+    };
+    let result = diskedit::app::execute::diagnose::run(&memory, &query);
+    assert!(
+        matches!(
+            result,
+            diskedit::app::execute::diagnose::DiagnoseResult::Refused { .. }
+        ),
+        "内核分区父子/编号几何不一致时必须拒绝检查：{result:?}"
+    );
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn mounted_resize_observation_refuses_when_the_mount_device_check_fails() {
+    use diskedit::app::observe::{
+        Command, PartitionSelector, Request, ResizeRequest, SizeSpec, TargetSpec, capture_resize,
+    };
+
+    let bytes = mbr_bytes();
+    let mut memory = Memory::new(bytes, Faults::default());
+    memory.kind = TargetKind::BlockDevice;
+    memory.online_mount_error = true;
+    memory.set_mount(diskedit::platform::MountFacts::Mounted {
+        mount_point: PathBuf::from("/mnt"),
+        device: PathBuf::from("/dev/sda1"),
+        disk: PathBuf::from("/dev/sda"),
+        partition: 1,
+    });
+    let request = Request::new(
+        TargetSpec::new("/mnt", None),
+        Command::Resize(ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size: Some(SizeSpec::Grow),
+            end: None,
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: true,
+            fs_only: false,
+            dry_run: true,
+        }),
+    );
+    let error = capture_resize(&memory, &request).expect_err("挂载设备号核对失败时观察必须拒绝");
+    let text = error.to_string();
+    assert!(
+        text.contains("injected online mount device mismatch"),
+        "拒绝应来自挂载设备核对：{text}"
+    );
+}
+
+#[test]
+fn filesystem_probes_and_recovery_use_the_explicit_4k_mbr_sector_geometry() {
+    use diskedit::app::observe::{
+        Command, PartitionSelector, Request, TargetSpec, capture_filesystem, capture_recover,
+    };
+
+    let bytes = mbr_4kn_swap_image();
+    let mut memory = Memory::with_sector_size(bytes, 4096, Faults::default());
+    memory.sector = None;
+    let filesystem = Request::new(
+        TargetSpec::new("memory", Some(PartitionSelector::Number(1))),
+        Command::Mkfs {
+            partition: Some(PartitionSelector::Number(1)),
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+    )
+    .with_sector_size(Some(4096));
+    let snapshot = capture_filesystem(&memory, &filesystem).expect("4K MBR 文件系统现场可采集");
+    assert_eq!(snapshot.target.sector_size(), 4096);
+    let selected = snapshot.selected.as_ref().expect("应选中分区 1");
+    assert_eq!(selected.base_bytes, u64::from(MBR_4KN_START) * 4096);
+    assert_eq!(selected.bytes, u64::from(MBR_4KN_OLD_SECTORS) * 4096);
+
+    let recovery = Request::new(TargetSpec::new("memory", None), Command::Undo)
+        .with_sector_size(Some(4096))
+        .with_confirmation(true);
+    let snapshot = capture_recover(&memory, &recovery).expect("4K MBR 恢复现场可采集");
+    let diskedit::app::observe::Probe::Known(facts) = &snapshot.partition_usage else {
+        panic!("应能读出 4K MBR 分区占用：{:?}", snapshot.partition_usage);
+    };
+    let diskedit::app::observe::PartitionUsageFacts::ImageContent { offset, .. } = &facts[0] else {
+        panic!("镜像分区应按字节偏移探测：{facts:?}");
+    };
+    assert_eq!(*offset, u64::from(MBR_4KN_START) * 4096);
+}
+
+#[test]
+fn mkfs_on_a_4kn_mbr_image_uses_the_requested_sector_size() {
+    let bytes = mbr_4kn_swap_image();
+    let mut memory = Memory::with_sector_size(bytes, 4096, Faults::default());
+    memory.sector = None;
+    memory.tools_available = true;
+    memory.loop_ready = true;
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+    let code = dispatch(
+        &memory,
+        &[
+            "diskedit",
+            "mkfs",
+            "memory:1",
+            "ext4",
+            "--sector-size",
+            "4096",
+            "--yes",
+        ],
+    );
+    assert_eq!(code, SUCCESS, "显式 4096 扇区的 MBR mkfs 应成功");
+    assert_eq!(
+        *memory.loop_calls.lock().unwrap(),
+        vec![(
+            u64::from(MBR_4KN_START) * 4096,
+            u64::from(MBR_4KN_OLD_SECTORS) * 4096
+        )],
+        "loop 必须使用显式 4096 扇区换算出的真实字节区间"
+    );
 }

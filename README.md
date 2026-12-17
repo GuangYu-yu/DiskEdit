@@ -116,7 +116,7 @@ Identification (`layout`): ext, xfs, btrfs, f2fs, ntfs, vfat, exfat, swap, squas
 | 5 | partial, records changed while the target was not fully written, or applied with follow-up steps pending or a stale kernel view (the remedy is printed) |
 | 6 | the platform or capability is not supported |
 
-`--sector-size N` applies to image files only: an image carries no sector information and is read as 512-byte sectors unless told otherwise (4Kn images must say so). A block device reports its logical sector size through the kernel, and giving the option for one is refused.
+`--sector-size N` applies to image files only and is tried first; an image carries no sector information, so without it the observer enumerates the allowed sector sizes and accepts a partition table only when its geometry is uniquely determined across them. An MBR whose partitions fit under more than one candidate is refused with exit code 3 and asks for `--sector-size` or manual inspection instead of assuming 512 bytes. A block device reports its logical sector size through the kernel, and giving the option for one is refused.
 
 ## Documentation
 

@@ -1,6 +1,6 @@
-//! 命令面声明：16 个入口、各自的调用形态与选项白名单。
+//! 命令面声明：16 个入口、各自的调用形态、选项白名单、取值域与约束。
 //!
-//! 帮助、用法校验与命令面 JSON 都读这同一张表；
+//! 帮助、用法校验、命令面 JSON 与生成的参考文档都读这同一张表；
 //! 声明与实现不一致时，守卫用例会直接失败。声明只写数据，不含任何目标事实。
 
 use crate::app::observe::Request;
@@ -49,6 +49,27 @@ impl Effect {
     }
 }
 
+/// 一个形态的确认要求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirmation {
+    /// 只读命令，无确认要求，也不必写 `--yes`。
+    None,
+    /// 执行前必须给出 `--yes`。
+    Required,
+    /// 执行前必须给出 `--yes`；带 `--dry-run` 的预览不需要确认。
+    WaivedByDryRun,
+}
+
+impl Confirmation {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Required => "required (`--yes`)",
+            Self::WaivedByDryRun => "required (`--yes`); `--dry-run` needs no confirmation",
+        }
+    }
+}
+
 /// 一个形态对目标后缀的要求。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetSuffix {
@@ -79,6 +100,259 @@ impl Selector {
     }
 }
 
+/// 选项的取值形状与可接受的取值域。
+///
+/// 解析器用它做白名单与值域校验，文档生成器用它渲染占位符；两者读同一处。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Domain {
+    /// 开关，不带值。
+    Switch,
+    /// 表类型字面量：`gpt` 或 `mbr`。
+    TableFormat,
+    /// 对齐策略字面量：`mib` 或 `none`。
+    Alignment,
+    /// 十进制整数；`placeholder` 是帮助/参考中的显示名，范围由 `min`/`max` 给出。
+    Integer {
+        placeholder: &'static str,
+        min: u64,
+        max: Option<u64>,
+    },
+    /// 起始位置：十进制 LBA，或列出的字面量词（如 `end`、`align`）。
+    Start(&'static [&'static str]),
+    /// 由命令解析器进一步解释的取值，显示为 `placeholder`。
+    Parsed(&'static str),
+}
+
+impl Domain {
+    /// 选项是否需要跟一个值。
+    pub fn arity(self) -> Arity {
+        match self {
+            Self::Switch => Arity::Switch,
+            Self::TableFormat
+            | Self::Alignment
+            | Self::Integer { .. }
+            | Self::Start(_)
+            | Self::Parsed(_) => Arity::Value,
+        }
+    }
+
+    /// 帮助与参考文档里的取值域文本。
+    pub fn display(self) -> String {
+        match self {
+            Self::Switch => String::new(),
+            Self::TableFormat => "gpt|mbr".to_owned(),
+            Self::Alignment => "mib|none".to_owned(),
+            Self::Integer { placeholder, .. } | Self::Parsed(placeholder) => placeholder.to_owned(),
+            Self::Start(words) => {
+                let mut parts = vec!["LBA"];
+                parts.extend(words.iter().copied());
+                parts.join("|")
+            }
+        }
+    }
+}
+
+/// 选项的取值是否需要跟一个值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arity {
+    /// 选项后面必须跟一个值。
+    Value,
+    /// 选项不带值。
+    Switch,
+}
+
+/// 一个选项的声明：名字、取值域与参考说明。
+#[derive(Clone, Copy, Debug)]
+pub struct OptionDef {
+    pub name: &'static str,
+    pub domain: Domain,
+    pub description: &'static str,
+}
+
+/// 全部选项及其取值域。名字必须与 [`COMMANDS`] 里出现的选项一一对应。
+pub const OPTIONS: &[OptionDef] = &[
+    OptionDef {
+        name: "--alias",
+        domain: Domain::Parsed("NAME"),
+        description: "name a block device without WWN, EUI or repeatable serial (nbd, rbd, dm, md); accepted by write commands and by records show/list/verify for locating and verifying that target's record. Images and devices with an identity of their own reject it",
+    },
+    OptionDef {
+        name: "--align",
+        domain: Domain::Alignment,
+        description: "placement alignment: `mib` rounds an explicit start up to the next 1 MiB boundary or a computed resize end down to one; `none` keeps the given LBA (default)",
+    },
+    OptionDef {
+        name: "--allow-move",
+        domain: Domain::Switch,
+        description: "explicitly allow relocating blocking partitions; it does not relocate anything unless a blocking range exists",
+    },
+    OptionDef {
+        name: "--chunk",
+        domain: Domain::Integer {
+            placeholder: "MiB",
+            min: 1,
+            max: Some(64),
+        },
+        description: "resume granularity in MiB, 1..=64; default 4 for new jobs",
+    },
+    OptionDef {
+        name: "--discard-replay",
+        domain: Domain::Switch,
+        description: "waive the refusal raised when the record still has a replayable or unknown range; it does not delete the archive or erase the target",
+    },
+    OptionDef {
+        name: "--dry-run",
+        domain: Domain::Switch,
+        description: "print the plan and stop before the first write; no --yes needed",
+    },
+    OptionDef {
+        name: "--end",
+        domain: Domain::Integer {
+            placeholder: "LBA",
+            min: 0,
+            max: None,
+        },
+        description: "new end LBA for in-place resizing",
+    },
+    OptionDef {
+        name: "--fs-only",
+        domain: Domain::Switch,
+        description: "resize only the filesystem: grow it into its partition, or through a mountpoint; mutually exclusive with --no-fs and --table-only",
+    },
+    OptionDef {
+        name: "--grow-lv",
+        domain: Domain::Switch,
+        description: "also grow the LV: the one named by --lv, else the only LV; implied by --lv",
+    },
+    OptionDef {
+        name: "--grow-to-end",
+        domain: Domain::Switch,
+        description: "pin the end at the last usable LBA (fill semantics)",
+    },
+    OptionDef {
+        name: "--json",
+        domain: Domain::Switch,
+        description: "print structured output instead of text: per-partition detail for layout, the check conclusion for check",
+    },
+    OptionDef {
+        name: "--keep-partuuid",
+        domain: Domain::Switch,
+        description: "reuse the source PARTUUID instead of generating a new one",
+    },
+    OptionDef {
+        name: "--label",
+        domain: Domain::Parsed("S"),
+        description: "filesystem label (omitted means an empty label, not a default)",
+    },
+    OptionDef {
+        name: "--lv",
+        domain: Domain::Parsed("NAME"),
+        description: "the LV to grow; implies --grow-lv",
+    },
+    OptionDef {
+        name: "--name",
+        domain: Domain::Parsed("S"),
+        description: "entry name for the partition this command creates",
+    },
+    OptionDef {
+        name: "--no-fs",
+        domain: Domain::Switch,
+        description: "resize only: skip the filesystem step of the grown partition; equivalent to --table-only and mutually exclusive with --fs-only",
+    },
+    OptionDef {
+        name: "--overwrite-data",
+        domain: Domain::Switch,
+        description: "accept overwriting bytes an existing partition holds",
+    },
+    OptionDef {
+        name: "--part-number",
+        domain: Domain::Integer {
+            placeholder: "N",
+            min: 1,
+            max: Some(u32::MAX as u64),
+        },
+        description: "1-based entry slot; it must be empty",
+    },
+    OptionDef {
+        name: "--root",
+        domain: Domain::Parsed("ROOT"),
+        description: "records list: scan a record container directory instead of a target's record; mutually exclusive with TARGET",
+    },
+    OptionDef {
+        name: "--random",
+        domain: Domain::Switch,
+        description: "ask the target to generate a new value",
+    },
+    OptionDef {
+        name: "--sector-size",
+        domain: Domain::Parsed("N"),
+        description: "logical sector size override for raw images (power of two, at most 65536)",
+    },
+    OptionDef {
+        name: "--start",
+        domain: Domain::Start(&["end", "align"]),
+        description: "new start: an LBA; `end` packs the partition end at the last usable LBA; `align` moves the current start to the next 1 MiB boundary (`move` only; `copy` accepts `end`, `add` takes an LBA only)",
+    },
+    OptionDef {
+        name: "--table",
+        domain: Domain::TableFormat,
+        description: "partition table type: gpt (default) or mbr",
+    },
+    OptionDef {
+        name: "--table-only",
+        domain: Domain::Switch,
+        description: "positive alias of --no-fs: change only the partition table; mutually exclusive with --fs-only",
+    },
+    OptionDef {
+        name: "--type-guid",
+        domain: Domain::Parsed("GUID|0xNN"),
+        description: "required by `add`: GPT type GUID text or MBR type byte 0xNN; with `set flag`, explicitly sets the type while changing the flag, while omission preserves the current type",
+    },
+    OptionDef {
+        name: "--yes",
+        domain: Domain::Switch,
+        description: "acknowledge a write before it starts",
+    },
+];
+
+/// 一个选项的声明；未声明时返回 `None`。
+pub fn option(name: &str) -> Option<&'static OptionDef> {
+    OPTIONS.iter().find(|definition| definition.name == name)
+}
+
+/// 一个选项的取值形状；未声明时返回 `None`。
+pub fn arity(option_name: &str) -> Option<Arity> {
+    option(option_name).map(|definition| definition.domain.arity())
+}
+
+/// 一条命令声明的形态级约束。
+#[derive(Clone, Copy, Debug)]
+pub enum Constraint {
+    /// 两个选项不能同时出现。
+    Exclusive(&'static str, &'static str),
+    /// 给出第一个选项会让解析器启用第二个选项。
+    Implies(&'static str, &'static str),
+    /// 两个选项是同一请求字段的等价写法。
+    Equivalent(&'static str, &'static str),
+    /// 选项必须出现。
+    Requires(&'static str),
+    /// 选项只有在存在指定下标的定位参数时才成立。
+    NeedsPositional(&'static str, usize),
+    /// 选项不能与指定下标的定位参数（`what` 描述该参数）同时出现。
+    ForbidsPositional(&'static str, usize, &'static str),
+}
+
+/// 形态的位置参数数量范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Positionals {
+    pub min: usize,
+    pub max: usize,
+}
+
+const fn positionals(min: usize, max: usize) -> Positionals {
+    Positionals { min, max }
+}
+
 /// 一个命令的一种调用形态。
 #[derive(Clone, Copy, Debug)]
 pub struct Variant {
@@ -92,14 +366,27 @@ pub struct Variant {
     pub target: TargetSuffix,
     /// 无判别项命中时采用这一形态；每个命令至多一个。
     pub default: bool,
+    /// 形态收下的位置参数数量范围。
+    pub positionals: Positionals,
+    /// 覆盖命令选项通用取值域的形态级值域（例如 `--start` 按命令收窄）。
+    pub domains: &'static [(&'static str, Domain)],
+    /// 该形态实际做什么的简短说明。
+    pub effect: &'static str,
+    /// 该形态的最小合法命令行（不含程序名），供帮助、参考与声明普查读取。
+    pub examples: &'static [&'static str],
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn variant(
     syntax: &'static str,
     options: &'static [&'static str],
     selects: &'static [Selector],
     target: TargetSuffix,
     default: bool,
+    positionals: Positionals,
+    domains: &'static [(&'static str, Domain)],
+    effect: &'static str,
+    examples: &'static [&'static str],
 ) -> Variant {
     Variant {
         syntax,
@@ -107,56 +394,11 @@ const fn variant(
         selects,
         target,
         default,
+        positionals,
+        domains,
+        effect,
+        examples,
     }
-}
-
-/// 选项是否需要跟一个值。
-///
-/// 解析器据此把声明过的选项分成"带值"与"开关"两组；文档的数量列也读这一处，
-/// 因此新增选项时不会出现"解析收下、帮助却写成另一个形状"的分叉。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Arity {
-    /// 选项后面必须跟一个值。
-    Value,
-    /// 选项不带值。
-    Switch,
-}
-
-/// 全部选项及其取值形状。名字必须与 [`COMMANDS`] 里出现的选项一一对应。
-pub const OPTIONS: &[(&str, Arity)] = &[
-    ("--alias", Arity::Value),
-    ("--align", Arity::Value),
-    ("--allow-move", Arity::Switch),
-    ("--chunk", Arity::Value),
-    ("--discard-replay", Arity::Switch),
-    ("--dry-run", Arity::Switch),
-    ("--end", Arity::Value),
-    ("--fs-only", Arity::Switch),
-    ("--grow-lv", Arity::Switch),
-    ("--grow-to-end", Arity::Switch),
-    ("--json", Arity::Switch),
-    ("--keep-partuuid", Arity::Switch),
-    ("--label", Arity::Value),
-    ("--lv", Arity::Value),
-    ("--name", Arity::Value),
-    ("--no-fs", Arity::Switch),
-    ("--overwrite-data", Arity::Switch),
-    ("--part-number", Arity::Value),
-    ("--root", Arity::Value),
-    ("--random", Arity::Switch),
-    ("--sector-size", Arity::Value),
-    ("--start", Arity::Value),
-    ("--table", Arity::Value),
-    ("--type-guid", Arity::Value),
-    ("--yes", Arity::Switch),
-];
-
-/// 一个选项的取值形状；未声明时返回 `None`。
-pub fn arity(option: &str) -> Option<Arity> {
-    OPTIONS
-        .iter()
-        .find(|(name, _)| *name == option)
-        .map(|(_, arity)| *arity)
 }
 
 /// 一条命令的解析器：读取该命令冒号后的参数，产出请求或用法错误。
@@ -174,12 +416,17 @@ pub struct CommandDef {
     /// 位置参数里按值收下、即使以 `-` 开头也不当旗标的槽位（SIZE 的 `-1G` 形态）。
     pub hyphen_values: &'static [usize],
     pub effect: Effect,
+    /// 命令级互斥、依赖与位置参数约束。
+    pub constraints: &'static [Constraint],
+    /// 参考文档与帮助里对契约的逐条说明。
+    pub notes: &'static [&'static str],
 }
 
 impl CommandDef {
     /// 该命令声明的全部选项：形态选项与公共选项的并集，按名字排序。
     ///
-    /// 解析的白名单、帮助的选项列表与生成的参考文档都读这一个并集。
+    /// 解析的扫描白名单、帮助的选项列表与生成的参考文档都读这一个并集；
+    /// 形态级白名单由 [`CommandDef::accepts_in`] 从同一份声明判定。
     pub fn options(&self) -> Vec<&'static str> {
         let mut options: Vec<&'static str> = self.common_options.to_vec();
         for variant in self.variants {
@@ -206,6 +453,90 @@ impl CommandDef {
     pub fn accepts_in(&self, variant: &Variant, flag: &str) -> bool {
         self.common_options.contains(&flag) || variant.options.contains(&flag)
     }
+
+    /// 某个形态里一个选项的取值域：形态覆盖优先，否则取选项声明。
+    pub fn option_domain(&self, variant: &Variant, option_name: &str) -> Option<Domain> {
+        if let Some((_, domain)) = variant
+            .domains
+            .iter()
+            .find(|(name, _)| *name == option_name)
+        {
+            return Some(*domain);
+        }
+        option(option_name).map(|definition| definition.domain)
+    }
+
+    /// 该命令某选项在全部接受它的形态里的取值域显示文本。
+    ///
+    /// 各形态可以收窄同一选项的取值域；帮助按命令列出选项，因此必须取这些
+    /// 形态声明域的并集，不能显示解析器会拒绝的字面量。
+    pub fn option_display(&self, option_name: &str) -> String {
+        if arity(option_name) != Some(Arity::Value) {
+            return "—".to_owned();
+        }
+        let mut domains: Vec<Domain> = Vec::new();
+        for variant in self.variants {
+            if !self.accepts_in(variant, option_name) {
+                continue;
+            }
+            if let Some(domain) = self.option_domain(variant, option_name)
+                && !domains.contains(&domain)
+            {
+                domains.push(domain);
+            }
+        }
+        let Some(first) = domains.first().copied() else {
+            return "—".to_owned();
+        };
+        if domains.iter().all(|domain| *domain == first) {
+            return first.display();
+        }
+        if domains
+            .iter()
+            .all(|domain| matches!(domain, Domain::Start(_)))
+        {
+            let mut parts = vec!["LBA"];
+            for domain in domains {
+                if let Domain::Start(words) = domain {
+                    for word in words {
+                        if !parts.contains(word) {
+                            parts.push(word);
+                        }
+                    }
+                }
+            }
+            return parts.join("|");
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for domain in domains {
+            let text = domain.display();
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+        parts.join("|")
+    }
+
+    /// 某个形态是否声明了 `--dry-run`；只有这些形态可以免确认预览。
+    pub fn variant_accepts_dry_run(&self, variant: &Variant) -> bool {
+        self.accepts_in(variant, "--dry-run")
+    }
+
+    /// 某个形态的确认要求；只读命令不接受确认选项。
+    pub fn confirmation(&self, variant: &Variant) -> Confirmation {
+        match self.effect {
+            Effect::ReadOnly => Confirmation::None,
+            Effect::Write if self.variant_accepts_dry_run(variant) => Confirmation::WaivedByDryRun,
+            Effect::Write => Confirmation::Required,
+        }
+    }
+
+    /// 选项 `flag` 是否蕴含 `implied`（读取声明的 `Implies` 约束）。
+    pub fn implies(&self, flag: &str, implied: &str) -> bool {
+        self.constraints.iter().any(|constraint| {
+            matches!(constraint, Constraint::Implies(when, then) if *when == flag && *then == implied)
+        })
+    }
 }
 
 /// 全部命令声明，顺序即帮助与命令面的顺序。
@@ -221,10 +552,19 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(1, 1),
+            &[],
+            "print the partition table and per-partition layout; no bytes written",
+            &[
+                "layout disk.img",
+                "layout disk.img --sector-size 4096 --json",
+            ],
         )],
         common_options: &["--sector-size"],
         hyphen_values: &[],
         effect: Effect::ReadOnly,
+        constraints: &[],
+        notes: &[],
     },
     CommandDef {
         name: "records list",
@@ -237,10 +577,25 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(0, 1),
+            &[],
+            "list record entries from TARGET's record directory, --root or the host state root; no bytes written",
+            &[
+                "records list disk.img",
+                "records list --root /path/to/state",
+            ],
         )],
         common_options: &["--alias"],
         hyphen_values: &[],
         effect: Effect::ReadOnly,
+        constraints: &[
+            Constraint::NeedsPositional("--alias", 0),
+            Constraint::ForbidsPositional("--root", 0, "a target"),
+        ],
+        notes: &[
+            "Give either TARGET or `--root ROOT`, never both; with neither, the host state root is scanned. `--alias NAME` locates a target that has no identity of its own and requires TARGET.",
+            "Record IDs are 32 hexadecimal characters, accepted in either case and normalised to lower case. `records list`, `records show` and `records verify` are read-only and create, change or delete no record and no target bytes.",
+        ],
     },
     CommandDef {
         name: "records verify",
@@ -253,20 +608,45 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(2, 2),
+            &[],
+            "verify one record ID against the target; no bytes written",
+            &["records verify disk.img 00000000000000000000000000000000"],
         )],
         common_options: &["--alias"],
         hyphen_values: &[],
         effect: Effect::ReadOnly,
+        constraints: &[Constraint::NeedsPositional("--alias", 0)],
+        notes: &[
+            "The record ID is 32 hexadecimal characters, accepted in either case and normalised to lower case; any other form is a usage error.",
+        ],
     },
     CommandDef {
         name: "records show",
         parse: parse_records,
         group: Group::Everyday,
         summary: "show the recovery record site of a target",
-        variants: &[variant("<TARGET>", &[], &[], TargetSuffix::Whole, true)],
+        variants: &[variant(
+            "<TARGET>",
+            &[],
+            &[],
+            TargetSuffix::Whole,
+            true,
+            positionals(1, 1),
+            &[],
+            "report whether the record site is absent, unfinished, rollbackable, replayable, foreign or damaged; no bytes written",
+            &[
+                "records show disk.img",
+                "records show disk.img --alias nbd0",
+            ],
+        )],
         common_options: &["--alias"],
         hyphen_values: &[],
         effect: Effect::ReadOnly,
+        constraints: &[],
+        notes: &[
+            "The report names the suggested next step (`undo`, `replay` or `release`) when one applies. `--alias NAME` must be the same declared name used to address a target without an identity of its own.",
+        ],
     },
     CommandDef {
         name: "undo",
@@ -279,10 +659,18 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(1, 1),
+            &[],
+            "write back the recorded pre-images of a complete matching record and remove the record",
+            &["undo disk.img --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[
+            "Only a complete, matching record with registered pre-images is rolled back; a missing, replaced or damaged record is reported without pretending a rollback happened. Content writes made by external tools are not rolled back.",
+        ],
     },
     CommandDef {
         name: "replay",
@@ -295,10 +683,18 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(1, 1),
+            &[],
+            "write the recorded post-write table regions forward and remove the record",
+            &["replay disk.img --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[
+            "`replay` writes forward from the recorded post-write state and removes the record; it is not a rollback. Only table regions recorded by the completed move are replayed.",
+        ],
     },
     CommandDef {
         name: "release",
@@ -311,10 +707,19 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(1, 1),
+            &[],
+            "keep the current target bytes and archive the record in the same directory as record.<N>.abandoned",
+            &["release disk.img --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[
+            "On success the target bytes are unchanged and the record is archived in the same directory as `record.<N>.abandoned`; an archived record is no longer an active record for `undo`, `replay` or `release`.",
+            "`--discard-replay` waives only the refusal raised while the record still has a replayable or unknown range; it does not delete the archive or erase the target.",
+        ],
     },
     CommandDef {
         name: "resize",
@@ -323,35 +728,89 @@ pub const COMMANDS: &[CommandDef] = &[
         summary: "resize a partition and its filesystem",
         variants: &[
             variant(
-                "<TARGET>[:N] <SIZE> [--allow-move] [--chunk N] [--grow-lv] [--lv NAME] [--no-fs] --yes",
-                &["--allow-move", "--chunk", "--dry-run", "--grow-lv", "--lv"],
+                "<TARGET>[:N] <SIZE> [--align mib|none] [--allow-move] [--chunk N] [--dry-run] [--grow-lv] [--lv NAME] [--no-fs|--table-only] --yes",
+                &[
+                    "--align",
+                    "--allow-move",
+                    "--chunk",
+                    "--dry-run",
+                    "--grow-lv",
+                    "--lv",
+                    "--no-fs",
+                    "--sector-size",
+                    "--table-only",
+                ],
                 &[],
                 TargetSuffix::Any,
                 true,
+                positionals(2, 2),
+                &[],
+                "resize the partition table and then the filesystem/PV unless --no-fs or --table-only; --dry-run previews",
+                &[
+                    "resize disk.img:2 +256M --table-only --dry-run",
+                    "resize disk.img:3 grow --allow-move --yes",
+                ],
             ),
             variant(
-                "<TARGET>:N --end LBA [--align A] [--no-fs] --yes",
-                &["--dry-run", "--end", "--align"],
+                "<TARGET>:N --end LBA [--align mib|none] [--allow-move] [--chunk N] [--dry-run] [--grow-lv] [--lv NAME] [--no-fs|--table-only] --yes",
+                &[
+                    "--align",
+                    "--allow-move",
+                    "--chunk",
+                    "--dry-run",
+                    "--end",
+                    "--grow-lv",
+                    "--lv",
+                    "--no-fs",
+                    "--sector-size",
+                    "--table-only",
+                ],
                 &[Selector::Flag("--end")],
                 TargetSuffix::Partition,
                 false,
+                positionals(1, 1),
+                &[],
+                "set the partition end LBA (rounded down by --align) and resize content unless --no-fs or --table-only; --dry-run previews",
+                &["resize disk.img:2 --end 1048576 --align mib --dry-run"],
             ),
             variant(
-                "<TARGET>:N --grow-to-end [--align A] [--no-fs] --yes",
-                &["--dry-run", "--grow-to-end", "--align"],
+                "<TARGET>:N --grow-to-end [--align mib|none] [--allow-move] [--chunk N] [--dry-run] [--grow-lv] [--lv NAME] [--no-fs|--table-only] --yes",
+                &[
+                    "--align",
+                    "--allow-move",
+                    "--chunk",
+                    "--dry-run",
+                    "--grow-lv",
+                    "--grow-to-end",
+                    "--lv",
+                    "--no-fs",
+                    "--sector-size",
+                    "--table-only",
+                ],
                 &[Selector::Flag("--grow-to-end")],
                 TargetSuffix::Partition,
                 false,
+                positionals(1, 1),
+                &[],
+                "extend the partition to the last usable LBA and resize content unless --no-fs or --table-only; --dry-run previews",
+                &[
+                    "resize disk.img:2 --grow-to-end --dry-run",
+                    "resize disk.img:2 --grow-to-end --grow-lv --lv vg/data --yes",
+                ],
             ),
             variant(
                 "<TARGET>:N --fs-only --yes",
-                &["--fs-only"],
+                &["--fs-only", "--sector-size"],
                 &[
                     Selector::Flag("--fs-only"),
                     Selector::Target(TargetSuffix::Partition),
                 ],
                 TargetSuffix::Partition,
                 false,
+                positionals(1, 1),
+                &[],
+                "grow the filesystem into its existing partition; no table bytes written",
+                &["resize disk.img:2 --fs-only --yes"],
             ),
             variant(
                 "<MOUNTPOINT> [BYTES] --fs-only --yes",
@@ -362,11 +821,28 @@ pub const COMMANDS: &[CommandDef] = &[
                 ],
                 TargetSuffix::Whole,
                 false,
+                positionals(1, 2),
+                &[],
+                "grow the mounted filesystem through its mountpoint; no table bytes written",
+                &["resize /mnt/data 20G --fs-only --yes"],
             ),
         ],
-        common_options: &["--no-fs", "--alias", "--sector-size", "--yes"],
+        common_options: &["--alias", "--yes"],
         hyphen_values: &[1],
         effect: Effect::Write,
+        constraints: &[
+            Constraint::Exclusive("--fs-only", "--no-fs"),
+            Constraint::Exclusive("--fs-only", "--table-only"),
+            Constraint::Exclusive("--end", "--grow-to-end"),
+            Constraint::Implies("--lv", "--grow-lv"),
+            Constraint::Equivalent("--table-only", "--no-fs"),
+        ],
+        notes: &[
+            "`--no-fs` and `--table-only` are equivalent: change only the partition table. Both are mutually exclusive with `--fs-only`.",
+            "`--lv NAME` implies `--grow-lv`; no other option is implied. `--allow-move` is an explicit authorisation to relocate blocking partitions, not a default move.",
+            "`--align mib|none`: an explicit start for `move`/`copy`/`add` rounds up to the next 1 MiB boundary; a computed end for `resize` rounds down to one.",
+            "Relative sizes (`+N`, `-N`, `+N%`, `-N%`) are relative to the current size on a normal run; resuming the same interrupted argv keeps the absolute target bound to the first intent instead of growing the already changed size again.",
+        ],
     },
     CommandDef {
         name: "move",
@@ -374,15 +850,23 @@ pub const COMMANDS: &[CommandDef] = &[
         group: Group::Everyday,
         summary: "relocate a partition",
         variants: &[variant(
-            "<TARGET>:N --start <LBA|end|align> [--chunk N] --yes [--align A]",
+            "<TARGET>:N --start <LBA|end|align> [--align mib|none] [--chunk N] --yes",
             &["--align", "--chunk", "--start"],
             &[],
             TargetSuffix::Partition,
             true,
+            positionals(1, 1),
+            &[("--start", Domain::Start(&["end", "align"]))],
+            "relocate partition data and rewrite the entry and filesystem start metadata",
+            &["move disk.img:2 --start 2048 --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[Constraint::Requires("--start")],
+        notes: &[
+            "`--start end` packs the partition so its end sits at the last usable LBA; `--start align` rounds the current start up to the next 1 MiB boundary. An explicit start rounds up under `--align`.",
+        ],
     },
     CommandDef {
         name: "copy",
@@ -390,15 +874,23 @@ pub const COMMANDS: &[CommandDef] = &[
         group: Group::Everyday,
         summary: "copy a partition to a new location and add its entry",
         variants: &[variant(
-            "<TARGET>:N --start <LBA|end> [--chunk N] --yes [--align A] [--name S] [--keep-partuuid]",
+            "<TARGET>:N --start <LBA|end> [--align mib|none] [--chunk N] [--name S] [--keep-partuuid] --yes",
             &["--align", "--chunk", "--keep-partuuid", "--name", "--start"],
             &[],
             TargetSuffix::Partition,
             true,
+            positionals(1, 1),
+            &[("--start", Domain::Start(&["end"]))],
+            "copy partition data to a new location and add a new entry",
+            &["copy disk.img:1 --start 2048 --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[Constraint::Requires("--start")],
+        notes: &[
+            "`--start` takes an LBA or `end`; `align` is rejected at parse time because a copy has no existing start to align. `--start end` packs the new entry against the last usable LBA, and an explicit start rounds up under `--align`.",
+        ],
     },
     CommandDef {
         name: "delete",
@@ -411,10 +903,16 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Partition,
             true,
+            positionals(1, 1),
+            &[],
+            "remove the partition entry",
+            &["delete disk.img:2 --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[],
     },
     CommandDef {
         name: "set",
@@ -431,6 +929,10 @@ pub const COMMANDS: &[CommandDef] = &[
                 }],
                 TargetSuffix::Partition,
                 false,
+                positionals(3, 3),
+                &[],
+                "set the partition entry name",
+                &["set disk.img:1 name data --yes"],
             ),
             variant(
                 "<TARGET>:N label S --yes",
@@ -441,19 +943,27 @@ pub const COMMANDS: &[CommandDef] = &[
                 }],
                 TargetSuffix::Partition,
                 false,
+                positionals(3, 3),
+                &[],
+                "set the filesystem label through the family's write template",
+                &["set disk.img:1 label root --yes"],
             ),
             variant(
                 "<TARGET>:N uuid [U] --yes [--random]",
-                &[],
+                &["--random"],
                 &[Selector::Positional {
                     index: 1,
                     literal: "uuid",
                 }],
                 TargetSuffix::Partition,
                 false,
+                positionals(2, 3),
+                &[],
+                "set an explicit UUID or generate a new one",
+                &["set disk.img:1 uuid --random --yes"],
             ),
             variant(
-                "<TARGET>:N flag F on|off --yes [--type-guid G]",
+                "<TARGET>:N flag F on|off --yes [--type-guid GUID|0xNN]",
                 &["--type-guid"],
                 &[Selector::Positional {
                     index: 1,
@@ -461,9 +971,13 @@ pub const COMMANDS: &[CommandDef] = &[
                 }],
                 TargetSuffix::Partition,
                 false,
+                positionals(4, 4),
+                &[],
+                "set or clear a partition flag, preserving the type unless --type-guid is given",
+                &["set disk.img:1 flag hidden on --yes"],
             ),
             variant(
-                "<TARGET>:N type GUID|0xXX --yes",
+                "<TARGET>:N type GUID|0xNN --yes",
                 &[],
                 &[Selector::Positional {
                     index: 1,
@@ -471,11 +985,23 @@ pub const COMMANDS: &[CommandDef] = &[
                 }],
                 TargetSuffix::Partition,
                 false,
+                positionals(3, 3),
+                &[],
+                "change only the partition type",
+                &["set disk.img:1 type 0x83 --yes"],
             ),
         ],
-        common_options: &["--alias", "--random", "--sector-size", "--yes"],
+        common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[Constraint::ForbidsPositional(
+            "--random",
+            2,
+            "an explicit UUID value",
+        )],
+        notes: &[
+            "`--type-guid` applies to `set flag` (and to `add`); `--random` applies to `set uuid` and cannot be combined with an explicit UUID value.",
+        ],
     },
     CommandDef {
         name: "check",
@@ -488,10 +1014,16 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Partition,
             true,
+            positionals(1, 1),
+            &[],
+            "run the filesystem checker through the family's registered tool; no bytes written",
+            &["check disk.img:1", "check disk.img:1 --json"],
         )],
         common_options: &["--sector-size"],
         hyphen_values: &[],
         effect: Effect::ReadOnly,
+        constraints: &[],
+        notes: &[],
     },
     CommandDef {
         name: "mkfs",
@@ -504,10 +1036,16 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Partition,
             true,
+            positionals(2, 2),
+            &[],
+            "create a new filesystem, overwriting any existing content in the partition",
+            &["mkfs disk.img:1 ext4 --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[],
     },
     CommandDef {
         name: "new",
@@ -520,10 +1058,16 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(1, 1),
+            &[],
+            "create a fresh partition table",
+            &["new disk.img --table gpt --yes"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[],
     },
     CommandDef {
         name: "add",
@@ -531,7 +1075,7 @@ pub const COMMANDS: &[CommandDef] = &[
         group: Group::LowLevel,
         summary: "add a partition; --type-guid is required",
         variants: &[variant(
-            "<TARGET> SIZE --type-guid G [--start LBA] [--align A] [--part-number N] [--name S] [--dry-run] --yes",
+            "<TARGET> SIZE --type-guid GUID|0xNN [--start LBA] [--align mib|none] [--part-number N] [--name S] [--dry-run] --yes",
             &[
                 "--align",
                 "--dry-run",
@@ -543,10 +1087,18 @@ pub const COMMANDS: &[CommandDef] = &[
             &[],
             TargetSuffix::Whole,
             true,
+            positionals(2, 2),
+            &[("--start", Domain::Start(&[]))],
+            "add one partition entry at the requested or first fitting location",
+            &["add disk.img 1M --type-guid 0FC63DAF-8483-4772-8E79-3D69D8477DE4 --dry-run"],
         )],
         common_options: &["--alias", "--sector-size", "--yes"],
         hyphen_values: &[],
         effect: Effect::Write,
+        constraints: &[],
+        notes: &[
+            "`--start` takes an LBA only; use `--align mib|none` to align the landing spot. `--type-guid` is required: omitting it is refused by the decision layer, including in `--dry-run`.",
+        ],
     },
 ];
 
@@ -584,11 +1136,18 @@ pub fn declared_entries() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|command| command.name)
 }
 
+/// 空值有已声明语义的选项：`mkfs --label ""` 表示空卷标，`add`/`copy --name ""`
+/// 表示无名条目或清除源名称；其他取值选项的空值按用法错误拒绝。
+pub fn allows_empty_value(option_name: &str) -> bool {
+    matches!(option_name, "--label" | "--name")
+}
+
 /// 命令面 JSON：供守卫用例逐项核对命令声明。
 ///
 /// 结构固定为 `{"commands":[{"name","effect","common_options","variants":[...]}]}`；
-/// 每个形态带 `syntax`、`options`、`selectors`、`target`、`default` 与
-/// `syntax_only_options`。
+/// 每个形态带 `syntax`、`options`、`selectors`、`target`、`default`、
+/// `syntax_only_options`、`positionals`、`value_domains`、`confirmation`、
+/// `effect` 与 `examples`。
 pub fn surface_json() -> String {
     let commands: Vec<serde_json::Value> = COMMANDS
         .iter()
@@ -601,8 +1160,10 @@ pub fn surface_json() -> String {
                         .options
                         .iter()
                         .map(|name| (*name).to_owned())
+                        .chain(command.common_options.iter().map(|name| (*name).to_owned()))
                         .collect();
                     options.sort();
+                    options.dedup();
 
                     let mut selectors: Vec<String> = variant
                         .selects
@@ -612,9 +1173,19 @@ pub fn surface_json() -> String {
                     selectors.sort();
 
                     let mut mentioned: Vec<String> = options_in_syntax(variant.syntax);
-                    mentioned.retain(|option| !variant.options.contains(&option.as_str()));
+                    mentioned.retain(|option| !options.contains(option));
                     mentioned.sort();
                     mentioned.dedup();
+
+                    let mut domains = serde_json::Map::new();
+                    for name in &options {
+                        if let Some(domain) = command.option_domain(variant, name)
+                            && domain.arity() == Arity::Value
+                        {
+                            domains
+                                .insert(name.clone(), serde_json::Value::String(domain.display()));
+                        }
+                    }
 
                     serde_json::json!({
                         "syntax": variant.syntax,
@@ -623,6 +1194,14 @@ pub fn surface_json() -> String {
                         "target": target_name(variant.target),
                         "default": variant.default,
                         "syntax_only_options": mentioned,
+                        "positionals": {
+                            "min": variant.positionals.min,
+                            "max": variant.positionals.max,
+                        },
+                        "value_domains": domains,
+                        "confirmation": command.confirmation(variant).describe(),
+                        "effect": variant.effect,
+                        "examples": variant.examples,
                     })
                 })
                 .collect();
@@ -630,10 +1209,33 @@ pub fn surface_json() -> String {
             let mut common: Vec<&str> = command.common_options.to_vec();
             common.sort();
 
+            let constraints: Vec<String> = command
+                .constraints
+                .iter()
+                .map(|constraint| match constraint {
+                    Constraint::Exclusive(first, second) => {
+                        format!("exclusive:{first},{second}")
+                    }
+                    Constraint::Implies(when, then) => format!("implies:{when}->{then}"),
+                    Constraint::Equivalent(first, second) => {
+                        format!("equivalent:{first}={second}")
+                    }
+                    Constraint::Requires(option) => format!("requires:{option}"),
+                    Constraint::NeedsPositional(option, index) => {
+                        format!("needs-positional:{option}@{index}")
+                    }
+                    Constraint::ForbidsPositional(option, index, _) => {
+                        format!("forbids-positional:{option}@{index}")
+                    }
+                })
+                .collect();
+
             serde_json::json!({
                 "name": command.name,
                 "effect": command.effect.as_str(),
                 "common_options": common,
+                "constraints": constraints,
+                "notes": command.notes,
                 "variants": variants,
             })
         })
@@ -651,8 +1253,8 @@ fn target_name(target: TargetSuffix) -> &'static str {
     }
 }
 
-/// 语法串里出现的选项，去掉 `--yes`。
-fn options_in_syntax(syntax: &str) -> Vec<String> {
+/// 语法串里出现的选项，去掉 `--yes`；供文档生成器核对形态语法与声明一致。
+pub fn options_in_syntax(syntax: &str) -> Vec<String> {
     let bytes = syntax.as_bytes();
     let mut found = Vec::new();
     let mut index = 0;
@@ -740,6 +1342,10 @@ mod tests {
             ["--grow", "--sector-size"]
         );
         assert_eq!(options_in_syntax("<TARGET> --yes"), Vec::<String>::new());
+        assert_eq!(
+            options_in_syntax("[--no-fs|--table-only] --yes"),
+            ["--no-fs", "--table-only"]
+        );
     }
 
     #[test]
@@ -753,10 +1359,13 @@ mod tests {
                 );
             }
         }
-        for (option, _) in OPTIONS {
+        for definition in OPTIONS {
             assert!(
-                COMMANDS.iter().any(|command| command.accepts(option)),
-                "选项 {option} 声明了形状，却没有任何命令使用"
+                COMMANDS
+                    .iter()
+                    .any(|command| command.accepts(definition.name)),
+                "选项 {} 声明了形状，却没有任何命令使用",
+                definition.name
             );
         }
     }
@@ -766,8 +1375,8 @@ mod tests {
         let add = find("add").expect("add 已声明");
         assert!(add.summary.contains("--type-guid is required"));
         let syntax = add.variants[0].syntax;
-        assert!(syntax.contains("SIZE --type-guid G "), "{syntax}");
-        assert!(!syntax.contains("[--type-guid G]"), "{syntax}");
+        assert!(syntax.contains("SIZE --type-guid GUID|0xNN "), "{syntax}");
+        assert!(!syntax.contains("[--type-guid GUID|0xNN]"), "{syntax}");
     }
 
     #[test]
@@ -797,9 +1406,29 @@ mod tests {
     #[test]
     fn the_option_shapes_are_unique() {
         let mut seen = Vec::new();
-        for (option, _) in OPTIONS {
-            assert!(!seen.contains(option), "选项 {option} 重复声明");
-            seen.push(*option);
+        for definition in OPTIONS {
+            assert!(
+                !seen.contains(&definition.name),
+                "选项 {} 重复声明",
+                definition.name
+            );
+            seen.push(definition.name);
+        }
+    }
+
+    #[test]
+    fn variant_option_overrides_name_declared_literals() {
+        for command in COMMANDS {
+            for variant in command.variants {
+                for (option, _) in variant.domains {
+                    assert!(
+                        command.accepts_in(variant, option),
+                        "{} 的形态 `{}` 覆盖了不属于该形态的选项 {option} 的取值域",
+                        command.name,
+                        variant.syntax
+                    );
+                }
+            }
         }
     }
 }

@@ -630,6 +630,8 @@ fn last_selector_addresses_the_same_partition_as_an_explicit_number() {
                 "--end",
                 "3100",
                 "--no-fs",
+                "--sector-size",
+                "512",
                 "--dry-run",
             ],
             &scene.state,
@@ -657,6 +659,8 @@ fn last_selector_addresses_the_same_partition_as_an_explicit_number() {
                 "--end",
                 "3100",
                 "--no-fs",
+                "--sector-size",
+                "512",
                 "--yes",
             ],
             &scene.state,
@@ -676,6 +680,8 @@ fn last_selector_addresses_the_same_partition_as_an_explicit_number() {
                 &format!("{}:{selector}", scene.image),
                 "type",
                 "0x07",
+                "--sector-size",
+                "512",
                 "--yes",
             ],
             &scene.state,
@@ -810,5 +816,207 @@ fn a_primary_array_location_overflow_falls_back_to_the_backup_in_every_capture()
         std::fs::read(&damaged_scene.image).expect("镜像可读"),
         before,
         "拒绝时不得改镜像"
+    );
+}
+
+fn build_mbr_sector_image(total_lba: u64, sector_size: u64, start: u32, sectors: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; (total_lba * sector_size) as usize];
+    bytes[446 + 4] = 0x83;
+    bytes[446 + 8..446 + 12].copy_from_slice(&start.to_le_bytes());
+    bytes[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
+    bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+    bytes
+}
+
+#[test]
+fn layout_reports_the_explicit_sector_size_over_the_image_fallback() {
+    let scene = scene("explicit-sector-empty", fixtures::S2_BASE, "blank.img");
+    let (code, stdout, stderr) = run(
+        &["layout", &scene.image, "--json", "--sector-size", "4096"],
+        &scene.state,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("\"sector_size\":4096"),
+        "显式扇区不得被镜像文件 512 回退覆盖：{stdout}"
+    );
+}
+
+#[test]
+fn an_explicit_sector_that_damages_the_only_candidate_is_refused_without_512_fallback() {
+    let scene = custom_scene("explicit-512-mbr-as-4k", |image| {
+        // 512 字节 LBA 1000..1999 在 512 扇区容器内有效，但在 4096 扇区候选下
+        //（只有 256 个 LBA）越过容器，成为损伤 MBR。
+        let bytes = build_mbr_sector_image(2048, 512, 1000, 1000);
+        std::fs::write(image, bytes).expect("512 MBR 镜像可写");
+    });
+    let before = std::fs::read(&scene.image).expect("镜像可读");
+    let selector = format!("{}:1", scene.image);
+    let (code, stdout, stderr) = run(
+        &[
+            "resize",
+            &selector,
+            "--end",
+            "1500",
+            "--no-fs",
+            "--dry-run",
+            "--sector-size",
+            "4096",
+        ],
+        &scene.state,
+    );
+    assert_eq!(
+        code, 3,
+        "显式扇区下目标表受损必须拒绝，不得回退成 512 扇区表继续：stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("\"sector_size\":512"),
+        "不得把显式 4096 的失败回退成 512：{stdout}"
+    );
+    assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
+}
+
+fn ordinary_mbr_image(hybrid: bool, damaged: bool) -> Vec<u8> {
+    let total_lba = 8192u64;
+    let mut bytes = vec![0u8; (total_lba * 512) as usize];
+    let put = |bytes: &mut [u8], slot: usize, kind: u8, start: u32, sectors: u32| {
+        let offset = 446 + slot * 16;
+        bytes[offset + 4] = kind;
+        bytes[offset + 8..offset + 12].copy_from_slice(&start.to_le_bytes());
+        bytes[offset + 12..offset + 16].copy_from_slice(&sectors.to_le_bytes());
+    };
+    bytes[..16].copy_from_slice(&[
+        0xeb, 0x3c, 0x90, 0x44, 0x49, 0x53, 0x4b, 0x45, 0x44, 0x49, 0x54, 0x00, 0, 0, 0, 0,
+    ]);
+    if damaged {
+        put(&mut bytes, 0, 0x83, 9000, 100);
+    } else if hybrid {
+        put(&mut bytes, 0, 0xee, 1, 30);
+        put(&mut bytes, 1, 0x83, 5000, 1000);
+    } else {
+        put(&mut bytes, 0, 0x83, 5000, 1000);
+        put(&mut bytes, 1, 0x07, 6100, 1000);
+    }
+    bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+    bytes
+}
+
+#[test]
+fn new_gpt_overwrite_data_replaces_an_ordinary_mbr_and_clears_old_slots() {
+    let scene = custom_scene("new-gpt-overwrite-ordinary-mbr", |image| {
+        std::fs::write(image, ordinary_mbr_image(false, false)).expect("普通 MBR 镜像可写");
+    });
+    let (code, stdout, stderr) = run(
+        &[
+            "new",
+            &scene.image,
+            "--table",
+            "gpt",
+            "--overwrite-data",
+            "--yes",
+        ],
+        &scene.state,
+    );
+    assert_eq!(
+        code, 0,
+        "普通 MBR 上 --overwrite-data 建 GPT 应允许：{stdout} {stderr}"
+    );
+    let (code, stdout, stderr) = run(&["layout", &scene.image, "--json"], &scene.state);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("完整 JSON");
+    assert_eq!(report["label"], "gpt", "{stdout}");
+    let bytes = std::fs::read(&scene.image).expect("镜像可读");
+    assert_eq!(bytes[446 + 4], 0xee, "LBA0 必须变成保护 MBR");
+    assert_eq!(
+        &bytes[446 + 16..446 + 64],
+        &[0u8; 48],
+        "旧 MBR 的其余分区槽必须被清空"
+    );
+    assert_eq!(&bytes[..4], &[0xeb, 0x3c, 0x90, 0x44], "引导代码应保留");
+}
+
+#[test]
+fn new_gpt_overwrite_data_still_refuses_hybrid_and_damaged_mbrs() {
+    for (label, bytes) in [
+        ("hybrid", ordinary_mbr_image(true, false)),
+        ("damaged", ordinary_mbr_image(false, true)),
+    ] {
+        let expected = "damaged";
+        let scene = custom_scene(&format!("new-gpt-overwrite-{label}-mbr"), |image| {
+            std::fs::write(image, &bytes).expect("镜像可写");
+        });
+        let before = std::fs::read(&scene.image).expect("镜像可读");
+        let (code, stdout, stderr) = run(
+            &[
+                "new",
+                &scene.image,
+                "--table",
+                "gpt",
+                "--overwrite-data",
+                "--yes",
+            ],
+            &scene.state,
+        );
+        assert_eq!(code, 3, "{label} MBR 必须拒绝建 GPT：{stdout} {stderr}");
+        assert!(stderr.contains(expected), "{label}: {stderr}");
+        assert_eq!(
+            std::fs::read(&scene.image).expect("镜像可读"),
+            before,
+            "{label} MBR 被拒时不得改写镜像"
+        );
+    }
+}
+
+#[test]
+fn layout_refuses_an_mbr_whose_sector_geometry_is_ambiguous() {
+    let scene = custom_scene("ambiguous-4k-mbr", |image| {
+        let bytes = build_mbr_sector_image(2048, 4096, 34, 100);
+        std::fs::write(image, bytes).expect("4K MBR 镜像可写");
+    });
+    let before = std::fs::read(&scene.image).expect("镜像可读");
+    let (code, stdout, stderr) = run(&["layout", &scene.image, "--json"], &scene.state);
+    assert_eq!(code, 3, "候选扇区下几何不唯一的 MBR 必须拒绝：{stderr}");
+    assert!(stdout.is_empty(), "拒绝时不得输出部分 JSON：{stdout}");
+    assert!(
+        stderr.contains("--sector-size"),
+        "拒绝应要求显式 --sector-size 或人工检查：{stderr}"
+    );
+    assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
+}
+
+#[test]
+fn layout_reads_a_4k_mbr_with_the_explicit_sector_size() {
+    let scene = custom_scene("explicit-4k-mbr", |image| {
+        let bytes = build_mbr_sector_image(2048, 4096, 34, 100);
+        std::fs::write(image, bytes).expect("4K MBR 镜像可写");
+    });
+    let (code, stdout, stderr) = run(
+        &["layout", &scene.image, "--json", "--sector-size", "4096"],
+        &scene.state,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("\"sector_size\":4096"), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("完整 JSON");
+    assert_eq!(report["partitions"][0]["first_lba"], 34);
+    assert_eq!(report["partitions"][0]["size_bytes"], 100 * 4096);
+
+    let selector = format!("{}:1", scene.image);
+    let (code, _stdout, stderr) = run(&["check", &selector], &scene.state);
+    assert_eq!(code, 3, "无显式扇区的歧义 MBR 必须拒绝：{stderr}");
+    assert!(stderr.contains("--sector-size"), "{stderr}");
+    let (code, stdout, stderr) = run(&["check", &selector, "--sector-size", "4096"], &scene.state);
+    assert_eq!(
+        code, 6,
+        "显式 4096 下几何已确定，检查只按未识别内容拒绝（退出码 6），不再报扇区歧义：stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("check on unknown is not supported")
+            && stderr.contains("filesystem type unrecognized"),
+        "拒绝理由必须是内容未识别而不是扇区几何：{stderr}"
+    );
+    assert!(
+        !stderr.contains("ambiguous across candidate sector sizes")
+            && !stderr.contains("--sector-size"),
+        "显式扇区下不得再给出扇区歧义提示：{stderr}"
     );
 }

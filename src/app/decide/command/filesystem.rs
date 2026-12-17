@@ -22,16 +22,14 @@ pub fn admission(snapshot: &FilesystemSnapshot, command: &str) -> Option<Refusal
             target: snapshot.target.display.clone(),
         });
     }
-    match &snapshot.view {
-        TableView::None => return Some(Refusal::TableMissing),
-        TableView::Damaged { why, .. } => {
-            return Some(Refusal::TableDamaged { why: why.clone() });
-        }
-        TableView::Gpt(_) | TableView::Mbr(_) => {
-            if let Some(why) = snapshot.view.write_blocker() {
-                return Some(Refusal::TableDamaged { why });
-            }
-        }
+    if matches!(snapshot.view, TableView::None) {
+        return Some(Refusal::TableMissing);
+    }
+    if let Some(refusal) = crate::app::decide::admission::table::admit_table_write(
+        &snapshot.view,
+        &crate::app::observe::snapshot::Probe::Known(Vec::new()),
+    ) {
+        return Some(refusal);
     }
     crate::app::decide::admission::usage::admit_usage(
         &snapshot.occupancy,
@@ -68,6 +66,14 @@ pub fn identity(snapshot: &FilesystemSnapshot) -> Result<Fingerprint, Refusal> {
 
 /// 分区覆盖的字节区间；表项几何越界时给出结构化拒绝，不在判定层 panic。
 pub fn region(partition: &PartitionFacts) -> Result<Region, Refusal> {
+    if partition.number != 0 && partition.base_bytes == 0 {
+        return Err(Refusal::GeometryUnknown {
+            why: format!(
+                "partition #{} content range starts at byte 0, which is the table area",
+                partition.number
+            ),
+        });
+    }
     super::super::region_of_span(partition.base_bytes, partition.bytes)
 }
 
@@ -79,16 +85,11 @@ pub fn write_plan(
     stamp: [u8; 32],
 ) -> Result<Plan, Refusal> {
     let geometry = geometry_snapshot(snapshot)?;
+    let sector_size = snapshot.target.sector_size();
     let geometry = if geometry.is_empty() {
-        GeometryExpectation::NotApplicable
+        GeometryExpectation::NotApplicable(sector_size)
     } else {
-        GeometryExpectation::Compare(
-            snapshot
-                .view
-                .sector_size()
-                .unwrap_or(snapshot.target.sector_size),
-            geometry,
-        )
+        GeometryExpectation::Compare(sector_size, geometry)
     };
     Plan::write(
         steps,
@@ -107,7 +108,7 @@ fn write_snapshot(
 ) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
     let regions = crate::app::observe::new::stamp_regions(
         snapshot.target.bytes,
-        snapshot.target.sector_size,
+        snapshot.target.sector_size(),
         &snapshot.view,
     )
     .map_err(|error| Refusal::GeometryUnknown {
@@ -128,6 +129,13 @@ pub fn finish(
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
+    if let Some(program) = super::super::plan::step::missing_step_program_with_carrier(
+        plan.steps(),
+        &snapshot.tools,
+        &snapshot.carrier,
+    ) {
+        return Decision::Refuse(Refusal::ToolMissing { program });
+    }
     let resumed = match super::super::admit_prior_plan(
         &snapshot.prior,
         plan.request_digest(),
@@ -138,7 +146,12 @@ pub fn finish(
         Err(refusal) => return Decision::Refuse(refusal),
     };
     if resumed {
-        plan.mark_resumed_scene();
+        let Some(bytes) = snapshot.record.bytes.as_deref() else {
+            return Decision::Refuse(Refusal::RecordConflict {
+                path: record_path(snapshot),
+            });
+        };
+        plan.mark_resumed_scene(bytes);
     }
     Decision::Execute { plan, note }
 }
@@ -171,7 +184,7 @@ fn geometry_snapshot(snapshot: &FilesystemSnapshot) -> Result<Vec<PartitionGeome
     let Some(partition) = &snapshot.selected else {
         return Ok(Vec::new());
     };
-    let sector = snapshot.target.sector_size;
+    let sector = snapshot.target.sector_size();
     if sector == 0 {
         return Err(Refusal::GeometryUnknown {
             why: "the target reports no logical sector size".to_owned(),
@@ -219,7 +232,15 @@ mod tests {
                 path: "disk.img".into(),
                 bytes: 1 << 20,
                 kind: TargetKind::File,
-                sector_size,
+                geometry: if sector_size == 0 {
+                    crate::app::observe::geometry::GeometryContext::unchecked(0)
+                } else {
+                    crate::app::observe::GeometryContext::fixed(
+                        sector_size,
+                        crate::app::observe::SectorSource::ImageDefault,
+                    )
+                    .expect("测试扇区应合法")
+                },
                 identity: None,
                 is_partition_node: Some(false),
             },
@@ -242,6 +263,7 @@ mod tests {
             partition_usage: None,
             mount: None,
             stamp: [0; 32],
+            carrier: crate::app::observe::CarrierStatus::Absent,
         }
     }
 

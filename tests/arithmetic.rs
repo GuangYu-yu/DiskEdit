@@ -198,6 +198,7 @@ fn every_step_kind() -> Vec<StepKind> {
             start_lba: 0,
             sectors: 1,
             chunk: 1,
+            ntfs_hidden: false,
         },
         StepKind::MovePartition {
             partition: 1,
@@ -350,7 +351,15 @@ fn plan_region_requirement_follows_access_writes_target_bytes() {
                         vec![step]
                     };
                     let result = if matches!(kind, StepKind::RecoverRecords { .. }) {
-                        Plan::recover_write(steps, identity)
+                        Plan::recover_write(
+                            steps,
+                            identity,
+                            diskedit::app::decide::RecordBinding::new(
+                                identity.inner(),
+                                b"record",
+                                Vec::new(),
+                            ),
+                        )
                     } else {
                         Plan::write(steps, identity, support::write_context::for_stamp([0; 32]))
                     };

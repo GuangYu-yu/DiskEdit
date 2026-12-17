@@ -4,7 +4,7 @@
 //! 等显式结论不属于这里检查的 trait 默认体。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use syn::{Item, ItemTrait, TraitItem};
 
@@ -131,6 +131,270 @@ fn role_trait<'a>(file: &'a syn::File, name: &str) -> &'a ItemTrait {
             (trait_item.ident == name).then_some(trait_item)
         })
         .unwrap_or_else(|| panic!("缺少角色 trait {name}"))
+}
+
+#[test]
+fn unsupported_platform_stubs_fail_closed_instead_of_defaulting_to_success() {
+    use diskedit::platform::{
+        HostEnvironment, MountControl, Occupancy, OccupancyProbe, OccupancyRequest, PlatformError,
+        RecordEntry, RecordStore, TargetIo, TargetKind, ToolOutcome, ToolRunner,
+        UnsupportedPlatform,
+    };
+
+    let platform = UnsupportedPlatform;
+    assert!(platform.occupancy(Path::new("x")).is_err());
+    assert!(platform.occupancy_for_lvm(Path::new("x")).is_err());
+    assert!(
+        platform
+            .occupancy_attached_to(Path::new("x"), &StubHandle, OccupancyRequest::Target)
+            .is_err()
+    );
+    assert!(platform.minimum_content_bytes(Path::new("x")).is_err());
+    assert!(platform.content_occupancy_at(Path::new("x"), 0).is_err());
+    assert!(platform.mount_facts(Path::new("x")).is_err());
+    assert!(
+        platform
+            .verify_online_mount_device(
+                &diskedit::platform::MountFacts::Mounted {
+                    mount_point: PathBuf::from("/mnt"),
+                    device: PathBuf::from("/dev/sda1"),
+                    disk: PathBuf::from("/dev/sda"),
+                    partition: 1,
+                },
+                Some(1)
+            )
+            .is_err()
+    );
+    assert!(platform.partition_mount(Path::new("x"), 1).is_err());
+    assert!(platform.swap_active(Path::new("x"), 1).is_err());
+    assert!(
+        platform
+            .resize_partition_live(
+                Path::new("x"),
+                1,
+                0,
+                0,
+                diskedit_core::fingerprint::Fingerprint::strong([0; 32])
+            )
+            .is_err()
+    );
+    assert!(platform.kernel_partition(Path::new("x"), 1).is_err());
+    assert!(platform.kernel_partitions(Path::new("x")).is_err());
+    assert!(platform.bind_loop(Path::new("x"), 0, 0).is_err());
+    assert!(
+        platform
+            .verify_loop_binding(
+                &diskedit::platform::LoopBinding::new(PathBuf::from("/dev/loop0")),
+                Path::new("x"),
+                diskedit_core::fingerprint::Fingerprint::strong([0; 32]),
+                0,
+                0
+            )
+            .is_err()
+    );
+    assert!(
+        platform
+            .open_verified_partition(Path::new("x"), Some(1), 1, 0, 0)
+            .is_err()
+    );
+    assert!(platform.partition_device(Path::new("x"), 1).is_err());
+    assert!(
+        !platform.tool_available(diskedit_core::fs::Program::from_kind(
+            diskedit_core::fs::ProgramKind::E2fsck
+        ))
+    );
+    assert!(
+        platform
+            .run(
+                diskedit_core::fs::Program::from_kind(diskedit_core::fs::ProgramKind::E2fsck),
+                &[],
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
+    );
+    assert!(platform.entropy(1).is_err());
+    assert!(platform.open_target(Path::new("x")).is_err());
+    assert!(platform.open_target_read_only(Path::new("x")).is_err());
+    assert!(platform.open_target_direct(Path::new("x")).is_err());
+    assert_eq!(platform.path_kind(Path::new("x")), TargetKind::Other);
+    assert!(platform.partition_node_probe(Path::new("x")).is_err());
+    assert!(platform.identity(Path::new("x")).is_err());
+    assert!(matches!(
+        platform.compare_devices(Path::new("x"), Path::new("y")),
+        diskedit::platform::DeviceMatch::Unknown(_)
+    ));
+    assert_eq!(platform.state_root(), None);
+    assert!(!platform.is_directory(Path::new("x")));
+    assert!(platform.list_record_entries(Path::new("x"), "r").is_err());
+    assert!(matches!(
+        platform.read_record(Path::new("x")),
+        Err(PlatformError::NotSupported(_))
+    ));
+    assert!(platform.write_record(Path::new("x"), b"x").is_err());
+    assert!(platform.remove_record(Path::new("x")).is_err());
+    assert!(
+        platform
+            .rename_record(Path::new("x"), Path::new("y"))
+            .is_err()
+    );
+    assert!(platform.lock_state(Path::new("x")).is_err());
+    assert!(!platform.filesystem_ready(Path::new("x")));
+    assert!(platform.create_directory_all(Path::new("x")).is_err());
+    assert!(platform.remove_directory(Path::new("x")).is_err());
+    assert!(platform.remove_directory_tree(Path::new("x")).is_err());
+    assert!(platform.temporary_directory("tag").is_err());
+    assert!(platform.carrier().expect("载体可选").is_none());
+    let _ = (
+        RecordEntry::Absent,
+        Occupancy::Idle,
+        ToolOutcome::Succeeded,
+        TargetKind::File,
+    );
+}
+
+struct StubHandle;
+
+impl diskedit::platform::TargetHandle for StubHandle {
+    fn path(&self) -> &Path {
+        Path::new("x")
+    }
+    fn len(&self) -> u64 {
+        0
+    }
+    fn kind(&self) -> diskedit::platform::TargetKind {
+        diskedit::platform::TargetKind::Other
+    }
+    fn sector_size(&self) -> Option<u64> {
+        None
+    }
+    fn raw_fd(&self) -> Option<i32> {
+        None
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> diskedit::platform::PlatformResult<usize> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "no handle",
+        ))
+    }
+    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> diskedit::platform::PlatformResult<usize> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "no handle",
+        ))
+    }
+    fn barrier(&mut self) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "no handle",
+        ))
+    }
+    fn refresh_partitions(&mut self) -> diskedit::platform::PlatformResult<()> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "no handle",
+        ))
+    }
+}
+
+#[test]
+fn platform_stub_sources_have_no_success_or_idle_defaults() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform");
+    let unsupported = std::fs::read_to_string(root.join("mod.rs")).expect("读取 platform/mod.rs");
+    let windows =
+        std::fs::read_to_string(root.join("windows/mod.rs")).expect("读取 windows/mod.rs");
+    for (name, source) in [("unsupported macro", &unsupported), ("windows", &windows)] {
+        for method in [
+            "fn occupancy(",
+            "fn occupancy_attached_to(",
+            "fn minimum_content_bytes(",
+            "fn content_occupancy_at(",
+            "fn verify_online_mount_device(",
+            "fn mount_facts(",
+            "fn partition_mount(",
+            "fn swap_active(",
+            "fn resize_partition_live(",
+            "fn kernel_partition(",
+            "fn kernel_partitions(",
+            "fn bind_loop(",
+            "fn verify_loop_binding(",
+            "fn open_verified_partition(",
+            "fn partition_device(",
+            "fn open_target(",
+            "fn open_target_read_only(",
+            "fn identity(",
+            "fn list_record_entries(",
+            "fn read_record(",
+            "fn write_record(",
+            "fn remove_record(",
+            "fn rename_record(",
+            "fn lock_state(",
+        ] {
+            let bodies = method_bodies(source, method);
+
+            assert!(
+                !bodies.is_empty(),
+                "{name} 的 {method} 必须存在，扫描器不能匹配零项"
+            );
+            for body in bodies {
+                for forbidden in ["Ok(())", "Ok(None)", "Ok(true)", "Occupancy::Idle"] {
+                    assert!(
+                        !body.contains(forbidden),
+                        "{name} 的 {method} 不得以 {forbidden} 作为默认成功/空闲结论"
+                    );
+                }
+            }
+        }
+    }
+    // 合成反例必须被同一判据发现，防止扫描器只匹配零项。
+    let synthetic = "            fn verify_online_mount_device(\n                &self,\n            ) -> PlatformResult<()> {\n                Ok(())\n            }\n";
+    let bodies = method_bodies(synthetic, "fn verify_online_mount_device(");
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("Ok(())"));
+}
+
+fn method_bodies<'a>(source: &'a str, method: &str) -> Vec<&'a str> {
+    let mut bodies = Vec::new();
+    let mut cursor = source;
+    while let Some(position) = cursor.find(method) {
+        let line_start = cursor[..position].rfind('\n').map_or(0, |index| index + 1);
+        let indent = &cursor[line_start..position];
+        let rest = &cursor[position..];
+        let closing = format!("\n{indent}}}");
+        let end = rest
+            .find(&closing)
+            .unwrap_or_else(|| panic!("{method} 缺少同级闭合花括号"));
+        bodies.push(&rest[..end]);
+        cursor = &rest[method.len()..];
+    }
+    bodies
+}
+
+#[test]
+fn windows_record_operations_reject_reparse_points_before_acting() {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/windows/record.rs"),
+    )
+    .expect("读取 windows/record.rs");
+    for (method, guard) in [
+        ("pub fn read(", "is_plain_file"),
+        ("pub fn write(", "is_plain_file"),
+        ("pub fn remove(", "reject_reparse_point"),
+        ("pub fn rename(", "reject_reparse_point"),
+        ("pub fn lock(", "reject_reparse_point"),
+    ] {
+        let bodies = method_bodies(&source, method);
+        assert!(!bodies.is_empty(), "{method} 必须存在");
+        assert!(
+            bodies.iter().all(|body| body.contains(guard)),
+            "{method} 必须在操作前拒绝重解析点"
+        );
+    }
+    let lock_bodies = method_bodies(&source, "pub fn lock(");
+    assert!(lock_bodies[0].contains("OPEN_REPARSE_POINT_ITSELF"));
+    assert!(source.contains("FILE_ATTRIBUTE_REPARSE_POINT"));
+    let walk_bodies = method_bodies(&source, "fn walk(");
+    assert!(walk_bodies[0].contains("is_reparse_point"));
+    // 合成反例：缺少检查的函数体不能被扫描器接受为通过。
+    let synthetic = "    pub fn lock(\n        path: &Path,\n    ) -> PlatformResult<File> {\n        OpenOptions::new().open(path)\n    }\n";
+    let bodies = method_bodies(synthetic, "pub fn lock(");
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("reject_reparse_point"));
 }
 
 #[test]

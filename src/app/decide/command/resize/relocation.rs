@@ -9,20 +9,30 @@ use super::super::super::plan::step::{
     Displacement, Step, StepKind, lba_bytes, span_bytes, span_sectors,
 };
 
-/// 搬移天花板里的盘尾余量：右侧最远占用分区末端到 last usable 的距离；右侧无占用
-/// 时余量即 last usable。
+/// `--allow-move` 扩容时单个分区能到达的最大合法终点。
 ///
-/// 占用末端不越过 last usable：该核对由 `last_usable()` 完成。
-pub(super) fn relocation_tail(used: &[(u64, u64)], old_end: u64, last_usable: u64) -> u64 {
-    let Some(max_end) = used
+/// 右侧无遮挡时上限就是 `last_usable`，不能把“空隙”和“盘尾余量”当成两份独立
+/// 空间相加。存在遮挡时，可扩量是到最近遮挡分区的空隙加上遮挡整体右移后的盘尾
+/// 余量：`free + (last_usable - max_end)`，其中 `max_end` 是右侧最远占用末端。
+pub(super) fn relocation_grow_ceiling(
+    used: &[(u64, u64)],
+    old_end: u64,
+    last_usable: u64,
+) -> Option<u64> {
+    if old_end >= last_usable {
+        return Some(old_end);
+    }
+    let blockers: Vec<&(u64, u64)> = used.iter().filter(|(start, _)| *start > old_end).collect();
+    if blockers.is_empty() {
+        return Some(last_usable);
+    }
+    let free = blockers
         .iter()
-        .map(|&(_, end)| end)
-        .filter(|&end| end > old_end)
-        .max()
-    else {
-        return last_usable;
-    };
-    last_usable - max_end
+        .map(|(start, _)| start - old_end - 1)
+        .min()?;
+    let max_end = blockers.iter().map(|(_, end)| *end).max()?;
+    let tail = last_usable.checked_sub(max_end)?;
+    old_end.checked_add(free)?.checked_add(tail)
 }
 
 pub(super) struct Relocation {
@@ -139,11 +149,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relocation_tail_covers_tail_gap_and_empty_right() {
-        // 末端落在 last usable 之内：余量即 last usable 与最远占用末端之差。
-        assert_eq!(relocation_tail(&[(2048u64, 4096u64)], 1024, 5000), 904);
-        // 右侧无占用：盘尾余量即 last usable。
-        assert_eq!(relocation_tail(&[], 1024, 5000), 5000);
+    fn relocation_grow_ceiling_handles_free_right_and_one_blocker() {
+        // 右侧无遮挡：终点就是 last usable，不重复累加空隙与盘尾余量。
+        assert_eq!(
+            relocation_grow_ceiling(&[(100u64, 199u64)], 199, 1000),
+            Some(1000)
+        );
+        assert_eq!(relocation_grow_ceiling(&[], 199, 1000), Some(1000));
+        // 一个遮挡：空隙 100 + 右移后盘尾余量 601，终点 199 + 100 + 601 = 900。
+        assert_eq!(
+            relocation_grow_ceiling(&[(100u64, 199u64), (300, 399)], 199, 1000),
+            Some(900)
+        );
+        // 已到 last usable 或越界起点时没有额外可扩空间。
+        assert_eq!(
+            relocation_grow_ceiling(&[(100u64, 199u64)], 199, 199),
+            Some(199)
+        );
     }
 
     #[test]

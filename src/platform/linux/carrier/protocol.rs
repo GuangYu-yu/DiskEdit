@@ -18,6 +18,8 @@ use crate::platform::{OnlineReport, PlatformError, PlatformResult};
 pub const VERSION: u64 = 1;
 /// 一行帧的上限。
 pub const MAX_FRAME: usize = 1 << 20;
+/// 错误文案里保留的 guest 文本长度上限；超出部分截断，避免把大帧复制进日志。
+const MAX_LOG_FIELD: usize = 2048;
 
 /// 宿主与 QEMU 之间的协议管道（子进程的 stdin/stdout），不是来宾磁盘。
 ///
@@ -25,18 +27,57 @@ pub const MAX_FRAME: usize = 1 << 20;
 /// 某个磁盘的 I/O 错误。
 pub(super) const CHANNEL: &str = "<qemu protocol channel>";
 
-/// 写出一帧并立即刷新。
+/// 把来宾提供的文本净化成单行可打印片段，避免控制字符、换行和超长内容进入
+/// 宿主日志、终端或记录文案。
+pub fn sanitize_for_log(text: &str) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in text.chars() {
+        if out.len() >= MAX_LOG_FIELD {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if other.is_control() => {
+                out.push_str(&format!("\\u{{{:x}}}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    if truncated {
+        out.push_str("... (truncated)");
+    }
+    out
+}
+
+fn encode_frame(frame: &Value) -> std::io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(frame)
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_FRAME {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "a carrier frame exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// 写出一帧并立即刷新；超过 [`MAX_FRAME`] 的帧在写任何字节之前拒绝。
 pub fn emit(out: &mut impl Write, frame: &Value) -> std::io::Result<()> {
-    serde_json::to_writer(&mut *out, frame)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-    out.write_all(b"\n")?;
+    let bytes = encode_frame(frame)?;
+    out.write_all(&bytes)?;
     out.flush()
 }
 
-/// 有界行读取：只接受以 `{` 开头且版本相符的帧。
+/// 有界行读取：只接受以换行结束、以 `{` 开头且版本相符的完整帧。
 ///
 /// 读取本身就按 [`MAX_FRAME`] 截断：对端一直不换行时，缓冲最多增长到上限
-/// 再多一个字节，随后按超限拒绝，而不是先把整条流读进内存再判断。
+/// 再多一个字节，随后按超限拒绝，而不是先把整条流读进内存再判断。流在换行
+/// 之前结束按截断帧拒绝，不把半帧当作完整消息。
 pub fn read_frame(reader: &mut impl BufRead) -> PlatformResult<Value> {
     let mut line = Vec::new();
     let mut limited = reader.take(MAX_FRAME as u64 + 1);
@@ -54,7 +95,7 @@ pub fn read_frame(reader: &mut impl BufRead) -> PlatformResult<Value> {
     parse_frame(line)
 }
 
-/// 有界帧读取：与 [`read_frame`] 共用同一套解析，但每次等待都受 `timeout` 约束。
+/// 有界帧读取：与 [`read_frame`] 共用同一套解析，但整次等待受 `timeout` 约束。
 ///
 /// `fd` 必须是 `reader` 底层的同一个描述符且已置为非阻塞；缓冲为空时
 /// `fill_buf` 返回 `WouldBlock`，这里用 `poll` 等到截止时间再重试。
@@ -64,10 +105,27 @@ pub fn read_frame_within(
     timeout: Duration,
 ) -> PlatformResult<Value> {
     let deadline = Instant::now() + timeout;
+    read_frame_until_with(reader, fd, deadline, Some(timeout))
+}
+
+/// 在绝对截止时间前读一帧；调用方持有的总 deadline 不会因单帧到达而重置。
+pub fn read_frame_until(
+    reader: &mut impl BufRead,
+    fd: RawFd,
+    deadline: Instant,
+) -> PlatformResult<Value> {
+    read_frame_until_with(reader, fd, deadline, None)
+}
+
+fn read_frame_until_with(
+    reader: &mut impl BufRead,
+    fd: RawFd,
+    deadline: Instant,
+    timeout: Option<Duration>,
+) -> PlatformResult<Value> {
     let mut line = Vec::new();
     loop {
         match reader.fill_buf() {
-            // `fill_buf` 在流末尾返回空切片：整条流结束才报关闭，行中结束按已有内容解析。
             Ok([]) => {
                 if line.is_empty() {
                     return Err(PlatformError::io(
@@ -78,7 +136,9 @@ pub fn read_frame_within(
                         ),
                     ));
                 }
-                break;
+                return Err(PlatformError::parse(
+                    "a carrier frame is truncated: the stream ended before a newline",
+                ));
             }
             Ok(buffer) => {
                 let used = buffer
@@ -115,9 +175,7 @@ pub fn emit_within(
     frame: &Value,
     timeout: Duration,
 ) -> std::io::Result<()> {
-    let mut bytes = serde_json::to_vec(frame)
-        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
-    bytes.push(b'\n');
+    let bytes = encode_frame(frame)?;
     write_all_within(out, fd, &bytes, timeout).map_err(|error| {
         if error.kind() == ErrorKind::TimedOut {
             std::io::Error::new(
@@ -134,22 +192,36 @@ pub fn emit_within(
 }
 
 fn parse_frame(line: Vec<u8>) -> PlatformResult<Value> {
-    let text = String::from_utf8(line)
+    if line.last() != Some(&b'\n') {
+        return Err(PlatformError::parse(
+            "a carrier frame is truncated: no trailing newline",
+        ));
+    }
+    let text = String::from_utf8(line[..line.len() - 1].to_vec())
         .map_err(|_| PlatformError::parse("a carrier frame is not valid UTF-8"))?;
-    let text = text.trim();
+    if text.contains(['\n', '\r']) {
+        return Err(PlatformError::parse(
+            "a carrier frame contains an embedded line break",
+        ));
+    }
     if !text.starts_with('{') {
         return Err(PlatformError::parse(format!(
-            "the carrier sent a non-frame line: {text}"
+            "the carrier sent a non-frame line: {}",
+            sanitize_for_log(&text)
         )));
     }
-    let value: Value = serde_json::from_str(text)
+    let value: Value = serde_json::from_str(&text)
         .map_err(|error| PlatformError::parse(format!("a carrier frame is not JSON: {error}")))?;
     if value.get("v").and_then(Value::as_u64) != Some(VERSION) {
         return Err(PlatformError::parse(
             "a carrier frame declares an unsupported protocol version",
         ));
     }
-    if value.get("type").and_then(Value::as_str).is_none() {
+    if value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
         return Err(PlatformError::parse("a carrier frame has no type"));
     }
     Ok(value)
@@ -220,14 +292,15 @@ fn wait_for(fd: RawFd, events: libc::c_short, deadline: Instant) -> std::io::Res
 }
 
 /// 读等待失败：把超时化成明确文案的 I/O 失败，不伪造成协议解析错。
-fn wait_error(error: std::io::Error, timeout: Duration) -> PlatformError {
+fn wait_error(error: std::io::Error, timeout: Option<Duration>) -> PlatformError {
     if error.kind() == ErrorKind::TimedOut {
+        let message = match timeout {
+            Some(timeout) => format!("no carrier frame within {} ms", timeout.as_millis()),
+            None => "no carrier frame before the session deadline".to_owned(),
+        };
         PlatformError::io(
             Path::new(CHANNEL),
-            std::io::Error::new(
-                ErrorKind::TimedOut,
-                format!("no carrier frame within {} ms", timeout.as_millis()),
-            ),
+            std::io::Error::new(ErrorKind::TimedOut, message),
         )
     } else {
         PlatformError::io(Path::new(CHANNEL), error)
@@ -249,7 +322,13 @@ pub fn hello(token: &str, binary_version: &str, disk_size: u64, sector_size: u64
     })
 }
 
-pub fn ready(binary_version: &str, disk_size: u64, sector_size: u64, sid: &str) -> Value {
+pub fn ready(
+    binary_version: &str,
+    disk_size: u64,
+    sector_size: u64,
+    sid: &str,
+    worker_sha256: &[u8; 32],
+) -> Value {
     json!({
         "v": VERSION,
         "type": "ready",
@@ -257,6 +336,7 @@ pub fn ready(binary_version: &str, disk_size: u64, sector_size: u64, sid: &str) 
         "disk_size": disk_size,
         "sector_size": sector_size,
         "sid": sid,
+        "worker_sha256": hex_encode(worker_sha256),
     })
 }
 
@@ -414,29 +494,41 @@ pub fn decode_result(frame: &Value, id: u64, sid: &str) -> PlatformResult<Reply>
     }
     match frame.get("outcome").and_then(Value::as_str) {
         Some("applied") => {
-            // 两个几何字段必须出现；值可以是 null（该家族没有几何回读），但缺键意味着
-            // 回执不是本协议写出的，按协议错误拒绝而不是补默认值。
-            let blocks = frame.get("blocks").ok_or_else(|| {
-                PlatformError::parse("an applied carrier result has no blocks field")
-            })?;
-            let block_size = frame.get("block_size").ok_or_else(|| {
-                PlatformError::parse("an applied carrier result has no block_size field")
-            })?;
-            Ok(Reply::Applied(OnlineReport {
-                blocks: blocks.as_u64(),
-                block_size: block_size.as_u64(),
-            }))
+            // 两个几何字段必须出现；值可以是 null（该家族没有几何回读），但缺键、
+            // 非整数或负数意味着回执不是本协议写出的，按协议错误拒绝而不是补默认值。
+            let blocks = geometry_field(frame, "blocks")?;
+            let block_size = geometry_field(frame, "block_size")?;
+            Ok(Reply::Applied(OnlineReport { blocks, block_size }))
         }
         Some("failed") => {
             let cause = frame
                 .get("cause")
                 .and_then(Value::as_str)
                 .ok_or_else(|| PlatformError::parse("a failed carrier result has no cause"))?;
-            Ok(Reply::Failed(cause.to_owned()))
+            Ok(Reply::Failed(sanitize_for_log(cause)))
         }
         _ => Err(PlatformError::parse(
             "the carrier result declares no known outcome",
         )),
+    }
+}
+
+fn geometry_field(frame: &Value, name: &str) -> PlatformResult<Option<u64>> {
+    let value = frame.get(name).ok_or_else(|| {
+        PlatformError::parse(format!("an applied carrier result has no {name} field"))
+    })?;
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(number) => number.as_u64().map(Some).ok_or_else(|| {
+            PlatformError::parse(format!(
+                "an applied carrier result has a non-unsigned {name} field"
+            ))
+        }),
+        Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
+            Err(PlatformError::parse(format!(
+                "an applied carrier result has a non-numeric {name} field"
+            )))
+        }
     }
 }
 
@@ -481,6 +573,111 @@ pub fn decode_request(frame: &Value, sid: &str) -> PlatformResult<GrowRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_without_a_trailing_newline_is_refused_as_truncated() {
+        let mut stream = std::io::Cursor::new(br#"{"v":1,"type":"ready"}"#.to_vec());
+        let error = read_frame(&mut stream).expect_err("缺少换行的帧必须按截断拒绝");
+        assert!(
+            error.to_string().contains("newline") || error.to_string().contains("truncated"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_ends_before_the_newline_is_a_protocol_error() {
+        let mut stream = std::io::Cursor::new(br#"{"v":1,"type":"ready"}"#.to_vec());
+        let error = read_frame_within(&mut stream, 0, Duration::from_millis(10))
+            .expect_err("EOF 前缺少换行的半帧必须拒绝");
+        assert!(
+            error.to_string().contains("newline") || error.to_string().contains("truncated"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn emitting_a_frame_over_the_limit_is_refused_without_writing() {
+        let frame = json!({
+            "v": VERSION,
+            "type": "noise",
+            "pad": "x".repeat(MAX_FRAME),
+        });
+        let mut out = Vec::new();
+        let error = emit(&mut out, &frame).expect_err("超限帧不得写出");
+        assert!(error.to_string().contains("size limit"), "{error}");
+        assert!(out.is_empty(), "超限帧不得写入任何字节");
+    }
+
+    #[test]
+    fn emitting_an_over_limit_frame_within_a_deadline_writes_nothing() {
+        let frame = json!({
+            "v": VERSION,
+            "type": "noise",
+            "pad": "x".repeat(MAX_FRAME),
+        });
+        let mut out = Vec::new();
+        let error = emit_within(&mut out, 0, &frame, Duration::from_millis(10))
+            .expect_err("超限帧不得写出");
+        assert!(error.to_string().contains("size limit"), "{error}");
+        assert!(out.is_empty(), "超限帧不得写入任何字节");
+    }
+
+    #[test]
+    fn a_wrong_type_geometry_field_is_a_protocol_error() {
+        let mut frame = result(
+            3,
+            "sid",
+            &Reply::Applied(OnlineReport {
+                blocks: Some(65536),
+                block_size: Some(1024),
+            }),
+        );
+        frame["blocks"] = json!("65536");
+        assert!(
+            decode_result(&frame, 3, "sid").is_err(),
+            "非 null 非整数几何字段必须按协议错误拒绝"
+        );
+        frame["blocks"] = Value::Null;
+        frame["block_size"] = json!(1024);
+        assert!(
+            decode_result(&frame, 3, "sid").is_ok(),
+            "单侧 null 由上层拒绝"
+        );
+    }
+
+    #[test]
+    fn a_non_frame_line_does_not_inject_control_characters_into_errors() {
+        let mut stream = std::io::Cursor::new(b"\x1b[2Jforged\n".to_vec());
+        let error = read_frame(&mut stream).expect_err("非帧行必须拒绝");
+        let text = error.to_string();
+        assert!(
+            !text.contains('\x1b'),
+            "错误文案包含未净化的控制字符: {text:?}"
+        );
+        assert!(!text.contains('\n'), "错误文案包含原始换行: {text:?}");
+    }
+
+    #[test]
+    fn a_guest_m_supplied_cause_is_sanitized_before_host_output() {
+        let frame = result(
+            1,
+            "sid",
+            &Reply::Failed("boom\nforged line\x1b[31m".to_owned()),
+        );
+        let reply = decode_result(&frame, 1, "sid").expect("failed 帧应可解");
+        let Reply::Failed(cause) = reply else {
+            panic!("应解成 Failed");
+        };
+        assert!(!cause.contains('\n'), "guest 原因不得含换行: {cause:?}");
+        assert!(
+            !cause.contains('\x1b'),
+            "guest 原因不得含控制字符: {cause:?}"
+        );
+        assert!(
+            cause.contains("boom") && cause.contains("forged line"),
+            "{cause:?}"
+        );
+    }
 
     #[test]
     fn a_frame_without_a_newline_is_read_up_to_the_limit_only() {

@@ -22,6 +22,25 @@ pub mod write;
 
 pub use state::{ExecutionState, StateMachine, TransitionError};
 pub use token::Recorded;
+
+/// 记录恢复动作的显式结果；CLI 文案与退出码按此枚举穷举映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryResult {
+    /// 已按记录原像回滚并清理记录。
+    RolledBack,
+    /// 已把记录里的表区写后字节向前补齐并清理记录。
+    Replayed,
+    /// 记录已归档为 `record.<N>.abandoned`，目标字节保持原样。
+    Released { discard_replay: bool },
+    /// 记录对应的操作早已提交，本次只删除记录文件。
+    AlreadyCommitted,
+    /// 确认之后锁内找不到记录，未执行任何动作。
+    Absent,
+    /// 锁内记录与确认时不同，拒绝在新记录上执行。
+    Changed,
+    /// 动作未完成，需要按记录恢复。
+    NeedsRecovery,
+}
 pub(crate) use write::TargetDurable;
 pub use write::WriteChannel;
 
@@ -107,12 +126,61 @@ pub(crate) fn at_most_one_step(
 }
 
 /// 不写目标字节的记录清理：声明身份仍可按受控记录目录核对。
+///
+/// 只有平台明确报告“不支持身份读取”时才允许声明名走无实体的匹配；其它读取或
+/// 探针错误一律上行，不折成 `None` 去放行声明身份。
 pub(crate) fn identity_still_matches<P: crate::platform::TargetIo + ?Sized>(
     platform: &P,
     target: &std::path::Path,
     planned: diskedit_core::fingerprint::Fingerprint,
-) -> bool {
-    planned.accepts(platform.identity(target).ok())
+) -> Result<bool, ExecError> {
+    match platform.identity(target) {
+        Ok(observed) => Ok(planned.accepts(Some(observed))),
+        Err(PlatformError::NotSupported(_)) => Ok(planned.accepts(None)),
+        Err(error) => Err(ExecError::Platform(error)),
+    }
+}
+
+/// 同一实际目标上的执行互斥锁：按目标自身可证明的设备事实身份或“未识别目标”
+/// 共用键；用户声明的名字不是设备事实，不参与独立键。持锁后再探一次实际身份，
+/// 确认锁仍对应当前对象。
+pub(crate) fn acquire_target_lock(
+    platform: &dyn Platform,
+    target: &Path,
+) -> Result<Box<dyn crate::platform::StateLock>, PlatformError> {
+    let key = target_lock_key(platform, target)?;
+    let root = platform
+        .state_root()
+        .ok_or_else(|| PlatformError::not_supported("the host has no state directory"))?;
+    let directory = root.join("locks");
+    platform.create_directory_all(&directory)?;
+    let lock = platform.lock_state(&directory.join(format!("{key}.lock")))?;
+    let rechecked = target_lock_key(platform, target)?;
+    if rechecked != key {
+        return Err(PlatformError::Io {
+            path: target.display().to_string(),
+            message: "the target identity changed while acquiring the target lock".to_owned(),
+            kind: std::io::ErrorKind::Other,
+        });
+    }
+    Ok(lock)
+}
+
+fn target_lock_key(
+    platform: &dyn crate::platform::TargetIo,
+    target: &Path,
+) -> Result<String, PlatformError> {
+    match platform.identity(target) {
+        Ok(observed) if observed.try_strong().is_some() => {
+            let mut key = String::with_capacity(64);
+            for byte in observed.bytes() {
+                key.push_str(&format!("{byte:02x}"));
+            }
+            Ok(key)
+        }
+        Ok(_) | Err(PlatformError::NotSupported(_)) => Ok("unidentified-target".to_owned()),
+        Err(error) => Err(error),
+    }
 }
 
 /// 执行期错误；报告层按变体给出退出码。
@@ -122,6 +190,10 @@ pub enum ExecError {
     Platform(PlatformError),
     /// 记录不可用或不匹配。
     Record(String),
+    /// 锁内重读的记录与确认时绑定的记录不同。
+    RecordChanged(String),
+    /// 确认时没有记录，锁内却出现了另一份待处理记录。
+    RecordConcurrent(String),
     /// 表已到达授权几何，但内核分区视图尚未同步；内容工具不得启动。
     KernelUnsynced(String),
     /// 目标身份在持锁后发生变化。
@@ -156,6 +228,8 @@ impl ExecError {
             Self::WithContext { primary, .. } => primary.may_have_written(),
             Self::Platform(_)
             | Self::Record(_)
+            | Self::RecordChanged(_)
+            | Self::RecordConcurrent(_)
             | Self::KernelUnsynced(_)
             | Self::IdentityChanged(_)
             | Self::Unsupported(_)
@@ -180,6 +254,8 @@ impl std::fmt::Display for ExecError {
         match self {
             Self::Platform(error) => write!(f, "{error}"),
             Self::Record(why)
+            | Self::RecordChanged(why)
+            | Self::RecordConcurrent(why)
             | Self::KernelUnsynced(why)
             | Self::IdentityChanged(why)
             | Self::Unsupported(why)
@@ -253,14 +329,14 @@ fn classify(error: &ExecError) -> FailureKind {
     match error {
         ExecError::Unsupported(_) => FailureKind::Unsupported,
         ExecError::Record(_)
+        | ExecError::RecordChanged(_)
         | ExecError::KernelUnsynced(_)
         | ExecError::IdentityChanged(_)
         | ExecError::InvalidPlan(_)
         | ExecError::Occupied(_)
         | ExecError::UsageUnknown(_) => FailureKind::Refused,
-        ExecError::Platform(PlatformError::RecordStateUncertain { .. }) => {
-            FailureKind::NeedsRecovery
-        }
+        ExecError::Platform(PlatformError::RecordStateUncertain { .. })
+        | ExecError::RecordConcurrent(_) => FailureKind::NeedsRecovery,
         ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
         ExecError::WriteUncertain(_) => FailureKind::NeedsRecovery,
         ExecError::WithContext { primary, .. } => classify(primary),
@@ -276,6 +352,7 @@ pub struct Outcome {
     state: ExecutionState,
     failure: Option<FailureKind>,
     reason: Option<String>,
+    recovery: Option<RecoveryResult>,
 }
 
 impl Outcome {
@@ -284,7 +361,13 @@ impl Outcome {
             state,
             failure,
             reason,
+            recovery: None,
         }
+    }
+
+    fn with_recovery(mut self, result: RecoveryResult) -> Self {
+        self.recovery = Some(result);
+        self
     }
 
     /// 退出码映射的测试可以构造状态组合；生产入口只能使用下方的具名构造器。
@@ -331,7 +414,53 @@ impl Outcome {
 
     /// 目标写入已按记录原像回滚。
     pub fn rolled_back() -> Self {
-        Self::new(ExecutionState::RolledBack, None, None)
+        Self::new(ExecutionState::RolledBack, None, None).with_recovery(RecoveryResult::RolledBack)
+    }
+
+    /// 记录里的表区写后字节已向前补齐并清理记录。
+    pub fn replayed() -> Self {
+        Self::new(ExecutionState::Committed, None, None).with_recovery(RecoveryResult::Replayed)
+    }
+
+    /// 记录已归档，目标字节未改。
+    pub fn released(discard_replay: bool) -> Self {
+        Self::new(ExecutionState::Committed, None, None)
+            .with_recovery(RecoveryResult::Released { discard_replay })
+    }
+
+    /// 记录对应的操作早已提交，本次只删除了记录。
+    pub fn already_committed() -> Self {
+        Self::new(ExecutionState::Committed, None, None)
+            .with_recovery(RecoveryResult::AlreadyCommitted)
+    }
+
+    /// 确认之后记录已消失，动作未执行。
+    pub fn recovery_absent(reason: impl Into<String>) -> Self {
+        Self::new(
+            ExecutionState::Unwritten,
+            Some(FailureKind::Refused),
+            Some(reason.into()),
+        )
+        .with_recovery(RecoveryResult::Absent)
+    }
+
+    /// 记录与确认时不同，动作未执行。
+    pub fn recovery_changed(reason: impl Into<String>) -> Self {
+        Self::new(
+            ExecutionState::Unwritten,
+            Some(FailureKind::Refused),
+            Some(reason.into()),
+        )
+        .with_recovery(RecoveryResult::Changed)
+    }
+
+    /// 恢复动作失败且可能留有未完成的盘面或记录。
+    pub fn recovery_needs_recovery(reason: impl Into<String>) -> Self {
+        Self::needs_recovery(reason).with_recovery(RecoveryResult::NeedsRecovery)
+    }
+
+    pub fn recovery(&self) -> Option<RecoveryResult> {
+        self.recovery
     }
 
     pub fn state(&self) -> ExecutionState {
@@ -379,6 +508,75 @@ mod tests {
     }
 
     #[test]
+    fn target_lock_is_keyed_by_actual_identity_not_by_path_or_declared_name() {
+        let platform = crate::platform::testing::FakePlatform {
+            identity: Some(diskedit_core::fingerprint::Fingerprint::strong([0x44; 32])),
+            ..Default::default()
+        };
+        let first = acquire_target_lock(&platform, Path::new("/dev/alias-one")).expect("取锁");
+        let second = acquire_target_lock(&platform, Path::new("/dev/alias-two")).expect("取锁");
+        drop((first, second));
+        let paths = platform.lock_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0], paths[1],
+            "同一实际目标的不同路径/别名必须共用目标锁"
+        );
+        assert!(paths[0].starts_with("/state/locks"));
+
+        let other = crate::platform::testing::FakePlatform {
+            identity: Some(diskedit_core::fingerprint::Fingerprint::strong([0x45; 32])),
+            ..Default::default()
+        };
+        let _lock = acquire_target_lock(&other, Path::new("/dev/alias-one")).expect("取锁");
+        let other_path = other.lock_paths.lock().unwrap()[0].clone();
+        assert_ne!(paths[0], other_path, "不同实际目标不应共用目标锁");
+    }
+
+    #[test]
+    fn declared_identities_share_the_unidentified_lock_key() {
+        for (name, other) in [("lab-disk", "lab-disk"), ("lab-disk", "other-disk")] {
+            let first = crate::platform::testing::FakePlatform {
+                identity: Some(diskedit_core::fingerprint::Fingerprint::declared(name)),
+                ..Default::default()
+            };
+            let second = crate::platform::testing::FakePlatform {
+                identity: Some(diskedit_core::fingerprint::Fingerprint::declared(other)),
+                ..Default::default()
+            };
+            let _first_lock = acquire_target_lock(&first, Path::new("/dev/alias")).expect("取锁");
+            let _second_lock = acquire_target_lock(&second, Path::new("/dev/alias")).expect("取锁");
+            let first_path = first.lock_paths.lock().unwrap()[0].clone();
+            let second_path = second.lock_paths.lock().unwrap()[0].clone();
+            assert_eq!(first_path, second_path);
+            assert!(
+                first_path.ends_with("unidentified-target.lock"),
+                "用户声明身份不得生成独立于设备事实的锁键：{}",
+                first_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn only_not_supported_identity_probe_allows_declared_fallback() {
+        let planned = diskedit_core::fingerprint::Fingerprint::declared("lab-disk");
+        let mut platform = crate::platform::testing::FakePlatform {
+            identity_error: true,
+            ..Default::default()
+        };
+        assert!(
+            identity_still_matches(&platform, Path::new("memory"), planned).is_err(),
+            "身份读取错误必须上行，不能折成没有身份去放行声明名"
+        );
+        platform.identity_error = false;
+        platform.identity_not_supported = true;
+        assert!(matches!(
+            identity_still_matches(&platform, Path::new("memory"), planned),
+            Ok(true)
+        ));
+    }
+
+    #[test]
     fn a_read_only_shape_is_refused_instead_of_reporting_success() {
         let plan = ConfirmedPlan::for_test(ExecutionShape::ReadOnly, Vec::new());
         let platform = crate::platform::testing::FakePlatform::with_target(Vec::new());
@@ -416,6 +614,7 @@ mod tests {
                 start_lba,
                 sectors: 1,
                 chunk: 512,
+                ntfs_hidden: false,
             },
             vec![diskedit_core::region::Region::sized(start_lba * 512, 512).expect("复制区间")],
         )

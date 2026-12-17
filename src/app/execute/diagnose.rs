@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 
 use crate::app::decide::report_value::{CheckQuery, CheckTarget};
-use crate::platform::{MountControl, PlatformError, ToolOutcome, ToolRunner};
+use crate::platform::{MountControl, PlatformError, TargetIo, ToolOutcome, ToolRunner};
+use diskedit_core::fingerprint::Fingerprint;
+use diskedit_core::fs::{CheckGrammar, catalog};
 
 /// 一次检查的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +64,7 @@ impl DiagnoseResult {
 }
 
 /// 运行一次 `check`。
-pub fn run<P: ToolRunner + MountControl + ?Sized>(
+pub fn run<P: ToolRunner + MountControl + TargetIo + ?Sized>(
     platform: &P,
     query: &CheckQuery,
 ) -> DiagnoseResult {
@@ -87,7 +89,15 @@ pub fn run<P: ToolRunner + MountControl + ?Sized>(
         .iter()
         .map(|flag| (*flag).to_owned())
         .collect();
-    args.push(device.device().display().to_string());
+    let target = match diskedit_core::fs::path_operand(device.device()) {
+        Ok(target) => target,
+        Err(error) => {
+            return DiagnoseResult::Refused {
+                message: format!("check refused: {error}"),
+            };
+        }
+    };
+    args.push(target);
     let run = match platform.run(query.program, &args, crate::platform::TOOL_DEADLINE) {
         Ok(run) => run,
         Err(error) => {
@@ -104,7 +114,8 @@ pub fn run<P: ToolRunner + MountControl + ?Sized>(
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    match classify(&run.outcome, &output) {
+    let grammar = catalog::profile(query.content).check_output;
+    match classify(grammar, &run.outcome, &output) {
         Verdict::Clean => DiagnoseResult::Clean {
             message: format!(
                 "check done on partition #{} ({})",
@@ -154,43 +165,196 @@ enum Verdict {
     Interrupted,
 }
 
-fn classify(outcome: &ToolOutcome, output: &str) -> Verdict {
+fn classify(grammar: CheckGrammar, outcome: &ToolOutcome, output: &str) -> Verdict {
+    let rules = &grammar_rules(grammar);
     match outcome {
-        ToolOutcome::Succeeded if reports_problem(output) => Verdict::Problems,
-        ToolOutcome::Succeeded => Verdict::Clean,
+        ToolOutcome::Succeeded if reports_problem(rules, output) => Verdict::Problems,
+        // 零退出只有在输出里出现可识别的干净/进度语法或明确的否定句时才认证为
+        // clean；本地化或未知格式的输出保留为 bounded-unknown，不静默判干净。
+        ToolOutcome::Succeeded if recognizes_clean(rules, output) => Verdict::Clean,
+        ToolOutcome::Succeeded => Verdict::CheckUnavailable,
         ToolOutcome::Failed(_) if is_pre_run_refusal(output) => Verdict::Refused,
         // 非零退出只有在输出确实报告了文件系统问题时才形成 Problems 结论。
         // 其余非零码可能来自用法、依赖或工具自身，不能反推目标损坏。
-        ToolOutcome::Failed(_) if reports_problem(output) => Verdict::Problems,
+        ToolOutcome::Failed(_) if reports_problem(rules, output) => Verdict::Problems,
         ToolOutcome::Failed(_) => Verdict::CheckUnavailable,
         ToolOutcome::Indeterminate(_) => Verdict::Interrupted,
     }
 }
 
-const PROBLEM_MARKERS: &[&str] = &[
+/// 一套检查器的输出语法：否定句、问题标记与可识别的干净/进度标记。
+struct GrammarRules {
+    negations: &'static [&'static str],
+    problems: &'static [&'static str],
+    clean: &'static [&'static str],
+}
+
+/// 各检查器共用的否定句；命中这些整行时即使含有 `errors detected` 也不判问题。
+const COMMON_NEGATIONS: &[&str] = &[
+    "no errors detected",
+    "0 errors detected",
+    "no errors found",
+    "0 errors found",
+    "no problems",
+    "0 problems",
+    "no corruption",
+    "no errors",
+];
+
+/// 各检查器共用的问题措辞。逐行判断，否定行优先跳过。
+const COMMON_PROBLEMS: &[&str] = &[
     "corrupt",
     "corruption",
     "damage",
+    "damaged",
     "bad block",
     "bad inode",
+    "bad ",
     "orphan",
     "errors detected",
     "error:",
     "errors:",
     "checksum",
     "wrong fs",
+    "invalid",
+    "failed",
 ];
 
-/// 退出码 0 时也要扫的问题措辞：个别检查工具发现问题仍以 0 退出，命中这些标记按
-/// 有问题处理。工具自身的退出码与措辞语义仍属 bounded-unknown，这里不声称已证实。
-// report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN
-fn reports_problem(output: &str) -> bool {
-    reports_marker(output, PROBLEM_MARKERS)
+fn grammar_rules(grammar: CheckGrammar) -> GrammarRules {
+    match grammar {
+        CheckGrammar::E2fsck => GrammarRules {
+            negations: COMMON_NEGATIONS,
+            problems: &[
+                "corrupt",
+                "corruption",
+                "damage",
+                "bad block",
+                "bad inode",
+                "bad ",
+                "orphan",
+                "errors detected",
+                "error:",
+                "errors:",
+                "checksum",
+                "wrong fs",
+                "unattached",
+                "duplicate",
+                "illegal",
+                "invalid",
+                "inode ",
+                "should be",
+            ],
+            clean: &["pass ", "checking", "clean", " files,", " blocks", " done"],
+        },
+        CheckGrammar::XfsRepair => GrammarRules {
+            negations: COMMON_NEGATIONS,
+            problems: COMMON_PROBLEMS,
+            clean: &[
+                "phase ",
+                "checking",
+                "no modify flag set",
+                "done",
+                "clean",
+                "superblock",
+                "root inode",
+            ],
+        },
+        CheckGrammar::BtrfsCheck => GrammarRules {
+            negations: COMMON_NEGATIONS,
+            problems: COMMON_PROBLEMS,
+            clean: &[
+                "opening filesystem",
+                "checking filesystem",
+                "uuid:",
+                "found ",
+                "bytes used",
+                "btrfs check",
+                "checking ",
+                "done",
+            ],
+        },
+        CheckGrammar::NtfsFix => GrammarRules {
+            negations: COMMON_NEGATIONS,
+            problems: &[
+                "error",
+                "corrupt",
+                "damage",
+                "damaged",
+                "bad ",
+                "invalid",
+                "failed",
+                "missing",
+                "dirty",
+                "not clean",
+            ],
+            clean: &[
+                "ntfs volume version",
+                "mounting volume",
+                " ok",
+                "volume is clean",
+            ],
+        },
+        CheckGrammar::FsckVfat => GrammarRules {
+            negations: COMMON_NEGATIONS,
+            problems: &[
+                "error",
+                "corrupt",
+                "damage",
+                "damaged",
+                "bad ",
+                "invalid",
+                "failed",
+                "unable",
+                "differ",
+                "orphan",
+                "reclaimed",
+                "broken",
+            ],
+            clean: &["files,", "clusters", "clean", "boot sector", "checking"],
+        },
+        CheckGrammar::FsckExfat => GrammarRules {
+            negations: COMMON_NEGATIONS,
+            problems: COMMON_PROBLEMS,
+            clean: &[
+                "exfatprogs",
+                "clean",
+                "files,",
+                "clusters",
+                "checking",
+                "done",
+            ],
+        },
+        CheckGrammar::None => GrammarRules {
+            negations: &[],
+            problems: COMMON_PROBLEMS,
+            clean: &[],
+        },
+    }
 }
 
-fn reports_marker(output: &str, markers: &[&str]) -> bool {
-    let lower = output.to_ascii_lowercase();
-    markers.iter().any(|marker| lower.contains(marker))
+/// 退出码 0 时也要扫的问题措辞：个别检查工具发现问题仍以 0 退出，命中这些标记
+/// 按有问题处理。否定行优先跳过，避免把 "No errors detected" 判成问题；各工具的
+/// 措辞与本地化输出仍属 bounded-unknown，未识别时由调用方返回未完成结论。
+// report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN
+fn reports_problem(rules: &GrammarRules, output: &str) -> bool {
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if rules.negations.iter().any(|phrase| lower.contains(phrase)) {
+            return false;
+        }
+        rules.problems.iter().any(|marker| lower.contains(marker))
+    })
+}
+
+fn recognizes_clean(rules: &GrammarRules, output: &str) -> bool {
+    if output.trim().is_empty() {
+        return false;
+    }
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        rules.negations.iter().any(|phrase| lower.contains(phrase))
+            || rules.clean.iter().any(|marker| lower.contains(marker))
+    })
 }
 
 /// 非零退出里区分"运行前拒绝"与"检查发现问题"。
@@ -233,20 +397,82 @@ impl Device {
     }
 }
 
-fn resolve<P: MountControl + ?Sized>(
+fn resolve<P: MountControl + TargetIo + ?Sized>(
     platform: &P,
     target: &CheckTarget,
 ) -> Result<Device, PlatformError> {
     match target {
-        CheckTarget::PartitionDevice { disk, number } => Ok(Device {
-            path: platform.partition_device(disk, *number)?,
-            binding: None,
-        }),
-        CheckTarget::ImageRegion { path, offset, len } => Ok(Device {
-            path: path.clone(),
-            binding: Some(platform.bind_loop(path, *offset, *len)?),
-        }),
+        CheckTarget::PartitionDevice {
+            disk,
+            disk_identity,
+            number,
+            start,
+            len,
+        } => {
+            let expected = snapshot_identity(*disk_identity, "disk")?;
+            let handle = platform.open_target_read_only(disk)?;
+            let opened = handle.identity()?;
+            if opened.strength() != diskedit_core::fingerprint::Strength::Strong
+                || !expected.matches(opened)
+            {
+                return Err(PlatformError::parse(format!(
+                    "{} is no longer the whole disk captured by the snapshot",
+                    disk.display()
+                )));
+            }
+            let disk_rdev = handle.block_device_number().ok_or_else(|| {
+                PlatformError::parse(format!(
+                    "the opened whole disk {} provides no device number for partition verification",
+                    disk.display()
+                ))
+            })?;
+            let verified =
+                platform.open_verified_partition(disk, Some(disk_rdev), *number, *start, *len)?;
+            Ok(Device {
+                path: verified,
+                binding: None,
+            })
+        }
+        CheckTarget::ImageRegion {
+            path,
+            identity,
+            offset,
+            len,
+        } => {
+            let expected = snapshot_identity(*identity, "image")?;
+            if *len == 0 {
+                return Err(PlatformError::parse(
+                    "the snapshot image region has zero length",
+                ));
+            }
+            let binding = platform.bind_loop(path, *offset, *len)?;
+            platform.verify_loop_binding(&binding, path, expected, *offset, *len)?;
+            Ok(Device {
+                path: path.clone(),
+                binding: Some(binding),
+            })
+        }
     }
+}
+
+/// 快照中的设备事实身份；声明名或不可用身份不能证明检查对象仍是同一设备。
+fn snapshot_identity(
+    identity: Option<Fingerprint>,
+    what: &str,
+) -> Result<Fingerprint, PlatformError> {
+    let Some(identity) = identity else {
+        return Err(PlatformError::not_supported(format!(
+            "the snapshot carries no provable {what} identity; refusing to run the checker on \
+             an unverified object"
+        )));
+    };
+    if identity.try_strong().is_none() {
+        return Err(PlatformError::not_supported(format!(
+            "the snapshot {what} identity is not a device-fact identity; refusing to run the \
+             checker on an unverified object"
+        )));
+    }
+    Ok(identity)
 }
 
 fn suffix(output: &str) -> String {
@@ -259,14 +485,21 @@ fn suffix(output: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagnoseResult, Verdict, classify, is_pre_run_refusal, reports_problem};
+    use super::{
+        DiagnoseResult, Verdict, classify, grammar_rules, is_pre_run_refusal, reports_problem,
+    };
     use crate::platform::ToolOutcome;
+    use diskedit_core::fs::CheckGrammar;
+
+    fn e2fsck() -> super::GrammarRules {
+        grammar_rules(CheckGrammar::E2fsck)
+    }
 
     #[test]
     fn refusal_markers_split_from_reported_problems() {
         assert!(!is_pre_run_refusal(""), "无输出不能证明是运行前拒绝");
         assert!(matches!(
-            classify(&ToolOutcome::Failed(1), ""),
+            classify(CheckGrammar::E2fsck, &ToolOutcome::Failed(1), ""),
             Verdict::CheckUnavailable
         ));
         assert!(
@@ -285,10 +518,20 @@ mod tests {
 
     #[test]
     fn zero_exit_with_a_problem_marker_is_still_problems() {
-        assert!(reports_problem("Pass 1: corrupt filesystem found"));
-        assert!(reports_problem("ERROR: checksum mismatch on volume"));
+        assert!(reports_problem(
+            &e2fsck(),
+            "Pass 1: corrupt filesystem found"
+        ));
+        assert!(reports_problem(
+            &e2fsck(),
+            "ERROR: checksum mismatch on volume"
+        ));
         assert!(matches!(
-            classify(&ToolOutcome::Succeeded, "check: corrupt volume found"),
+            classify(
+                CheckGrammar::E2fsck,
+                &ToolOutcome::Succeeded,
+                "check: corrupt volume found"
+            ),
             Verdict::Problems
         ));
     }
@@ -296,15 +539,44 @@ mod tests {
     #[test]
     fn clean_zero_exit_output_is_clean() {
         assert!(!reports_problem(
+            &e2fsck(),
             "Pass 1: Checking inodes, blocks, and sizes\nClean"
         ));
         assert!(matches!(
             classify(
+                CheckGrammar::E2fsck,
                 &ToolOutcome::Succeeded,
                 "Pass 1: Checking inodes, blocks, and sizes"
             ),
             Verdict::Clean
         ));
+    }
+
+    #[test]
+    fn zero_exit_with_empty_output_is_not_certified_clean() {
+        for grammar in [
+            CheckGrammar::E2fsck,
+            CheckGrammar::XfsRepair,
+            CheckGrammar::BtrfsCheck,
+            CheckGrammar::NtfsFix,
+            CheckGrammar::FsckVfat,
+            CheckGrammar::FsckExfat,
+        ] {
+            assert!(
+                matches!(
+                    classify(grammar, &ToolOutcome::Succeeded, ""),
+                    Verdict::CheckUnavailable
+                ),
+                "{grammar:?}: 空输出不得认证为干净"
+            );
+            assert!(
+                matches!(
+                    classify(grammar, &ToolOutcome::Succeeded, "  \n\t"),
+                    Verdict::CheckUnavailable
+                ),
+                "{grammar:?}: 纯空白输不得出认证为干净"
+            );
+        }
     }
 
     #[test]
@@ -316,18 +588,23 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify(&ToolOutcome::Failed(7), output),
+                    classify(CheckGrammar::E2fsck, &ToolOutcome::Failed(7), output),
                     Verdict::CheckUnavailable
                 ),
                 "{output}"
             );
         }
         assert!(matches!(
-            classify(&ToolOutcome::Failed(4), "corruption found in inode 12"),
+            classify(
+                CheckGrammar::E2fsck,
+                &ToolOutcome::Failed(4),
+                "corruption found in inode 12"
+            ),
             Verdict::Problems
         ));
         assert!(matches!(
             classify(
+                CheckGrammar::E2fsck,
                 &ToolOutcome::Indeterminate(crate::platform::IndeterminateReason::TimedOut),
                 "pass 1"
             ),
@@ -370,12 +647,103 @@ mod tests {
     }
 
     #[test]
+    fn negation_lines_are_never_reported_as_problems() {
+        for output in [
+            "No errors detected",
+            "0 errors detected",
+            "No errors found",
+            "Pass 1: Checking inodes\n0 errors detected\n",
+        ] {
+            assert!(!reports_problem(&e2fsck(), output), "{output}");
+            assert!(
+                matches!(
+                    classify(CheckGrammar::E2fsck, &ToolOutcome::Succeeded, output),
+                    Verdict::Clean
+                ),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn localized_zero_exit_output_is_not_silently_clean() {
+        let localized = "Vérification terminée : aucun problème";
+        assert!(
+            matches!(
+                classify(CheckGrammar::E2fsck, &ToolOutcome::Succeeded, localized),
+                Verdict::CheckUnavailable
+            ),
+            "unrecognized/localized output must not be silently classified clean"
+        );
+    }
+
+    #[test]
+    fn check_grammar_samples_classify_negations_clean_and_errors_red() {
+        let samples: &[(CheckGrammar, &str, &str)] = &[
+            (
+                CheckGrammar::E2fsck,
+                "e2fsck 1.47.0\nPass 1: Checking inodes, blocks, and sizes\nNo errors detected\n",
+                "Inode 12, i_blocks is 8, should be 0.  Fix? no\n",
+            ),
+            (
+                CheckGrammar::XfsRepair,
+                "Phase 1 - find and verify superblock...\nPhase 7 - verify and correct link counts...\ndone\n",
+                "Phase 3 - checking directory entries...\nbad directory entry found\n",
+            ),
+            (
+                CheckGrammar::BtrfsCheck,
+                "Opening filesystem to check...\nChecking filesystem on /dev/sda1\nfound 1234 bytes used\n",
+                "ERROR: corrupt leaf: checksum mismatch\n",
+            ),
+            (
+                CheckGrammar::NtfsFix,
+                "NTFS volume version 3.1.\nMounting volume... OK\n",
+                "NTFS partition is dirty. Run ntfsfix.\n",
+            ),
+            (
+                CheckGrammar::FsckVfat,
+                "fsck.fat 4.2\n/dev/sda1: 2 files, 10/100 clusters\nNo errors detected\n",
+                "fsck.fat 4.2\nFATs differ but appear to be intact.\n",
+            ),
+            (
+                CheckGrammar::FsckExfat,
+                "exfatprogs version : 1.2.2\n/dev/sda1: clean, 2/100 files, 10/1000 clusters\n",
+                "exfatprogs version : 1.2.2\nchecksum mismatch in directory\n",
+            ),
+        ];
+        for (grammar, clean, error) in samples {
+            assert!(
+                !reports_problem(&grammar_rules(*grammar), clean),
+                "{grammar:?}: {clean}"
+            );
+            assert!(
+                matches!(
+                    classify(*grammar, &ToolOutcome::Succeeded, clean),
+                    Verdict::Clean
+                ),
+                "{grammar:?}: {clean}"
+            );
+            assert!(
+                reports_problem(&grammar_rules(*grammar), error),
+                "{grammar:?}: {error}"
+            );
+            assert!(
+                matches!(
+                    classify(*grammar, &ToolOutcome::Failed(1), error),
+                    Verdict::Problems
+                ),
+                "{grammar:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn benign_words_in_a_clean_report_do_not_become_problems() {
         // 干净输出里出现 `missing`/`failed` 这类宽泛词不能判成 Problems。
         let clean = "Pass 1: 0 missing blocks; an optional attribute check failed to report";
-        assert!(!reports_problem(clean));
+        assert!(!reports_problem(&e2fsck(), clean));
         assert!(matches!(
-            classify(&ToolOutcome::Succeeded, clean),
+            classify(CheckGrammar::E2fsck, &ToolOutcome::Succeeded, clean),
             Verdict::Clean
         ));
     }

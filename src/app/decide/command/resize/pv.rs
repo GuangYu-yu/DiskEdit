@@ -242,6 +242,9 @@ pub(super) fn pv_online_decide(
     resize: &ResizeRequest,
     partition: &crate::app::observe::table::PartitionView,
 ) -> Decision {
+    if let Some(refusal) = super::table_admission(snapshot) {
+        return Decision::Refuse(refusal);
+    }
     if resize.no_fs {
         return Decision::Refuse(Refusal::TableEdit {
             why: "--no-fs cannot resize an LVM2 PV — the PV has to be resized together with the \
@@ -274,7 +277,7 @@ pub(super) fn pv_online_decide(
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let sector = snapshot.target.sector_size;
+    let sector = snapshot.target.sector_size();
     if sector == 0 {
         return Decision::Refuse(Refusal::GeometryUnknown {
             why: "the logical sector size is unknown".to_owned(),
@@ -293,20 +296,29 @@ pub(super) fn pv_online_decide(
         Err(refusal) => return Decision::Refuse(refusal),
     };
     let free = free_right(&table.used_ranges(), old_end, last_usable);
-    let new_end = match resolve_end(
-        resize,
-        EndContext {
-            start,
-            old_end,
-            current,
-            free,
-            sector,
-            last_usable,
-            grow_ceiling: None,
+    let bound_end =
+        match super::bound_resize_target(snapshot, resize, number, start, old_end, current, sector)
+        {
+            Ok(bound) => bound,
+            Err(refusal) => return Decision::Refuse(refusal),
+        };
+    let new_end = match bound_end {
+        Some(end) => end,
+        None => match resolve_end(
+            resize,
+            EndContext {
+                start,
+                old_end,
+                current,
+                free,
+                sector,
+                last_usable,
+                grow_ceiling: None,
+            },
+        ) {
+            Ok(end) => end,
+            Err(refusal) => return Decision::Refuse(refusal),
         },
-    ) {
-        Ok(end) => end,
-        Err(refusal) => return Decision::Refuse(refusal),
     };
     if new_end < old_end {
         return Decision::Refuse(Refusal::TableEdit {
@@ -400,6 +412,22 @@ pub(super) fn pv_online_decide(
         vec![table_step, refresh, lvm_step],
         identity,
         snapshot.stamp,
+    ) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let plan = match super::attach_resize_binding(
+        plan,
+        resize,
+        super::ResizeBindingGeometry {
+            partition: number,
+            sector,
+            start_lba: start,
+            old_end_lba: old_end,
+            old_bytes: current,
+            target_end_lba: new_end,
+            target_bytes: bytes,
+        },
     ) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),

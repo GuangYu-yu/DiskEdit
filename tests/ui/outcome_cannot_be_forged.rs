@@ -6,5 +6,6 @@ fn main() {
         state: ExecutionState::Committed,
         failure: None,
         reason: None,
+        recovery: None,
     };
 }

@@ -8,8 +8,8 @@ use crate::app::execute::ExecError;
 use std::path::Path;
 
 use diskedit_core::fs::{
-    Arg, ArgSpec, ContentKind, FsKind, MOUNT_STEP, Program, ShrinkPrecondition, Step, UMOUNT_STEP,
-    Verb, catalog,
+    ContentKind, FsKind, MOUNT_STEP, MountNeed, Program, ShrinkPrecondition, Step, UMOUNT_STEP,
+    Verb, catalog, path_operand,
 };
 
 use super::verify::{SizeDirection, ToolDisposition, run_outcome, verify_size};
@@ -26,8 +26,11 @@ pub(super) fn step_args(
     mount_point: Option<&Path>,
     bytes: u64,
 ) -> Result<Vec<String>, ExecError> {
-    let device = device.display().to_string();
-    let mount = mount_point.map(|path| path.display().to_string());
+    let device = path_operand(device).map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+    let mount = mount_point
+        .map(path_operand)
+        .transpose()
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
     step.expand(Some(&device), mount.as_deref(), bytes)
         .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
         .ok_or_else(|| {
@@ -36,14 +39,6 @@ pub(super) fn step_args(
                     .to_owned(),
             )
         })
-}
-
-/// 步骤模板是否要求挂载点；要求时必须走临时挂载形态。
-fn needs_mount_point(steps: &[Step]) -> bool {
-    steps.iter().any(|step| match step.args {
-        ArgSpec::Template(args) => args.contains(&Arg::MountPoint),
-        ArgSpec::Caller => false,
-    })
 }
 
 pub(super) fn grow(
@@ -59,7 +54,7 @@ pub(super) fn grow(
             false,
         ));
     };
-    if needs_mount_point(steps) {
+    if profile.mount != MountNeed::Never {
         return run_while_mounted(
             platform,
             device,
@@ -135,7 +130,7 @@ pub(super) fn shrink(
             }
         }
     }
-    if needs_mount_point(steps) {
+    if profile.mount != MountNeed::Never {
         return run_while_mounted(
             platform,
             device,
@@ -173,8 +168,9 @@ pub(super) fn run_while_mounted(
         .temporary_directory("mount")
         .map_err(|error| (ExecError::from(error), false))?;
     let mount_args = [
-        device.display().to_string(),
-        mount_point.display().to_string(),
+        path_operand(device).map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?,
+        path_operand(&mount_point)
+            .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?,
     ];
     let mounted = platform.run(
         MOUNT_STEP.program,
@@ -230,19 +226,21 @@ pub(super) fn run_while_mounted(
         failure = Some(error);
     }
 
-    let unmount = platform.run(
-        UMOUNT_STEP.program,
-        &[mount_point.display().to_string()],
-        crate::platform::TOOL_DEADLINE,
-    );
+    let unmount = match path_operand(&mount_point) {
+        Ok(arg) => Some(platform.run(UMOUNT_STEP.program, &[arg], crate::platform::TOOL_DEADLINE)),
+        Err(_) => None,
+    };
     let unmount_error = match unmount {
-        Ok(run) if run.succeeded() => None,
-        Ok(run) => Some(ExecError::Postcondition(format!(
+        Some(Ok(run)) if run.succeeded() => None,
+        Some(Ok(run)) => Some(ExecError::Postcondition(format!(
             "umount {}: {}",
             run.outcome_text(),
             run.stderr.trim()
         ))),
-        Err(error) => Some(ExecError::from(error)),
+        Some(Err(error)) => Some(ExecError::from(error)),
+        None => Some(ExecError::InvalidPlan(
+            "the temporary mount point cannot be turned into a safe umount operand".to_owned(),
+        )),
     };
     if unmount_error.is_none() {
         remove_empty_directory_best_effort(platform, &mount_point);

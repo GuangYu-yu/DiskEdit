@@ -38,18 +38,13 @@ fn table_admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
             target: snapshot.target.display.clone(),
         });
     }
-    match &snapshot.view {
-        TableView::None => {}
-        TableView::Damaged { why, .. } => {
-            return Some(Refusal::TableDamaged { why: why.clone() });
-        }
-        TableView::Gpt(_) | TableView::Mbr(_) => {
-            if let Some(why) = snapshot.view.write_blocker() {
-                return Some(Refusal::TableDamaged { why });
-            }
-        }
+    if matches!(snapshot.view, TableView::None) {
+        return None;
     }
-    None
+    crate::app::decide::admission::table::admit_table_write(
+        &snapshot.view,
+        &snapshot.table_partitions,
+    )
 }
 
 fn admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
@@ -92,6 +87,13 @@ fn finish(
             vec![Step::new(StepKind::Inspect, Vec::new())],
         );
     }
+    if let Some(program) = super::super::plan::step::missing_step_program_with_carrier(
+        plan.steps(),
+        &snapshot.tools,
+        &snapshot.carrier,
+    ) {
+        return Decision::Refuse(Refusal::ToolMissing { program });
+    }
     Decision::Execute { plan, note }
 }
 
@@ -131,7 +133,7 @@ fn write_snapshot(
 ) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
     let regions = crate::app::observe::new::stamp_regions(
         snapshot.target.bytes,
-        snapshot.target.sector_size,
+        snapshot.target.sector_size(),
         &snapshot.view,
     )
     .map_err(|error| Refusal::GeometryUnknown {
@@ -171,14 +173,11 @@ fn write_plan_with_geometry(
     table_satisfied: bool,
 ) -> Result<Plan, Refusal> {
     let geometry = geometry_snapshot_for_steps(snapshot, &steps)?;
-    let planned_sector = snapshot
-        .view
-        .sector_size()
-        .unwrap_or(snapshot.target.sector_size);
+    let planned_sector = snapshot.target.sector_size();
     let geometry = if table_satisfied {
         GeometryExpectation::TableAlreadySatisfied(planned_sector, geometry)
     } else if snapshot.view.partitions().is_empty() && snapshot.whole_content.is_some() {
-        GeometryExpectation::NotApplicable
+        GeometryExpectation::NotApplicable(planned_sector)
     } else {
         GeometryExpectation::Compare(planned_sector, geometry)
     };
@@ -234,7 +233,12 @@ fn write_plan_with_geometry(
         || record_path(snapshot),
     )?;
     if resumed {
-        plan.mark_resumed_scene();
+        let Some(bytes) = snapshot.record.bytes.as_deref() else {
+            return Err(Refusal::RecordConflict {
+                path: record_path(snapshot),
+            });
+        };
+        plan.mark_resumed_scene(bytes);
     }
     Ok(plan)
 }
@@ -246,6 +250,186 @@ fn record_path(snapshot: &ResizeSnapshot) -> String {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
+}
+
+/// 原始 `resize` 请求的规范摘要：只编码用户给出的原意，不含当前盘面尺寸。
+fn request_digest(resize: &ResizeRequest, partition: u32, sector_size: u64) -> [u8; 32] {
+    use crate::app::observe::{PartitionSelector, SizeSpec};
+    use diskedit_core::record::seal;
+
+    seal::digest(b"diskedit/resize-request/v1", |encoder| {
+        encoder.u32(partition);
+        encoder.u64(sector_size);
+        match &resize.partition {
+            None => encoder.u8(0),
+            Some(PartitionSelector::Number(number)) => {
+                encoder.u8(1);
+                encoder.u32(*number);
+            }
+            Some(PartitionSelector::Last) => encoder.u8(2),
+        }
+        match &resize.size {
+            None => encoder.u8(0),
+            Some(SizeSpec::Grow) => encoder.u8(1),
+            Some(SizeSpec::Absolute(bytes)) => {
+                encoder.u8(2);
+                encoder.u64(*bytes);
+            }
+            Some(SizeSpec::Delta { grow, bytes }) => {
+                encoder.u8(3);
+                encoder.u8(u8::from(*grow));
+                encoder.u64(*bytes);
+            }
+            Some(SizeSpec::Percent { grow, num, denom }) => {
+                encoder.u8(4);
+                encoder.u8(u8::from(*grow));
+                encoder.u64(*num);
+                encoder.u64(*denom);
+            }
+        }
+        match resize.end {
+            Some(end) => {
+                encoder.u8(1);
+                encoder.u64(end);
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.grow_to_end));
+        match resize.align {
+            Some(align) => {
+                encoder.u8(1);
+                encoder.u64(align);
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.allow_move));
+        match resize.chunk {
+            Some(chunk) => {
+                encoder.u8(1);
+                encoder.u64(chunk);
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.grow_lv));
+        match &resize.lv {
+            Some(lv) => {
+                encoder.u8(1);
+                encoder.field(lv.as_bytes());
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.no_fs));
+        encoder.u8(u8::from(resize.fs_only));
+    })
+}
+
+/// 读取已有记录中的阶段意图绑定，并在同一 `argv` 的绝对目标已被表提交满足时
+/// 返回绑定的终点；不同请求、表尚未提交或没有绑定都返回 `None` 交回正常判定。
+pub(super) fn bound_resize_target(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    partition: u32,
+    start_lba: u64,
+    old_end_lba: u64,
+    current_bytes: u64,
+    sector: u64,
+) -> Result<Option<u64>, Refusal> {
+    let crate::app::observe::PriorState::Present(record) = &snapshot.prior else {
+        return Ok(None);
+    };
+    if !record.pending
+        || !crate::app::decide::prior_target_matches(record, snapshot.target.identity)
+    {
+        return Ok(None);
+    }
+    let Some(binding) =
+        crate::app::recovery::recorded_resize_stage_binding(snapshot.record.bytes.as_deref())
+    else {
+        return Ok(None);
+    };
+    if binding.operation != record.plan_digest {
+        return Err(Refusal::RecoveryRefused {
+            why: "the recovery record's stage intent binding does not match its plan digest; \
+                  inspect the record and target manually before retrying"
+                .to_owned(),
+        });
+    }
+    if binding.partition != partition
+        || binding.sector_size != sector
+        || binding.start_lba != start_lba
+    {
+        return Err(Refusal::RecoveryRefused {
+            why: format!(
+                "the recovery record binds partition #{} at LBA start {} with {}-byte sectors, \
+                 but the current partition #{} starts at LBA {start_lba} with {sector}-byte \
+                 sectors; inspect the table and record manually",
+                binding.partition, binding.start_lba, binding.sector_size, partition
+            ),
+        });
+    }
+    let request = request_digest(resize, partition, sector);
+    if binding.request != request {
+        return Ok(None);
+    }
+    if old_end_lba == binding.target_end_lba && current_bytes == binding.target_bytes {
+        return Ok(Some(binding.target_end_lba));
+    }
+    if old_end_lba == binding.old_end_lba && current_bytes == binding.old_bytes {
+        return Ok(None);
+    }
+    Err(Refusal::RecoveryRefused {
+        why: format!(
+            "the recovery record binds this request to target LBA {} ({} bytes), but partition \
+             #{} currently ends at LBA {old_end_lba} ({current_bytes} bytes), which matches \
+             neither the bound original geometry nor the bound target; inspect the table and \
+             record manually before retrying",
+            binding.target_end_lba, binding.target_bytes, partition
+        ),
+    })
+}
+
+/// 首次判定的分区几何快照；与请求一起构成阶段意图绑定。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResizeBindingGeometry {
+    pub partition: u32,
+    pub sector: u64,
+    pub start_lba: u64,
+    pub old_end_lba: u64,
+    pub old_bytes: u64,
+    pub target_end_lba: u64,
+    pub target_bytes: u64,
+}
+
+/// 给完整 resize 写计划附上首次判定的阶段意图绑定帧。
+pub(super) fn attach_resize_binding(
+    mut plan: Plan,
+    resize: &ResizeRequest,
+    geometry: ResizeBindingGeometry,
+) -> Result<Plan, Refusal> {
+    if plan.record_original_digest().is_some() {
+        return Ok(plan);
+    }
+    let request = request_digest(resize, geometry.partition, geometry.sector);
+    let operation = plan.request_digest();
+    let binding = crate::app::recovery::ResizeStageBinding {
+        request,
+        operation,
+        partition: geometry.partition,
+        sector_size: geometry.sector,
+        start_lba: geometry.start_lba,
+        old_end_lba: geometry.old_end_lba,
+        old_bytes: geometry.old_bytes,
+        target_end_lba: geometry.target_end_lba,
+        target_bytes: geometry.target_bytes,
+        grow: geometry.target_end_lba > geometry.old_end_lba,
+    };
+    let Some(encoded) = crate::app::recovery::encode_resize_stage_binding(&binding) else {
+        return Err(Refusal::PlanIncompatibleSteps {
+            why: "the resize stage intent binding is not self-consistent".to_owned(),
+        });
+    };
+    plan.set_resize_binding(encoded);
+    Ok(plan)
 }
 
 pub(super) fn existing_record_blocks_noop(snapshot: &ResizeSnapshot) -> Option<Decision> {
@@ -305,7 +489,7 @@ fn geometry_snapshot_for_steps(
     snapshot: &ResizeSnapshot,
     steps: &[Step],
 ) -> Result<Vec<PartitionGeometry>, Refusal> {
-    let sector = snapshot.target.sector_size;
+    let sector = snapshot.target.sector_size();
     if sector == 0 {
         return Err(Refusal::GeometryUnknown {
             why: "the target reports no logical sector size".to_owned(),

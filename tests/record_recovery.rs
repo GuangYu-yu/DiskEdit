@@ -252,6 +252,25 @@ impl diskedit::platform::OccupancyProbe for Memory {
         Ok(Occupancy::Idle)
     }
 
+    fn occupancy_attached_to(
+        &self,
+        _path: &Path,
+        _handle: &dyn diskedit::platform::TargetHandle,
+        _request: diskedit::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+
+    fn partition_occupancy(
+        &self,
+        _disk: &std::path::Path,
+        _number: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::Occupancy> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this test host cannot enumerate partition holders",
+        ))
+    }
+
     fn minimum_content_bytes(
         &self,
         _path: &std::path::Path,
@@ -480,6 +499,89 @@ fn install_ntfs_boot(source: &mut [u8], sectors: u64, hidden: u32) {
     source[last_at..last_at + SECTOR as usize].copy_from_slice(&last);
 }
 
+/// 一份复制计划：数据步把源区间复制到不重叠的目标区间，然后写表。
+fn copy_plan(stamp: TableSnapshot, source_lba: u64, start_lba: u64, sectors: u64) -> ConfirmedPlan {
+    let destination = Region::sized(start_lba * SECTOR, sectors * SECTOR).expect("目标区间");
+    let data = Step::new(
+        StepKind::CopyPartition {
+            source: 1,
+            source_lba,
+            start_lba,
+            sectors,
+            chunk: 4 * SECTOR,
+            ntfs_hidden: true,
+        },
+        vec![destination],
+    );
+    let table_region = Region::sized(TABLE_LBA * SECTOR, SECTOR).expect("表区间");
+    let table = Step::new(
+        StepKind::WriteTable {
+            format: TableFormat::Mbr,
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            segment_size: SECTOR,
+            stamp: stamp.digest(),
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: vec![0xa5; SECTOR as usize],
+            }],
+        },
+        vec![table_region],
+    );
+    let plan = Plan::write(
+        vec![data, table],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(stamp),
+    )
+    .expect("写计划需要强身份");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    confirm(plan, true, &current).expect("确认应成立")
+}
+
+#[test]
+fn an_ntfs_copy_rewrites_hidden_sectors_in_the_target_only() {
+    let source_lba = 8;
+    let dest_lba = 24;
+    let sectors = 16;
+    let mut bytes = filled_sectors(TOTAL / SECTOR);
+    let source_at = (source_lba * SECTOR) as usize;
+    let source_len = (sectors * SECTOR) as usize;
+    install_ntfs_boot(
+        &mut bytes[source_at..source_at + source_len],
+        sectors,
+        u32::try_from(source_lba).expect("源起点可表示"),
+    );
+    let source_before = bytes[source_at..source_at + source_len].to_vec();
+
+    let stamp = stamp_of(&bytes);
+    let memory = Memory::new(bytes);
+    let plan = copy_plan(stamp, source_lba, dest_lba, sectors);
+    let outcome = relocate::run(&memory, Path::new("memory"), &plan);
+    assert!(outcome.succeeded(), "复制应完成：{:?}", outcome.reason());
+
+    let disk = memory.bytes();
+    let dest_at = (dest_lba * SECTOR) as usize;
+    let dest = &disk[dest_at..dest_at + source_len];
+    let mut expected = source_before.clone();
+    expected[0x1c..0x20].copy_from_slice(&(dest_lba as u32).to_le_bytes());
+    let last_at = ((sectors - 1) * SECTOR) as usize + 0x1c;
+    expected[last_at..last_at + 4].copy_from_slice(&(dest_lba as u32).to_le_bytes());
+    assert_eq!(
+        dest,
+        expected.as_slice(),
+        "复制目标的主备引导扇区都要改成目标起点"
+    );
+    assert_eq!(
+        &disk[source_at..source_at + source_len],
+        source_before.as_slice(),
+        "源分区内容必须保持不变"
+    );
+    assert_eq!(
+        &disk[(TABLE_LBA * SECTOR) as usize..((TABLE_LBA + 1) * SECTOR) as usize],
+        &[0xa5; SECTOR as usize],
+        "表写入步必须落盘"
+    );
+}
+
 #[test]
 fn an_ntfs_move_rewrites_hidden_sectors_in_both_boot_sectors() {
     let source_lba = 8;
@@ -572,7 +674,7 @@ fn a_self_overlapping_move_keeps_order_and_content_for_both_signs() {
 }
 
 #[test]
-fn an_ntfs_move_without_ntfs_boot_sectors_writes_nothing() {
+fn an_ntfs_move_without_ntfs_boot_sectors_keeps_the_intent_record_and_reports_partial() {
     let source_lba = 8;
     let sectors = 16;
     let bytes = filled_sectors(TOTAL / SECTOR);
@@ -581,9 +683,13 @@ fn an_ntfs_move_without_ntfs_boot_sectors_writes_nothing() {
     let memory = Memory::new(bytes);
     let plan = move_plan(stamp, source_lba, sectors, -(source_lba as i64), true);
     let outcome = relocate::run(&memory, Path::new("memory"), &plan);
-    assert_eq!(outcome.state(), ExecutionState::Unwritten);
-    assert_eq!(outcome.failure(), Some(FailureKind::Refused));
+    assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
+    assert_eq!(outcome.failure(), Some(FailureKind::NeedsRecovery));
     assert_eq!(memory.bytes(), before, "签名不符时目标字节不得改变");
+    assert!(
+        !memory.record_writes().is_empty(),
+        "意图帧已落盘，失败结果必须与记录状态一致"
+    );
 }
 
 /// 走一次完成的自重叠搬移，返回这次运行写下的第一份记录字节。

@@ -349,7 +349,15 @@ fn replay_writes_the_recorded_table_postimage() {
 
     let (code, stdout, stderr) = run(&["replay", &scene.image, "--yes"], &scene.state);
     assert_eq!(code, 0, "{stderr}");
-    assert!(!stdout.is_empty(), "成功回放应有结果行");
+    assert!(
+        stdout.contains("replayed"),
+        "成功回放应说明向前补齐：{stdout}"
+    );
+    assert!(stdout.contains("forward"), "{stdout}");
+    assert!(
+        !stdout.contains("rolled back"),
+        "replay 成功不得说成回滚：{stdout}"
+    );
     assert_eq!(read_at(&scene.image, OFFSET, LEN as usize), after);
     assert!(!scene.record_dir.join("record").exists());
 }
@@ -380,8 +388,12 @@ fn undo_refuses_after_an_external_edit() {
     let before = std::fs::read(&scene.image).expect("镜像可读");
 
     let (code, _stdout, stderr) = run(&["undo", &scene.image, "--yes"], &scene.state);
-    assert_eq!(code, 3, "外部改写必须拒绝：{stderr}");
+    assert_eq!(
+        code, 5,
+        "已接手记录的恢复遇到外部改写必须按待恢复保留风险：{stderr}"
+    );
     assert!(stderr.contains("changed outside this tool"), "{stderr}");
+    assert!(stderr.contains("may already have been changed"), "{stderr}");
     assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
     assert!(scene.record_dir.join("record").exists(), "拒绝后记录保留");
 }
@@ -397,10 +409,14 @@ fn undo_points_an_irreversible_record_at_release() {
     assert_eq!(code, 3, "{stderr}");
     assert!(stderr.contains("diskedit replay"), "{stderr}");
 
+    let before = std::fs::read(&scene.image).expect("镜像可读");
     let (code, stdout, stderr) = run(&["release", &scene.image, "--yes"], &scene.state);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("released"), "{stdout}");
+    assert!(stdout.contains("archived"), "{stdout}");
+    assert!(stdout.contains("not a hidden deletion"), "{stdout}");
     assert!(scene.record_dir.join("record.1.abandoned").exists());
+    assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
 }
 
 #[test]

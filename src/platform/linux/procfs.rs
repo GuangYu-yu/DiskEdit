@@ -4,7 +4,6 @@
 //! 事实各自组织答案。
 
 use std::io;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::platform::{PlatformError, PlatformResult};
@@ -25,7 +24,9 @@ pub(super) type NamespaceMounts = (Option<u32>, Vec<MountEntry>);
 /// 任一侧无法确认时返回错误，不能退回字面路径后宣布两者不同。`proc`、`tmpfs` 等
 /// 非路径内核来源没有可与本地目标比较的文件身份，对本地设备目标返回不匹配；它们
 /// 不承载这里检查的镜像或块设备。
+#[cfg(test)]
 pub(super) fn mount_source_eq(left: &str, right: impl AsRef<Path>) -> PlatformResult<bool> {
+    use std::os::unix::fs::FileTypeExt;
     let left = unescape_mount(left);
     let left_path = Path::new(&left);
     if !left_path.is_absolute() {

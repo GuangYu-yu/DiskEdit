@@ -330,7 +330,7 @@ fn decode_for_display(
     if decoded.trailing == 0 {
         return Ok((decoded, false));
     }
-    if torn_tail_is_resumable(&decoded.frames) {
+    if torn_tail_is_resumable(&decoded.frames) && decoded.tail_is_single_truncated_frame {
         return Ok((decoded, true));
     }
     Err(RecordError::IncompleteTail)
@@ -392,6 +392,9 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
         | RecordError::PreimageLengthMismatch
         | RecordError::PostimageLengthMismatch
         | RecordError::PreimageTooLarge
+        | RecordError::ZeroLengthPreimage
+        | RecordError::RegionOverlap
+        | RecordError::OverlappingPreimages
         | RecordError::RegionGeometry { .. } => {
             "structure: the record's magic is not recognized or its payload does not match the \
              layout this build reads — keep the file; `diskedit release` archives it as \
@@ -451,6 +454,9 @@ fn entry(path: &Path, bytes: &[u8], foreign: Option<String>) -> RecordEntry {
                     | RecordError::PreimageLengthMismatch
                     | RecordError::PostimageLengthMismatch
                     | RecordError::PreimageTooLarge
+                    | RecordError::ZeroLengthPreimage
+                    | RecordError::RegionOverlap
+                    | RecordError::OverlappingPreimages
                     | RecordError::RegionGeometry { .. } => RecordEntryState::Damaged,
                 }
             };
@@ -713,7 +719,11 @@ mod tests {
                 path: PathBuf::from("disk.img"),
                 bytes: TOTAL_BYTES,
                 kind: crate::platform::TargetKind::File,
-                sector_size: 512,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(TARGET),
                 is_partition_node: None,
             },

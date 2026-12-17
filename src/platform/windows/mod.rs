@@ -63,13 +63,7 @@ impl crate::platform::RecordStore for WindowsPlatform {
     }
 
     fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
+        let file = record::lock(path)?;
         file.try_lock().map_err(|error| {
             let kind = match error {
                 std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock,
@@ -183,16 +177,35 @@ impl crate::platform::OccupancyProbe for WindowsPlatform {
         })
     }
 
+    fn occupancy_attached_to(
+        &self,
+        _path: &Path,
+        _handle: &dyn crate::platform::TargetHandle,
+        _request: crate::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Unknown {
+            why: "this host cannot enumerate the holders of an image file".to_owned(),
+        })
+    }
+
     fn minimum_content_bytes(
         &self,
         _path: &std::path::Path,
     ) -> crate::platform::PlatformResult<Option<u64>> {
-        Ok(None)
+        Err(PlatformError::not_supported(
+            "this host cannot probe image content metadata",
+        ))
     }
 
     fn content_occupancy_at(&self, _path: &Path, _offset: u64) -> PlatformResult<Occupancy> {
         Err(PlatformError::not_supported(
             "this host cannot inspect content metadata inside an image",
+        ))
+    }
+
+    fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
+        Err(PlatformError::not_supported(
+            "this host cannot enumerate partition holders",
         ))
     }
 }
@@ -216,7 +229,9 @@ impl crate::platform::MountControl for WindowsPlatform {
         _facts: &crate::platform::MountFacts,
         _disk_rdev: Option<u64>,
     ) -> crate::platform::PlatformResult<()> {
-        Ok(())
+        Err(PlatformError::not_supported(
+            "this host cannot verify an online mount device",
+        ))
     }
 
     fn partition_mount(
@@ -433,7 +448,7 @@ impl TargetHandle for WindowsHandle {
     }
 
     fn sector_size(&self) -> Option<u64> {
-        // 镜像没有内核扇区事实；`resolved_sector_size` 会退回镜像的固定块大小。
+        // 该镜像后端没有内核扇区事实；固定块大小由观察层几何上下文决定。
         None
     }
 

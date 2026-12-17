@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use diskedit::app::cli::declare::{self, Effect, Group, TargetSuffix};
+use diskedit::app::cli::declare::{self, Arity, Effect, Group, TargetSuffix};
 use diskedit::app::report::exit;
 use diskedit_core::fs::{ContentKind, Program, Support, Verb, catalog};
 
@@ -245,7 +245,6 @@ pub fn i18n_catalogue(pairs: &[(&str, &str, &str, &str)]) -> String {
 /// 生成物与 `COMMANDS` 的一致性约束；生成器与用例共用。
 pub fn check_consistency() {
     for command in declare::COMMANDS {
-        // 写命令必须同时声明 `--yes`：确认门接受这个选项，且参考里要能看出它。
         if command.effect.is_write() {
             assert!(
                 command.accepts("--yes"),
@@ -259,33 +258,67 @@ pub fn check_consistency() {
                 "选项 {option} 没有声明取值形状（命令 {}）",
                 command.name
             );
+        }
+        for variant in command.variants {
             assert!(
-                OPTIONS.iter().any(|(known, _, _)| *known == option),
-                "选项 {option} 缺少文档条目（命令 {}）",
-                command.name
+                !variant.effect.trim().is_empty(),
+                "{} 的形态 `{}` 缺少效果说明",
+                command.name,
+                variant.syntax
             );
+            assert!(
+                !variant.examples.is_empty(),
+                "{} 的形态 `{}` 缺少示例",
+                command.name,
+                variant.syntax
+            );
+            for option in variant.options {
+                assert!(
+                    declare::option(option).is_some(),
+                    "{} 的形态 `{}` 声明了未登记的选项 {option}",
+                    command.name,
+                    variant.syntax
+                );
+                assert!(
+                    command.accepts_in(variant, option),
+                    "{} 的形态 `{}` 的选项 {option} 不在形态白名单里",
+                    command.name,
+                    variant.syntax
+                );
+            }
+            for option in declare::options_in_syntax(variant.syntax) {
+                assert!(
+                    command.accepts_in(variant, &option),
+                    "{} 的语法串 `{}` 提到未声明选项 {option}",
+                    command.name,
+                    variant.syntax
+                );
+            }
         }
     }
-    // 选项表与命令面的选项集合互为子集：多写或少写一条都会让生成物与声明分叉。
-    for (option, value, _) in OPTIONS {
-        let arity = declare::arity(option).unwrap_or_else(|| {
-            panic!("文档里的选项 {option} 不在命令面声明中");
-        });
-        assert_eq!(
-            arity == declare::Arity::Value,
-            *value != SWITCH_DISPLAY,
-            "选项 {option} 的取值形状与文档的数量列不一致"
+    for definition in declare::OPTIONS {
+        assert!(
+            !definition.description.trim().is_empty(),
+            "选项 {} 缺少说明",
+            definition.name
+        );
+        assert!(
+            declare::COMMANDS
+                .iter()
+                .any(|command| command.accepts(definition.name)),
+            "选项 {} 声明了说明却没有任何命令使用",
+            definition.name
         );
     }
-    assert_eq!(
-        OPTIONS.len(),
-        declare::OPTIONS.len(),
-        "文档选项数与命令面声明的选项数不一致"
-    );
 }
 
 /// 开关选项的数量列：`—` 表示不带值。
 const SWITCH_DISPLAY: &str = "—";
+
+/// 表格单元里的竖线要转义，避免取值域把表格列切错。
+fn escape_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+}
 
 const HEADER: &str = "Generated from `app/cli/declare.rs`, `app/report/exit.rs` and \
                       `diskedit_core::fs::catalog` by `docsgen`.\nRegenerate with \
@@ -297,115 +330,6 @@ const HEADER_ZH: &str = "由 `app/cli/declare.rs`、`app/report/exit.rs` 与 \
                          `diskedit_core::fs::catalog` 经 `docsgen` 生成。\n用 \
                          `cargo run --bin docsgen -- --write` 重新生成。\n\
                          CI 将工作树与生成器输出逐字比对；请勿手改。\n\n";
-
-/// 选项的展示值与说明；顺序即文档顺序，生成前会按声明核对完整性。
-const OPTIONS: &[(&str, &str, &str)] = &[
-    (
-        "--alias",
-        "`NAME`",
-        "name a target without WWN, EUI or repeatable serial (nbd, rbd, dm, md)",
-    ),
-    ("--align", "`A`", "placement alignment: mib|none"),
-    (
-        "--allow-move",
-        "—",
-        "relocate blocking partitions after printing the plan",
-    ),
-    (
-        "--chunk",
-        "`MiB`",
-        "resume granularity in MiB, 1..=64; default 4 for new jobs",
-    ),
-    (
-        "--discard-replay",
-        "—",
-        "confirm giving up a range `DiskEdit replay` could still replay",
-    ),
-    (
-        "--dry-run",
-        "—",
-        "print the plan and stop before the first write; no --yes needed",
-    ),
-    ("--end", "`LBA`", "new end LBA for in-place resizing"),
-    (
-        "--fs-only",
-        "—",
-        "resize only the filesystem: grow it into its partition, or through a mountpoint",
-    ),
-    (
-        "--grow-lv",
-        "—",
-        "also grow the LV: the one named by --lv, else the only LV",
-    ),
-    (
-        "--grow-to-end",
-        "—",
-        "pin the end at the last usable LBA (fill semantics)",
-    ),
-    (
-        "--json",
-        "—",
-        "print structured output instead of text: per-partition detail for layout, the check conclusion for check",
-    ),
-    (
-        "--keep-partuuid",
-        "—",
-        "reuse the source PARTUUID instead of generating a new one",
-    ),
-    (
-        "--label",
-        "`S`",
-        "filesystem label (omitted means an empty label, not a default)",
-    ),
-    ("--lv", "`NAME`", "the LV to grow (implies --grow-lv)"),
-    (
-        "--name",
-        "`S`",
-        "entry name for the partition this command creates",
-    ),
-    (
-        "--no-fs",
-        "—",
-        "skip the filesystem step of the grown partition (mutually exclusive with --fs-only)",
-    ),
-    (
-        "--overwrite-data",
-        "—",
-        "accept overwriting bytes an existing partition holds",
-    ),
-    (
-        "--part-number",
-        "`N`",
-        "1-based entry slot; it must be empty",
-    ),
-    (
-        "--root",
-        "`ROOT`",
-        "scan a record container directory instead of listing a target's record",
-    ),
-    ("--random", "—", "ask the target to generate a new value"),
-    (
-        "--sector-size",
-        "`N`",
-        "logical sector size override for raw images (power of two, at most 65536)",
-    ),
-    (
-        "--start",
-        "`LBA|end|align`",
-        "new start: an LBA, `end` for tail packing, or `align` for the next 1 MiB boundary",
-    ),
-    (
-        "--table",
-        "`gpt|mbr`",
-        "partition table type: gpt (default) or mbr",
-    ),
-    (
-        "--type-guid",
-        "`GUID|0xNN`",
-        "required by `add`: GPT type GUID text or MBR type byte 0xNN; with `set flag`, explicitly sets the type while changing the flag, while omission preserves the current type",
-    ),
-    ("--yes", "—", "acknowledge a write before it starts"),
-];
 
 /// 生成物与帮助里出现的可执行文件名；与 `Cargo.toml` 的 bin 名一致。
 pub const PROGRAM: &str = "DiskEdit";
@@ -434,71 +358,85 @@ fn reference() -> String {
             for variant in command.variants {
                 out.push_str(&format!("{PROGRAM} {} {}\n", command.name, variant.syntax));
             }
-            out.push_str("```\n\n| property | value | options |\n|---|---|---|\n");
-            let suffix = suffix_summary(command);
-            let confirm = confirmation_summary(command);
-            out.push_str(&format!(
-                "| {suffix} | {confirm} | {} |\n",
-                options_of(command)
-            ));
+            out.push_str("```\n\n| form | target suffix | confirmation | allowed options | effect |\n|---|---|---|---|---|\n");
+            for variant in command.variants {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    escape_cell(&format!("`{PROGRAM} {} {}`", command.name, variant.syntax)),
+                    target_phrase(variant.target),
+                    command.confirmation(variant).describe(),
+                    variant_options(command, variant),
+                    escape_cell(variant.effect),
+                ));
+            }
+            if !command.notes.is_empty() {
+                out.push_str("\nNotes:\n\n");
+                for note in command.notes {
+                    out.push_str(&format!("- {note}\n"));
+                }
+            }
+            let examples: Vec<&str> = command
+                .variants
+                .iter()
+                .flat_map(|variant| variant.examples.iter().copied())
+                .collect();
+            if !examples.is_empty() {
+                out.push_str("\nExamples:\n\n```text\n");
+                for example in examples {
+                    out.push_str(&format!("{PROGRAM} {example}\n"));
+                }
+                out.push_str("```\n");
+            }
         }
     }
     out.push_str("\n## options\n\n| option | value | description |\n|---|---|---|\n");
-    for (option, value, description) in OPTIONS {
-        out.push_str(&format!("| `{option}` | {value} | {description} |\n"));
+    for definition in declare::OPTIONS {
+        let value = match definition.domain.arity() {
+            Arity::Switch => SWITCH_DISPLAY.to_owned(),
+            Arity::Value => format!("`{}`", escape_cell(&definition.domain.display())),
+        };
+        out.push_str(&format!(
+            "| `{}` | {value} | {} |\n",
+            definition.name,
+            escape_cell(definition.description)
+        ));
     }
     out
 }
 
-/// 全部形态的后缀要求：相同则写单句，不同则按形态列全差异。
-fn suffix_summary(command: &declare::CommandDef) -> String {
-    let phrase = |target: TargetSuffix| match target {
+fn target_phrase(target: TargetSuffix) -> &'static str {
+    match target {
         TargetSuffix::Any => "with or without a suffix",
         TargetSuffix::Whole => "no partition suffix",
         TargetSuffix::Partition => "`:N` or `:last` required",
-    };
-    let mut kinds: Vec<TargetSuffix> = Vec::new();
-    for variant in command.variants {
-        if !kinds.contains(&variant.target) {
-            kinds.push(variant.target);
-        }
-    }
-    if let [kind] = kinds.as_slice() {
-        return phrase(*kind).to_owned();
-    }
-    let parts: Vec<&str> = kinds.iter().map(|kind| phrase(*kind)).collect();
-    format!("varies by form: {}", parts.join("; "))
-}
-
-/// 确认要求：写命令若任一形态支持 `--dry-run`，同时写明该形态不需要确认。
-fn confirmation_summary(command: &declare::CommandDef) -> String {
-    match command.effect {
-        Effect::ReadOnly => "none".to_owned(),
-        Effect::Write => {
-            let dry_run_variants = command
-                .variants
-                .iter()
-                .filter(|variant| variant.options.contains(&"--dry-run"))
-                .count();
-            if dry_run_variants == 0 {
-                "required (`--yes`)".to_owned()
-            } else if dry_run_variants == command.variants.len() {
-                "required (`--yes`); `--dry-run` needs no confirmation".to_owned()
-            } else {
-                "required (`--yes`); `--dry-run` forms need no confirmation".to_owned()
-            }
-        }
     }
 }
 
-fn options_of(command: &declare::CommandDef) -> String {
-    let options = command.options();
+/// 一个形态允许的选项及取值域：全部从声明读取，按选项名排序。
+fn variant_options(command: &declare::CommandDef, variant: &declare::Variant) -> String {
+    let mut options: Vec<&'static str> = command
+        .options()
+        .into_iter()
+        .filter(|option| command.accepts_in(variant, option))
+        .collect();
+    options.sort_unstable();
     if options.is_empty() {
-        return "—".to_owned();
+        return SWITCH_DISPLAY.to_owned();
     }
     options
-        .iter()
-        .map(|option| format!("`{option}`"))
+        .into_iter()
+        .map(|option| {
+            let domain = command
+                .option_domain(variant, option)
+                .map(|domain| domain.display())
+                .unwrap_or_default();
+            let text = if declare::arity(option) == Some(Arity::Value) && !domain.is_empty() {
+                format!("`{option} {domain}`")
+            } else {
+                format!("`{option}`")
+            };
+            escape_cell(&text)
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }

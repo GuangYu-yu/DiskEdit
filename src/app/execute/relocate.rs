@@ -138,40 +138,50 @@ fn execute(
     spec.checked_geometry(sector_size, disk_len)
         .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
     let spec = spec.encode();
-    let (mut session, recorded) =
-        RelocateSession::prepare(platform, plan.identity(), plan.request_digest(), &spec)?;
-    // 接手了盘上既有记录（意图/进度/原像任一帧）只说明上一次运行可能已经写过目标：
-    // 意图帧在写前闸之前就落盘，因此记录存在本身不能证明目标未被写；进度帧/原像帧
-    // 则对应此前的实际写入。故接手即按"可能已写"算。
-    let continued = session.adopted();
-    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
-    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
-    let fail = |error: ExecError| (error, continued);
-    let data_target =
-        lba_region(data.dest_lba, data.sectors, sector_size).map_err(|(error, _)| fail(error))?;
+    let (mut session, recorded) = RelocateSession::prepare_for_plan(platform, target, plan, &spec)?;
+    // prepare 之后盘上必有记录：接手既有记录说明上一次运行可能已经动过目标，
+    // 本次新建的意图帧也已落盘。两种情形下后续失败都不能再报“未写/目标未改”。
+    let mut wrote = session.adopted() || session.has_record();
+    macro_rules! check {
+        ($expr:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err((error, result_wrote)) => {
+                    return Err((error, wrote || result_wrote));
+                }
+            }
+        };
+    }
+    let data_target = check!(
+        lba_region(data.dest_lba, data.sectors, sector_size).map_err(|(error, _)| (error, false))
+    );
     let resumed_preimage = session.has_resumed_table_preimage();
     // 数据步与表步都会写目标字节：搬第一块之前过同一道写前重验闸。
     // 已有表原像时，当前表可能是上一轮的完整后像，旧 stamp/几何已不适用。
-    let initial_pass = super::preflight::table_before_preimage_gate(
-        platform,
-        target,
-        plan,
-        handle.as_ref(),
-        Some(sector_size),
-        super::preflight::TablePreimageCheck {
-            resumed_preimage,
-            baseline: None,
-            data_regions: std::slice::from_ref(&data_target),
-        },
-    )
-    .map_err(fail)?;
+    let initial_pass = check!(
+        super::preflight::table_before_preimage_gate(
+            platform,
+            target,
+            plan,
+            handle.as_ref(),
+            Some(sector_size),
+            super::preflight::TablePreimageCheck {
+                resumed_preimage,
+                baseline: None,
+                data_regions: std::slice::from_ref(&data_target),
+            },
+        )
+        .map_err(|error| (error, false))
+    );
 
-    let layout =
+    let layout = check!(
         relocate::layout(data.sectors, sector_size, data.shift, data.chunk).ok_or_else(|| {
-            fail(ExecError::InvalidPlan(
-                "the chunk layout is degenerate".to_owned(),
-            ))
-        })?;
+            (
+                ExecError::InvalidPlan("the chunk layout is degenerate".to_owned()),
+                false,
+            )
+        })
+    );
     let spans = layout.spans(data.source_lba);
     let total = u64::try_from(spans.len()).expect("块数可表示");
 
@@ -180,179 +190,223 @@ fn execute(
     let mut rolling = Hasher::new();
     if let Some((recorded_cursor, recorded_digest)) = recorded {
         if recorded_cursor > total {
-            return Err(fail(ExecError::Record(
-                "the record's chunk cursor is past the job's end".to_owned(),
-            )));
+            return Err((
+                ExecError::Record("the record's chunk cursor is past the job's end".to_owned()),
+                wrote,
+            ));
         }
-        let prefix = hash_prefix(
-            handle.as_mut(),
-            &spans,
-            recorded_cursor,
-            sector_size,
-            data.shift,
-            &mut rolling,
-        )
-        .map_err(|(error, _)| fail(error))?;
+        let prefix = check!(
+            hash_prefix(
+                handle.as_mut(),
+                &spans,
+                recorded_cursor,
+                sector_size,
+                data.shift,
+                &mut rolling,
+            )
+            .map_err(|(error, _)| (error, false))
+        );
         if recorded_digest != prefix.digest {
-            return Err(fail(ExecError::IdentityChanged(
-                "the target changed after the checkpoint and no longer matches the recorded \
-                 written prefix; inspect it manually before continuing"
-                    .to_owned(),
-            )));
+            return Err((
+                ExecError::IdentityChanged(
+                    "the target changed after the checkpoint and no longer matches the recorded \
+                     written prefix; inspect it manually before continuing"
+                        .to_owned(),
+                ),
+                wrote,
+            ));
         }
         cursor = recorded_cursor;
         prefix_written = prefix.regions;
     }
     if session.table_registered() && cursor < total {
-        return Err(fail(ExecError::Record(
-            "the record already holds table preimages but the copy is not finished".to_owned(),
-        )));
+        return Err((
+            ExecError::Record(
+                "the record already holds table preimages but the copy is not finished".to_owned(),
+            ),
+            wrote,
+        ));
     }
 
     // 两处引导扇区在任何目标写入之前核对：签名不符就按计划不自洽拒绝，
     // 新起点也无法放进 `HiddenSectors` 字段时同样拒绝。
     let hidden = if data.ntfs_hidden && cursor < total {
-        Some(
+        Some(check!(
             hidden_sectors_plan(&data, sector_size, cursor, &spans, handle.as_mut())
-                .map_err(|(error, _)| fail(error))?,
-        )
+                .map_err(|(error, _)| (error, false))
+        ))
     } else {
         None
     };
 
-    // 写阶段：续跑记录说明目标上可能已有上一次运行写下的块，`wrote` 的初值因此
-    // 取 `continued`，此后本会话每写成一笔再置真。
-    let mut wrote = continued;
+    // 写阶段：本次每写成一笔目标字节即置真。
     {
         let data_number = u64::try_from(data_index).expect("步骤号可表示");
-        let token = session
-            .token(data_number, &data.regions)
-            .map_err(|(error, _)| (error, wrote))?;
-        let mut channel = WriteChannel::new(
-            handle.as_mut(),
-            &initial_pass,
-            session.id(),
-            session.bound_identity(),
-            token,
-            data_number,
-            &data.regions,
-        )
-        .map_err(|error| (error, wrote))?;
-        channel
-            .include_confirmed_prefix(&prefix_written)
-            .map_err(|error| (error, wrote))?;
-        let skip = usize::try_from(cursor).map_err(|_| {
+        let token = check!(session.token(data_number, &data.regions));
+        let mut channel = check!(
+            WriteChannel::new(
+                handle.as_mut(),
+                &initial_pass,
+                session.id(),
+                session.bound_identity(),
+                token,
+                data_number,
+                &data.regions,
+            )
+            .map_err(|error| (error, wrote))
+        );
+        check!(
+            channel
+                .include_confirmed_prefix(&prefix_written)
+                .map_err(|error| (error, wrote))
+        );
+        let skip = check!(usize::try_from(cursor).map_err(|_| {
             (
                 ExecError::InvalidPlan("the resume cursor does not fit this platform".to_owned()),
                 wrote,
             )
-        })?;
+        }));
         for (index, span) in spans.iter().enumerate().skip(skip) {
-            let source = lba_region(span.first_lba, span.len_lba, sector_size)
-                .map_err(|(error, _)| (error, wrote))?;
-            let destination =
-                shifted(span, data.shift, sector_size).map_err(|(error, _)| (error, wrote))?;
-            let source_len = usize::try_from(source.len()).map_err(|_| {
+            let source = check!(lba_region(span.first_lba, span.len_lba, sector_size));
+            let destination = check!(shifted(span, data.shift, sector_size));
+            let source_len = check!(usize::try_from(source.len()).map_err(|_| {
                 (
                     ExecError::InvalidPlan("a source chunk does not fit this platform".to_owned()),
                     wrote,
                 )
-            })?;
-            let mut bytes = channel
-                .read_exact(source.start(), source_len)
-                .map_err(|error| (error, wrote))?;
+            }));
+            let mut bytes = check!(
+                channel
+                    .read_exact(source.start(), source_len)
+                    .map_err(|error| (error, wrote))
+            );
             if let Some(hidden) = &hidden {
-                patch_hidden_sectors(&mut bytes, span, sector_size, hidden)
-                    .map_err(|error| (error, wrote))?;
+                check!(
+                    patch_hidden_sectors(&mut bytes, span, sector_size, hidden)
+                        .map_err(|error| (error, wrote))
+                );
             }
-            channel.write(destination, &bytes).map_err(|error| {
+            check!(channel.write(destination, &bytes).map_err(|error| {
                 let uncertain = error.may_have_written();
                 (error, wrote || uncertain)
-            })?;
+            }));
             wrote = true;
             rolling.update(&bytes);
             if data.resumable {
-                let durable = channel.finish().map_err(|error| (error, wrote))?;
+                let durable = check!(channel.finish().map_err(|error| (error, wrote)));
                 let at = u64::try_from(index + 1).expect("块下标可表示");
-                session
-                    .checkpoint(&durable, at, rolling.finish())
-                    .map_err(|(error, _)| (error, wrote))?;
+                check!(session.checkpoint(&durable, at, rolling.finish()));
             }
         }
         if data.resumable {
             // 分段 checkpoint 只清待读集合；表原像前仍须按最终覆盖关系核对全部
             // 数据目标，包括续跑前缀，发现 checkpoint 之后的外部改动。末块
             // checkpoint 已完成 barrier，这里不增加同步点。
-            channel.verify_written().map_err(|error| (error, wrote))?;
+            check!(channel.verify_written().map_err(|error| (error, wrote)));
         } else {
-            channel.finish_final().map_err(|error| (error, wrote))?;
+            check!(channel.finish_final().map_err(|error| (error, wrote)));
         }
     }
 
     // 长数据阶段之后，读当前表字节作为原像之前重新核对计划快照。续跑原像的
     // 后像/撕裂形态由随后的记录核对处理；身份与占用在此仍必须匹配。
-    super::preflight::table_before_preimage_gate(
-        platform,
-        target,
-        plan,
-        handle.as_ref(),
-        Some(sector_size),
-        super::preflight::TablePreimageCheck {
-            resumed_preimage,
-            baseline: initial_pass.table_stamp_baseline(),
-            data_regions: std::slice::from_ref(&data_target),
-        },
-    )
-    .map_err(|error| (error, wrote))?;
+    check!(
+        super::preflight::table_before_preimage_gate(
+            platform,
+            target,
+            plan,
+            handle.as_ref(),
+            Some(sector_size),
+            super::preflight::TablePreimageCheck {
+                resumed_preimage,
+                baseline: initial_pass.table_stamp_baseline(),
+                data_regions: std::slice::from_ref(&data_target),
+            },
+        )
+        .map_err(|error| (error, wrote))
+    );
     let mut registered = Vec::with_capacity(segments.len());
     for segment in segments {
-        let bytes =
-            read_region(handle.as_mut(), segment.region, CHUNK).map_err(|error| (error, wrote))?;
+        let bytes = check!(
+            read_region(handle.as_mut(), segment.region, CHUNK).map_err(|error| (error, wrote))
+        );
         registered.push((segment.region, bytes, segment.bytes.clone()));
     }
     let registration = session.register_table(&registered);
     // 与表执行器同口径：register_table 的 Err 也可能留下了记录；Ok 后记录必然
     // 已登记。此后所有失败都必须按“记录残留、需要恢复”归档，而非只看数据字节。
     wrote = true;
-    registration.map_err(|(error, _)| (error, wrote))?;
-    session
-        .verify_resumed_table(handle.as_ref(), &registered)
-        .map_err(|error| (error, wrote))?;
+    check!(registration);
+    check!(
+        session
+            .verify_resumed_table(handle.as_ref(), &registered)
+            .map_err(|error| (error, wrote))
+    );
 
     let table_number = u64::try_from(table_index).expect("步骤号可表示");
-    let token = session
-        .token(table_number, &table.regions)
-        .map_err(|(error, _)| (error, wrote))?;
-    // 原像登记后、实际写表前再核身份与占用，不重复读旧 stamp。
-    let pass = super::preflight::table_before_write_gate(platform, target, plan, handle.as_ref())
-        .map_err(|error| (error, wrote))?;
-    let mut channel = WriteChannel::new(
-        handle.as_mut(),
-        &pass,
-        session.id(),
-        session.bound_identity(),
-        token,
-        table_number,
-        &table.regions,
-    )
-    .map_err(|error| (error, wrote))?;
+    let token = check!(session.token(table_number, &table.regions));
+    // 原像登记后、实际写表前再核身份、占用与表快照；数据步已改写的区间继续
+    // 由基线条带掩码，表区在登记窗口内的外部改动会被拒绝。
+    let pass = check!(
+        super::preflight::table_before_write_gate(
+            platform,
+            target,
+            plan,
+            handle.as_ref(),
+            Some(super::preflight::TablePreimageCheck {
+                resumed_preimage,
+                baseline: initial_pass.table_stamp_baseline(),
+                data_regions: std::slice::from_ref(&data_target),
+            }),
+        )
+        .map_err(|error| (error, wrote))
+    );
+    if resumed_preimage {
+        check!(
+            session
+                .verify_resumed_table(handle.as_ref(), &registered)
+                .map_err(|error| (error, wrote))
+        );
+    }
+    let mut channel = check!(
+        WriteChannel::new(
+            handle.as_mut(),
+            &pass,
+            session.id(),
+            session.bound_identity(),
+            token,
+            table_number,
+            &table.regions,
+        )
+        .map_err(|error| (error, wrote))
+    );
     for segment in segments {
-        channel
-            .write(segment.region, &segment.bytes)
-            .map_err(|error| {
-                let uncertain = error.may_have_written();
-                (error, wrote || uncertain)
-            })?;
+        check!(
+            channel
+                .write(segment.region, &segment.bytes)
+                .map_err(|error| {
+                    let uncertain = error.may_have_written();
+                    (error, wrote || uncertain)
+                })
+        );
         wrote = true;
     }
-    let durable = channel.finish().map_err(|error| (error, wrote))?;
+    let durable = check!(channel.finish().map_err(|error| (error, wrote)));
     drop(channel);
 
-    match session.commit(&durable) {
-        Commit::Clean => {}
-        // 走到提交时目标字节必然已经写过；终态帧未落盘和记录未清理都只是
-        // "写完了但没收尾"，只能报已写待恢复，不能报未写。
-        Commit::RecordLeft(error) | Commit::Unfinished(error) => return Err((error, true)),
+    let pending_stage = super::table::pending_content_intent(plan, platform, table_index)
+        .map_err(|(error, _)| (error, true))?;
+    if let Some(content_intent) = pending_stage {
+        session
+            .commit_stage_handoff(&content_intent)
+            .map_err(|(error, _)| (error, true))?;
+    } else {
+        match session.commit(&durable) {
+            Commit::Clean => {}
+            // 走到提交时目标字节必然已经写过；终态帧未落盘和记录未清理都只是
+            // "写完了但没收尾"，只能报已写待恢复，不能报未写。
+            Commit::RecordLeft(error) | Commit::Unfinished(error) => return Err((error, true)),
+        }
     }
     match handle.refresh_partitions() {
         Ok(()) => Ok(None),
@@ -408,6 +462,7 @@ fn data_step(step: &Step, sector_size: u64) -> Result<DataStep, (ExecError, bool
             start_lba,
             sectors,
             chunk,
+            ntfs_hidden,
             ..
         } => {
             let shift = i128::from(*start_lba) - i128::from(*source_lba);
@@ -424,7 +479,7 @@ fn data_step(step: &Step, sector_size: u64) -> Result<DataStep, (ExecError, bool
                 chunk: *chunk,
                 shift,
                 resumable: false,
-                ntfs_hidden: false,
+                ntfs_hidden: *ntfs_hidden,
                 regions: step.regions.clone(),
             })
         }

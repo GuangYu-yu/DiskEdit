@@ -4,7 +4,7 @@
 //! 本步将覆盖区间的原像；目标写完后写入提交帧并删除记录。每次状态变化都以完整
 //! 记录替换文件。中断时记录留在原处，由恢复流程处理。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{
@@ -88,6 +88,7 @@ struct RecordPlanBinding {
     accepted: Vec<[u8; 32]>,
     original: Option<[u8; 32]>,
     stage: Option<[u8; 32]>,
+    resize_binding: Option<Vec<u8>>,
 }
 
 fn pending_digest_allowed(
@@ -160,6 +161,7 @@ fn verify_stage_resume_binding(
 pub struct RecordSession<'a> {
     platform: &'a dyn Platform,
     file: PathBuf,
+    _target_lock: Option<Box<dyn StateLock>>,
     _lock: Box<dyn StateLock>,
     mint: Mint,
     /// 本会话的标识；令牌与写通道据此拒绝别的会话。
@@ -198,8 +200,9 @@ pub struct RecordSession<'a> {
     registered: bool,
     /// 记录由本会话新建；续跑读到的记录为假，不能被当成"本次尚未开始"的证据。
     fresh: bool,
-    /// 不可逆动作已有完成帧，续跑不得再次执行。
-    completed_irreversible: bool,
+
+    /// 随本计划首个记录一起持久化的跨阶段 `resize` 意图绑定帧。
+    resize_binding: Option<Vec<u8>>,
 }
 
 impl<'a> RecordSession<'a> {
@@ -209,7 +212,7 @@ impl<'a> RecordSession<'a> {
         identity: Fingerprint,
         total_bytes: u64,
     ) -> Result<Self, ExecError> {
-        Self::prepare_with_plan(platform, identity, total_bytes, None)
+        Self::prepare_with_plan(platform, identity, total_bytes, None, None, None)
     }
 
     /// 按已确认计划准备记录会话。
@@ -219,6 +222,7 @@ impl<'a> RecordSession<'a> {
     /// 仅保留给事务自身的底层单元测试，生产执行器必须传 `Some`。
     pub fn prepare_for_plan(
         platform: &'a dyn Platform,
+        target: &Path,
         plan: &crate::app::decide::ConfirmedPlan,
         total_bytes: u64,
     ) -> Result<Self, ExecError> {
@@ -231,7 +235,10 @@ impl<'a> RecordSession<'a> {
                 accepted: plan.accepted_record_digests(),
                 original: plan.record_original_digest(),
                 stage: plan.stage_resume_digest(),
+                resize_binding: plan.resize_binding().map(<[u8]>::to_vec),
             }),
+            plan.record_binding(),
+            Some(target),
         )
     }
 
@@ -240,7 +247,13 @@ impl<'a> RecordSession<'a> {
         identity: Fingerprint,
         total_bytes: u64,
         plan_digests: Option<RecordPlanBinding>,
+        record_binding: Option<&crate::app::decide::RecordBinding>,
+        target: Option<&Path>,
     ) -> Result<Self, ExecError> {
+        let target_lock = match target {
+            Some(target) => Some(super::acquire_target_lock(platform, target)?),
+            None => None,
+        };
         let root = platform
             .state_root()
             .ok_or_else(|| ExecError::Record("the host has no state directory".to_owned()))?;
@@ -254,16 +267,23 @@ impl<'a> RecordSession<'a> {
         let file = directory.join(RECORD_FILE);
 
         let expected_generation = length_generation(total_bytes);
-        let (request_digest, accepted_record_digests, record_original, stage_resume) =
-            match plan_digests {
-                Some(binding) => (
-                    Some(binding.request),
-                    Some(binding.accepted),
-                    binding.original,
-                    binding.stage,
-                ),
-                None => (None, None, None, None),
-            };
+        let confirmed_plan = plan_digests.is_some();
+        let (
+            request_digest,
+            accepted_record_digests,
+            record_original,
+            stage_resume,
+            resize_binding,
+        ) = match plan_digests {
+            Some(binding) => (
+                Some(binding.request),
+                Some(binding.accepted),
+                binding.original,
+                binding.stage,
+                binding.resize_binding,
+            ),
+            None => (None, None, None, None, None),
+        };
         let mut pending = None;
         let mut pending_intent = None;
         let mut pending_has_preimage = false;
@@ -273,19 +293,47 @@ impl<'a> RecordSession<'a> {
         let mut frames = Vec::new();
         let mut written = None;
         let mut fresh = true;
-        let mut completed_irreversible = false;
-        if let Some(bytes) =
-            crate::app::observe::records::read_bytes(platform, &file).map_err(ExecError::from)?
-            && !bytes.is_empty()
-        {
-            let decoded =
-                record::decode(&bytes).map_err(|error| ExecError::Record(error.to_string()))?;
+        let existing =
+            crate::app::observe::records::read_bytes(platform, &file).map_err(ExecError::from)?;
+        if record_binding.is_some() && existing.is_none() {
+            return Err(ExecError::RecordChanged(
+                "not executed: the confirmed recovery record disappeared before the session \
+                 could lock it"
+                    .to_owned(),
+            ));
+        }
+        if let Some(bytes) = existing {
+            if bytes.is_empty() {
+                return Err(ExecError::Record(
+                    "the existing record file is empty — its layout and target cannot be read"
+                        .to_owned(),
+                ));
+            }
+            if let Some(binding) = record_binding
+                && let Some(why) = binding.mismatch(identity, &bytes)
+            {
+                return Err(ExecError::RecordChanged(why));
+            }
+            let unexpected = confirmed_plan && record_binding.is_none();
+            let reject = |why: String| -> ExecError {
+                if unexpected {
+                    ExecError::RecordConcurrent(format!(
+                        "a recovery record appeared after this plan was confirmed: {why}"
+                    ))
+                } else {
+                    ExecError::Record(why)
+                }
+            };
+            let decoded = record::decode(&bytes)
+                .map_err(|error| reject(format!("the existing record is unreadable: {error}")))?;
             written = Some(bytes);
             // 记录目录按身份派生，但记录内容仍要自证归属：末帧未终结只说明"没做完"，
             // 不说明它是本目标的记录。指向别的载体时拒绝，不能把它当作本目标的原像。
             if !decoded.body.target.matches(identity) {
+                // 记录自证属于别的载体：不是本目标确认后出现的并发记录，按外来
+                // 记录拒绝，不继承本目标已写风险。
                 return Err(ExecError::Record(
-                    "the record targets a different device".to_owned(),
+                    "the existing record targets a different device and is not adopted".to_owned(),
                 ));
             }
             // 长度代次同样绑定当前载体：目标在记录写下后变长/变短，旧偏移与原像不能
@@ -293,7 +341,7 @@ impl<'a> RecordSession<'a> {
             if decoded.body.length_generation == 0
                 || decoded.body.length_generation != expected_generation
             {
-                return Err(ExecError::Record(
+                return Err(reject(
                     "the record's length generation does not match the current target".to_owned(),
                 ));
             }
@@ -303,8 +351,9 @@ impl<'a> RecordSession<'a> {
                 .map(|frame| !frame.kind.is_terminal())
                 .unwrap_or(true);
             if !last_pending {
-                return Err(ExecError::Record(
-                    "the existing record has a terminal frame; run undo, replay, or release to clear it before starting another operation"
+                return Err(reject(
+                    "the existing record has a terminal frame; run undo, replay, or release to \
+                     clear it before starting another operation"
                         .to_owned(),
                 ));
             }
@@ -332,10 +381,25 @@ impl<'a> RecordSession<'a> {
                 resumed_preimages = Some(preimages);
             }
             for frame in decoded.frames.iter().filter(|frame| frame.irreversible) {
-                pending_irreversible.push(IrreversibleIntent {
-                    intent: frame.intent.clone(),
-                    completed: frame.completed,
-                });
+                if frame.kind == FrameKind::Intent && !frame.intent.is_empty() {
+                    pending_irreversible.push(IrreversibleIntent {
+                        intent: frame.intent.clone(),
+                        completed: frame.completed,
+                    });
+                } else if frame.completed {
+                    let Some(entry) = pending_irreversible
+                        .iter_mut()
+                        .rev()
+                        .find(|entry| !entry.completed)
+                    else {
+                        return Err(ExecError::Record(
+                            "the existing record has an irreversible completion frame without a \
+                             preceding step intent; inspect it manually"
+                                .to_owned(),
+                        ));
+                    };
+                    entry.completed = true;
+                }
             }
             if let Some(plan_digest) = request_digest {
                 if !pending_digest_allowed(
@@ -343,7 +407,7 @@ impl<'a> RecordSession<'a> {
                     decoded.body.plan_digest,
                     plan_digest,
                 ) {
-                    return Err(ExecError::Record(
+                    return Err(reject(
                         "the existing record belongs to a different plan".to_owned(),
                     ));
                 }
@@ -354,19 +418,23 @@ impl<'a> RecordSession<'a> {
                     decoded.body.plan_digest,
                     pending_intent.as_deref(),
                     None,
-                )?;
+                )
+                .map_err(|error| {
+                    if unexpected && let ExecError::Record(why) = &error {
+                        return ExecError::RecordConcurrent(format!(
+                            "a recovery record appeared after this plan was confirmed: {why}"
+                        ));
+                    }
+                    error
+                })?;
             }
             frames = decoded.frames;
             fresh = false;
-            // 续跑的记录可能已经带着上一次外部动作成功后的完成帧；再调
-            // `complete_irreversible` 时不能写入第二个。
-            completed_irreversible = frames
-                .iter()
-                .any(|frame| frame.irreversible && frame.completed);
         }
         Ok(Self {
             platform,
             file,
+            _target_lock: target_lock,
             _lock: lock,
             mint: Mint::new(),
             session: SessionId::next(),
@@ -388,7 +456,7 @@ impl<'a> RecordSession<'a> {
             written,
             registered: false,
             fresh,
-            completed_irreversible,
+            resize_binding,
         })
     }
 
@@ -397,9 +465,14 @@ impl<'a> RecordSession<'a> {
         self.pending.is_some()
     }
 
-    /// 已有不可逆动作完成，但事务尚未提交；调用方不能再次执行该动作。
+    /// 当前声明的不可逆步骤已有完成帧；按步骤意图判定，不把别的步骤的完成
+    /// 态算到这一步上。
     pub fn irreversible_completed(&self) -> bool {
-        self.completed_irreversible
+        self.current_intent.as_deref().is_some_and(|intent| {
+            self.pending_irreversible
+                .iter()
+                .any(|entry| entry.intent == intent && entry.completed)
+        })
     }
 
     /// 本会话接手了可用于核对当前表字节的非空原像。
@@ -466,27 +539,37 @@ impl<'a> RecordSession<'a> {
             length_generation: self.generation,
             plan_digest,
         };
-        let frames = vec![
-            Frame {
+        let mut frames = Vec::new();
+        if let Some(binding) = &self.resize_binding {
+            frames.push(Frame {
                 seq: 0,
                 kind: FrameKind::Intent,
                 completed: false,
                 irreversible: false,
-                intent: intent.to_vec(),
+                intent: binding.clone(),
                 regions: Vec::new(),
-            },
-            Frame {
-                seq: 1,
-                kind: FrameKind::Preimage,
-                completed: true,
-                irreversible: false,
-                intent: Vec::new(),
-                regions: segments
-                    .iter()
-                    .map(|(region, before, after)| preimage(*region, before, after))
-                    .collect(),
-            },
-        ];
+            });
+        }
+        let intent_seq = frames.len() as u32;
+        frames.push(Frame {
+            seq: intent_seq,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: intent.to_vec(),
+            regions: Vec::new(),
+        });
+        frames.push(Frame {
+            seq: intent_seq + 1,
+            kind: FrameKind::Preimage,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: segments
+                .iter()
+                .map(|(region, before, after)| preimage(*region, before, after))
+                .collect(),
+        });
         self.write_new(body, frames)?;
         // 记录此刻已经落盘：后续步骤再登记原像时，当前字节已是本事务写过的样子，
         // 必须复用这条记录，不能拿它覆盖掉更早的原像。
@@ -610,14 +693,26 @@ impl<'a> RecordSession<'a> {
             length_generation: self.generation,
             plan_digest,
         };
-        let frames = vec![Frame {
-            seq: 0,
+        let mut frames = Vec::new();
+        if let Some(binding) = &self.resize_binding {
+            frames.push(Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: binding.clone(),
+                regions: Vec::new(),
+            });
+        }
+        let intent_seq = frames.len() as u32;
+        frames.push(Frame {
+            seq: intent_seq,
             kind: FrameKind::Intent,
             completed: false,
             irreversible: true,
             intent: intent.to_vec(),
             regions: Vec::new(),
-        }];
+        });
         self.write_new(body, frames)?;
         self.pending = Some(plan_digest);
         self.pending_intent = Some(intent.to_vec());
@@ -647,15 +742,33 @@ impl<'a> RecordSession<'a> {
                 "no irreversible step was declared".to_owned(),
             ));
         }
-        if self.completed_irreversible {
+        let Some(intent) = self.current_intent.clone() else {
+            return Err(ExecError::Record(
+                "no irreversible step was declared".to_owned(),
+            ));
+        };
+        if self
+            .pending_irreversible
+            .iter()
+            .any(|entry| entry.intent == intent && entry.completed)
+        {
             return Ok(());
         }
-        self.record_frame(FrameKind::Progress, true, true, Vec::new())?;
-        if let Some(intent) = self.current_intent.take() {
-            self.pending_irreversible
-                .retain(|existing| !(existing.intent == intent && !existing.completed));
+        if !self
+            .pending_irreversible
+            .iter()
+            .any(|entry| entry.intent == intent)
+        {
+            return Err(ExecError::Record(
+                "no irreversible step was declared".to_owned(),
+            ));
         }
-        self.completed_irreversible = true;
+        self.record_frame(FrameKind::Progress, true, true, Vec::new())?;
+        for entry in &mut self.pending_irreversible {
+            if entry.intent == intent {
+                entry.completed = true;
+            }
+        }
         Ok(())
     }
 
@@ -754,6 +867,54 @@ impl<'a> RecordSession<'a> {
     /// 本会话的标识。
     pub const fn id(&self) -> SessionId {
         self.session
+    }
+
+    /// 表阶段提交后把记录交给尚未完成的内容阶段。
+    ///
+    /// 记录体保留完整计划摘要，原像被内容阶段意图取代：表写入已经完成，后续内容
+    /// 阶段（FS/PV/在线）在同一记录上接手，直到内容完成并核验后才由它提交删除。
+    /// 表原像不再可回滚，避免后续不可逆动作之后误把表也回滚。
+    pub(crate) fn commit_stage_handoff(&mut self, content_intent: &[u8]) -> Result<(), ExecError> {
+        if !self.registered {
+            return Err(ExecError::Record(
+                "no table stage was registered before handing off the record".to_owned(),
+            ));
+        }
+        let body = self
+            .body
+            .ok_or_else(|| ExecError::Record("the record body is missing".to_owned()))?;
+        let mut frames = Vec::new();
+        if let Some(binding) = &self.resize_binding {
+            frames.push(Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: binding.clone(),
+                regions: Vec::new(),
+            });
+        }
+        let intent_seq = frames.len() as u32;
+        frames.push(Frame {
+            seq: intent_seq,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: true,
+            intent: content_intent.to_vec(),
+            regions: Vec::new(),
+        });
+        self.persist(&body, &frames)?;
+        self.frames = frames;
+        self.pending = Some(body.plan_digest);
+        self.pending_intent = Some(content_intent.to_vec());
+        self.pending_has_preimage = false;
+        self.resumed_preimages = None;
+        self.pending_irreversible = vec![IrreversibleIntent {
+            intent: content_intent.to_vec(),
+            completed: false,
+        }];
+        self.current_intent = None;
+        Ok(())
     }
 
     /// 写入提交帧、落盘并删除记录。
@@ -1624,6 +1785,7 @@ mod tests {
             let bytes = record::encode(&body, &[intent]).expect("记录可编码");
             crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
                 .expect("写入应成立");
+            let binding = crate::app::decide::RecordBinding::for_record(IDENTITY, &bytes);
             let error = RecordSession::prepare_with_plan(
                 &memory,
                 IDENTITY,
@@ -1633,7 +1795,10 @@ mod tests {
                     accepted: vec![original, other_body],
                     original: Some(original),
                     stage: Some(request),
+                    resize_binding: None,
                 }),
+                Some(&binding),
+                None,
             )
             .err()
             .expect("记录意图中的 stage/original 摘要不符时必须拒绝续跑");
@@ -1740,5 +1905,89 @@ mod tests {
                 assert_eq!(memory.bytes(), before, "删除失败必须保留原记录");
             }
         }
+    }
+
+    #[test]
+    fn an_empty_or_corrupt_record_is_not_overwritten_as_absent() {
+        for bytes in [Vec::new(), vec![0xFFu8; 8]] {
+            let memory = Memory::default();
+            crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
+                .expect("写入应成立");
+            let error = RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES)
+                .err()
+                .expect("空/损坏记录不得当成没有记录");
+            assert!(
+                error.to_string().contains("empty") || error.to_string().contains("unreadable"),
+                "{error}"
+            );
+            assert_eq!(
+                memory.files.lock().unwrap().get(&record_path()),
+                Some(&bytes),
+                "拒绝后原记录必须逐字节保留"
+            );
+        }
+    }
+
+    #[test]
+    fn irreversible_completion_is_judged_per_step_intent() {
+        let body = RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(TOTAL_BYTES),
+            plan_digest: [0x66; 32],
+        };
+        let frames = [
+            Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: true,
+                intent: b"step-one".to_vec(),
+                regions: Vec::new(),
+            },
+            Frame {
+                seq: 1,
+                kind: FrameKind::Progress,
+                completed: true,
+                irreversible: true,
+                intent: Vec::new(),
+                regions: Vec::new(),
+            },
+            Frame {
+                seq: 2,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: true,
+                intent: b"step-two".to_vec(),
+                regions: Vec::new(),
+            },
+        ];
+        let memory = Memory::default();
+        let bytes = record::encode(&body, &frames).expect("记录可编码");
+        crate::platform::RecordStore::write_record(&memory, &record_path(), &bytes)
+            .expect("写入应成立");
+        let mut session =
+            RecordSession::prepare(&memory, IDENTITY, TOTAL_BYTES).expect("准备应成立");
+
+        session
+            .begin_irreversible(body.plan_digest, b"step-two")
+            .expect("第二步应被识别");
+        assert!(
+            !session.irreversible_completed(),
+            "第一步的完成帧不得把未执行的第二步算作已完成"
+        );
+        session
+            .complete_irreversible(&TargetDurable::for_test())
+            .expect("第二步完成帧应可写入");
+        assert!(session.irreversible_completed());
+        let decoded = record::decode(&memory.bytes()).expect("记录应可解码");
+        assert_eq!(decoded.frames.len(), 4, "只追加第二步的完成帧");
+
+        session
+            .begin_irreversible(body.plan_digest, b"step-one")
+            .expect("第一步意图仍可识别");
+        assert!(
+            session.irreversible_completed(),
+            "已完成的第一步按自身意图判为已完成"
+        );
     }
 }

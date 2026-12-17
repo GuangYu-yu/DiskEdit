@@ -1,11 +1,14 @@
 //! 载体清单校验。
 //!
-//! 清单声明架构、二进制版本、内核与 initramfs 的相对路径及 SHA-256，以及 worker
-//! 映像摘要。任何一项不符都在启动来宾之前拒绝——宿主的目标几何不能被一个来路
-//! 不明的来宾接走。
+//! 清单声明架构、二进制版本、内核、initramfs 与 worker 制品的相对路径及
+//! SHA-256。任何一项不符都在启动来宾之前拒绝——宿主的目标几何不能被一个来路
+//! 不明的来宾接走。每件制品只打开、校验并持有同一个句柄：启动 QEMU 时通过该
+//! 句柄交给来宾，不按路径二次打开，路径替换不能换掉已校验的对象。
 
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -18,11 +21,61 @@ use super::BUNDLE_ENV;
 /// 清单格式版本。
 const SCHEMA: u64 = 1;
 
+/// 一件已打开并核对过摘要的 bundle 制品。
+pub struct Artifact {
+    /// bundle 内解析后的路径，只用于诊断与审计。
+    pub path: PathBuf,
+    /// 校验摘要时打开的同一个文件句柄。
+    pub file: File,
+    /// 校验通过的 SHA-256。
+    pub digest: [u8; 32],
+}
+
+impl Artifact {
+    /// 句柄自身的描述符；父进程启动 QEMU 时继承它，不按路径重开。
+    pub fn fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+
+    /// 子进程里指向同一已打开对象的路径。
+    pub fn proc_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.fd()))
+    }
+
+    /// 在启动 QEMU 之前对已打开对象重新取摘要，拒绝对同一文件的原地改写。
+    pub fn ensure_unchanged(&self) -> PlatformResult<()> {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1 << 16];
+        let mut offset = 0u64;
+        loop {
+            let read = self
+                .file
+                .read_at(&mut buffer, offset)
+                .map_err(|error| PlatformError::io(&self.path, error))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            offset = offset
+                .checked_add(read as u64)
+                .ok_or_else(|| bad("the bundle artifact offset overflows"))?;
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != self.digest {
+            return Err(bad(format!(
+                "the bundle's {} changed after manifest verification",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// 通过校验的包。
 pub struct Bundle {
-    pub kernel: PathBuf,
-    pub initramfs: PathBuf,
-    pub worker: [u8; 32],
+    pub kernel: Artifact,
+    pub initramfs: Artifact,
+    pub worker: Artifact,
 }
 
 impl Bundle {
@@ -65,12 +118,7 @@ impl Bundle {
             .map_err(|error| bad(format!("cannot resolve {}: {error}", root.display())))?;
         let kernel = artifact(value, "kernel", &canonical)?;
         let initramfs = artifact(value, "initramfs", &canonical)?;
-        let worker_entry = value
-            .get("worker")
-            .ok_or_else(|| bad("manifest has no `worker` entry".to_owned()))?;
-        // worker 摘要只解析登记：它是"这份 bundle 带的是哪一份 worker"的审计事实，
-        // 与宿主进程是否同一文件无关（测试宿主与用户宿主都读同一个 bundle）。
-        let worker = hex32(field(worker_entry, "sha256")?, "manifest.worker.sha256")?;
+        let worker = artifact(value, "worker", &canonical)?;
         Ok(Self {
             kernel,
             initramfs,
@@ -83,15 +131,16 @@ fn bad(why: impl Into<String>) -> PlatformError {
     PlatformError::not_supported(why.into())
 }
 
-fn artifact(value: &Value, name: &str, root: &Path) -> PlatformResult<PathBuf> {
+fn artifact(value: &Value, name: &str, root: &Path) -> PlatformResult<Artifact> {
     let entry = value
         .get(name)
         .ok_or_else(|| bad(format!("manifest has no `{name}` entry")))?;
     let relative = field(entry, "path")?;
     let path = inside(root, relative, name)?;
     let declared = hex32(field(entry, "sha256")?, &format!("manifest.{name}.sha256"))?;
-    // 只打开一次：canonicalize 与摘要读取使用同一个打开的句柄，路径替换不影响所读文件。
-    let mut handle = fs::File::open(&path).map_err(|error| PlatformError::io(&path, error))?;
+    // 只打开一次：摘要读取与随后交给 QEMU 的句柄是同一个对象，路径替换不影响
+    // 已校验的对象。
+    let mut handle = File::open(&path).map_err(|error| PlatformError::io(&path, error))?;
     let actual = digest_handle(&mut handle, &path)?;
     if declared != actual {
         return Err(bad(format!(
@@ -100,7 +149,14 @@ fn artifact(value: &Value, name: &str, root: &Path) -> PlatformResult<PathBuf> {
             show(&actual)
         )));
     }
-    Ok(path)
+    handle
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| PlatformError::io(&path, error))?;
+    Ok(Artifact {
+        path,
+        file: handle,
+        digest: actual,
+    })
 }
 
 /// 只接受落在包目录内的纯相对路径。
@@ -160,7 +216,7 @@ fn show(bytes: &[u8]) -> String {
 }
 
 /// 对已打开的句柄取摘要；`path` 只用于错误文案。
-fn digest_handle(file: &mut fs::File, path: &Path) -> PlatformResult<[u8; 32]> {
+fn digest_handle(file: &mut File, path: &Path) -> PlatformResult<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     loop {
@@ -205,13 +261,14 @@ mod tests {
             "binary_version": crate::version::VERSION,
             "kernel": { "path": kernel, "sha256": show(&digest_of(b"kernel")) },
             "initramfs": { "path": "initramfs", "sha256": show(&digest_of(b"initramfs")) },
-            "worker": { "sha256": "00".repeat(32) },
+            "worker": { "path": "worker", "sha256": show(&digest_of(b"worker")) },
         })
     }
 
     fn prepare(root: &Path) -> Value {
         fs::write(root.join("kernel"), b"kernel").expect("写内核");
         fs::write(root.join("initramfs"), b"initramfs").expect("写 initramfs");
+        fs::write(root.join("worker"), b"worker").expect("写 worker");
         let value = manifest(root, "kernel");
         fs::write(
             root.join("manifest.json"),
@@ -235,11 +292,103 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_artifact_that_does_not_match_manifest_is_refused() {
+        let root = scratch("bundle-worker-digest");
+        let mut value = prepare(&root);
+        value["worker"] = serde_json::json!({
+            "path": "worker",
+            "sha256": "00".repeat(32),
+        });
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            with_bundle(&root, Bundle::resolve).is_err(),
+            "worker.path 指向的制品摘要必须与 manifest.worker.sha256 相符"
+        );
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
+    }
+
+    #[test]
+    fn a_worker_path_leaving_the_bundle_is_refused() {
+        let root = scratch("bundle-worker-escape");
+        let mut value = prepare(&root);
+        value["worker"] = serde_json::json!({
+            "path": "../worker",
+            "sha256": "00".repeat(32),
+        });
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            with_bundle(&root, Bundle::resolve).is_err(),
+            "worker 路径必须留在 bundle 内"
+        );
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
+    }
+
+    #[test]
     fn a_matching_bundle_is_accepted() {
         let root = scratch("bundle-ok");
         prepare(&root);
-        let result = with_bundle(&root, || Bundle::resolve().map(|bundle| bundle.is_some()));
-        assert!(matches!(result, Ok(true)));
+        let result = with_bundle(&root, || {
+            Bundle::resolve().map(|bundle| {
+                let bundle = bundle.expect("已配置 bundle");
+                (
+                    bundle.kernel.digest,
+                    bundle.initramfs.digest,
+                    bundle.worker.digest,
+                )
+            })
+        });
+        let digests = result.expect("匹配清单应接受");
+        assert_eq!(digests.0, digest_of(b"kernel"));
+        assert_eq!(digests.2, digest_of(b"worker"));
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
+    }
+
+    #[test]
+    fn a_replaced_artifact_path_does_not_change_the_opened_bundle_object() {
+        let root = scratch("bundle-replace");
+        prepare(&root);
+        let bundle = with_bundle(&root, || Bundle::resolve().expect("可读").expect("存在"));
+        let original = bundle.kernel.digest;
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"evil kernel").expect("写替换文件");
+        // 校验之后把路径换成另一 inode 的文件：已打开句柄仍指向原对象。
+        fs::rename(&replacement, root.join("kernel")).expect("替换路径");
+        let mut bytes = Vec::new();
+        let mut file = bundle.kernel.file.try_clone().expect("复制句柄");
+        file.seek(SeekFrom::Start(0)).expect("定位到开头");
+        file.read_to_end(&mut bytes).expect("读取已打开对象");
+        assert_eq!(bytes, b"kernel");
+        assert_eq!(bundle.kernel.digest, original);
+        assert!(
+            bundle
+                .kernel
+                .proc_path()
+                .to_string_lossy()
+                .starts_with("/proc/self/fd/"),
+            "QEMU 必须收到已打开对象的描述符路径，而不是 bundle 内的可变路径"
+        );
+        bundle.kernel.ensure_unchanged().expect("原对象未变");
+        crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
+    }
+
+    #[test]
+    fn an_in_place_rewrite_is_detected_before_qemu_starts() {
+        let root = scratch("bundle-rewrite");
+        prepare(&root);
+        let bundle = with_bundle(&root, || Bundle::resolve().expect("可读").expect("存在"));
+        fs::write(root.join("initramfs"), b"tampered").expect("原地改写");
+        assert!(
+            bundle.initramfs.ensure_unchanged().is_err(),
+            "启动前必须发现已校验对象的原地改写"
+        );
         crate::platform::remove_tree_best_effort(&crate::platform::host(), &root);
     }
 

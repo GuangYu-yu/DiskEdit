@@ -6,9 +6,10 @@ use crate::app::decide::report_value::{
     ResizePreview,
 };
 use crate::app::decide::{ConfirmedPlan, StepKind};
+use crate::app::execute::RecoveryResult;
 use crate::app::execute::diagnose::DiagnoseResult;
 use crate::platform::Occupancy;
-use diskedit_core::fs::{ContentKind, SWAP_REBUILD_STEP, profile};
+use diskedit_core::fs::{ContentKind, profile};
 
 /// `layout` 的固定文本行；`--json` 的结构化明细走 `json::layout`。
 pub fn layout(report: &LayoutReport) -> String {
@@ -104,7 +105,9 @@ pub fn show(report: &RecordSiteReport) -> String {
     };
     let occupancy = match &report.occupancy {
         Occupancy::Idle => "idle".to_owned(),
-        Occupancy::Used { evidence } | Occupancy::UsedByDeviceMapper { evidence } => {
+        Occupancy::Used { evidence }
+        | Occupancy::Mounted { evidence }
+        | Occupancy::UsedByDeviceMapper { evidence } => {
             format!("used: {evidence}")
         }
         Occupancy::MultiDeviceBtrfsMember { evidence } => {
@@ -151,10 +154,7 @@ pub fn add_preview(preview: &AddPreview) -> String {
 /// 成功摘要必须保留的验证边界；没有附加事实时为空。
 ///
 /// 这不是 `verified=true`：无探针族的工具退出状态只能说明外部程序自报成功。
-pub fn success_verification_note(
-    plan: &ConfirmedPlan,
-    program_name: impl Fn(diskedit_core::fs::Program) -> &'static str,
-) -> Option<String> {
+pub fn success_verification_note(plan: &ConfirmedPlan) -> Option<String> {
     let mut notes = Vec::new();
     for step in plan.steps() {
         let sized = match &step.kind {
@@ -184,14 +184,9 @@ pub fn success_verification_note(
                 .is_probe()
         {
             notes.push(format!(
-                "{} size was not read back; success is based only on the tool exit status",
+                "{} size was not read back; the tool reported success, but the result was not \
+                 independently verified (based only on the tool exit status)",
                 filesystem.as_str()
-            ));
-        }
-        if matches!(step.kind, StepKind::RebuildSwap { .. }) {
-            let program = program_name(SWAP_REBUILD_STEP.program);
-            notes.push(format!(
-                "swap was rebuilt by {program}; its UUID/label identity was not read back afterwards"
             ));
         }
     }
@@ -201,6 +196,50 @@ pub fn success_verification_note(
         None
     } else {
         Some(format!("verification boundary: {}", notes.join("; ")))
+    }
+}
+
+/// 恢复动作结果的固定文本；每个 [`RecoveryResult`] 都有独立句子，成功与失败
+/// 都不借用别的动作的说法。
+pub fn recovery_result(result: RecoveryResult, reason: Option<&str>) -> String {
+    match result {
+        RecoveryResult::RolledBack => {
+            "rolled back the recorded write and removed the recovery record".to_owned()
+        }
+        RecoveryResult::Replayed => {
+            "replayed the recorded table write forward and removed the recovery record".to_owned()
+        }
+        RecoveryResult::Released { discard_replay } => {
+            if discard_replay {
+                "released the recovery record and archived it without touching the target; \
+                 --discard-replay waived the refusal for replayable or unknown ranges; the \
+                 current write is preserved and the archive is not a hidden deletion"
+                    .to_owned()
+            } else {
+                "released the recovery record and archived it without touching the target; the \
+                 current write is preserved and the archive is not a hidden deletion"
+                    .to_owned()
+            }
+        }
+        RecoveryResult::AlreadyCommitted => {
+            "the recorded operation had already committed — the recovery record was removed"
+                .to_owned()
+        }
+        RecoveryResult::Absent => match reason {
+            Some(why) if why.starts_with("not executed") => why.to_owned(),
+            Some(why) => format!("not executed: {why}"),
+            None => "not executed: no recovery record was present under the lock".to_owned(),
+        },
+        RecoveryResult::Changed => format!(
+            "not executed: the recovery record changed after confirmation; re-verify its state \
+             before retrying — {}",
+            reason.unwrap_or("the record no longer matches the confirmed binding")
+        ),
+        RecoveryResult::NeedsRecovery => reason
+            .map(|why| format!("recovery did not complete: {why}"))
+            .unwrap_or_else(|| {
+                "recovery did not complete; inspect the target and record".to_owned()
+            }),
     }
 }
 
@@ -231,9 +270,12 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
             "record present and resumable; rerun the original command to continue from the last complete frame"
         }
         (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
-        (_, Occupancy::Used { .. } | Occupancy::UsedByDeviceMapper { .. }) => {
-            "target is in use; read-only commands remain available"
-        }
+        (
+            _,
+            Occupancy::Used { .. }
+            | Occupancy::Mounted { .. }
+            | Occupancy::UsedByDeviceMapper { .. },
+        ) => "target is in use; read-only commands remain available",
         (_, Occupancy::Unknown { .. }) => {
             "occupancy cannot be decided; treat the target as occupied"
         }
@@ -246,6 +288,39 @@ mod tests {
     use super::*;
     use crate::app::decide::{ExecutionShape, Step};
     use diskedit_core::fs::FsKind;
+
+    #[test]
+    fn recovery_result_texts_name_the_action_without_borrowing_another() {
+        let replayed = recovery_result(RecoveryResult::Replayed, None);
+        assert!(replayed.contains("replayed"), "{replayed}");
+        assert!(replayed.contains("forward"), "{replayed}");
+        assert!(!replayed.contains("rolled back"), "{replayed}");
+
+        let released = recovery_result(
+            RecoveryResult::Released {
+                discard_replay: false,
+            },
+            None,
+        );
+        assert!(released.contains("released"), "{released}");
+        assert!(released.contains("archived"), "{released}");
+        assert!(released.contains("not a hidden deletion"), "{released}");
+        assert!(!released.contains("discard-replay"), "{released}");
+
+        let waived = recovery_result(
+            RecoveryResult::Released {
+                discard_replay: true,
+            },
+            None,
+        );
+        assert!(waived.contains("--discard-replay"), "{waived}");
+        assert!(waived.contains("waived"), "{waived}");
+
+        let absent = recovery_result(RecoveryResult::Absent, Some("not executed: gone"));
+        assert!(absent.contains("not executed"), "{absent}");
+        assert!(!absent.contains("rolled back"), "{absent}");
+        assert!(!absent.contains("replayed"), "{absent}");
+    }
 
     #[test]
     fn recovery_text_keeps_the_three_elements_and_adds_the_cause() {
@@ -270,7 +345,7 @@ mod tests {
             Vec::new(),
         );
         let plan = ConfirmedPlan::for_test(ExecutionShape::Filesystem, vec![unprobed]);
-        let note = success_verification_note(&plan, |_| "mkswap").expect("无探针族必须附说明");
+        let note = success_verification_note(&plan).expect("无探针族必须附说明");
         assert!(note.contains("f2fs size was not read back"), "{note}");
         assert!(note.contains("tool exit status"), "{note}");
 
@@ -283,10 +358,9 @@ mod tests {
             Vec::new(),
         );
         let plan = ConfirmedPlan::for_test(ExecutionShape::Filesystem, vec![swap]);
-        let note = success_verification_note(&plan, |_| "mkswap").expect("swap 必须附说明");
         assert!(
-            note.contains("UUID/label identity was not read back"),
-            "{note}"
+            success_verification_note(&plan).is_none(),
+            "swap 重建由写后读回核验身份，不得附未核验说明"
         );
     }
 

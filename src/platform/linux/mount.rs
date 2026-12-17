@@ -16,7 +16,8 @@ use diskedit_core::fs::LOSETUP_STEP;
 use super::LinuxPlatform;
 use super::blkdev::{
     KernelPartitionEntry, block_identity, block_view_writable, kernel_partition_entries,
-    kernel_partition_number, partition_below_disk, rdev_sysfs_node, verified_partition_at_rdev,
+    kernel_partition_number, partition_below_disk, rdev_sysfs_node, read_candidate_dev_number,
+    verified_partition_at_rdev,
 };
 use super::procfs::{
     other_mountinfo, own_mountinfo, read_mounts, read_swap_sources, unescape_mount,
@@ -137,7 +138,27 @@ impl MountControl for LinuxPlatform {
 
     fn partition_device(&self, disk: &Path, number: u32) -> PlatformResult<PathBuf> {
         let candidate = partition_node_path(disk, number)?;
-        std::fs::metadata(&candidate).map_err(|error| PlatformError::io(&candidate, error))?;
+        let metadata = std::fs::symlink_metadata(&candidate)
+            .map_err(|error| PlatformError::io(&candidate, error))?;
+        if !metadata.file_type().is_block_device() {
+            return Err(PlatformError::parse(format!(
+                "{} is not a block-device partition node",
+                candidate.display()
+            )));
+        }
+        let (major, minor) = partition_dev_no_with_node(disk, number, Some(metadata.rdev()))?;
+        let node = (
+            u64::from(libc::major(metadata.rdev())),
+            u64::from(libc::minor(metadata.rdev())),
+        );
+        if node != (major, minor) {
+            return Err(PlatformError::parse(format!(
+                "{} reports device {}:{} but the kernel topology places partition #{number} at {major}:{minor}",
+                candidate.display(),
+                node.0,
+                node.1
+            )));
+        }
         Ok(candidate)
     }
 }
@@ -662,46 +683,146 @@ fn kernel_partition_directories(
 
 /// 目标分区的设备号（major, minor）。
 ///
-/// `/dev` 节点缺失时，sysfs 的 `dev` 文件仍由内核提供同一设备号；两份来源都
-/// 不可读才是探测失败。不能用节点路径或 `/proc` 来源文本猜测设备是否空闲。
+/// 设备号来自整盘 sysfs 目录下由内核登记的分区子项：必须与声称的分区号一致且
+/// 确实位于该整盘目录之下。`/dev/<disk><n>` 节点存在时还必须是块设备并回报同一
+/// 设备号；节点缺失时只用已核对的 sysfs 分区身份。节点与内核拓扑不一致、无法
+/// 定位整盘或枚举不完整都按探测失败返回，不信任单个 `st_rdev` 数值。
 fn partition_dev_no(disk: &Path, partition: u32) -> PlatformResult<(u64, u64)> {
-    match LinuxPlatform.partition_device(disk, partition) {
-        Ok(node) => {
-            let metadata =
-                std::fs::metadata(&node).map_err(|error| PlatformError::io(&node, error))?;
-            let rdev = metadata.rdev();
-            Ok((u64::from(libc::major(rdev)), u64::from(libc::minor(rdev))))
+    partition_dev_no_with_node(
+        disk,
+        partition,
+        partition_node_for(disk, partition)?.node_rdev,
+    )
+}
+
+/// 分区节点事实；节点缺失是 `None`，存在但不是块设备是错误。
+struct PartitionNode {
+    node_rdev: Option<u64>,
+}
+
+fn partition_node_for(disk: &Path, partition: u32) -> PlatformResult<PartitionNode> {
+    let candidate = partition_node_path(disk, partition)?;
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(metadata) if metadata.file_type().is_block_device() => Ok(PartitionNode {
+            node_rdev: Some(metadata.rdev()),
+        }),
+        Ok(_) => Err(PlatformError::parse(format!(
+            "{} is not a block-device partition node",
+            candidate.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(PartitionNode { node_rdev: None })
         }
-        Err(error) if error.kind() == Some(io::ErrorKind::NotFound) => {
-            let name = disk
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| PlatformError::parse("block device path has no name"))?;
-            let node = partition_node_path(disk, partition)?;
-            let partition_name = node
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| PlatformError::parse("partition device path has no name"))?;
-            let sysfs = Path::new(super::blkdev::SYSFS)
-                .join("class/block")
-                .join(name)
-                .join(partition_name)
-                .join("dev");
-            let text = std::fs::read_to_string(&sysfs)
-                .map_err(|error| PlatformError::io(&sysfs, error))?;
-            let (major, minor) = text.trim().split_once(':').ok_or_else(|| {
-                PlatformError::parse(format!("{} has an invalid device number", sysfs.display()))
-            })?;
-            let major = major.parse().map_err(|_| {
-                PlatformError::parse(format!("{} has an invalid major number", sysfs.display()))
-            })?;
-            let minor = minor.parse().map_err(|_| {
-                PlatformError::parse(format!("{} has an invalid minor number", sysfs.display()))
-            })?;
-            Ok((major, minor))
-        }
-        Err(error) => Err(error),
+        Err(error) => Err(PlatformError::io(&candidate, error)),
     }
+}
+
+fn partition_dev_no_with_node(
+    disk: &Path,
+    partition: u32,
+    node_rdev: Option<u64>,
+) -> PlatformResult<(u64, u64)> {
+    let metadata = std::fs::metadata(disk).map_err(|error| PlatformError::io(disk, error))?;
+    if !metadata.file_type().is_block_device() {
+        return Err(PlatformError::parse(format!(
+            "{} is not a block device; its partition topology cannot be verified",
+            disk.display()
+        )));
+    }
+    let disk_directory = rdev_sysfs_node(Path::new(super::blkdev::SYSFS), metadata.rdev())
+        .map_err(|error| PlatformError::io(disk, error))?;
+    if kernel_partition_number(&disk_directory)
+        .map_err(|error| PlatformError::io(&disk_directory, error))?
+        .is_some()
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is a partition, not a whole disk",
+            disk.display()
+        )));
+    }
+    partition_dev_no_in(
+        Path::new(super::blkdev::SYSFS),
+        Path::new(super::blkdev::PROC_PARTITIONS),
+        &disk_directory,
+        partition,
+        node_rdev,
+    )
+}
+
+/// 在给定整盘 sysfs 目录中按内核分区拓扑解析并核对分区设备号。
+fn partition_dev_no_in(
+    sysfs: &Path,
+    proc_partitions: &Path,
+    disk_directory: &Path,
+    partition: u32,
+    node_rdev: Option<u64>,
+) -> PlatformResult<(u64, u64)> {
+    let entries = kernel_partition_entries(proc_partitions, disk_directory)
+        .map_err(|error| PlatformError::io(disk_directory, error))?;
+    let matches: Vec<&KernelPartitionEntry> = entries
+        .iter()
+        .filter(|entry| entry.number == partition)
+        .collect();
+    let Some(entry) = matches.first() else {
+        return Err(PlatformError::parse(format!(
+            "the kernel lists no partition #{partition} under {}",
+            disk_directory.display()
+        )));
+    };
+    if matches.len() != 1 {
+        return Err(PlatformError::parse(format!(
+            "the kernel lists more than one partition #{partition} under {}",
+            disk_directory.display()
+        )));
+    }
+    if entry.directory.parent() != Some(disk_directory) {
+        return Err(PlatformError::parse(format!(
+            "partition #{partition} at {} is not a direct child of {}",
+            entry.directory.display(),
+            disk_directory.display()
+        )));
+    }
+    if kernel_partition_number(&entry.directory)
+        .map_err(|error| PlatformError::io(&entry.directory, error))?
+        != Some(partition)
+    {
+        return Err(PlatformError::parse(format!(
+            "{} does not declare partition number {partition}",
+            entry.directory.display()
+        )));
+    }
+    let dev = read_candidate_dev_number(&entry.directory)
+        .map_err(|error| PlatformError::io(&entry.directory, error))?
+        .ok_or_else(|| {
+            PlatformError::parse(format!(
+                "{} has no readable device number",
+                entry.directory.display()
+            ))
+        })?;
+    let expected = (u64::from(dev.0), u64::from(dev.1));
+    let mapped = rdev_sysfs_node(sysfs, libc::makedev(dev.0, dev.1) as u64)
+        .map_err(|error| PlatformError::io(sysfs, error))?;
+    let entry_directory = std::fs::canonicalize(&entry.directory)
+        .map_err(|error| PlatformError::io(&entry.directory, error))?;
+    if mapped != entry_directory {
+        return Err(PlatformError::parse(format!(
+            "device {}:{} resolves to {}, not the claimed partition directory {}",
+            dev.0,
+            dev.1,
+            mapped.display(),
+            entry_directory.display()
+        )));
+    }
+    if let Some(rdev) = node_rdev {
+        let node = (u64::from(libc::major(rdev)), u64::from(libc::minor(rdev)));
+        if node != expected {
+            return Err(PlatformError::parse(format!(
+                "the partition #{partition} node reports {0}:{1}, but sysfs places it at {2}:{3}",
+                node.0, node.1, expected.0, expected.1
+            )));
+        }
+    }
+    Ok(expected)
 }
 
 /// 分区在全部可读挂载命名空间里的使用情况。
@@ -1187,6 +1308,74 @@ mod tests {
         std::fs::remove_file(part.join("partition")).expect("删除分区属性");
         assert!(verify_sysfs_partition_parent(&root, rdev(8, 1), rdev(8, 0), 1).is_err());
         std::fs::remove_dir_all(root).expect("清理");
+    }
+
+    #[test]
+    fn partition_dev_no_refuses_a_non_block_node() {
+        let root = temporary_root("partition-dev-nonblock");
+        let disk = root.join("sda");
+        std::fs::write(&disk, b"regular file, not a block device").expect("普通文件可写");
+        let node = root.join("sda1");
+        std::fs::write(&node, b"regular file, not a partition").expect("普通节点可写");
+        assert!(
+            partition_dev_no(&disk, 1).is_err(),
+            "普通文件节点不得按 st_rdev 当成已核实的块设备分区"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn partition_dev_no_verifies_block_node_parent_and_partition_number() {
+        let root = temporary_root("partition-topology");
+        let sysfs = root.join("sysfs");
+        let sda = sysfs.join("devices/sda");
+        let sda1 = sda.join("sda1");
+        std::fs::create_dir_all(&sda1).expect("分区目录可建立");
+        std::fs::write(sda.join("dev"), b"8:0\n").expect("整盘 dev 可写");
+        std::fs::write(sda1.join("dev"), b"8:1\n").expect("分区 dev 可写");
+        std::fs::write(sda1.join("partition"), b"1\n").expect("分区号可写");
+        std::fs::create_dir_all(sysfs.join("dev/block")).expect("dev/block 可建立");
+        std::os::unix::fs::symlink("../../devices/sda", sysfs.join("dev/block/8:0"))
+            .expect("整盘链接可建立");
+        std::os::unix::fs::symlink("../../devices/sda/sda1", sysfs.join("dev/block/8:1"))
+            .expect("分区链接可建立");
+        let proc = root.join("partitions");
+        std::fs::write(
+            &proc,
+            "major minor #blocks name\n8 0 1000 sda\n8 1 1000 sda1\n",
+        )
+        .expect("proc 分区表可写");
+
+        assert_eq!(
+            partition_dev_no_in(&sysfs, &proc, &sda, 1, Some(rdev(8, 1))).expect("拓扑与节点一致"),
+            (8, 1)
+        );
+        assert_eq!(
+            partition_dev_no_in(&sysfs, &proc, &sda, 1, None).expect("节点缺失时使用 sysfs 身份"),
+            (8, 1)
+        );
+        assert!(
+            partition_dev_no_in(&sysfs, &proc, &sda, 1, Some(rdev(8, 2))).is_err(),
+            "节点 rdev 与 sysfs 分区设备号不一致必须拒绝"
+        );
+        assert!(
+            partition_dev_no_in(&sysfs, &proc, &sda, 2, Some(rdev(8, 1))).is_err(),
+            "请求的分区号不在该整盘拓扑中必须拒绝"
+        );
+
+        // 另一块盘上声明了同设备号的分区：设备号解析到的目录不是声称整盘下的那个
+        // 子项，必须拒绝，不能只看目录里写着同一个数字就放行。
+        let sdb = sysfs.join("devices/sdb");
+        let sdb1 = sdb.join("sdb1");
+        std::fs::create_dir_all(&sdb1).expect("另一整盘分区目录可建立");
+        std::fs::write(sdb.join("dev"), b"9:0\n").expect("另一整盘 dev 可写");
+        std::fs::write(sdb1.join("dev"), b"8:1\n").expect("同号设备 dev 可写");
+        std::fs::write(sdb1.join("partition"), b"1\n").expect("分区号可写");
+        assert!(
+            partition_dev_no_in(&sysfs, &proc, &sdb, 1, Some(rdev(8, 1))).is_err(),
+            "声称父盘下的分区设备号实际指向另一块盘时必须拒绝"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 
     #[test]

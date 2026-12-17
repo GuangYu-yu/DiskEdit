@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, mkfs_invocation};
+use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, mkfs_invocation, path_operand};
 use diskedit_core::region::Region;
 
 use super::failure;
@@ -47,7 +47,7 @@ use swap::rebuild as rebuild_swap;
 use wipe::erase_ranges;
 use wipe::wipe as wipe_bytes;
 
-pub(super) use online::{execute_online_step, verify_online};
+pub(super) use online::{execute_online_step, online_base_intent, verify_online};
 pub(super) use swap::preflight_swap;
 
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
@@ -123,7 +123,7 @@ pub(super) fn execute_plan(
         .open_target_read_only(target)
         .map_err(|error| (ExecError::from(error), false))?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare_for_plan(platform, plan, total_bytes)
+    let mut session = RecordSession::prepare_for_plan(platform, target, plan, total_bytes)
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
@@ -159,6 +159,8 @@ pub(super) fn execute_plan(
     )
     .map_err(fail)?;
 
+    path_operand(device.device())
+        .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?;
     // UUID 生成需要写前值；只读回读发生在任何写入与不可逆记录之前，读失败即本次
     // 没有动过目标字节（盘上若有续跑记录仍按记录报告）。
     let before = match &action {
@@ -167,8 +169,15 @@ pub(super) fn execute_plan(
             value: PropertyValue::Generate,
             content,
             ..
-        } if uuid_read_invocation(*content, device.device()).is_some() => {
-            Some(read_uuid(platform, *content, device.device()).map_err(fail)?)
+        } => {
+            let has_read = uuid_read_invocation(*content, device.device())
+                .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?
+                .is_some();
+            if has_read {
+                Some(read_uuid(platform, *content, device.device()).map_err(fail)?)
+            } else {
+                None
+            }
         }
         FsAction::Make { .. }
         | FsAction::Grow { .. }
@@ -191,15 +200,19 @@ pub(super) fn execute_plan(
         FsAction::Make {
             filesystem, label, ..
         } => {
-            let invocation = mkfs_invocation(*filesystem, label.as_deref()).ok_or_else(|| {
-                fail(ExecError::InvalidPlan(
-                    "this content kind has no volume to create".to_owned(),
-                ))
-            })?;
-            let sector_size = target_sector_size(platform, target).map_err(fail)?;
+            let (program, mut args) =
+                mkfs_invocation(*filesystem, label.as_deref()).ok_or_else(|| {
+                    fail(ExecError::InvalidPlan(
+                        "this content kind has no volume to create".to_owned(),
+                    ))
+                })?;
+            let target = path_operand(device.device())
+                .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?;
+            args.push(target);
+            let sector_size = super::preflight::planned_sector_size(plan).map_err(fail)?;
             let ranges = erase_ranges(region.len(), sector_size)
                 .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
-            Some((invocation, ranges))
+            Some(((program, args), ranges))
         }
         FsAction::Grow { .. }
         | FsAction::Shrink { .. }
@@ -207,7 +220,9 @@ pub(super) fn execute_plan(
         | FsAction::Set { .. } => None,
     };
 
-    let intent = plan.bound_stage_intent(step_index, FS_INTENT);
+    let intent = plan
+        .bound_stage_intent(step_index, FS_INTENT)
+        .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
     session
         .begin_irreversible(plan.request_digest(), &intent)
         .map_err(fail)?;
@@ -222,7 +237,7 @@ pub(super) fn execute_plan(
 
     match &action {
         FsAction::Make { .. } => {
-            let ((program, mut args), ranges) = make_invocation.ok_or_else(|| {
+            let ((program, args), ranges) = make_invocation.ok_or_else(|| {
                 written(ExecError::InvalidPlan(
                     "the mkfs action has no invocation".to_owned(),
                 ))
@@ -251,7 +266,6 @@ pub(super) fn execute_plan(
                 wipe_bytes(&mut channel, &ranges).map_err(written)?;
                 channel.finish().map_err(written)?;
             }
-            args.push(device.device().display().to_string());
             run_checked(platform, program, &args)
                 .map(|_| ())
                 .map_err(|(error, _)| written(error))?;
@@ -489,6 +503,28 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
         len,
         disk_probe,
     } = resolution;
+    if partition != 0 {
+        if base == 0 || len == 0 {
+            return Err(ExecError::InvalidPlan(format!(
+                "partition #{partition} content range is [{base}, +{len}); refusing to expose offset 0 or an empty range to a content tool"
+            )));
+        }
+        let end = base.checked_add(len).ok_or_else(|| {
+            ExecError::InvalidPlan("the partition content range overflows".to_owned())
+        })?;
+        if let Some(probe) = disk_probe
+            && end > probe.len()
+        {
+            return Err(ExecError::InvalidPlan(format!(
+                "partition #{partition} content range ends at byte {end}, beyond the {}-byte target",
+                probe.len()
+            )));
+        }
+    } else if base != 0 {
+        return Err(ExecError::InvalidPlan(
+            "whole-target partition 0 content range must start at offset 0".to_owned(),
+        ));
+    }
     match platform.path_kind(target) {
         // superfloppy：没有分区可偏移，工具直接作用在镜像文件上（e2fsprogs 一类接受
         // 常规文件）。有分区时仍经 loop 得到带偏移的块设备视图。
@@ -603,20 +639,6 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
             "the target is neither an image nor a block device".to_owned(),
         )),
     }
-}
-
-pub(super) fn target_sector_size<P: TargetIo + ?Sized>(
-    platform: &P,
-    target: &Path,
-) -> Result<u64, ExecError> {
-    let handle = platform
-        .open_target_read_only(target)
-        .map_err(ExecError::from)?;
-    handle.resolved_sector_size().ok_or_else(|| {
-        ExecError::Unsupported(
-            "the target's logical sector size is not reported; refusing to assume one".to_owned(),
-        )
-    })
 }
 
 #[cfg(test)]

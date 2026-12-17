@@ -11,6 +11,7 @@ use diskedit_core::table::Guid;
 pub mod content;
 pub mod edit;
 pub mod filesystem;
+pub mod geometry;
 pub mod new;
 pub mod records;
 pub mod resize;
@@ -19,6 +20,7 @@ pub mod table;
 
 pub use edit::{EditSnapshot, TableFacts, capture_edit};
 pub use filesystem::{FilesystemSnapshot, PartitionFacts, capture as capture_filesystem};
+pub use geometry::{GeometryContext, SectorSource};
 pub use new::{CapturedRegion, NewSnapshot, PriorRecord, PriorState, capture_new};
 pub use resize::{
     ContentSize, LvmCurrent, LvmFacts, MinimumSizeError, OnlineFacts, ResizeSnapshot,
@@ -29,6 +31,29 @@ pub use snapshot::{
     Snapshot, TargetFacts, capture, capture_partition_content, capture_partition_usage,
     capture_record_site, capture_records, capture_recover,
 };
+
+/// 宿主机 VM 载体的可用状态：由观察层调用 [`crate::platform::HostEnvironment::carrier`]
+/// 后如实记录，判定层据此决定在线扩容能否交给载体执行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CarrierStatus {
+    /// 宿主未配置载体。
+    Absent,
+    /// 载体 bundle 通过校验，可用于在线扩容。
+    Available,
+    /// 载体已配置但未通过校验，原因原样保留。
+    Rejected(String),
+}
+
+/// 记录宿主载体的可用状态；校验失败原因不折叠成"未配置"。
+pub(crate) fn capture_carrier<P: crate::platform::HostEnvironment + ?Sized>(
+    platform: &P,
+) -> CarrierStatus {
+    match platform.carrier() {
+        Ok(Some(_)) => CarrierStatus::Available,
+        Ok(None) => CarrierStatus::Absent,
+        Err(error) => CarrierStatus::Rejected(error.to_string()),
+    }
+}
 
 /// 分区表格式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

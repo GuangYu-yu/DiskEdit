@@ -4,7 +4,7 @@
 //! 投影。这里把可编辑的原始表与渲染视图一起采齐：判定层据此算出新字节，执行层
 //! 只消费由此生成的写段。
 
-use diskedit_core::fs::{Program, label_program, uuid_program};
+use diskedit_core::fs::{Program, label_programs, uuid_programs};
 use diskedit_core::region::Region;
 use diskedit_core::table::PRIMARY_HEADER_LBA;
 use diskedit_core::table::create::{MBR_SECTOR_BYTES, PmbrSize, pmbr_size_state};
@@ -90,14 +90,16 @@ pub fn capture_edit<
     }
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-            why: error.to_string(),
-        })?;
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
+    let view = observed.view;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     let is_partition_node = opened_partition_node(&target)?;
-    let sector_size = view.sector_size().unwrap_or(target.sector_size);
+    let sector_size = target.sector_size();
     let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
     let facts = match &view {
         TableView::Gpt(_) => Some(capture_gpt_view(
@@ -130,10 +132,7 @@ pub fn capture_edit<
         | Command::Add(_) => Vec::new(),
     };
     Ok(EditSnapshot {
-        target: TargetFacts {
-            sector_size,
-            ..target
-        },
+        target,
         occupancy,
         record,
         prior,
@@ -188,14 +187,15 @@ fn set_tools<P: ToolRunner + ?Sized>(
     let Some(partition) = view.resolve_selector(set.partition) else {
         return Vec::new();
     };
-    let program = match set.key {
-        SetKey::Label => label_program(partition.content),
-        SetKey::Uuid => uuid_program(partition.content, set.random || set.value == "random"),
-        SetKey::Name | SetKey::Flag | SetKey::Type => None,
+    let programs = match set.key {
+        SetKey::Label => label_programs(partition.content),
+        SetKey::Uuid => uuid_programs(partition.content, set.random || set.value == "random"),
+        SetKey::Name | SetKey::Flag | SetKey::Type => return Vec::new(),
     };
-    program.map_or_else(Vec::new, |program| {
-        vec![(program, platform.tool_available(program))]
-    })
+    programs
+        .into_iter()
+        .map(|program| (program, platform.tool_available(program)))
+        .collect()
 }
 
 pub(super) fn capture_gpt_view(
@@ -443,15 +443,17 @@ mod tests {
         let total = 16 << 20;
         let first = (12288u64, 20479u64);
         let second = (4096u64, 6143u64);
-        let ext = [0x53u8, 0xEF];
-        let fat = *b"FAT32   ";
+        let mut ext = [0u8; 64];
+        ext[0..4].copy_from_slice(&16u32.to_le_bytes());
+        ext[4..8].copy_from_slice(&256u32.to_le_bytes());
+        ext[24..28].copy_from_slice(&0u32.to_le_bytes());
+        ext[32..36].copy_from_slice(&8192u32.to_le_bytes());
+        ext[40..44].copy_from_slice(&16u32.to_le_bytes());
+        ext[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
         let bytes = gpt_image(
             total,
             &[first, second],
-            &[
-                (first.0 * 512 + 0x438, ext.as_slice()),
-                (second.0 * 512 + 0x52, fat.as_slice()),
-            ],
+            &[(first.0 * 512 + 1024, ext.as_slice())],
         );
         assert_last_label_selects_partition_one(bytes, first.0 * 512);
     }
@@ -470,12 +472,14 @@ mod tests {
         put(&mut bytes, ebr + MBR_ENTRY_BASE + 16, 0x83, 1, 512);
         bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
         bytes[ebr + 510..ebr + 512].copy_from_slice(&[0x55, 0xAA]);
-        let ext = [0x53u8, 0xEF];
-        let fat = *b"FAT32   ";
         let primary = 2048 * SECTOR;
-        bytes[primary + 0x438..primary + 0x43A].copy_from_slice(&ext);
-        let logical = 4097 * SECTOR;
-        bytes[logical + 0x52..logical + 0x5A].copy_from_slice(&fat);
+        let sb = primary + 1024;
+        bytes[sb..sb + 4].copy_from_slice(&16u32.to_le_bytes());
+        bytes[sb + 4..sb + 8].copy_from_slice(&256u32.to_le_bytes());
+        bytes[sb + 24..sb + 28].copy_from_slice(&0u32.to_le_bytes());
+        bytes[sb + 32..sb + 36].copy_from_slice(&8192u32.to_le_bytes());
+        bytes[sb + 40..sb + 44].copy_from_slice(&16u32.to_le_bytes());
+        bytes[sb + 56..sb + 58].copy_from_slice(&0xEF53u16.to_le_bytes());
         bytes
     }
 
@@ -502,8 +506,14 @@ mod tests {
         let handle = platform
             .open_target_read_only(std::path::Path::new("memory"))
             .expect("内存目标可打开");
-        let view = table::observe(handle.as_ref(), Some(SECTOR as u64), None)
-            .expect("观察应回退到备份 GPT");
+        let geometry = crate::app::observe::GeometryContext::resolve_override(
+            handle.as_ref(),
+            Some(SECTOR as u64),
+        )
+        .expect("测试几何应可解析");
+        let view = table::observe(handle.as_ref(), &geometry)
+            .expect("观察应回退到备份 GPT")
+            .view;
         let TableView::Gpt(view) = view else {
             panic!("观察结果应为 GPT 视图：{view:?}");
         };
@@ -570,9 +580,14 @@ mod tests {
         let handle = platform
             .open_target_read_only(std::path::Path::new("memory"))
             .expect("内存目标可打开");
+        let geometry = crate::app::observe::GeometryContext::resolve_override(
+            handle.as_ref(),
+            Some(SECTOR as u64),
+        )
+        .expect("测试几何应可解析");
         assert!(
             matches!(
-                table::observe(handle.as_ref(), Some(SECTOR as u64), None),
+                table::observe(handle.as_ref(), &geometry).map(|observed| observed.view),
                 Ok(TableView::Damaged { .. })
             ),
             "双副本损坏必须仍观察为 Damaged"
@@ -639,7 +654,7 @@ mod tests {
         )
         .with_sector_size(Some(sector_size as u64));
         let snapshot = capture_edit(&platform, &request).expect("MBR 现场应可采集");
-        assert_eq!(snapshot.target.sector_size, 4096);
+        assert_eq!(snapshot.target.sector_size(), 4096);
         let Some(TableFacts::Mbr { total_lba, lba0 }) = snapshot.facts else {
             panic!("应得到 MBR 事实");
         };

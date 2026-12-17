@@ -6,6 +6,7 @@
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::table::TableSnapshot;
 
+use super::binding::RecordBinding;
 use super::identity::WriteIdentity;
 
 use super::super::{OccupancySnapshot, Refusal};
@@ -321,12 +322,24 @@ pub enum GeometryExpectation {
     /// 已有表：按计划采集时的逻辑扇区逐项核对编号、起点与长度。
     Compare(u64, Vec<PartitionGeometry>),
     /// 建表或空表新增首个分区：没有旧分区项几何可比；表摘要仍须保持不变。
-    NewTable,
+    NewTable(u64),
     /// superfloppy、整盘内容或在线挂载点：写的是分区内容，不涉及表项几何。
-    NotApplicable,
+    NotApplicable(u64),
     /// 内容步骤续跑：表摘要不参与核对；当前表已满足的几何仍逐项核对，
     /// 防止判定后表被再次改动。
     TableAlreadySatisfied(u64, Vec<PartitionGeometry>),
+}
+
+impl GeometryExpectation {
+    /// 判定时解析出的逻辑扇区大小；内容分区换算与工具区间都消费这一份值。
+    pub fn sector_size(&self) -> u64 {
+        match self {
+            Self::Compare(sector_size, _)
+            | Self::NewTable(sector_size)
+            | Self::NotApplicable(sector_size)
+            | Self::TableAlreadySatisfied(sector_size, _) => *sector_size,
+        }
+    }
 }
 
 /// 一份有序计划。
@@ -344,8 +357,12 @@ pub struct Plan {
     stage_resume: Option<[u8; 32]>,
     /// 普通写计划的现场快照；只读、外部动作与记录链恢复计划没有这份凭据。
     context: Option<WriteContext>,
+    /// 跨阶段 `resize` 意图绑定帧；随首个记录一起持久化，供表提交后同 `argv` 续跑。
+    resize_binding: Option<Vec<u8>>,
     /// 准入已接受同一目标、摘要与阶段关系的未收尾记录。只由准入成功后设置。
     resumed_scene: bool,
+    /// 判定时记录字节、身份与解析区间的绑定；记录链恢复计划与续跑写计划必带。
+    record_binding: Option<RecordBinding>,
 }
 
 impl Plan {
@@ -375,7 +392,11 @@ impl Plan {
         stage_digest: [u8; 32],
     ) -> Result<Self, super::super::Refusal> {
         let mut plan = Self::build(steps, identity, Some(context))?;
-        debug_assert_eq!(plan.request_digest(), stage_digest);
+        if plan.request_digest() != stage_digest {
+            return Err(Refusal::PlanIncompatibleSteps {
+                why: "the stage resume digest does not match the requested steps".to_owned(),
+            });
+        }
         plan.record_original = Some(original_digest);
         plan.stage_resume = Some(stage_digest);
         Ok(plan)
@@ -389,8 +410,39 @@ impl Plan {
     pub fn recover_write(
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
+        binding: RecordBinding,
     ) -> Result<Self, super::super::Refusal> {
-        Self::build(steps, identity, None)
+        Self::build(steps, identity, None)?.bind_record(binding)
+    }
+
+    /// 构造不写目标字节的记录链外部计划（放弃、清理已提交记录）。
+    pub(crate) fn recover_external(
+        steps: Vec<Step>,
+        identity: impl Into<WriteIdentity>,
+        binding: RecordBinding,
+    ) -> Result<Self, super::super::Refusal> {
+        Self::build(steps, identity, None)?.bind_record(binding)
+    }
+
+    fn bind_record(mut self, binding: RecordBinding) -> Result<Self, super::super::Refusal> {
+        if !matches!(self.shape, ExecutionShape::Recovery(_)) {
+            return Err(Refusal::PlanIncompatibleSteps {
+                why: "a record binding is only accepted on a recovery plan".to_owned(),
+            });
+        }
+        if !self
+            .identity
+            .is_some_and(|identity| identity.matches(binding.identity()))
+        {
+            return Err(Refusal::IdentityChanged);
+        }
+        self.record_binding = Some(binding);
+        Ok(self)
+    }
+
+    /// 确认计划携带的记录绑定。
+    pub(crate) fn record_binding(&self) -> Option<&RecordBinding> {
+        self.record_binding.as_ref()
     }
 
     fn build(
@@ -398,7 +450,10 @@ impl Plan {
         identity: impl Into<WriteIdentity>,
         context: Option<WriteContext>,
     ) -> Result<Self, super::super::Refusal> {
-        let shape = validate_steps(&steps)?;
+        let sector_size = context
+            .as_ref()
+            .map(|context| context.geometry().sector_size());
+        let shape = validate_steps(&steps, sector_size)?;
         if shape == ExecutionShape::ReadOnly {
             return Err(Refusal::PlanIncompatibleSteps {
                 why: "a write constructor requires at least one executable step; \
@@ -432,7 +487,9 @@ impl Plan {
             record_original: None,
             stage_resume: None,
             context,
+            resize_binding: None,
             resumed_scene: false,
+            record_binding: None,
         })
     }
 
@@ -447,8 +504,20 @@ impl Plan {
             record_original: None,
             stage_resume: None,
             context: None,
+            resize_binding: None,
             resumed_scene: false,
+            record_binding: None,
         }
+    }
+
+    /// 绑定跨阶段意图帧；只由 `resize` 判定在完整计划的最终准入后调用。
+    pub(crate) fn set_resize_binding(&mut self, binding: Vec<u8>) {
+        self.resize_binding = Some(binding);
+    }
+
+    /// 随本计划记录一起持久化的 `resize` 阶段意图绑定。
+    pub(crate) fn resize_binding(&self) -> Option<&[u8]> {
+        self.resize_binding.as_deref()
     }
 
     /// 构造落盘由外部工具或内核接口承担的计划。
@@ -494,8 +563,14 @@ impl Plan {
     }
 
     /// 只由普通写计划的 prior 准入在目标、摘要与阶段关系全部匹配后调用。
-    pub(in crate::app::decide) fn mark_resumed_scene(&mut self) {
+    ///
+    /// 同时把判定时看到的记录字节与解析区间绑定进计划，执行层持锁续跑前必须核对
+    /// 同一份记录。
+    pub(in crate::app) fn mark_resumed_scene(&mut self, record_bytes: &[u8]) {
         self.resumed_scene = true;
+        if let Some(identity) = self.identity {
+            self.record_binding = Some(RecordBinding::for_record(identity, record_bytes));
+        }
     }
 
     pub fn identity(&self) -> Option<Fingerprint> {
@@ -507,12 +582,13 @@ impl Plan {
         steps: Vec<Step>,
         identity: impl Into<WriteIdentity>,
         occupancy: OccupancySnapshot,
+        binding: RecordBinding,
     ) -> Result<Self, super::super::Refusal> {
-        let mut plan = Self::recover_write(steps, identity)?;
+        let mut plan = Self::recover_write(steps, identity, binding)?;
         plan.context = Some(WriteContext::unavailable_stamp(
             "recovery writes are authorized by the record chain",
             occupancy,
-            GeometryExpectation::NotApplicable,
+            GeometryExpectation::NotApplicable(0),
         ));
         Ok(plan)
     }
@@ -543,7 +619,10 @@ impl Plan {
 /// 空计划、重复步骤、缺失区间、同类单例、次序、表段几何与数据目标重叠都在计划
 /// 成形处拒绝。是否“改写目标字节”只由 `Access::writes_target_bytes` 判定；
 /// 类别与次序由 [`step_rule`] 的穷举 match 唯一给出。
-pub(crate) fn validate_steps(steps: &[Step]) -> Result<ExecutionShape, Refusal> {
+pub(crate) fn validate_steps(
+    steps: &[Step],
+    sector_size: Option<u64>,
+) -> Result<ExecutionShape, Refusal> {
     if steps.is_empty() {
         return Err(Refusal::PlanEmpty);
     }
@@ -554,7 +633,7 @@ pub(crate) fn validate_steps(steps: &[Step]) -> Result<ExecutionShape, Refusal> 
         }
     }
     // 先区分“多个数据步”和“多个数据步还指向同一目标”，让相交几何有自己的成因。
-    validate_data_targets(steps)?;
+    validate_data_targets(steps, sector_size)?;
     for (group, multiple) in [
         (group::LVM, Refusal::PlanMultipleLvmSteps),
         (group::DATA, Refusal::PlanMultipleDataSteps),
@@ -616,8 +695,13 @@ pub(crate) fn validate_steps(steps: &[Step]) -> Result<ExecutionShape, Refusal> 
                 why: format!("invalid content geometry: {why}"),
             })?;
         }
-        if let StepKind::WriteTable { segments, .. } = &step.kind {
-            validate_table_segments(segments, &step.regions)?;
+        if let StepKind::WriteTable {
+            segment_size,
+            segments,
+            ..
+        } = &step.kind
+        {
+            validate_table_segments(*segment_size, segments, &step.regions)?;
         }
     }
     Ok(shape)
@@ -957,9 +1041,10 @@ fn check_relative(
     Err(Refusal::PlanStepOrder { before, after })
 }
 
-/// 同一表写步骤内的段必须长度一致、两两不相交，且全部落在声明区间的并集内；
-/// 声明区间可以比实际写段更大，也可以彼此重叠。相邻写段允许。
+/// 同一表写步骤内的段必须与载荷等长、非空、按扇区整倍、两两不相交，且全部落在
+/// 声明区间的并集内；声明区间可以比实际写段更大，也可以彼此重叠。相邻写段允许。
 fn validate_table_segments(
+    segment_size: u64,
     segments: &[super::step::TableSegment],
     declared: &[diskedit_core::region::Region],
 ) -> Result<(), Refusal> {
@@ -968,7 +1053,21 @@ fn validate_table_segments(
             why: "a table write requires at least one actual segment".to_owned(),
         });
     }
+    if segment_size == 0 {
+        return Err(Refusal::PlanInvalidTableSegments {
+            why: "a table write requires a non-zero segment size".to_owned(),
+        });
+    }
     for segment in segments {
+        if segment.region.is_empty() {
+            return Err(Refusal::PlanInvalidTableSegments {
+                why: format!(
+                    "table segment [{}, {}) is empty",
+                    segment.region.start(),
+                    segment.region.end()
+                ),
+            });
+        }
         let expected = usize::try_from(segment.region.len()).map_err(|_| {
             Refusal::PlanInvalidTableSegments {
                 why: format!(
@@ -1042,14 +1141,121 @@ fn covered_by_union(
     false
 }
 
-/// 多个数据步已单独拒绝，这里只做目标几何的防御性核对；不跨其它步骤比较区间。
-fn validate_data_targets(steps: &[Step]) -> Result<(), Refusal> {
+/// 数据步的声明字段（源、起点、长度或位移）必须与它声明的目标区间属于同一
+/// 次搬移/复制；多个数据步的目标不得相交。
+fn validate_data_targets(steps: &[Step], sector_size: Option<u64>) -> Result<(), Refusal> {
     let mut targets: Vec<(&str, diskedit_core::region::Region)> = Vec::new();
     for step in steps {
         let name = step_rule(&step.kind).name;
         let Some(region) = data_target(&step.kind, &step.regions) else {
             continue;
         };
+        let sector = sector_size.filter(|sector| *sector != 0).ok_or_else(|| {
+            Refusal::PlanIncompatibleSteps {
+                why: format!("{name} requires a known non-zero sector size for its declared range"),
+            }
+        })?;
+        let invalid = |why: String| Refusal::PlanIncompatibleSteps {
+            why: format!("{name} geometry is inconsistent: {why}"),
+        };
+        match &step.kind {
+            StepKind::CopyPartition {
+                source_lba,
+                start_lba,
+                sectors,
+                ..
+            } => {
+                if step.regions.len() != 1 {
+                    return Err(invalid(format!(
+                        "copy declares {} regions; exactly one target region is allowed",
+                        step.regions.len()
+                    )));
+                }
+                if *sectors == 0 {
+                    return Err(invalid("copy declares zero sectors".to_owned()));
+                }
+                let expected_start = start_lba
+                    .checked_mul(sector)
+                    .ok_or_else(|| invalid("copy target start overflows".to_owned()))?;
+                let expected_len = sectors
+                    .checked_mul(sector)
+                    .ok_or_else(|| invalid("copy length overflows".to_owned()))?;
+                if region.start() != expected_start || region.len() != expected_len {
+                    return Err(invalid(format!(
+                        "declared target [{}, {}) does not match start_lba {start_lba} and {sectors} sectors of {sector} bytes (source_lba {source_lba})",
+                        region.start(),
+                        region.end()
+                    )));
+                }
+            }
+            StepKind::MovePartition {
+                source_lba,
+                offset_sectors,
+                ..
+            } => {
+                if !matches!(step.regions.len(), 1 | 2) {
+                    return Err(invalid(format!(
+                        "move declares {} regions; only the target or source+target are allowed",
+                        step.regions.len()
+                    )));
+                }
+                if *offset_sectors == 0 {
+                    return Err(invalid(
+                        "move declares a zero displacement; a no-op is not a data step".to_owned(),
+                    ));
+                }
+                let target_lba = i128::from(*source_lba) + i128::from(*offset_sectors);
+                let target_lba = u64::try_from(target_lba)
+                    .map_err(|_| invalid("move target LBA is negative or overflows".to_owned()))?;
+                let expected_start = target_lba
+                    .checked_mul(sector)
+                    .ok_or_else(|| invalid("move target start overflows".to_owned()))?;
+                if region.start() != expected_start {
+                    return Err(invalid(format!(
+                        "declared target starts at {} but source_lba {source_lba} plus displacement {offset_sectors} lands at {expected_start}",
+                        region.start()
+                    )));
+                }
+                if region.len() % sector != 0 {
+                    return Err(invalid(format!(
+                        "declared target length {} is not a whole multiple of the {sector}-byte sector",
+                        region.len()
+                    )));
+                }
+                if let [source_region, _] = step.regions.as_slice() {
+                    let expected_source = source_lba
+                        .checked_mul(sector)
+                        .ok_or_else(|| invalid("move source start overflows".to_owned()))?;
+                    if source_region.start() != expected_source
+                        || source_region.len() != region.len()
+                    {
+                        return Err(invalid(format!(
+                            "declared source [{}, {}) does not match source_lba {source_lba} and the target length {}",
+                            source_region.start(),
+                            source_region.end(),
+                            region.len()
+                        )));
+                    }
+                }
+            }
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::WriteTable { .. }
+            | StepKind::SetProperty { .. }
+            | StepKind::MakeFilesystem { .. }
+            | StepKind::GrowFilesystem { .. }
+            | StepKind::ShrinkFilesystem { .. }
+            | StepKind::RebuildSwap { .. }
+            | StepKind::GrowFilesystemOnline { .. }
+            | StepKind::ShrinkFilesystemOnline { .. }
+            | StepKind::LvmPvShrink { .. }
+            | StepKind::LvmGrowChain { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => {}
+        }
         for (other_name, other) in &targets {
             if region.overlaps(*other) {
                 return Err(Refusal::PlanDataTargetOverlap {
@@ -1079,6 +1285,10 @@ mod tests {
             .expect("设备事实指纹可收窄")
     }
 
+    fn test_binding() -> RecordBinding {
+        RecordBinding::new(identity().inner(), b"record", Vec::new())
+    }
+
     fn test_snapshot() -> TableSnapshot {
         TableSnapshot::from_digest([0; 32], vec![Region::sized(0, 512).expect("表区")])
     }
@@ -1092,7 +1302,7 @@ mod tests {
                 partition: None,
                 extra_partitions: Vec::new(),
             },
-            GeometryExpectation::NotApplicable,
+            GeometryExpectation::NotApplicable(512),
         )
     }
 
@@ -1354,7 +1564,7 @@ mod tests {
             Err(Refusal::PlanIncompatibleSteps { .. })
         ));
         assert!(matches!(
-            Plan::recover_write(vec![inspect()], identity()),
+            Plan::recover_write(vec![inspect()], identity(), test_binding()),
             Err(Refusal::PlanIncompatibleSteps { .. })
         ));
         assert_eq!(
@@ -1434,6 +1644,7 @@ mod tests {
                 start_lba,
                 sectors: 4,
                 chunk: 512,
+                ntfs_hidden: false,
             },
             vec![region],
         )
@@ -1558,7 +1769,7 @@ mod tests {
                 .iter()
                 .any(|step| matches!(step.kind, StepKind::RecoverRecords { .. }));
             let plan = if has_recovery {
-                Plan::recover_write(steps, identity())
+                Plan::recover_write(steps, identity(), test_binding())
             } else {
                 Plan::write(steps, identity(), test_context())
             }
@@ -1651,15 +1862,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_resume_with_a_mismatched_digest_is_refused_at_runtime() {
+        let steps = vec![grow_step()];
+        let original_digest = [0x5a; 32];
+        let wrong_stage = [0x99; 32];
+        let refusal = Plan::write_stage_resume(
+            steps,
+            identity(),
+            test_context(),
+            original_digest,
+            wrong_stage,
+        )
+        .expect_err("阶段摘要与步骤不一致时必须在构造期返回拒绝，而不是只靠 debug_assert");
+        assert!(
+            matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+            "实际拒绝：{refusal:?}"
+        );
+    }
+
+    #[test]
     fn only_the_record_chain_constructor_omits_the_table_stamp() {
         // 写计划默认携带整表摘要；恢复写计划是唯一豁免，凭据在记录链。
         let step = table_step(Region::sized(0, 512).expect("表区间"), vec![0; 512]);
-        let planned = Plan::write(vec![step.clone()], identity(), test_context()).expect("写计划");
+        let planned = Plan::write(vec![step], identity(), test_context()).expect("写计划");
         assert!(matches!(
             planned.context().expect("写上下文").stamp(),
             TableStamp::Sampled(_)
         ));
-        let recovered = Plan::recover_write(vec![step], identity()).expect("恢复写计划");
+        let recovery = Step::new(
+            StepKind::RecoverRecords {
+                mode: RecoverMode::Undo,
+            },
+            vec![Region::sized(0, 512).expect("表区间")],
+        );
+        let recovered =
+            Plan::recover_write(vec![recovery], identity(), test_binding()).expect("恢复写计划");
         assert!(recovered.context().is_none());
     }
 }

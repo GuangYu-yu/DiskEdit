@@ -8,9 +8,11 @@ use std::path::Path;
 use diskedit_core::region::Region;
 
 use super::transaction::RecordSession;
-use super::{ExecError, FailureKind, Outcome};
+use super::{ExecError, Outcome};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
-use crate::app::lvm::{self, LvmError, lv_state, pv_size_report, select_lv, tool_stdout};
+use crate::app::lvm::{
+    self, LvmError, PvSizeReport, lv_state, pv_size_report, select_lv, tool_stdout,
+};
 use crate::app::recovery::LVM_INTENT;
 use crate::platform::{Platform, TargetIo, ToolRunner};
 use diskedit_core::fs::{LVM_LV_EXTEND, LVM_PV_RESIZE};
@@ -19,18 +21,7 @@ use diskedit_core::fs::{LVM_LV_EXTEND, LVM_PV_RESIZE};
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
     match execute_plan(platform, target, plan) {
         Ok(()) => Outcome::completed(),
-        Err((error, started)) => {
-            if matches!(error, ExecError::KernelUnsynced(_))
-                || super::classify(&error) == FailureKind::NeedsRecovery
-            {
-                return super::failure(error, started);
-            }
-            if started {
-                Outcome::needs_recovery(error.to_string())
-            } else {
-                Outcome::unwritten(FailureKind::FailedBeforeWrite, error.to_string())
-            }
-        }
+        Err((error, started)) => super::failure(error, started),
     }
 }
 
@@ -142,7 +133,7 @@ pub(super) fn execute_plan(
         .map_err(|error| (ExecError::from(error), false))?;
     super::preflight::verify_identity(plan, probe.as_ref()).map_err(|error| (error, false))?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare_for_plan(platform, plan, total_bytes)
+    let mut session = RecordSession::prepare_for_plan(platform, target, plan, total_bytes)
         .map_err(|error| (error, false))?;
     // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
     // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
@@ -195,7 +186,9 @@ pub(super) fn execute_plan(
         shrink_allocated_check(allocated, *bytes).map_err(fail)?;
     }
 
-    let intent = plan.bound_stage_intent(step_index, LVM_INTENT);
+    let intent = plan
+        .bound_stage_intent(step_index, LVM_INTENT)
+        .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
     session
         .begin_irreversible(plan.request_digest(), &intent)
         .map_err(fail)?;
@@ -220,8 +213,8 @@ pub(super) fn execute_plan(
             platform,
             &GrowRequest {
                 part_dev: device.device(),
-                delta_bytes: new_bytes - old_bytes,
-                expected_pv_bytes: (new_bytes == old_bytes).then_some(*new_bytes),
+                old_bytes: *old_bytes,
+                target_bytes: *new_bytes,
                 grow_lv: *grow_lv,
                 want_lv: lv.as_deref(),
             },
@@ -244,11 +237,122 @@ fn lvm_exec_error(error: LvmError) -> ExecError {
 /// 目标尺寸不进这里——吸收上限由 PV 报表自身推出，判据不依赖计划里的旧数字。
 struct GrowRequest<'a> {
     part_dev: &'a Path,
-    delta_bytes: u64,
-    /// 内容-only 续跑没有“本次设备增量”，改用请求分区边界核对 PV 已吸收空间。
-    expected_pv_bytes: Option<u64>,
+    /// 扩容前的分区字节数；用来从计划增长推导至少应吸收的 extent 数。
+    old_bytes: u64,
+    /// 期望的新分区字节目标；表与内核已先行扩大时仍以此为目标判据。
+    target_bytes: u64,
     grow_lv: bool,
     want_lv: Option<&'a str>,
+}
+
+fn pv_extent(report: &PvSizeReport) -> Result<u64, LvmError> {
+    let extent = report
+        .pv_size
+        .checked_div(report.pv_pe_count)
+        .filter(|extent| *extent > 0)
+        .ok_or_else(|| {
+            LvmError::Failed(format!(
+                "pvs reported {} bytes over {} extents; cannot judge the PV absorption",
+                report.pv_size, report.pv_pe_count
+            ))
+        })?;
+    if extent.checked_mul(report.pv_pe_count) != Some(report.pv_size) {
+        return Err(LvmError::Failed(format!(
+            "pvs reported pv_size {} bytes over {} extents, which is not a whole number of extents",
+            report.pv_size, report.pv_pe_count
+        )));
+    }
+    Ok(extent)
+}
+
+/// 从目标分区字节与已观测的 LVM 布局（pe_start、extent）换算可用 `pv_size` 边界。
+///
+/// 数据区从 `pe_start` 起，尾部还有与起始元数据同量级的预留副本；无法从 `pvs`
+/// 读取精确尾部预留时，用 `pe_start` 作为保守预留上界：下界扣一个 `pe_start`
+/// 的尾部预留，上界只按 extent 向下取整。真实值越界说明布局或设备尺寸不一致。
+fn pv_usable_bounds(target_bytes: u64, pe_start: u64, extent: u64) -> Result<(u64, u64), LvmError> {
+    let after_pe_start = target_bytes.checked_sub(pe_start).ok_or_else(|| {
+        LvmError::Failed(format!(
+            "target {target_bytes} bytes is smaller than pe_start {pe_start} bytes"
+        ))
+    })?;
+    let max = (after_pe_start / extent) * extent;
+    let after_tail_reserve = after_pe_start.saturating_sub(pe_start);
+    let min = (after_tail_reserve / extent) * extent;
+    Ok((min, max))
+}
+
+/// 单一的 PV 目标收口判据：离线、在线与恢复都走这里。
+///
+/// 生产时序中表与内核可能已先把设备扩大到目标尺寸，PV resize 前的 `dev_size`
+/// 不再提供增量证据；因此以期望的新分区字节目标、`pe_start`/extent/尾部元数据
+/// 取整边界为判据，并用 `before.pv_size` 与计划增长推导至少应吸收的 extent 数。
+fn verify_pv_absorption(
+    device: &str,
+    old_bytes: u64,
+    target_bytes: u64,
+    before: &PvSizeReport,
+    after: &PvSizeReport,
+) -> Result<(), LvmError> {
+    if old_bytes > target_bytes {
+        return Err(LvmError::Failed(format!(
+            "{device} growth request targets {target_bytes} bytes below its original {old_bytes} bytes"
+        )));
+    }
+    let extent = pv_extent(after)?;
+    let before_extent = pv_extent(before)?;
+    if before_extent != extent || before.pe_start != after.pe_start {
+        return Err(LvmError::Failed(format!(
+            "{device} LVM layout changed during the PV resize: pe_start {}->{} extent {}->{}; cannot \
+             prove absorption",
+            before.pe_start, after.pe_start, before_extent, extent
+        )));
+    }
+    if after.dev_size != target_bytes {
+        return Err(LvmError::Failed(format!(
+            "{device} reports dev_size {} bytes after the PV resize, but the expected new partition \
+             size is {target_bytes} bytes; cannot prove the device view reached the target",
+            after.dev_size
+        )));
+    }
+    let (min_usable, max_usable) = pv_usable_bounds(target_bytes, after.pe_start, extent)?;
+    if after.pv_size > max_usable {
+        return Err(LvmError::Failed(format!(
+            "{device} reports pv_size {} bytes above the layout maximum {max_usable} for target \
+             {target_bytes} bytes (pe_start {}, extent {extent})",
+            after.pv_size, after.pe_start
+        )));
+    }
+    if after.pv_size < before.pv_size {
+        return Err(LvmError::Failed(format!(
+            "{device} pv_size shrank from {} to {} bytes during a grow",
+            before.pv_size, after.pv_size
+        )));
+    }
+    if after.pv_size < min_usable {
+        return Err(LvmError::Failed(format!(
+            "{device} did not absorb the new partition size: pv_size {} bytes is below the \
+             expected minimum {min_usable} for target {target_bytes} bytes (pe_start {}, extent \
+             {extent})",
+            after.pv_size, after.pe_start
+        )));
+    }
+    let growth = target_bytes - old_bytes;
+    let required = (growth / extent) * extent;
+    let expected_min = before.pv_size.checked_add(required).ok_or_else(|| {
+        LvmError::Failed(format!(
+            "{device} pv_size growth overflows: {} + {required}",
+            before.pv_size
+        ))
+    })?;
+    if after.pv_size < expected_min {
+        return Err(LvmError::Failed(format!(
+            "{device} did not absorb the grown partition: pv_size {} stayed at {} (needed \
+             +{required} for {growth} new bytes, extent {extent})",
+            after.pv_size, before.pv_size
+        )));
+    }
+    Ok(())
 }
 
 /// 扩展量折算的拒绝原因；文案由调用点补上设备与路径。
@@ -306,6 +410,15 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
     } else {
         None
     };
+    let delta_bytes = chain
+        .target_bytes
+        .checked_sub(chain.old_bytes)
+        .ok_or_else(|| {
+            LvmError::Failed(format!(
+                "the PV growth target {} is smaller than the original {} bytes",
+                chain.target_bytes, chain.old_bytes
+            ))
+        })?;
     let before = pv_size_report(platform, dev)?;
     tool_stdout(
         platform,
@@ -313,40 +426,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
         &["--".to_string(), dev.to_string()],
     )?;
     let report = pv_size_report(platform, dev)?;
-    // 吸收判据只看这次设备增长：数据区从 `pe_start` 起，尾部可能还有一份固定
-    // 大小的元数据副本，用 `dev_size - pe_start` 推上限会把这份预留误判成
-    // "没吸收"。改按增量：设备长出 N 个 extent，`pv_size` 至少要多出
-    // `floor(增量 / extent) × extent`。拿不到合法 extent 说明报表自相矛盾，
-    // 按失败处理而不是猜一个上限。
-    let Some(extent) = report
-        .pv_size
-        .checked_div(report.pv_pe_count)
-        .filter(|extent| *extent != 0)
-    else {
-        return Err(LvmError::Failed(format!(
-            "{dev} reports {} extents over {} bytes — the PV report contradicts itself, so the absorbable size cannot be derived",
-            report.pv_pe_count, report.pv_size
-        )));
-    };
-    if let Some(target) = chain.expected_pv_bytes {
-        let available = report.pv_size;
-        if available < target && target - available >= extent {
-            return Err(LvmError::Failed(format!(
-                "PV resize: {dev} reports pv_size {} bytes after the table was already at the \
-                 requested {target}-byte boundary — the PV did not absorb the remaining space",
-                report.pv_size
-            )));
-        }
-    } else {
-        let grown_bytes = report.dev_size.saturating_sub(before.dev_size);
-        let required = grown_bytes / extent * extent;
-        if report.pv_size < before.pv_size.saturating_add(required) {
-            return Err(LvmError::Failed(format!(
-                "PV resize: {dev} grew from {} to {} bytes but reports pv_size {} bytes, below the {} bytes it must gain over the previous {} bytes — the PV did not absorb the resize",
-                before.dev_size, report.dev_size, report.pv_size, required, before.pv_size
-            )));
-        }
-    }
+    verify_pv_absorption(dev, chain.old_bytes, chain.target_bytes, &before, &report)?;
     let Some(selection) = selection else {
         return Ok(());
     };
@@ -358,7 +438,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
             report.pv_pe_alloc_count, report.pv_pe_count
         ))
     })?;
-    let want = match growth_extents(chain.delta_bytes, selection.extent_bytes, free) {
+    let want = match growth_extents(delta_bytes, selection.extent_bytes, free) {
         Ok(Some(want)) => want,
         Ok(None) => return Ok(()),
         Err(GrowthRefusal::AlreadyCarriesSize { free }) => {
@@ -375,7 +455,7 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
         Err(GrowthRefusal::ExceedsFree { want, free }) => {
             return Err(LvmError::Failed(format!(
                 "added {} bytes = {want} extents of {} bytes, but {dev} has only {free} unallocated extent(s) — {} left unchanged",
-                chain.delta_bytes, selection.extent_bytes, selection.path
+                delta_bytes, selection.extent_bytes, selection.path
             )));
         }
     };
@@ -441,6 +521,7 @@ fn shrink_pv<P: ToolRunner + TargetIo + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::execute::FailureKind;
 
     #[test]
     fn a_shrink_past_the_allocated_end_is_rejected() {
@@ -559,7 +640,7 @@ mod tests {
         let context = crate::app::decide::WriteContext::new(
             stamp,
             occupancy,
-            crate::app::decide::GeometryExpectation::NotApplicable,
+            crate::app::decide::GeometryExpectation::NotApplicable(512),
         );
         let plan = crate::app::decide::Plan::write(
             vec![step],
@@ -696,9 +777,67 @@ mod tests {
     }
 
     #[test]
+    fn a_grow_chain_fails_when_the_device_was_already_grown_before_the_pv_resize_and_no_space_was_absorbed()
+     {
+        // 生产时序：表与内核已把分区/设备扩到 8 MiB，PV resize 运行前采到的
+        // dev_size 已是新值。工具退 0 但 pv_size 仍是旧的 3 MiB，必须失败。
+        let platform = pv_platform(vec![
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(8_388_608, 3_145_728, 1),
+            ),
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(8_388_608, 3_145_728, 1),
+            ),
+        ]);
+        let error = grow_chain(
+            &platform,
+            &GrowRequest {
+                part_dev: Path::new("/dev/fake-pv"),
+                old_bytes: 5_242_880,
+                target_bytes: 8_388_608,
+                grow_lv: false,
+                want_lv: None,
+            },
+        )
+        .expect_err("表先行扩大后工具退 0 但 PV 未吸收也必须失败");
+        assert!(error.to_string().contains("pv_size"), "{error}");
+    }
+
+    #[test]
+    fn a_grow_chain_accepts_metadata_and_extent_rounding_at_the_boundary() {
+        // 目标 9 MiB、pe_start 1 MiB、extent 1 MiB、尾部元数据预留 1 MiB：
+        // 正常吸收后的 pv_size 是 7 MiB，比裸分区字节少两个 extent，不能误拒。
+        let platform = pv_platform(vec![
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(9_437_184, 7_340_032, 7),
+            ),
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(9_437_184, 7_340_032, 7),
+            ),
+        ]);
+        grow_chain(
+            &platform,
+            &GrowRequest {
+                part_dev: Path::new("/dev/fake-pv"),
+                old_bytes: 9_437_184,
+                target_bytes: 9_437_184,
+                grow_lv: false,
+                want_lv: None,
+            },
+        )
+        .expect("正常取整与尾部元数据预留应被接受");
+    }
+
+    #[test]
     fn a_grow_chain_judges_the_pv_size_not_the_device_size() {
         // 设备从 5242880 长到 8388608（+1 个 3145728 字节的 extent），pv_size
-        // 却停在旧值 3145728：pvresize 没有吸收新空间，必须判失败。
+        // 却停在旧值 3145728：PV resize 没有吸收新空间，必须判失败。
         let platform = pv_platform(vec![
             tool(
                 crate::platform::ToolOutcome::Succeeded,
@@ -714,14 +853,51 @@ mod tests {
             &platform,
             &GrowRequest {
                 part_dev: Path::new("/dev/fake-pv"),
-                delta_bytes: 0,
-                expected_pv_bytes: None,
+                old_bytes: 5_242_880,
+                target_bytes: 8_388_608,
                 grow_lv: false,
                 want_lv: None,
             },
         )
         .expect_err("pv_size 没有随设备增长必须失败");
         assert!(error.to_string().contains("pv_size"), "{error}");
+    }
+
+    #[test]
+    fn a_grow_chain_rejects_an_unchanged_pv_size_that_falls_inside_the_target_bounds() {
+        // 目标 32.5 MiB、pe_start 1 MiB、extent 256 KiB：未吸收前的 30.75 MiB
+        // 恰好落在目标可用边界 [30.5 MiB, 31.5 MiB] 内，但计划增长 512 KiB 后
+        // pv_size 一分未涨，工具退 0 也必须拒绝。
+        let old_bytes = 33_554_432u64;
+        let target_bytes = 34_078_720u64;
+        let pv_size = 32_243_712u64;
+        let pe_count = 123u64;
+        let platform = pv_platform(vec![
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(target_bytes, pv_size, pe_count),
+            ),
+            tool(crate::platform::ToolOutcome::Succeeded, ""),
+            tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &pvs_row(target_bytes, pv_size, pe_count),
+            ),
+        ]);
+        let error = grow_chain(
+            &platform,
+            &GrowRequest {
+                part_dev: Path::new("/dev/fake-pv"),
+                old_bytes,
+                target_bytes,
+                grow_lv: false,
+                want_lv: None,
+            },
+        )
+        .expect_err("pv_size 在目标边界内但未随增长增加时必须拒绝");
+        assert!(
+            error.to_string().contains("pv_size") && error.to_string().contains("did not absorb"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -743,8 +919,8 @@ mod tests {
             &platform,
             &GrowRequest {
                 part_dev: Path::new("/dev/fake-pv"),
-                delta_bytes: 0,
-                expected_pv_bytes: None,
+                old_bytes: 5_242_880,
+                target_bytes: 8_388_608,
                 grow_lv: false,
                 want_lv: None,
             },
@@ -772,8 +948,8 @@ mod tests {
             &platform,
             &GrowRequest {
                 part_dev: Path::new("/dev/fake-pv"),
-                delta_bytes: 0,
-                expected_pv_bytes: None,
+                old_bytes: 7_340_032,
+                target_bytes: 9_437_184,
                 grow_lv: false,
                 want_lv: None,
             },

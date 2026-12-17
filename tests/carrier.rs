@@ -548,6 +548,45 @@ fn a_target_either_opens_with_direct_io_or_reports_the_gap() {
     }
 }
 
+/// 隐藏 worker 入口的帧边界：缺少换行的 hello 必须立即按协议错误退出，
+/// 不能进入 token 校验或打开来宾磁盘。用错误 token 防止旧实现打开真实设备。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_worker_rejects_a_hello_without_a_trailing_newline() {
+    use std::io::Write;
+
+    let scenario = support::process::Scenario::new("carrier-worker-framing");
+    let mut command = scenario.diskedit();
+    command.arg("__worker");
+    command.env("DISKEDIT_WORKER_TOKEN", "expected-token");
+    command.env("DISKEDIT_WORKER_FROM_INIT", "1");
+    command.stdin(std::process::Stdio::piped());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("启动 worker");
+    {
+        let mut stdin = child.stdin.take().expect("worker stdin");
+        write!(
+            stdin,
+            "{{\"v\":1,\"type\":\"hello\",\"token\":\"wrong-token\",\"binary_version\":\"{}\",\
+             \"disk_size\":4096,\"sector_size\":512}}",
+            diskedit::version::VERSION
+        )
+        .expect("写无换行 hello");
+    }
+    let output = child.wait_with_output().expect("等待 worker");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "缺少换行的帧必须按协议错误退出，stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("newline") || stderr.contains("truncated") || stderr.contains("ended"),
+        "stderr 应说明帧缺少换行：{stderr}"
+    );
+}
+
 /// 帧读写的超时闸门：不回帧的对端不得让宿主线程永久挂起。
 #[cfg(target_os = "linux")]
 mod bounded {
@@ -633,7 +672,8 @@ mod bounded {
         ours.set_nonblocking(true).expect("本端非阻塞");
         let fd = ours.as_raw_fd();
         let mut ours = ours;
-        let payload = vec![0u8; 1 << 20];
+        // 帧本身必须落在 MAX_FRAME 以内；十六进制编码后仍足以填满套接字缓冲。
+        let payload = vec![0u8; 256 * 1024];
         let request = WriteRequest::new(0, payload).expect("非空写请求");
         let frame = protocol::write_disk(0, "sid", &[request]);
 

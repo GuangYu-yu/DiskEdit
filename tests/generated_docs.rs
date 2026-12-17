@@ -344,7 +344,7 @@ fn exported_surface_selectors_distinguish_every_variant() {
     }
 }
 
-/// 性质表摘要必须覆盖全部形态的事实，而不是只抄首个形态。
+/// 性质表逐形态成行，覆盖每个声明形态的后缀、确认要求与效果。
 #[test]
 fn reference_property_rows_describe_every_variant() {
     let reference = generated_files()
@@ -352,22 +352,43 @@ fn reference_property_rows_describe_every_variant() {
         .find(|(path, _)| path == "docs/en/reference.md")
         .expect("参考文档应由生成器产出")
         .1;
+    for command in diskedit::app::cli::declare::COMMANDS {
+        let section = reference_section(&reference, command.name);
+        for variant in command.variants {
+            let prefix = format!(
+                "| `DiskEdit {} {}` |",
+                command.name,
+                variant.syntax.replace('|', "\\|")
+            );
+            let row = section
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} 的形态 `{}` 没有独立行：{section}",
+                        command.name, variant.syntax
+                    )
+                });
+            assert!(
+                row.contains(command.confirmation(variant).describe()),
+                "{} 的形态 `{}` 确认列不符：{row}",
+                command.name,
+                variant.syntax
+            );
+        }
+    }
     let resize = reference_section(&reference, "resize");
     for needle in [
-        "varies by form",
         "with or without a suffix",
         "`:N` or `:last` required",
         "no partition suffix",
+        "required (`--yes`); `--dry-run` needs no confirmation",
     ] {
         assert!(
             resize.contains(needle),
-            "resize 性质行缺少形态后缀差异 {needle}：{resize}"
+            "resize 性质行缺少 {needle}：{resize}"
         );
     }
-    assert!(
-        resize.contains("required (`--yes`); `--dry-run` forms need no confirmation"),
-        "resize 性质行应说明 --dry-run 免确认：{resize}"
-    );
     let add = reference_section(&reference, "add");
     assert!(
         add.contains("required (`--yes`); `--dry-run` needs no confirmation"),
@@ -378,6 +399,99 @@ fn reference_property_rows_describe_every_variant() {
         layout.contains("| no partition suffix | none |"),
         "只读命令的确认列应为 none：{layout}"
     );
+}
+
+#[test]
+fn reference_shows_value_domains_variant_rows_and_recovery_semantics() {
+    let raw = generated_files()
+        .into_iter()
+        .find(|(path, _)| path == "docs/en/reference.md")
+        .expect("参考文档应由生成器产出")
+        .1;
+    // 表格单元里的竖线按 Markdown 规则转义；断言按渲染后的文本核对。
+    let reference = raw.replace("\\|", "|");
+    assert!(
+        reference.contains("| form | target suffix | confirmation | allowed options | effect |"),
+        "参考文档的属性表应拆成可判读的列：{reference}"
+    );
+    assert!(
+        !reference.contains("--align A"),
+        "参考文档不应显示不透明的占位符 A：{reference}"
+    );
+    assert!(
+        reference.contains("`mib|none`") || reference.contains("--align mib|none"),
+        "参考文档应显示 --align 的真实取值域 mib|none：{reference}"
+    );
+    assert!(
+        reference.contains("--table-only"),
+        "参考文档应记录 --table-only 等价别名：{reference}"
+    );
+
+    let resize = reference_section(&reference, "resize");
+    let rows: Vec<&str> = resize
+        .lines()
+        .filter(|line| line.starts_with("| `DiskEdit resize "))
+        .collect();
+    assert_eq!(rows.len(), 5, "resize 的五个形态应各占一行：{resize}");
+    let size_row = rows
+        .iter()
+        .find(|row| row.contains("<TARGET>[:N] <SIZE>"))
+        .unwrap_or_else(|| panic!("resize 尺寸形态缺少独立行：{resize}"));
+    for needle in ["--align mib|none", "--dry-run", "--table-only", "--no-fs"] {
+        assert!(
+            size_row.contains(needle),
+            "resize 尺寸形态行缺少 {needle}：{size_row}"
+        );
+    }
+    for row in rows
+        .iter()
+        .filter(|row| row.contains("--end") || row.contains("--grow-to-end"))
+    {
+        assert!(
+            row.contains("--align mib|none") && row.contains("--dry-run"),
+            "终点形态行应显示 --align 与 --dry-run：{row}"
+        );
+    }
+    let add = reference_section(&reference, "add");
+    assert!(
+        add.lines()
+            .any(|line| line.starts_with("| `DiskEdit add ") && line.contains("--dry-run")),
+        "add 形态行应显示 --dry-run：{add}"
+    );
+
+    let move_section = reference_section(&reference, "move");
+    assert!(
+        move_section.contains("`--start LBA|end|align`"),
+        "move 的 --start 值域应为 LBA|end|align：{move_section}"
+    );
+    let copy_section = reference_section(&reference, "copy");
+    assert!(
+        copy_section.contains("`--start LBA|end`"),
+        "copy 的 --start 值域应为 LBA|end：{copy_section}"
+    );
+    let add_section = reference_section(&reference, "add");
+    assert!(
+        add_section.contains("`--start LBA`"),
+        "add 的 --start 值域应为 LBA：{add_section}"
+    );
+
+    let records_list = reference_section(&reference, "records list");
+    assert!(
+        records_list.contains("--root") && records_list.contains("--alias"),
+        "records list 应说明 --root 与 --alias 的使用规则：{records_list}"
+    );
+    let verify = reference_section(&reference, "records verify");
+    assert!(
+        verify.contains("32 hexadecimal"),
+        "records verify 应说明记录 ID 的 32 位十六进制格式：{verify}"
+    );
+    let release = reference_section(&reference, "release");
+    for needle in ["record.<N>.abandoned", "--discard-replay", "replayable"] {
+        assert!(
+            release.contains(needle),
+            "release 应说明归档与 --discard-replay 语义（缺 {needle}）：{release}"
+        );
+    }
 }
 
 /// 夹具：旧写盘哨兵只在取值逐字为 `1` 时红出；其余取值与未设置都不拦。

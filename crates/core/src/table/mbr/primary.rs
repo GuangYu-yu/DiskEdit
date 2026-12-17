@@ -28,6 +28,8 @@ pub struct MbrEntry {
 }
 
 impl MbrEntry {
+    /// 仅 `0x05`、`0x0F`、`0x85` 是受支持的扩展容器类型；其它类型字节按不透明
+    /// 主记录处理，实现不维护更广的类型表，也不声称识别其容器语义。
     pub fn is_extended(self) -> bool {
         matches!(
             self.part_type,
@@ -76,6 +78,9 @@ impl MbrEntry {
     fn declared_range(self) -> Result<Option<(u64, u64)>, MbrRangeError> {
         if self.is_empty() && self.size_lba == 0 {
             return Ok(None);
+        }
+        if !self.is_empty() && self.start_lba == 0 {
+            return Err(MbrRangeError::Invalid);
         }
         let start = u64::from(self.start_lba);
         let size = u64::from(self.size_lba);
@@ -381,6 +386,21 @@ mod tests {
         };
         assert_eq!(validate_entries(&[empty_residue], Some(100)), Ok(()));
         assert_eq!(empty_residue.occupied_range(Some(100)), None);
+    }
+
+    #[test]
+    fn nonempty_entries_may_not_start_at_lba_zero() {
+        let at_zero = MbrEntry {
+            part_type: 0x83,
+            start_lba: 0,
+            size_lba: 100,
+            ..MbrEntry::default()
+        };
+        assert!(matches!(
+            validate_entries(&[at_zero], Some(1024)),
+            Err(TableError::MbrInvalidEntry { index: 1, .. })
+        ));
+        assert_eq!(at_zero.live_range(Some(1024)), None);
     }
 
     #[test]

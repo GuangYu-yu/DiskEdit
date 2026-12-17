@@ -7,10 +7,11 @@
 //! [`RecordError::IncompleteTail`]；`decode_prefix` 解码到最后一个完整帧并报告其后的
 //! 残尾字节数。残尾是否可续由恢复层按记录类型判定，见 [`mod@super::recover`]。
 
-use super::frame::{Frame, FrameError};
+use super::frame::{Frame, FrameError, trailing_is_single_truncated_frame};
 use super::header::{HEADER_LEN, HeaderError, RecordHeader};
 use super::{BODY_LEN, MAX_PAYLOAD_BYTES, RecordBody};
 use crate::fingerprint::Fingerprint;
+use crate::region::Region;
 use crate::table::crc32;
 
 /// 一份完整解码的记录。
@@ -27,6 +28,8 @@ pub struct DecodedPrefix {
     pub frames: Vec<Frame>,
     /// 最后一个完整帧之后的字节数；为零表示记录完整。
     pub trailing: usize,
+    /// 残尾恰好是一个合法帧被物理 EOF 截断的前缀，且不藏有完整帧；完整记录为假。
+    pub tail_is_single_truncated_frame: bool,
 }
 
 /// 记录编解码失败的原因。
@@ -72,6 +75,12 @@ pub enum RecordError {
     PreimageTooLarge,
     /// 区间几何倒置或溢出地址空间。
     RegionGeometry { offset: u64, len: u64 },
+    /// 可回滚原像帧声明了零长度区间。
+    ZeroLengthPreimage,
+    /// 同一帧内的区间互相重叠。
+    RegionOverlap,
+    /// 多个可回滚原像代次的区间重叠，无法证明唯一应用顺序。
+    OverlappingPreimages,
     /// 区间摘要与原像字节重算结果不符。
     RegionDigestMismatch,
 }
@@ -121,6 +130,13 @@ impl std::fmt::Display for RecordError {
                 f,
                 "record region [{offset}, +{len}) is inverted or overflows the address space"
             ),
+            Self::ZeroLengthPreimage => {
+                f.write_str("record restorable preimage covers an empty region")
+            }
+            Self::RegionOverlap => f.write_str("record frame regions overlap within one frame"),
+            Self::OverlappingPreimages => {
+                f.write_str("record preimage generations overlap and have no provable order")
+            }
             Self::RegionDigestMismatch => {
                 f.write_str("record region digest does not match its preimage bytes")
             }
@@ -152,6 +168,8 @@ impl From<FrameError> for RecordError {
             FrameError::PostimageLengthMismatch => Self::PostimageLengthMismatch,
             FrameError::PreimageTooLarge => Self::PreimageTooLarge,
             FrameError::RegionGeometry { offset, len } => Self::RegionGeometry { offset, len },
+            FrameError::ZeroLengthPreimage => Self::ZeroLengthPreimage,
+            FrameError::RegionOverlap => Self::RegionOverlap,
             FrameError::RegionDigestMismatch => Self::RegionDigestMismatch,
         }
     }
@@ -160,6 +178,7 @@ impl From<FrameError> for RecordError {
 /// 编码一份完整记录。载荷超过上限、帧序列不合法或帧字段越界时返回错误。
 pub fn encode(body: &RecordBody, frames: &[Frame]) -> Result<Vec<u8>, RecordError> {
     validate_sequence(frames)?;
+    validate_preimage_order(frames)?;
     let mut payload = Vec::new();
     encode_body(body, &mut payload);
     for frame in frames {
@@ -228,10 +247,14 @@ pub fn decode_prefix(bytes: &[u8]) -> Result<DecodedPrefix, RecordError> {
             Err(error) => return Err(error.into()),
         }
     }
+    validate_preimage_order(&frames)?;
+    let trailing = available.len() - offset;
     Ok(DecodedPrefix {
         body,
         frames,
-        trailing: available.len() - offset,
+        trailing,
+        tail_is_single_truncated_frame: trailing > 0
+            && trailing_is_single_truncated_frame(&available[offset..]),
     })
 }
 
@@ -310,6 +333,29 @@ pub fn push_frame(frames: &mut Vec<Frame>, frame: Frame) -> Result<(), RecordErr
     Ok(())
 }
 
+/// 多个可回滚原像代次之间不得有区间重叠。
+///
+/// 可回滚原像只有按帧序应用才有确定结果；重叠代次无法证明唯一顺序，记录按需要
+/// 人工检查处理，不静默选择某一代。编码、解码与恢复共用这一条判据。
+pub(crate) fn validate_preimage_order(frames: &[Frame]) -> Result<(), RecordError> {
+    let mut spans: Vec<Region> = Vec::new();
+    for frame in frames.iter().filter(|frame| frame.is_restorable_preimage()) {
+        for preimage in &frame.regions {
+            let span = Region::sized(preimage.offset, preimage.len).map_err(|_| {
+                RecordError::RegionGeometry {
+                    offset: preimage.offset,
+                    len: preimage.len,
+                }
+            })?;
+            if spans.iter().any(|other| other.overlaps(span)) {
+                return Err(RecordError::OverlappingPreimages);
+            }
+            spans.push(span);
+        }
+    }
+    Ok(())
+}
+
 /// 校验完整帧序列；编码前逐帧经过与解码相同的判据。
 fn validate_sequence(frames: &[Frame]) -> Result<(), RecordError> {
     for (index, frame) in frames.iter().enumerate() {
@@ -334,6 +380,7 @@ mod tests {
     }
 
     fn frame(seq: u32) -> Frame {
+        let data = vec![seq as u8; 512];
         Frame {
             seq,
             kind: if seq == 2 {
@@ -345,10 +392,10 @@ mod tests {
             irreversible: false,
             intent: b"step".to_vec(),
             regions: vec![Preimage {
-                offset: 1024,
+                offset: 1024 + u64::from(seq) * 512,
                 len: 512,
-                digest: seal::content_digest16(&[]),
-                data: Vec::new(),
+                digest: seal::content_digest16(&data),
+                data,
                 after: Vec::new(),
             }],
         }

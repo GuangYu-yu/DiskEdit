@@ -127,8 +127,15 @@ fn write_gpt(path: &Path, with_ext: bool) {
         .copy_from_slice(&backup);
 
     if with_ext {
+        // 完整的 ext 超级块：只有魔数、其余字段为零的映像现在按损坏/未知拒绝。
         let base = 2048 * SECTOR;
-        put_u16(&mut bytes, base + 1080, 0xEF53);
+        let sb = base + 1024;
+        put_u32(&mut bytes, sb, 16);
+        put_u32(&mut bytes, sb + 4, 256);
+        put_u32(&mut bytes, sb + 24, 0);
+        put_u32(&mut bytes, sb + 32, 8192);
+        put_u32(&mut bytes, sb + 40, 16);
+        put_u16(&mut bytes, sb + 56, 0xEF53);
     }
     write_atomic(path, bytes);
 }

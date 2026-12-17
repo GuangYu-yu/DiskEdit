@@ -24,7 +24,11 @@ fn snapshot(bytes: Option<Vec<u8>>, unavailable: Option<&str>) -> RecoverSnapsho
             path: "disk.img".into(),
             bytes: 4 * MIB,
             kind: TargetKind::File,
-            sector_size: 512,
+            geometry: diskedit::app::observe::GeometryContext::fixed(
+                512,
+                diskedit::app::observe::SectorSource::ImageDefault,
+            )
+            .expect("测试扇区应合法"),
             identity: Some(TARGET),
             is_partition_node: Some(false),
         },
@@ -421,9 +425,13 @@ mod cli {
             "拒绝时不得改动记录"
         );
 
-        let (code, _stdout, stderr) =
-            run(&state, &["release", target, "--yes", "--discard-replay"]);
+        let (code, stdout, stderr) = run(&state, &["release", target, "--yes", "--discard-replay"]);
         assert_eq!(code, 0, "显式放弃后应能释放：{stderr}");
+        assert!(
+            stdout.contains("waived"),
+            "--discard-replay 应说明放弃的内容：{stdout}"
+        );
+        assert!(stdout.contains("not a hidden deletion"), "{stdout}");
         assert!(!record.exists(), "释放后活动记录应消失");
         assert_eq!(
             abandoned(&directory),

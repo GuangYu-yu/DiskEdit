@@ -33,9 +33,9 @@ impl UsageReading {
     pub(crate) fn of(occupancy: &Occupancy) -> Self {
         match occupancy {
             Occupancy::Idle => Self::Idle,
-            Occupancy::Used { evidence } | Occupancy::UsedByDeviceMapper { evidence } => {
-                Self::Occupied(evidence.clone())
-            }
+            Occupancy::Used { evidence }
+            | Occupancy::Mounted { evidence }
+            | Occupancy::UsedByDeviceMapper { evidence } => Self::Occupied(evidence.clone()),
             Occupancy::MultiDeviceBtrfsMember { evidence } => {
                 Self::MultiDeviceMember(evidence.clone())
             }
@@ -173,8 +173,8 @@ pub(crate) fn admit_table_partition_usage_set(
     Ok(partitions)
 }
 
-/// 分区级使用：节点存在时核挂载、swap 与设备占用；节点缺失只豁免无法执行的
-/// 设备占用探测，挂载和 swap 仍须明确空闲；镜像只核内容占用。
+/// 分区级使用：节点存在时核挂载、swap 与设备占用；节点缺失时挂载、swap 与
+/// 按内核拓扑探测的占用都必须明确空闲；镜像只核内容占用。
 pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<UsageBlock> {
     match usage {
         PartitionUsageFacts::Device {
@@ -182,15 +182,15 @@ pub(crate) fn admit_partition_usage(usage: &PartitionUsageFacts) -> Option<Usage
             mount,
             swap_active,
             occupancy,
-        } => admit_partition_mount(*number, mount, false)
-            .or_else(|| admit_partition_swap(*number, swap_active))
-            .or_else(|| admit_partition_occupancy(*number, occupancy)),
-        PartitionUsageFacts::DeviceNodeAbsent {
+        }
+        | PartitionUsageFacts::DeviceNodeAbsent {
             number,
             mount,
             swap_active,
+            occupancy,
         } => admit_partition_mount(*number, mount, false)
-            .or_else(|| admit_partition_swap(*number, swap_active)),
+            .or_else(|| admit_partition_swap(*number, swap_active))
+            .or_else(|| admit_partition_occupancy(*number, occupancy)),
         PartitionUsageFacts::ImageContent {
             number, occupancy, ..
         } => admit_partition_occupancy(*number, occupancy),
@@ -234,6 +234,20 @@ pub(crate) fn admit_partition_swap(number: u32, swap_active: &Probe<bool>) -> Op
             "partition #{number} is active swap"
         ))),
         Probe::Known(false) => None,
+    }
+}
+
+/// 在线 resize 选中分区的设备占用：只允许明确空闲或仅由挂载占用（其挂载点由在线
+/// 路径另行核对），其它 holder、多设备成员与未知都交回普通判据拒绝。
+pub(crate) fn admit_online_partition_occupancy(
+    number: u32,
+    occupancy: &Probe<Occupancy>,
+    allow_device_mapper: bool,
+) -> Option<UsageBlock> {
+    match occupancy {
+        Probe::Known(Occupancy::Idle | Occupancy::Mounted { .. }) => None,
+        Probe::Known(Occupancy::UsedByDeviceMapper { .. }) if allow_device_mapper => None,
+        Probe::Unknown { .. } | Probe::Known(_) => admit_partition_occupancy(number, occupancy),
     }
 }
 
@@ -323,6 +337,7 @@ mod tests {
             number: 1,
             mount,
             swap_active,
+            occupancy: Probe::Known(Occupancy::Idle),
         }
     }
 
@@ -365,6 +380,30 @@ mod tests {
         assert!(matches!(
             admit_partition_usage(&swap),
             Some(UsageBlock::Occupied(_))
+        ));
+        let mut held = absent_node(
+            Probe::Known(PartitionMount::NotMounted),
+            Probe::Known(false),
+        );
+        if let PartitionUsageFacts::DeviceNodeAbsent { occupancy, .. } = &mut held {
+            *occupancy = Probe::Known(Occupancy::Used {
+                evidence: "held by dm-0".to_owned(),
+            });
+        }
+        assert!(matches!(
+            admit_partition_usage(&held),
+            Some(UsageBlock::Occupied(_))
+        ));
+        let mut unknown = absent_node(
+            Probe::Known(PartitionMount::NotMounted),
+            Probe::Known(false),
+        );
+        if let PartitionUsageFacts::DeviceNodeAbsent { occupancy, .. } = &mut unknown {
+            *occupancy = Probe::unknown("holders unreadable");
+        }
+        assert!(matches!(
+            admit_partition_usage(&unknown),
+            Some(UsageBlock::Unknown(_))
         ));
     }
 

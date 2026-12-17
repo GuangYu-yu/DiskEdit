@@ -4,7 +4,7 @@ use crate::app::execute::ExecError;
 
 use std::path::Path;
 
-use diskedit_core::fs::SWAP_REBUILD_STEP;
+use diskedit_core::fs::{ContentKind, SWAP_REBUILD_STEP, label_problem, path_operand};
 
 use super::resize::run_checked;
 use crate::app::decide::{ConfirmedPlan, StepKind};
@@ -37,7 +37,20 @@ pub(crate) fn preflight_swap(
     let StepKind::RebuildSwap { start_bytes, .. } = &step.kind else {
         unreachable!("按 RebuildSwap 选出");
     };
-    read_swap_identity(platform, target, *start_bytes).map(|_| ())
+    let identity = read_swap_identity(platform, target, *start_bytes)?;
+    validate_identity(&identity)
+}
+
+/// 旧首部里的卷标必须能在新 swap 区上原样保留；不合法标签在动表前拒绝。
+fn validate_identity(identity: &SwapIdentity) -> Result<(), ExecError> {
+    if let Some(label) = &identity.label
+        && let Some(why) = label_problem(ContentKind::Swap, label)
+    {
+        return Err(ExecError::InvalidPlan(format!(
+            "the old swap label cannot be preserved safely: {why}"
+        )));
+    }
+    Ok(())
 }
 
 /// 旧 swap 首部的 UUID 与卷标：`info` 区固定偏移，与页大小无关
@@ -129,9 +142,28 @@ pub(super) fn rebuild(
 ) -> Result<(), (ExecError, bool)> {
     let identity =
         read_swap_identity(platform, target, start_bytes).map_err(|error| (error, false))?;
+    validate_identity(&identity).map_err(|error| (error, false))?;
     let mut args = swap_invocation(&identity);
-    args.push(device.display().to_string());
-    run_checked(platform, SWAP_REBUILD_STEP.program, &args).map(|_| ())
+    args.push(
+        path_operand(device).map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?,
+    );
+    run_checked(platform, SWAP_REBUILD_STEP.program, &args)?;
+    let after = read_swap_identity(platform, target, start_bytes).map_err(|error| (error, true))?;
+    let uuid_matches = identity
+        .uuid
+        .as_deref()
+        .is_none_or(|want| after.uuid.as_deref() == Some(want));
+    if !uuid_matches || after.label != identity.label {
+        return Err((
+            ExecError::Postcondition(format!(
+                "the rebuilt swap identity does not match the preserved identity: expected \
+                 uuid={:?} label={:?}, read back uuid={:?} label={:?}",
+                identity.uuid, identity.label, after.uuid, after.label
+            )),
+            true,
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -177,5 +209,44 @@ mod tests {
         let mut fields = [0u8; 32];
         fields[16] = 0xff;
         assert!(parse_swap_identity(&fields).is_err());
+    }
+
+    #[test]
+    fn an_old_swap_label_that_cannot_round_trip_is_refused() {
+        let identity = SwapIdentity {
+            uuid: None,
+            label: Some(" SWAP".to_owned()),
+        };
+        assert!(matches!(
+            validate_identity(&identity),
+            Err(ExecError::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
+    fn a_rebuilt_swap_whose_identity_did_not_land_is_a_post_write_error() {
+        use super::super::testing::tool_run;
+        use crate::platform::ToolOutcome;
+        use crate::platform::testing::FakePlatform;
+
+        let mut bytes = vec![0u8; 4096];
+        bytes[1036..1052].copy_from_slice(&[0x11; 16]);
+        bytes[1052..1056].copy_from_slice(b"SWAP");
+        let platform = FakePlatform {
+            target: Some(std::sync::Arc::new(std::sync::Mutex::new(bytes))),
+            path_kind: crate::platform::TargetKind::File,
+            replies: std::sync::Mutex::new(vec![tool_run(ToolOutcome::Succeeded, "")].into()),
+            ..FakePlatform::default()
+        };
+        let target = platform.target.clone().expect("测试目标");
+        *platform.tool_effect.lock().unwrap() = Some(Box::new(move |_, _| {
+            let mut bytes = target.lock().unwrap();
+            bytes[1036..1056].fill(0);
+        }));
+        let result = rebuild(&platform, Path::new("memory"), 0, Path::new("/dev/sda"));
+        assert!(
+            matches!(result, Err((ExecError::Postcondition(_), true))),
+            "the rebuilt swap must prove its old UUID/label landed: {result:?}"
+        );
     }
 }

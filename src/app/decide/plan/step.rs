@@ -4,11 +4,16 @@
 
 use std::path::PathBuf;
 
-use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
+use diskedit_core::fs::{
+    ContentKind, FsKind, MkfsKind, Program, Verb, catalog, filesystem_resize_programs,
+    label_programs, lvm_grow_chain_programs, lvm_shrink_programs, mkfs_programs,
+    online_filesystem_programs, swap_rebuild_programs, uuid_programs,
+};
 use diskedit_core::geometry::{ArithmeticError, SectorSize, bytes_to_sectors_exact, units};
 use diskedit_core::region::Region;
 
-use crate::app::observe::{ContentProperty, RecoverMode, TableFormat};
+use crate::app::decide::Refusal;
+use crate::app::observe::{CarrierStatus, ContentProperty, RecoverMode, TableFormat};
 
 /// 步骤对目标的影响方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +187,8 @@ pub enum StepKind {
         start_lba: u64,
         sectors: u64,
         chunk: u64,
+        /// 源内容已识别为 NTFS：副本主备引导扇区里的 `HiddenSectors` 改成目标起点。
+        ntfs_hidden: bool,
     },
     /// 平移一个分区的内容。
     MovePartition {
@@ -317,6 +324,53 @@ impl StepKind {
         }
     }
 
+    /// 该步骤执行时会调用的全部外部程序（按步骤内的先后去重）。
+    ///
+    /// 程序集合从步骤种类与档案表派生：能力步骤取对应档案行的步骤程序与写后回读
+    /// 探针，挂载点模板补齐框架挂载/卸载程序，属性步骤同时包含写程序与回读程序。
+    /// 新增步骤种类必须在此给出结论，否则穷尽匹配无法编译。
+    pub fn required_programs(&self) -> Vec<Program> {
+        match self {
+            Self::SetProperty {
+                property,
+                value,
+                content,
+                ..
+            } => match property {
+                ContentProperty::Label => label_programs(*content),
+                ContentProperty::Uuid => {
+                    uuid_programs(*content, matches!(value, PropertyValue::Generate))
+                }
+            },
+            Self::MakeFilesystem { filesystem, .. } => mkfs_programs(*filesystem),
+            Self::GrowFilesystem { filesystem, .. } => {
+                filesystem_resize_programs(*filesystem, Verb::Grow)
+            }
+            Self::ShrinkFilesystem { filesystem, .. } => {
+                filesystem_resize_programs(*filesystem, Verb::Shrink)
+            }
+            Self::GrowFilesystemOnline { filesystem, .. } => {
+                online_filesystem_programs(*filesystem, false)
+            }
+            Self::ShrinkFilesystemOnline { filesystem, .. } => {
+                online_filesystem_programs(*filesystem, true)
+            }
+            Self::RebuildSwap { .. } => swap_rebuild_programs(),
+            Self::LvmPvShrink { .. } => lvm_shrink_programs(),
+            Self::LvmGrowChain { grow_lv, .. } => lvm_grow_chain_programs(*grow_lv),
+            Self::Inspect
+            | Self::Check { .. }
+            | Self::ListRecords
+            | Self::VerifyRecord { .. }
+            | Self::ScanRecords
+            | Self::WriteTable { .. }
+            | Self::CopyPartition { .. }
+            | Self::MovePartition { .. }
+            | Self::RefreshKernelView { .. }
+            | Self::RecoverRecords { .. } => Vec::new(),
+        }
+    }
+
     /// 该步骤的影响方式。
     pub const fn access(&self) -> Access {
         match self {
@@ -345,6 +399,110 @@ impl StepKind {
             | Self::MovePartition { .. } => Access::WritesTarget,
         }
     }
+}
+
+fn tool_available(tools: &[(Program, bool)], program: Program) -> bool {
+    tools.iter().any(|(known, ok)| *known == program && *ok)
+}
+
+/// 在线扩容在宿主侧是否就绪：本地在线工具可用，或已校验的 VM 载体可用且宿主
+/// 拥有该族的独立只读回读探针。
+///
+/// 载体只执行扩容工具；宿主仍必须自己读回几何。载体未配置、校验失败或宿主
+/// 缺少回读探针都如实拒绝，不退回"没有工具也能继续"。
+pub fn online_grow_host_refusal(
+    filesystem: FsKind,
+    tools: &[(Program, bool)],
+    carrier: &CarrierStatus,
+) -> Option<Refusal> {
+    let content = ContentKind::Filesystem(filesystem);
+    let step = diskedit_core::fs::online_grow(content).step()?;
+    if tool_available(tools, step.program) {
+        return None;
+    }
+    let probe = catalog::profile(content)
+        .size_readback
+        .probe()
+        .map(|(program, _, _, _)| program);
+    match carrier {
+        CarrierStatus::Available => match probe {
+            Some(program) if tool_available(tools, program) => None,
+            Some(program) => Some(Refusal::ToolMissing { program }),
+            None => Some(Refusal::ContentUnsupported {
+                what: format!("resize {} online", filesystem.as_str()),
+                why: "the host has no read-back size probe to independently verify the VM \
+                      carrier's grow"
+                    .to_owned(),
+            }),
+        },
+        CarrierStatus::Rejected(why) => Some(Refusal::PlatformCannotRunTools {
+            why: format!(
+                "{:?} is not available locally and the VM carrier bundle was rejected: {why}",
+                step.program
+            ),
+        }),
+        CarrierStatus::Absent => Some(Refusal::ToolMissing {
+            program: step.program,
+        }),
+    }
+}
+
+/// 单个步骤在宿主上必须可用的程序。
+///
+/// 在线扩容已决定交给 VM 载体时，扩容工具由 guest 提供，宿主只保留独立回读
+/// 探针；其余步骤的宿主需求与 [`StepKind::required_programs`] 相同。
+pub fn host_required_programs(
+    kind: &StepKind,
+    tools: &[(Program, bool)],
+    carrier: &CarrierStatus,
+) -> Vec<Program> {
+    if let StepKind::GrowFilesystemOnline { filesystem, .. } = kind {
+        let content = ContentKind::Filesystem(*filesystem);
+        if let Some(program) = diskedit_core::fs::online_grow(content)
+            .step()
+            .map(|step| step.program)
+            && !tool_available(tools, program)
+            && matches!(carrier, CarrierStatus::Available)
+            && online_grow_host_refusal(*filesystem, tools, carrier).is_none()
+        {
+            return kind
+                .required_programs()
+                .into_iter()
+                .filter(|candidate| *candidate != program)
+                .collect();
+        }
+    }
+    kind.required_programs()
+}
+
+/// 计划步骤需要的程序里第一个未在观察结果中确认可用的。
+///
+/// 观察结果缺少某项程序记录也按不可用处理：写前不能把“没有确认过”当成“可用”。
+pub fn missing_step_program(steps: &[Step], tools: &[(Program, bool)]) -> Option<Program> {
+    for step in steps {
+        for program in step.kind.required_programs() {
+            if !tool_available(tools, program) {
+                return Some(program);
+            }
+        }
+    }
+    None
+}
+
+/// 与 [`missing_step_program`] 相同，但按宿主载体状态核减线上步骤的宿主工具需求。
+pub fn missing_step_program_with_carrier(
+    steps: &[Step],
+    tools: &[(Program, bool)],
+    carrier: &CarrierStatus,
+) -> Option<Program> {
+    for step in steps {
+        for program in host_required_programs(&step.kind, tools, carrier) {
+            if !tool_available(tools, program) {
+                return Some(program);
+            }
+        }
+    }
+    None
 }
 
 /// 内容步骤授权使用的分区对象与字节区间。

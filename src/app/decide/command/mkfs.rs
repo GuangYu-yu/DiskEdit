@@ -54,8 +54,16 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
             });
         }
     }
-    if let Some((program, _)) = snapshot.tools.iter().find(|(_, available)| !available) {
-        return Decision::Refuse(Refusal::ToolMissing { program: *program });
+    let kind = StepKind::MakeFilesystem {
+        partition: partition.number,
+        filesystem: *filesystem,
+        label: label.clone(),
+    };
+    if let Some(program) = super::super::plan::step::missing_step_program(
+        &[Step::new(kind.clone(), Vec::new())],
+        &snapshot.tools,
+    ) {
+        return Decision::Refuse(Refusal::ToolMissing { program });
     }
     // 卷标是建卷参数的一部分：容量判据必须在擦除第一个字节之前给出，否则会出现
     // "卷已建好、卷标却被截断或拒绝"的中间态。
@@ -68,14 +76,7 @@ pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let step = Step::new(
-        StepKind::MakeFilesystem {
-            partition: partition.number,
-            filesystem: *filesystem,
-            label: label.clone(),
-        },
-        vec![region],
-    );
+    let step = Step::new(kind, vec![region]);
     finish(
         snapshot,
         super::filesystem::write_plan(snapshot, vec![step], identity, snapshot.stamp),

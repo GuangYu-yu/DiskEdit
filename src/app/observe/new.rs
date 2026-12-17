@@ -100,7 +100,7 @@ pub struct NewSnapshot {
     pub stamp: [u8; 32],
     /// 未收尾建表记录里的写后表段；续跑必须沿用这些字节。
     pub resume_segments: Option<Vec<CapturedRegion>>,
-    /// 当 `new` 的目标格式为 MBR 时，额外需要清掉的 GPT 签名绝对偏移。
+    /// 本次建表需要清掉的旧 GPT 头签名绝对偏移（按全部允许扇区布局枚举）。
     pub signature_sites: Vec<u64>,
     /// 新 GPT 的磁盘 GUID；由宿主随机源生成，判定层只使用。
     pub disk_guid: Guid,
@@ -115,31 +115,25 @@ pub fn capture_new<
 ) -> Result<NewSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let sector_size = request.sector_size().unwrap_or(target.sector_size);
-    if sector_size == 0 {
-        return Err(CaptureError::Unreadable {
-            why: "the target reports no logical sector size".to_owned(),
-        });
-    }
     let Command::New { table, .. } = request.command() else {
         return Err(CaptureError::Unreadable {
             why: "capture_new called for a different command".to_owned(),
         });
     };
     let format = *table;
-    let table_view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-        why: error.to_string(),
-    })?;
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
+    let sector_size = target.sector_size();
+    let table_view = observed.view;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     let partition_usage = partition_facts_for_view(platform, &target, &table_view);
     let is_partition_node = opened_partition_node(&target)?;
     let (captured, signature_sites) = match format {
-        TableFormat::Gpt => (
-            capture_gpt(handle.as_ref(), target.bytes, sector_size)?,
-            Vec::new(),
-        ),
+        TableFormat::Gpt => capture_gpt(handle.as_ref(), target.bytes, sector_size)?,
         TableFormat::Mbr => capture_mbr(handle.as_ref(), target.bytes, sector_size)?,
     };
     let stamp = new_stamp_of(
@@ -202,10 +196,7 @@ pub fn capture_new<
         random_guid(platform)?
     };
     Ok(NewSnapshot {
-        target: TargetFacts {
-            sector_size,
-            ..target
-        },
+        target,
         occupancy,
         partition_usage,
         record,
@@ -236,9 +227,9 @@ fn capture_gpt(
     handle: &dyn TargetHandle,
     total_bytes: u64,
     sector_size: u64,
-) -> Result<Vec<CapturedRegion>, CaptureError> {
+) -> Result<(Vec<CapturedRegion>, Vec<u64>), CaptureError> {
     let Ok(layout) = create::gpt_layout(total_bytes, sector_size) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let labels = [
         "protective MBR",
@@ -256,7 +247,29 @@ fn capture_gpt(
             bytes,
         });
     }
-    Ok(captured)
+    let mut sites = Vec::new();
+    for offset in create::signature_sites(total_bytes, sector_size) {
+        if layout
+            .regions()
+            .iter()
+            .any(|region| region.contains_offset(offset))
+        {
+            continue;
+        }
+        sites.push(offset);
+        let len = 8u64.min(total_bytes.saturating_sub(offset));
+        if len == 0 {
+            continue;
+        }
+        let region = Region::sized(offset, len).expect("旧 GPT 签名站点区间自洽");
+        let bytes = read_region(handle, region)?;
+        captured.push(CapturedRegion {
+            label: "the GPT header bytes this table clears",
+            region,
+            bytes,
+        });
+    }
+    Ok((captured, sites))
 }
 
 fn capture_mbr(
@@ -449,10 +462,13 @@ pub(super) fn read_region(
 /// 记录按声明前缀及其后的完整帧解析，其残尾只对可续跑的搬移记录成立，其余记录
 /// 按不可读处理；否则按最后一帧是否终结与首帧意图归档。
 fn prior_from_decoded(decoded: &record::DecodedPrefix) -> PriorState {
-    if decoded.trailing > 0 && !record::torn_tail_is_resumable(&decoded.frames) {
+    if decoded.trailing > 0
+        && (!record::torn_tail_is_resumable(&decoded.frames)
+            || !decoded.tail_is_single_truncated_frame)
+    {
         return unreadable(
-            "incomplete tail requires manual recovery: the trailing bytes are not covered by \
-             the payload CRC and this record cannot resume from its last complete frame"
+            "incomplete tail requires manual recovery: the trailing bytes are not one truncated \
+             frame after the last complete frame or this record cannot resume from it"
                 .to_owned(),
             false,
         );
@@ -545,8 +561,14 @@ mod tests {
         let (captured, _) = capture_mbr(handle.as_ref(), total_bytes, sector_size)
             .expect("小 MBR 目标的三个扇区都应可采集");
         assert_eq!(captured.len(), 3);
-        let view = table::observe(handle.as_ref(), Some(sector_size), None)
-            .expect("带签名的小 MBR 应可观察");
+        let geometry = crate::app::observe::GeometryContext::resolve_override(
+            handle.as_ref(),
+            Some(sector_size),
+        )
+        .expect("测试几何应可解析");
+        let view = table::observe(handle.as_ref(), &geometry)
+            .expect("带签名的小 MBR 应可观察")
+            .view;
         let TableView::Mbr(mbr_view) = &view else {
             panic!("应得到已识别 MBR 视图");
         };

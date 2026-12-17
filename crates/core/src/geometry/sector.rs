@@ -24,6 +24,19 @@ impl SectorSize {
         }
     }
 
+    /// 候选扇区集合：先列出调用方给出的优先值，再补齐 [`Self::ALLOWED`] 的其余值。
+    ///
+    /// 重复值与集合外的值不会进入结果；调用方据同一集合枚举表观察与旧 GPT 站点。
+    pub fn candidates(preferred: &[u64]) -> Vec<u64> {
+        let mut sizes = Vec::new();
+        for &bytes in preferred.iter().chain(Self::ALLOWED.iter()) {
+            if Self::ALLOWED.contains(&bytes) && !sizes.contains(&bytes) {
+                sizes.push(bytes);
+            }
+        }
+        sizes
+    }
+
     pub const fn bytes(self) -> u64 {
         self.0
     }

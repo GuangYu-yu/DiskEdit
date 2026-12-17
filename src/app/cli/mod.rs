@@ -340,6 +340,7 @@ fn exit_of_capture(request: &observe::Request, error: &observe::CaptureError) ->
         CaptureError::DeclaredIdentityNotApplicable => exit::USAGE,
         CaptureError::SectorSizeOnBlockDevice
         | CaptureError::SectorSizeUnknown
+        | CaptureError::AmbiguousSector { .. }
         | CaptureError::NoTarget
         | CaptureError::Identity(_)
         | CaptureError::TooSmall { .. } => exit::REFUSED,
@@ -409,6 +410,7 @@ fn capture_failed(request: &observe::Request, error: observe::CaptureError) -> u
         | observe::CaptureError::Identity(_)
         | observe::CaptureError::TooSmall { .. }
         | observe::CaptureError::Unreadable { .. }
+        | observe::CaptureError::AmbiguousSector { .. }
         | observe::CaptureError::SectorSizeUnknown) => {
             let prefix = if exit::is_unsupported(code) {
                 "unsupported"
@@ -505,11 +507,20 @@ fn write(
     };
     let outcome = execute::run(platform, path, &plan);
     let code = exit::exit_of(&outcome);
+    if let Some(result) = outcome.recovery() {
+        let text = report::text::recovery_result(result, outcome.reason());
+        if exit::is_success(code) {
+            println!("{text}");
+        } else if exit::is_partial(code) {
+            eprintln!("{}", report::text::recovery(&text));
+        } else {
+            eprintln!("{}: {text}", exit::failure_prefix(code));
+        }
+        return code;
+    }
     if exit::is_success_state(outcome.state()) {
         println!("{note}");
-        if let Some(boundary) =
-            report::text::success_verification_note(&plan, |program| platform.tool_name(program))
-        {
+        if let Some(boundary) = report::text::success_verification_note(&plan) {
             println!("{boundary}");
         }
     } else if let Some(reason) = outcome.reason() {
@@ -546,7 +557,7 @@ fn observe_identity(
 }
 
 /// 只读检查：执行层给出结论，退出码只经报告层映射。
-fn check<P: ToolRunner + MountControl + ?Sized>(
+fn check<P: ToolRunner + MountControl + crate::platform::TargetIo + ?Sized>(
     platform: &P,
     query: &decide::report_value::CheckQuery,
     json: bool,
@@ -616,12 +627,35 @@ fn print_command_help(command: &declare::CommandDef) {
     }
     println!();
     println!("  {}", command.summary);
+    if !command.notes.is_empty() {
+        println!();
+        for note in command.notes {
+            println!("  {note}");
+        }
+    }
     let options = command.options();
     if !options.is_empty() {
         println!();
         println!("options:");
         for option in options {
-            println!("    {option}");
+            let display = command.option_display(option);
+            if declare::arity(option) == Some(declare::Arity::Value) {
+                println!("    {option} {display}");
+            } else {
+                println!("    {option}");
+            }
+        }
+    }
+    let examples: Vec<&str> = command
+        .variants
+        .iter()
+        .flat_map(|variant| variant.examples.iter().copied())
+        .collect();
+    if !examples.is_empty() {
+        println!();
+        println!("examples:");
+        for example in examples {
+            println!("    diskedit {example}");
         }
     }
 }

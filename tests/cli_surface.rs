@@ -337,6 +337,123 @@ fn add_alignment_defaults_to_the_first_mib_boundary() {
 }
 
 #[test]
+fn resize_lv_implies_grow_lv_without_a_usage_error() {
+    let image = blank("resize-lv");
+    run(&["new", &image, "--yes"]);
+    run(&[
+        "add",
+        &image,
+        "1M",
+        "--yes",
+        "--type-guid",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    ]);
+    let (code, _stdout, stderr) = run(&[
+        "resize",
+        &format!("{image}:1"),
+        "+1M",
+        "--lv",
+        "vg/data",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 3, "--lv 应进入决策阶段而不是用法错误：{stderr}");
+    assert!(
+        stderr.contains("LVM"),
+        "--lv 不带 --grow-lv 时由决策层按非 PV 拒绝：{stderr}"
+    );
+    assert!(
+        !stderr.contains("only applies together with `--grow-lv`"),
+        "不再要求同时显式写出 --grow-lv：{stderr}"
+    );
+}
+
+#[test]
+fn table_only_is_a_positive_alias_of_no_fs() {
+    let image = blank("table-only");
+    run(&["new", &image, "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "resize",
+        &format!("{image}:1"),
+        "--grow-to-end",
+        "--table-only",
+        "--dry-run",
+    ]);
+    assert!(
+        code != 2,
+        "--table-only 必须被解析器接受，而不是未知选项：{stderr}"
+    );
+    assert!(
+        !stderr.contains("unknown option `--table-only`"),
+        "{stderr}"
+    );
+
+    let (code, _stdout, stderr) = run(&[
+        "resize",
+        &format!("{image}:1"),
+        "--fs-only",
+        "--table-only",
+        "--yes",
+    ]);
+    assert_eq!(code, 2, "--table-only 与 --fs-only 互斥：{stderr}");
+    assert!(stderr.contains("--table-only"), "{stderr}");
+    assert!(stderr.contains("--fs-only"), "{stderr}");
+    assert!(stderr.contains("mutually exclusive"), "{stderr}");
+}
+
+#[test]
+fn help_shows_declared_value_domains_and_dry_run_forms() {
+    let (code, stdout, stderr) = run(&["help", "resize"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("--align mib|none"),
+        "帮助应显示 --align 的真实取值域：{stdout}"
+    );
+    assert!(
+        !stdout.contains("--align A"),
+        "帮助不应显示不透明的占位符 A：{stdout}"
+    );
+    assert!(
+        stdout.contains("--table-only"),
+        "帮助应列出 --table-only 别名：{stdout}"
+    );
+    let size_form = stdout
+        .lines()
+        .find(|line| line.contains("<TARGET>[:N] <SIZE>"))
+        .unwrap_or_else(|| panic!("缺少尺寸形态：{stdout}"));
+    assert!(
+        size_form.contains("--align mib|none") && size_form.contains("--dry-run"),
+        "尺寸形态摘要应显示 --align 与 --dry-run：{size_form}"
+    );
+}
+
+#[test]
+fn help_renders_each_command_start_domain_from_its_accepted_forms() {
+    for (command, expected) in [
+        ("add", "--start LBA"),
+        ("copy", "--start LBA|end"),
+        ("move", "--start LBA|end|align"),
+    ] {
+        let (code, stdout, stderr) = run(&["help", command]);
+        assert_eq!(code, 0, "{stderr}");
+        let line = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with("--start "))
+            .unwrap_or_else(|| panic!("help {command} 缺少 --start 行：{stdout}"));
+        assert_eq!(line.trim(), expected, "help {command}: {stdout}");
+    }
+    let (_, add, _) = run(&["help", "add"]);
+    assert!(
+        !add.contains("--start LBA|end") && !add.contains("--start LBA|end|align"),
+        "help add 不得显示解析器拒绝的 end/align：{add}"
+    );
+    let (_, copy, _) = run(&["help", "copy"]);
+    assert!(
+        !copy.contains("--start LBA|end|align"),
+        "help copy 不得显示解析器拒绝的 align：{copy}"
+    );
+}
+
+#[test]
 fn add_align_none_places_at_the_first_usable_lba() {
     let image = blank("align-none");
     run(&["new", &image, "--yes"]);

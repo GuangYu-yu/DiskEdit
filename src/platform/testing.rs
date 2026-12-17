@@ -22,6 +22,9 @@ pub(crate) const IDENTITY: Fingerprint = Fingerprint::strong([0x42; 32]);
 /// 内存目标的扇区大小。
 pub(crate) const SECTOR: usize = 512;
 
+/// 外部工具调用后可对测试目标施加的副作用。
+pub type ToolEffect = Box<dyn Fn(Program, &[String]) + Send>;
+
 /// 六角色宿主替身。
 pub(crate) struct FakePlatform {
     /// 记录根；`Some("/state")` 是记录相关测试的默认值。
@@ -38,20 +41,32 @@ pub(crate) struct FakePlatform {
     pub fail_next_remove_uncertain: AtomicBool,
     /// 置位后下一次打开读写目标失败，随后自动复位；只读打开不消耗该位。
     pub fail_next_open_target: AtomicBool,
+    /// 置位后下一次只读打开目标失败，随后自动复位。
+    pub fail_next_open_read_only: AtomicBool,
     /// 记录位置累计写入的字节数。
     pub state_bytes: AtomicUsize,
     /// 外部工具按顺序回答的结果。
     pub replies: Mutex<VecDeque<ToolRun>>,
     /// 外部工具调用记录。
     pub calls: Mutex<Vec<(Program, Vec<String>)>>,
+    /// 模拟外部工具对目标的写入副作用；参数为程序身份与调用参数。
+    pub tool_effect: Mutex<Option<ToolEffect>>,
     /// 外部工具是否可用。
     pub tools_available: bool,
     /// 整目标占用结论；`None` 表示空闲。
     pub occupancy: Mutex<Option<Occupancy>>,
+    /// 绑定到已打开句柄的占用结论；`None` 表示与路径探测共用结论。
+    pub attached_occupancy: Mutex<Option<Occupancy>>,
     /// 镜像分区内容占用；`None` 表示该用例没有配置探测结果，端口显式拒绝。
     pub content_occupancy: Mutex<Option<Occupancy>>,
+    /// 节点缺失时按内核拓扑探测的分区占用；`None` 表示未配置，端口显式拒绝。
+    pub partition_occupancy: Mutex<Option<Occupancy>>,
     /// 平台路径身份；`None` 表示仍是默认身份。
     pub identity: Option<Fingerprint>,
+    /// 身份探测返回非“不支持”的读取错误。
+    pub identity_error: bool,
+    /// 身份探测明确返回 `NotSupported`。
+    pub identity_not_supported: bool,
     /// 已打开目标句柄自证的身份；默认给出测试身份，`None` 表示不支持。
     pub handle_identity: Option<Fingerprint>,
     /// 目标字节；`None` 表示本替身不提供目标。
@@ -66,6 +81,8 @@ pub(crate) struct FakePlatform {
     pub(crate) barrier_calls: Arc<AtomicUsize>,
     /// 记录写、删与目标屏障的发生顺序。
     pub events: Arc<Mutex<Vec<&'static str>>>,
+    /// 已经取得的锁文件路径，按取得顺序记录。
+    pub lock_paths: Mutex<Vec<PathBuf>>,
     /// 载体临时目录。
     pub temp: Option<PathBuf>,
     /// 被清理的目录记录。
@@ -93,13 +110,19 @@ impl Default for FakePlatform {
             fail_next_write_uncertain: AtomicBool::new(false),
             fail_next_remove_uncertain: AtomicBool::new(false),
             fail_next_open_target: AtomicBool::new(false),
+            fail_next_open_read_only: AtomicBool::new(false),
             state_bytes: AtomicUsize::new(0),
             replies: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
+            tool_effect: Mutex::new(None),
             tools_available: true,
             occupancy: Mutex::new(None),
+            attached_occupancy: Mutex::new(None),
             content_occupancy: Mutex::new(None),
+            partition_occupancy: Mutex::new(None),
             identity: None,
+            identity_error: false,
+            identity_not_supported: false,
             handle_identity: Some(IDENTITY),
             target: None,
             fail_write_at: Arc::new(AtomicUsize::new(0)),
@@ -107,6 +130,7 @@ impl Default for FakePlatform {
             fail_barrier_at: Arc::new(AtomicUsize::new(0)),
             barrier_calls: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Mutex::new(Vec::new())),
+            lock_paths: Mutex::new(Vec::new()),
             temp: None,
             removed: Mutex::new(Vec::new()),
             path_kind: TargetKind::Other,
@@ -159,6 +183,12 @@ impl FakePlatform {
     /// 显式配置镜像分区内容探测的已知结论；未调用时端口返回 `NotSupported`。
     pub(crate) fn with_content_occupancy(self, occupancy: Occupancy) -> Self {
         *self.content_occupancy.lock().unwrap() = Some(occupancy);
+        self
+    }
+
+    /// 显式配置节点缺失时的分区占用结论；未配置时端口返回 `NotSupported`。
+    pub(crate) fn with_partition_occupancy(self, occupancy: Occupancy) -> Self {
+        *self.partition_occupancy.lock().unwrap() = Some(occupancy);
         self
     }
 
@@ -269,7 +299,8 @@ impl crate::platform::RecordStore for FakePlatform {
         Ok(())
     }
 
-    fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+    fn lock_state(&self, path: &Path) -> PlatformResult<Box<dyn StateLock>> {
+        self.lock_paths.lock().unwrap().push(path.to_path_buf());
         Ok(Box::new(Lock))
     }
 }
@@ -286,11 +317,17 @@ impl crate::platform::ToolRunner for FakePlatform {
         _deadline: std::time::Duration,
     ) -> PlatformResult<ToolRun> {
         self.calls.lock().unwrap().push((program, args.to_vec()));
-        self.replies
+        let reply = self
+            .replies
             .lock()
             .unwrap()
             .pop_front()
-            .ok_or_else(|| PlatformError::parse("unexpected probe"))
+            .ok_or_else(|| PlatformError::parse("unexpected probe"))?;
+        let effect = self.tool_effect.lock().unwrap().take();
+        if let Some(effect) = effect {
+            effect(program, args);
+        }
+        Ok(reply)
     }
 
     fn tool_available(&self, _program: Program) -> bool {
@@ -339,6 +376,11 @@ impl TargetIo for FakePlatform {
     }
 
     fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+        if self.fail_next_open_read_only.swap(false, Ordering::SeqCst) {
+            return Err(PlatformError::parse(
+                "injected read-only target open failure",
+            ));
+        }
         self.open_handle()
     }
 
@@ -359,6 +401,14 @@ impl TargetIo for FakePlatform {
     }
 
     fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
+        if self.identity_error {
+            return Err(PlatformError::parse("injected identity probe failure"));
+        }
+        if self.identity_not_supported {
+            return Err(PlatformError::not_supported(
+                "this host cannot probe target identity",
+            ));
+        }
         Ok(self.identity.unwrap_or(IDENTITY))
     }
 
@@ -379,6 +429,36 @@ impl crate::platform::OccupancyProbe for FakePlatform {
 
     fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
         self.occupancy(path)
+    }
+
+    fn occupancy_attached_to(
+        &self,
+        path: &Path,
+        _handle: &dyn TargetHandle,
+        request: crate::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        if let Some(occupancy) = self.attached_occupancy.lock().unwrap().clone() {
+            return Ok(occupancy);
+        }
+        match request {
+            crate::platform::OccupancyRequest::Target => self.occupancy(path),
+            crate::platform::OccupancyRequest::Lvm => self.occupancy_for_lvm(path),
+            crate::platform::OccupancyRequest::Content { offset } => {
+                self.content_occupancy_at(path, offset)
+            }
+        }
+    }
+
+    fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
+        self.partition_occupancy
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| {
+                PlatformError::not_supported(
+                    "this test has not configured a partition occupancy probe",
+                )
+            })
     }
 
     fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
@@ -414,7 +494,9 @@ impl crate::platform::MountControl for FakePlatform {
         _facts: &crate::platform::MountFacts,
         _disk_rdev: Option<u64>,
     ) -> PlatformResult<()> {
-        Ok(())
+        Err(PlatformError::not_supported(
+            "the shared fake cannot verify an online mount device",
+        ))
     }
 
     fn partition_mount(
@@ -656,5 +738,24 @@ mod tests {
                 .expect("显式配置的结论"),
             Occupancy::Idle
         );
+    }
+
+    #[test]
+    fn partition_occupancy_must_be_configured_instead_of_defaulting_to_idle() {
+        let platform = FakePlatform::default();
+        assert!(
+            platform
+                .partition_occupancy(Path::new("/dev/sda"), 1)
+                .is_err()
+        );
+        let platform = platform.with_partition_occupancy(Occupancy::Used {
+            evidence: "held by dm-0".to_owned(),
+        });
+        assert!(matches!(
+            platform
+                .partition_occupancy(Path::new("/dev/sda"), 1)
+                .expect("显式配置的结论"),
+            Occupancy::Used { .. }
+        ));
     }
 }

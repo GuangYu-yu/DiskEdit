@@ -54,18 +54,23 @@ pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
         bytes,
         RecoveryExpectation::new(identity, snapshot.target.bytes),
     );
-    release(plan, discard_replay, identity, &path)
+    release(plan, bytes, discard_replay, identity, &path)
 }
 
 /// 放弃回滚：只建外部状态计划，目标字节不变。
 fn release(
     plan: Disposition,
+    bytes: &[u8],
     discard_replay: bool,
     identity: diskedit_core::fingerprint::Fingerprint,
     path: &str,
 ) -> Decision {
     match admit_release(plan, discard_replay) {
-        Ok(()) => external_release(identity, RecoverMode::Release { discard_replay }),
+        Ok(()) => external_release(
+            identity,
+            super::super::RecordBinding::for_record(identity, bytes),
+            RecoverMode::Release { discard_replay },
+        ),
         Err(block) => Decision::Refuse(refusal(block, path)),
     }
 }
@@ -84,6 +89,7 @@ fn refusal(block: ReleaseBlock, path: &str) -> Refusal {
 
 fn external_release(
     identity: diskedit_core::fingerprint::Fingerprint,
+    binding: super::super::RecordBinding,
     mode: RecoverMode,
 ) -> Decision {
     let step = Step::new(StepKind::RecoverRecords { mode }, Vec::new());
@@ -91,10 +97,11 @@ fn external_release(
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    match Plan::external(vec![step], strong) {
+    match Plan::recover_external(vec![step], strong, binding) {
         Ok(plan) => Decision::Execute {
             plan,
-            note: "released the recovery record without touching the target".to_owned(),
+            note: "released the recovery record and archived it without touching the target"
+                .to_owned(),
         },
         Err(refusal) => Decision::Refuse(refusal),
     }
@@ -120,7 +127,11 @@ mod tests {
                 path: "disk.img".into(),
                 bytes: MIB,
                 kind: TargetKind::File,
-                sector_size: 512,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(TARGET),
                 is_partition_node: Some(false),
             },

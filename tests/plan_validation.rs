@@ -2,6 +2,7 @@
 //!
 //! 这些用例只走公开的 `Plan::write` 构造口；非法计划必须在确认与执行之前拒绝。
 
+use diskedit::app::decide::RecordBinding;
 use diskedit::app::decide::plan::step::TableSegment;
 use diskedit::app::decide::{
     GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Refusal, Step, StepKind,
@@ -32,7 +33,7 @@ fn context() -> WriteContext {
             partition: None,
             extra_partitions: Vec::new(),
         },
-        GeometryExpectation::NotApplicable,
+        GeometryExpectation::NotApplicable(512),
     )
 }
 
@@ -276,7 +277,11 @@ fn recovery_does_not_share_a_plan_with_target_stages() {
     );
     let table = table_step(0, 1);
     assert!(matches!(
-        Plan::recover_write(vec![recovery, table], identity(),),
+        Plan::recover_write(
+            vec![recovery, table],
+            identity(),
+            RecordBinding::new(identity().inner(), b"record", Vec::new()),
+        ),
         Err(Refusal::PlanIncompatibleSteps { .. })
     ));
 }
@@ -509,6 +514,95 @@ fn content_geometry_is_checked_after_step_order_for_every_write_constructor() {
         Plan::write(vec![grow_step(), table_step(0, 1)], identity(), context(),),
         Err(Refusal::PlanStepOrder { .. })
     ));
+}
+
+#[test]
+fn copy_partition_fields_must_match_its_declared_target_region() {
+    let target = region(110, 4);
+    let copy = Step::new(
+        StepKind::CopyPartition {
+            source: 1,
+            source_lba: 100,
+            start_lba: 111,
+            sectors: 4,
+            chunk: 512,
+            ntfs_hidden: false,
+        },
+        vec![target],
+    );
+    let refusal = Plan::write(vec![copy, table_step(0, 1)], identity(), context())
+        .expect_err("copy 的 start_lba 与声明目标区间不一致必须在构造期拒绝");
+    assert!(
+        matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+        "实际拒绝：{refusal:?}"
+    );
+
+    let wrong_length = Step::new(
+        StepKind::CopyPartition {
+            source: 1,
+            source_lba: 100,
+            start_lba: 110,
+            sectors: 5,
+            chunk: 512,
+            ntfs_hidden: false,
+        },
+        vec![target],
+    );
+    let refusal = Plan::write(vec![wrong_length, table_step(0, 1)], identity(), context())
+        .expect_err("copy 的 sectors 与声明目标区间不一致必须在构造期拒绝");
+    assert!(
+        matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+        "实际拒绝：{refusal:?}"
+    );
+}
+
+#[test]
+fn move_partition_source_offset_and_target_must_belong_together() {
+    let mismatched = move_step(1, 100, 10, 111);
+    let refusal = Plan::write(vec![mismatched, table_step(0, 1)], identity(), context())
+        .expect_err("MovePartition 的 source_lba 加位移必须等于目标区间起点");
+    assert!(
+        matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+        "实际拒绝：{refusal:?}"
+    );
+
+    let zero_shift = Step::new(
+        StepKind::MovePartition {
+            partition: 1,
+            source_lba: 100,
+            offset_sectors: 0,
+            chunk: 512,
+            ntfs_hidden: false,
+        },
+        vec![region(100, 4)],
+    );
+    let refusal = Plan::write(vec![zero_shift, table_step(0, 1)], identity(), context())
+        .expect_err("零位移搬移不是合法数据步");
+    assert!(
+        matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+        "实际拒绝：{refusal:?}"
+    );
+
+    let source_mismatch = Step::new(
+        StepKind::MovePartition {
+            partition: 1,
+            source_lba: 99,
+            offset_sectors: 11,
+            chunk: 512,
+            ntfs_hidden: false,
+        },
+        vec![region(100, 4), region(110, 4)],
+    );
+    let refusal = Plan::write(
+        vec![source_mismatch, table_step(0, 1)],
+        identity(),
+        context(),
+    )
+    .expect_err("显式声明的源区间必须与 source_lba 一致");
+    assert!(
+        matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+        "实际拒绝：{refusal:?}"
+    );
 }
 
 #[test]

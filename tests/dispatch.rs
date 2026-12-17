@@ -179,6 +179,25 @@ impl diskedit::platform::OccupancyProbe for ReadOnlyHost {
         Err(unwired())
     }
 
+    fn occupancy_attached_to(
+        &self,
+        _path: &Path,
+        _handle: &dyn diskedit::platform::TargetHandle,
+        _request: diskedit::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        Err(unwired())
+    }
+
+    fn partition_occupancy(
+        &self,
+        _disk: &std::path::Path,
+        _number: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::Occupancy> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this test host cannot enumerate partition holders",
+        ))
+    }
+
     fn minimum_content_bytes(
         &self,
         _path: &std::path::Path,

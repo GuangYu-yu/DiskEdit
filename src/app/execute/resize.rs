@@ -2,10 +2,11 @@
 //!
 //! 阶段顺序由本模块排定：离线扩容走「搬迁（含表提交）→ 文件系统 → PV」，没有搬迁
 //! 时先写表；离线收缩先让 PV 与文件系统让出尾部，最后写表；在线路径见
-//! [`run_online`] 与 [`run_pv_online`]。每个阶段各自准备自己的记录会话（分区表、
-//! 文件系统与 PV 用 `RecordSession`，搬迁用 `RelocateSession`），并在自己成功时
-//! 提交、删除该阶段的记录：阶段之间没有共享事务，前一阶段提交后盘上的改动已不可
-//! 逆，后一阶段失败只能按"已写"报告。
+//! [`run_online`] 与 [`run_pv_online`]。每个阶段使用 `RecordSession`（搬迁用
+//! `RelocateSession`）；表提交后若计划仍有内容阶段，表阶段把记录转成携带原请求
+//! 绑定与内容阶段意图的交接记录，由内容阶段完成后提交删除；没有表后内容阶段时
+//! 表阶段自行提交删除。前一阶段提交后盘上的改动已不可逆，后一阶段失败只能按
+//! "已写"报告。
 //!
 //! 表阶段中断留下的未收尾记录仍持有表写原像。收缩重跑时，先执行的 PV 或文件系统
 //! 阶段会拒绝接管这条记录，需先 `undo` 或 `replay` 结清表阶段。
@@ -93,6 +94,14 @@ fn execute_online(
                 "partition table written but kernel sync failed: {error}"
             )));
         }
+        super::preflight::verify_kernel_partition_now(
+            platform,
+            &disk,
+            partition,
+            start_bytes,
+            bytes,
+        )
+        .map_err(|error| (error, true))?;
         return Ok(None);
     }
     // 表阶段：提交记录，但不重读整盘（在线路径随后按分区增量同步）；挂载点仍指向
@@ -172,8 +181,8 @@ fn execute_pv_online(
     }
     super::preflight::verify_kernel_partition_now(platform, &disk, partition, start_bytes, bytes)
         .map_err(|error| (error, true))?;
-    // 表与内核视图都就位后再扩 PV。表已提交、记录已删除，此后 LVM 即使在自身
-    // 意图帧之前因占用、身份或设备解析失败，也不能把整个操作归为“未写”。
+    // 表与内核视图都就位后再扩 PV。表已提交、阶段交接记录仍在，此后 LVM 即使在
+    // 自身内容步骤开始前因占用、身份或设备解析失败，也不能把整个操作归为“未写”。
     super::lvm::execute_plan(platform, &disk, plan).map_err(|(error, _)| (error, true))?;
     Ok(None)
 }
@@ -257,7 +266,8 @@ fn execute(
             super::relocate::run_plan(platform, target, plan),
             &mut touched,
         )?);
-        // relocate 成功返回前已提交表并删除表记录。
+        // relocate 成功返回前已提交表；有待完成内容阶段时把交接记录留给后续
+        // 内容阶段，由内容阶段完成后提交删除。
         *table_committed = true;
         note
     } else {

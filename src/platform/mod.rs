@@ -264,11 +264,26 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            fn occupancy_attached_to(
+                &self,
+                _path: &std::path::Path,
+                _handle: &dyn $crate::platform::TargetHandle,
+                _request: $crate::platform::OccupancyRequest,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no occupancy backend in this build"
+                )))
+            }
+
             fn minimum_content_bytes(
                 &self,
                 _path: &std::path::Path,
             ) -> $crate::platform::PlatformResult<Option<u64>> {
-                Ok(None)
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no minimum-content-size probe in this build"
+                )))
             }
 
             fn content_occupancy_at(
@@ -279,6 +294,17 @@ macro_rules! unsupported_platform {
                 Err($crate::platform::PlatformError::not_supported(concat!(
                     $os,
                     " has no content-occupancy backend in this build"
+                )))
+            }
+
+            fn partition_occupancy(
+                &self,
+                _disk: &std::path::Path,
+                _number: u32,
+            ) -> $crate::platform::PlatformResult<$crate::platform::Occupancy> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no partition-occupancy backend in this build"
                 )))
             }
         }
@@ -302,7 +328,9 @@ macro_rules! unsupported_platform {
                 _facts: &$crate::platform::MountFacts,
                 _disk_rdev: Option<u64>,
             ) -> $crate::platform::PlatformResult<()> {
-                Ok(())
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host cannot verify an online mount device",
+                ))
             }
 
             fn partition_mount(
@@ -637,9 +665,6 @@ pub enum TargetKind {
     Other,
 }
 
-/// 镜像文件没有内核扇区事实时采用的固定块大小。
-pub const IMAGE_SECTOR_SIZE: u64 = 512;
-
 /// 单次外部命令的默认时限。
 ///
 /// 外部文件系统工具在正常输入上远低于这个值；超过即按结局不可知终止，避免一个
@@ -652,6 +677,17 @@ impl TargetKind {
     }
 }
 
+/// 绑定到已打开句柄的占用查询范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OccupancyRequest {
+    /// 整目标占用。
+    Target,
+    /// LVM2 PV 收尾可接受的占用：只有 DM 栈持有的 loop 算可放行。
+    Lvm,
+    /// 目标在指定内容偏移处的多设备 btrfs 成员身份。
+    Content { offset: u64 },
+}
+
 /// 目标在宿主上的占用结论。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Occupancy {
@@ -659,9 +695,14 @@ pub enum Occupancy {
     Idle,
     /// 已被占用，附带来源说明。
     ///
-    /// 这是 mount、swap、md、loop 或无法归入明确 DM 类别的 holder 等普通占用。
+    /// 这是 swap、md、loop 或无法归入明确 DM 类别的 holder 等普通占用。
     /// 不得通过解析 `evidence` 文案把它升级为 device-mapper。
     Used { evidence: String },
+    /// 只被本宿主或其它挂载命名空间里的挂载占用，没有发现其它 holder。
+    ///
+    /// 常规写入仍按占用拒绝；在线 resize 的选中分区只见这一种占用时，其挂载点
+    /// 由在线路径单独核对。
+    Mounted { evidence: String },
     /// 已被完整枚举且明确全部属于 device-mapper 的 holder 链占用。
     ///
     /// 只有平台根据结构化 sysfs holder 路径/名称才能构造这一变体；常规写入
@@ -1026,17 +1067,11 @@ pub trait TargetHandle {
         None
     }
 
-    /// 块设备的逻辑扇区字节数；普通文件没有这一事实。
-    fn sector_size(&self) -> Option<u64>;
-
-    /// 解析目标的逻辑块大小。
+    /// 句柄报告的逻辑扇区字节数。
     ///
-    /// 块设备以内核回报为准，内核读不到时这里是 `None`：没有可信值，调用方必须
-    /// 显式处理，不能当成 512。镜像没有内核扇区事实，按镜像格式的固定块大小。
-    fn resolved_sector_size(&self) -> Option<u64> {
-        self.sector_size()
-            .or_else(|| matches!(self.kind(), TargetKind::File).then_some(IMAGE_SECTOR_SIZE))
-    }
+    /// 块设备来自内核；普通文件没有这一事实时为 `None`，调用方按观察层的几何
+    /// 上下文决定镜像格式回退，不能把它当成平台事实，也不能在这里直接猜 512。
+    fn sector_size(&self) -> Option<u64>;
 
     /// 目标是否为空。
     fn is_empty(&self) -> bool {
@@ -1176,6 +1211,17 @@ pub trait OccupancyProbe: PlatformRole {
         self.occupancy(path)
     }
 
+    /// 对已打开句柄代表的对象重新探测占用，而不是按可替换路径重新打开。
+    ///
+    /// 每个后端必须显式实现：句柄不能提供对象事实时返回 `Unknown` 或错误，
+    /// 不得退回路径探测；`request` 选择整目标、LVM 例外或指定偏移的内容探测。
+    fn occupancy_attached_to(
+        &self,
+        path: &Path,
+        handle: &dyn TargetHandle,
+        request: OccupancyRequest,
+    ) -> PlatformResult<Occupancy>;
+
     /// 只读探针：内容在只读元数据里声明的可收缩下限（字节）。
     ///
     /// 目前只有 btrfs 实现它（本设备已分配字节数）；`None` 表示元数据里读不出下限，
@@ -1188,6 +1234,11 @@ pub trait OccupancyProbe: PlatformRole {
     /// loop 工具影响。没有默认实现：每个宿主必须显式表态，读不了内容元数据的宿主
     /// 返回 `NotSupported`，调用方据此拒绝，不把"没探过"当成空闲。
     fn content_occupancy_at(&self, path: &Path, offset: u64) -> PlatformResult<Occupancy>;
+
+    /// 整盘上第 N 个分区的设备占用，用于 /dev 分区节点缺失时仍核对 holders 与
+    /// 内容成员关系。必须从内核拓扑定位该分区；定位或读取失败返回错误或
+    /// `Occupancy::Unknown`，不得返回空闲。
+    fn partition_occupancy(&self, disk: &Path, number: u32) -> PlatformResult<Occupancy>;
 }
 
 /// MountControl 角色端口。
@@ -1345,78 +1396,6 @@ pub fn remove_tree_best_effort(platform: &dyn HostEnvironment, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 只提供形态与扇区事实的句柄，用于校验块大小解析规则。
-    struct Probe {
-        kind: TargetKind,
-        sector: Option<u64>,
-    }
-
-    impl TargetHandle for Probe {
-        fn path(&self) -> &Path {
-            Path::new("probe")
-        }
-
-        fn len(&self) -> u64 {
-            0
-        }
-
-        fn kind(&self) -> TargetKind {
-            self.kind
-        }
-
-        fn sector_size(&self) -> Option<u64> {
-            self.sector
-        }
-
-        fn raw_fd(&self) -> Option<i32> {
-            // 测试探针不持有宿主描述符，不能被载体按继承方式转交。
-            None
-        }
-
-        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {
-            Ok(0)
-        }
-
-        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
-            Ok(0)
-        }
-
-        fn barrier(&mut self) -> PlatformResult<()> {
-            Ok(())
-        }
-
-        fn refresh_partitions(&mut self) -> PlatformResult<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn an_image_without_a_kernel_sector_fact_uses_the_image_default() {
-        let probe = Probe {
-            kind: TargetKind::File,
-            sector: None,
-        };
-        assert_eq!(probe.resolved_sector_size(), Some(IMAGE_SECTOR_SIZE));
-    }
-
-    #[test]
-    fn a_block_device_without_a_reported_sector_has_no_trusted_value() {
-        let probe = Probe {
-            kind: TargetKind::BlockDevice,
-            sector: None,
-        };
-        assert_eq!(probe.resolved_sector_size(), None);
-    }
-
-    #[test]
-    fn a_reported_sector_size_wins_over_the_image_default() {
-        let probe = Probe {
-            kind: TargetKind::BlockDevice,
-            sector: Some(4096),
-        };
-        assert_eq!(probe.resolved_sector_size(), Some(4096));
-    }
 
     fn disk_write(offset: u64, len: usize) -> WriteRequest {
         WriteRequest::new(offset, vec![0; len]).expect("非空写请求")

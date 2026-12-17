@@ -19,10 +19,11 @@ struct Scene {
     root: PathBuf,
     image: String,
     state: PathBuf,
+    is_mbr: bool,
 }
 
 impl Scene {
-    fn new(table: &str) -> Self {
+    fn new(table: &'static str) -> Self {
         let serial = NEXT_SCENE.fetch_add(1, Ordering::Relaxed);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -37,18 +38,31 @@ impl Scene {
         let image_path = root.join("disk.img");
         std::fs::write(&image_path, vec![0; 8 << 20]).expect("镜像可写");
         let image = image_path.to_string_lossy().into_owned();
-        let scene = Scene { root, image, state };
-        let output = scene.run(&["new", &scene.image, "--table", table, "--yes"]);
+        let scene = Scene {
+            root,
+            image,
+            state,
+            is_mbr: table == "mbr",
+        };
+        let mut argv = vec!["new", &scene.image, "--table", table, "--yes"];
+        if scene.is_mbr {
+            argv.extend(["--sector-size", "512"]);
+        }
+        let output = scene.run(&argv);
         assert_success(&output, "建立测试分区表");
         scene
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        let mut argv = args.to_vec();
+        if self.is_mbr && !args.contains(&"--sector-size") {
+            argv.extend(["--sector-size", "512"]);
+        }
         support::process::diskedit("cli-types-flags")
-            .args(args)
+            .args(&argv)
             .env("XDG_STATE_HOME", &self.state)
             .output()
-            .unwrap_or_else(|error| panic!("运行 {args:?} 失败: {error}"))
+            .unwrap_or_else(|error| panic!("运行 {argv:?} 失败: {error}"))
     }
 
     fn image_bytes(&self) -> Vec<u8> {
@@ -360,6 +374,63 @@ fn unknown_suffix_is_a_literal_target_and_empty_option_is_a_usage_error() {
         String::from_utf8_lossy(&output.stderr)
             .contains("--sector-size requires a non-empty value")
     );
+}
+
+#[test]
+fn unsupported_start_values_are_rejected_at_parse_time() {
+    for (table, type_value) in [("gpt", LINUX_GUID), ("mbr", "0x83")] {
+        let scene = Scene::new(table);
+        let before = scene.image_bytes();
+        let target = format!("{}:1", scene.image);
+        let copy_align = scene.run(&["copy", &target, "--start", "align", "--yes"]);
+        assert_eq!(
+            copy_align.status.code(),
+            Some(2),
+            "copy --start align 必须在解析期以用法错误拒绝：{}",
+            text(&copy_align)
+        );
+        let copy_stderr = String::from_utf8_lossy(&copy_align.stderr);
+        assert!(
+            copy_stderr.contains("align") && copy_stderr.contains("LBA"),
+            "拒绝文案应说明 --start align 不可用并提示 LBA：{copy_stderr}"
+        );
+        for value in ["end", "align"] {
+            let output = scene.run(&[
+                "add",
+                &scene.image,
+                "1M",
+                "--type-guid",
+                type_value,
+                "--start",
+                value,
+                "--yes",
+            ]);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "add --start {value} 必须在解析期以用法错误拒绝：{}",
+                text(&output)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("--start"),
+                "拒绝文案应点名 --start：{stderr}"
+            );
+        }
+        assert_eq!(scene.image_bytes(), before, "解析拒绝不得改动镜像");
+
+        let legal = scene.run(&[
+            "add",
+            &scene.image,
+            "1M",
+            "--type-guid",
+            type_value,
+            "--start",
+            "4096",
+            "--dry-run",
+        ]);
+        assert_success(&legal, "add --start 的合法 LBA 形式保持可用");
+    }
 }
 
 #[test]

@@ -9,7 +9,6 @@ use crate::app::observe::{ContentSize, LvmCurrent, ResizeSnapshot};
 
 use super::filesystem::FsGeometry;
 use super::pv::pv_chain_step_with_old_bytes;
-use super::refuse;
 use crate::app::decide::{
     Decision, PriorAdmission, Refusal, Step, StepKind, prior_admission, prior_target_matches,
 };
@@ -278,15 +277,15 @@ fn kernel_geometry_needs_review(snapshot: &ResizeSnapshot) -> bool {
         && !matches!(snapshot.kernel_partition.as_ref(), Some(Ok(Some(_))))
 }
 
-/// 无法证明内容完成时，只有普通显式等值 no-op 可以不收口为恢复拒绝。
-/// bare grow、记录、LV 目标或表后几何差异都表明用户要求继续 grow/收尾，
-/// 此时“读不到尺寸”不能被当成“内容已经完成”。
-fn unverifiable_requires_recovery(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> bool {
-    bare_grow_requested(resize)
-        || resize.grow_lv
-        || resize.lv.is_some()
-        || !matches!(snapshot.prior, PriorState::Absent)
-        || kernel_geometry_differs_from_table(snapshot)
+/// 续跑判定的三类结果；`Unverifiable` 永远不能落进 `VerifiedComplete`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResumeOutcome {
+    /// 已验证内容完成，或请求是真实的零变化 no-op。
+    VerifiedComplete,
+    /// 内容动作仍待执行，但当前事实无法证明其状态；安全幂等重试或拒绝。
+    ActionPendingUnverified,
+    /// 状态不明且继续自动执行可能重复改写；交人工检查。
+    UnsafeToContinue,
 }
 
 fn content_unknown_refusal(
@@ -294,6 +293,22 @@ fn content_unknown_refusal(
     detail: String,
     record_present: bool,
 ) -> Decision {
+    let outcome = if record_present {
+        ResumeOutcome::UnsafeToContinue
+    } else {
+        ResumeOutcome::ActionPendingUnverified
+    };
+    let status = match outcome {
+        ResumeOutcome::VerifiedComplete => "complete",
+        ResumeOutcome::ActionPendingUnverified => {
+            "the content action may still be pending and unverified; it was not started \
+             automatically"
+        }
+        ResumeOutcome::UnsafeToContinue => {
+            "the content state cannot be proven and continuing automatically is unsafe; manual \
+             inspection is required"
+        }
+    };
     let guidance = if record_present {
         "inspect the filesystem/PV and the record with `diskedit records show`, then choose \
          `diskedit replay` or `diskedit release` as applicable; no content was changed and \
@@ -308,7 +323,7 @@ fn content_unknown_refusal(
     Decision::Refuse(Refusal::RecoveryRefused {
         why: format!(
             "partition #{} table geometry is satisfied, but the remaining filesystem/PV stage \
-             cannot be proven complete or incomplete: {detail}; {guidance}",
+             cannot be proven complete or incomplete ({status}): {detail}; {guidance}",
             geometry.number
         ),
     })
@@ -328,6 +343,11 @@ pub(super) fn grow_remaining(
         return Decision::Refuse(refusal);
     }
     let pending = matches!(snapshot.prior, PriorState::Present(_));
+    if matches!(snapshot.prior, PriorState::Absent)
+        && let Some(refusal) = super::table::unconsumed_flags(resize)
+    {
+        return Decision::Refuse(refusal);
+    }
     if resize.no_fs {
         // `--no-fs` 不会产生内容步骤：只要记录存在，就在任何可能改变拒绝分类的
         // 内核/内容探测之前收口。只有 Absent 才允许最终的 Unchanged。
@@ -365,46 +385,69 @@ pub(super) fn grow_remaining(
         }
     }
     let stage = content_stage(snapshot.content_size.as_ref(), geometry.new_bytes);
-    if stage == ContentStage::Complete {
-        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-            return decision;
-        }
-        return Decision::Unchanged {
-            note: format!(
-                "partition #{} already ends at the requested geometry and its content already \
-                 reaches {} bytes — nothing to resize",
-                geometry.number, geometry.new_bytes
-            ),
-        };
-    }
-    if stage == ContentStage::Unverifiable {
-        if !unverifiable_requires_recovery(snapshot, resize) {
+    match stage {
+        ContentStage::Complete => {
+            let _outcome = ResumeOutcome::VerifiedComplete;
+            if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+                return decision;
+            }
+            if resize.no_fs {
+                return Decision::Unchanged {
+                    note: "partition table already at requested geometry; --no-fs leaves no \
+                           content stage to complete"
+                        .to_owned(),
+                };
+            }
             return Decision::Unchanged {
                 note: format!(
-                    "partition #{} already ends at LBA {} — nothing to resize",
-                    geometry.number,
-                    geometry.start_lba + geometry.new_bytes / geometry.sector - 1
+                    "partition #{} already ends at the requested geometry and its content already \
+                     reaches {} bytes — nothing to resize",
+                    geometry.number, geometry.new_bytes
                 ),
             };
         }
-        // pending 记录也不能把“不可证明”折叠成 RecordConflict 或 Unchanged：
-        // 这里尚未构造/授权任何新内容步骤，只需保留原记录并给人工恢复指引。
-        if !pending && let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-            return decision;
-        }
-        let detail = match snapshot.content_size.as_ref() {
-            Some(Err(why)) => why.clone(),
-            Some(Ok(ContentSize::Unverifiable)) => {
-                "this content provides no reliable read-only size (for example swap or f2fs)"
-                    .to_owned()
+        ContentStage::Unverifiable => {
+            if resize.no_fs {
+                if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+                    return decision;
+                }
+                return Decision::Unchanged {
+                    note: "partition table already at requested geometry; --no-fs leaves no \
+                           content stage to complete"
+                        .to_owned(),
+                };
             }
-            _ => "no trustworthy read-only content size is available".to_owned(),
-        };
-        return content_unknown_refusal(
-            &geometry,
-            detail,
-            matches!(snapshot.prior, PriorState::Present(_)),
-        );
+            // pending 记录也不能把“不可证明”折叠成 RecordConflict 或 Unchanged：
+            // 安全幂等的绑定动作可在原记录授权下重试一次；其余一律按待检/恢复拒绝。
+            if pending
+                && let Some(decision) = retry_unverifiable_bound_action(
+                    snapshot,
+                    resize,
+                    identity,
+                    &geometry,
+                    note_prefix,
+                )
+            {
+                return decision;
+            }
+            if !pending && let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+                return decision;
+            }
+            let detail = match snapshot.content_size.as_ref() {
+                Some(Err(why)) => why.clone(),
+                Some(Ok(ContentSize::Unverifiable)) => {
+                    "this content provides no reliable read-only size (for example swap or f2fs)"
+                        .to_owned()
+                }
+                _ => "no trustworthy read-only content size is available".to_owned(),
+            };
+            return content_unknown_refusal(
+                &geometry,
+                detail,
+                matches!(snapshot.prior, PriorState::Present(_)),
+            );
+        }
+        ContentStage::Missing => {}
     }
 
     if resize.grow_lv || resize.lv.is_some() {
@@ -426,53 +469,17 @@ pub(super) fn grow_remaining(
                 .to_owned(),
         };
     }
-    let recorded_old_bytes = match &snapshot.prior {
-        PriorState::Present(record) => {
-            crate::app::recovery::recorded_stage_old_bytes(record.intent.as_deref())
-        }
-        PriorState::Absent | PriorState::Unreadable { .. } => None,
-    };
-    let step = if snapshot
-        .selected
-        .as_ref()
-        .is_some_and(|p| p.content == diskedit_core::fs::ContentKind::Lvm2Pv)
-    {
-        match pv_chain_step_with_old_bytes(
-            snapshot,
-            resize,
-            true,
-            false,
-            &geometry,
-            recorded_old_bytes,
-        ) {
-            Ok(Some(step)) => step,
-            Ok(None) => return refuse("the remaining PV stage produced no step"),
-            Err(refusal) => return Decision::Refuse(refusal),
-        }
-    } else {
-        match super::filesystem::filesystem_step(
-            snapshot
-                .selected
-                .as_ref()
-                .expect("selected partition was checked")
-                .content,
-            resize.no_fs,
-            true,
-            false,
-            &geometry,
-            &snapshot.tools,
-        ) {
-            Ok(Some(step)) => step,
-            Ok(None) => {
-                if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-                    return decision;
-                }
-                return Decision::Unchanged {
-                    note: "partition table and content need no further resize".to_owned(),
-                };
+    let step = match build_remaining_step(snapshot, resize, &geometry) {
+        Ok(Some(step)) => step,
+        Ok(None) => {
+            if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+                return decision;
             }
-            Err(refusal) => return Decision::Refuse(refusal),
+            return Decision::Unchanged {
+                note: "partition table and content need no further resize".to_owned(),
+            };
         }
+        Err(refusal) => return Decision::Refuse(refusal),
     };
     let steps = if snapshot.online.is_some() {
         match online_content_step(snapshot, &step, &geometry) {
@@ -482,20 +489,7 @@ pub(super) fn grow_remaining(
     } else {
         vec![step]
     };
-    let old_end = geometry
-        .start_lba
-        .checked_add(geometry.new_bytes / geometry.sector)
-        .and_then(|sectors| sectors.checked_sub(1))
-        .unwrap_or(geometry.start_lba);
-    let preview = crate::app::decide::report_value::ResizePreview {
-        partition: geometry.number,
-        start_lba: geometry.start_lba,
-        old_end_lba: old_end,
-        new_end_lba: old_end,
-        sector_size: geometry.sector,
-        filesystem: snapshot.selected.as_ref().map(|p| p.content),
-        grow: true,
-    };
+    let preview = remaining_preview(snapshot, &geometry);
     let plan = match super::write_content_resume_plan(snapshot, steps, identity, snapshot.stamp) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
@@ -511,6 +505,136 @@ pub(super) fn grow_remaining(
         note
     };
     super::finish(snapshot, resize, plan, preview, note)
+}
+
+fn recorded_old_bytes(snapshot: &ResizeSnapshot) -> Option<u64> {
+    match &snapshot.prior {
+        PriorState::Present(record) => {
+            crate::app::recovery::recorded_stage_old_bytes(record.intent.as_deref())
+        }
+        PriorState::Absent | PriorState::Unreadable { .. } => None,
+    }
+}
+
+fn build_remaining_step(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    geometry: &FsGeometry,
+) -> Result<Option<Step>, Refusal> {
+    if snapshot
+        .selected
+        .as_ref()
+        .is_some_and(|p| p.content == diskedit_core::fs::ContentKind::Lvm2Pv)
+    {
+        pv_chain_step_with_old_bytes(
+            snapshot,
+            resize,
+            true,
+            false,
+            geometry,
+            recorded_old_bytes(snapshot),
+        )
+    } else {
+        super::filesystem::filesystem_step(
+            snapshot
+                .selected
+                .as_ref()
+                .expect("selected partition was checked")
+                .content,
+            resize.no_fs,
+            true,
+            false,
+            geometry,
+            &snapshot.tools,
+            snapshot.online.as_ref().map(|_| &snapshot.carrier),
+        )
+    }
+}
+
+fn remaining_preview(
+    snapshot: &ResizeSnapshot,
+    geometry: &FsGeometry,
+) -> crate::app::decide::report_value::ResizePreview {
+    let old_end = geometry
+        .start_lba
+        .checked_add(geometry.new_bytes / geometry.sector)
+        .and_then(|sectors| sectors.checked_sub(1))
+        .unwrap_or(geometry.start_lba);
+    crate::app::decide::report_value::ResizePreview {
+        partition: geometry.number,
+        start_lba: geometry.start_lba,
+        old_end_lba: old_end,
+        new_end_lba: old_end,
+        sector_size: geometry.sector,
+        filesystem: snapshot.selected.as_ref().map(|p| p.content),
+        grow: true,
+    }
+}
+
+/// 数据内容无法证明且存在绑定意图记录时，只对可安全幂等重跑的离线内容动作
+/// （无读回探针的文件系统 grow、swap 重建）在原记录授权下重试一次。
+fn retry_unverifiable_bound_action(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    identity: crate::app::decide::WriteIdentity,
+    geometry: &FsGeometry,
+    note_prefix: &str,
+) -> Option<Decision> {
+    if snapshot.online.is_some() || pv_online_held(snapshot) {
+        return None;
+    }
+    let step = build_remaining_step(snapshot, resize, geometry).ok()??;
+    let retryable = match &step.kind {
+        StepKind::GrowFilesystem { filesystem, .. } => !diskedit_core::fs::catalog::profile(
+            diskedit_core::fs::ContentKind::Filesystem(*filesystem),
+        )
+        .size_readback
+        .is_probe(),
+        StepKind::RebuildSwap { .. } => true,
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::WriteTable { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::GrowFilesystemOnline { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::LvmPvShrink { .. }
+        | StepKind::LvmGrowChain { .. }
+        | StepKind::CopyPartition { .. }
+        | StepKind::MovePartition { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => false,
+    };
+    if !retryable {
+        return None;
+    }
+    let stage = crate::app::decide::plan::digest::stage_request_digest(
+        identity.inner(),
+        std::slice::from_ref(&step),
+    );
+    prior_content_authorization(
+        &snapshot.prior,
+        std::slice::from_ref(&step),
+        identity.inner(),
+        stage,
+    )?;
+    let plan =
+        match super::write_content_resume_plan(snapshot, vec![step], identity, snapshot.stamp) {
+            Ok(plan) => plan,
+            Err(refusal) => return Some(Decision::Refuse(refusal)),
+        };
+    let preview = remaining_preview(snapshot, geometry);
+    let note = format!(
+        "{note_prefix}partition #{} is at the requested geometry and its content cannot be \
+         independently read back; the previous bound action is pending and unverified, retrying \
+         that idempotent content stage once",
+        geometry.number
+    );
+    Some(super::finish(snapshot, resize, plan, preview, note))
 }
 
 fn pv_online_held(snapshot: &ResizeSnapshot) -> bool {
@@ -671,7 +795,11 @@ mod tests {
                 path: std::path::PathBuf::from("disk.img"),
                 bytes: 2048 * 512,
                 kind: crate::platform::TargetKind::File,
-                sector_size: 512,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
                 is_partition_node: Some(false),
             },
@@ -705,7 +833,119 @@ mod tests {
             table_partitions: crate::app::observe::Probe::Known(Vec::new()),
             relocation_usage: Vec::new(),
             min_bytes: None,
+            carrier: crate::app::observe::CarrierStatus::Absent,
         }
+    }
+
+    #[test]
+    fn unverifiable_pending_no_probe_grow_retries_once_under_the_bound_intent() {
+        use crate::app::observe::PartitionSelector;
+        use crate::app::observe::table::PartitionView;
+        use diskedit_core::fs::{ContentKind, FsKind};
+        use diskedit_core::region::Region;
+
+        let fp = diskedit_core::fingerprint::Fingerprint::strong([7; 32]);
+        let start_bytes = 2048 * 512;
+        let target_bytes = 2048 * 512;
+        let partition = PartitionView {
+            number: 1,
+            first_lba: 2048,
+            last_lba: 4095,
+            type_text: "Linux".to_owned(),
+            name: String::new(),
+            base_bytes: start_bytes,
+            bytes: target_bytes,
+            content: ContentKind::Filesystem(FsKind::F2fs),
+        };
+        let mut snapshot = stage_snapshot(Some(Ok(ContentSize::Unverifiable)));
+        snapshot.target.bytes = 4096 * 512;
+        snapshot.tools = vec![
+            (
+                diskedit_core::fs::Program::from_kind(diskedit_core::fs::ProgramKind::FsckF2fs),
+                true,
+            ),
+            (
+                diskedit_core::fs::Program::from_kind(diskedit_core::fs::ProgramKind::ResizeF2fs),
+                true,
+            ),
+        ];
+        snapshot.selector = Some(PartitionSelector::Number(1));
+        snapshot.selected = Some(partition.clone());
+        snapshot.view =
+            crate::app::observe::table::TableView::Mbr(crate::app::observe::table::MbrView {
+                sector_size: 512,
+                partitions: vec![partition],
+                damage: None,
+                stamp_regions: Vec::new(),
+            });
+        let step = Step::new(
+            StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: FsKind::F2fs,
+                bytes: target_bytes,
+            },
+            vec![Region::sized(start_bytes, target_bytes).expect("目标区间")],
+        );
+        let stage = crate::app::decide::plan::digest::stage_request_digest(fp, &[step]);
+        let original = [9u8; 32];
+        let intent = crate::app::recovery::bind_stage_intent_parts(
+            crate::app::recovery::FS_INTENT,
+            stage,
+            original,
+            0,
+        );
+        snapshot.prior = PriorState::Present(PriorRecord {
+            target: fp,
+            plan_digest: original,
+            pending: true,
+            intent: Some(intent),
+            table_preimage: false,
+            create_intent: false,
+            relocation_chunk: None,
+        });
+        snapshot.record.file = Some("/state/images/pending/record".into());
+        snapshot.record.bytes = Some(b"pending-record-bytes".to_vec());
+        let resize = ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size: None,
+            end: Some(4095),
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: false,
+            fs_only: false,
+            dry_run: false,
+        };
+        let identity =
+            crate::app::decide::WriteIdentity::Attested(fp.try_strong().expect("强身份"));
+        let geometry = super::FsGeometry {
+            number: 1,
+            start_lba: 2048,
+            old_bytes: target_bytes,
+            new_bytes: target_bytes,
+            sector: 512,
+        };
+        let decision = grow_remaining(&snapshot, &resize, identity, geometry, "");
+        let Decision::Execute { plan, note } = decision else {
+            panic!("绑定的无探针幂等扩容应在原记录下重试一次：{decision:?}");
+        };
+        assert!(note.contains("retrying"), "{note}");
+        assert_eq!(plan.steps().len(), 1, "{:?}", plan.steps());
+        assert!(
+            matches!(
+                plan.steps()[0].kind,
+                StepKind::GrowFilesystem {
+                    filesystem: FsKind::F2fs,
+                    bytes,
+                    ..
+                } if bytes == target_bytes
+            ),
+            "{:?}",
+            plan.steps()
+        );
     }
 
     #[test]

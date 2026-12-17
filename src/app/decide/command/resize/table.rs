@@ -12,8 +12,8 @@ use diskedit_core::table::edit::{self, GptTable};
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 use crate::app::observe::{
-    Command, MinimumSizeError, PartitionSelector, Probe, Request, ResizeRequest, SizeSpec,
-    TableFacts, TableFormat,
+    Command, MinimumSizeError, PartitionSelector, PriorState, Probe, Request, ResizeRequest,
+    SizeSpec, TableFacts, TableFormat,
 };
 
 use super::super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor, span_bytes};
@@ -22,7 +22,7 @@ use super::super::super::{Decision, MIB, Refusal};
 
 use super::filesystem::{FsGeometry, filesystem_step, online};
 use super::pv::{pv_chain_step, pv_online};
-use super::relocation::{Relocation, plan_relocations, relocation_tail};
+use super::relocation::{Relocation, plan_relocations, relocation_grow_ceiling};
 
 pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     let Command::Resize(resize) = request.command() else {
@@ -87,7 +87,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         Ok(identity) => identity,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let sector = snapshot.target.sector_size;
+    let sector = snapshot.target.sector_size();
     if sector == 0 {
         return Decision::Refuse(Refusal::GeometryUnknown {
             why: "the logical sector size is unknown".to_owned(),
@@ -139,11 +139,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     // `grow --allow-move` 的天花板：右侧分区整体右移后仍要落在 last usable 之内，
     // 因此可扩的量 = 右侧空隙 + 盘尾余量。
     let grow_ceiling = if relocatable && resize.size.as_ref() == Some(&SizeSpec::Grow) {
-        let tail = relocation_tail(&table.used_ranges(), old_end, last_usable);
-        match old_end
-            .checked_add(free)
-            .and_then(|sum| sum.checked_add(tail))
-        {
+        match relocation_grow_ceiling(&table.used_ranges(), old_end, last_usable) {
             Some(ceiling) => Some(ceiling),
             None => {
                 return Decision::Refuse(Refusal::TableEdit {
@@ -154,24 +150,35 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     } else {
         None
     };
-    let new_end = match resolve_end(
-        resize,
-        EndContext {
-            start,
-            old_end,
-            current,
-            free,
-            sector,
-            last_usable,
-            grow_ceiling,
+    let bound_end =
+        match super::bound_resize_target(snapshot, resize, number, start, old_end, current, sector)
+        {
+            Ok(bound) => bound,
+            Err(refusal) => return Decision::Refuse(refusal),
+        };
+    let new_end = match bound_end {
+        Some(end) => end,
+        None => match resolve_end(
+            resize,
+            EndContext {
+                start,
+                old_end,
+                current,
+                free,
+                sector,
+                last_usable,
+                grow_ceiling,
+            },
+        ) {
+            Ok(end) => end,
+            Err(refusal) => return Decision::Refuse(refusal),
         },
-    ) {
-        Ok(end) => end,
-        Err(refusal) => return Decision::Refuse(refusal),
     };
     if new_end < start {
         return Decision::Refuse(Refusal::TableEdit {
-            why: "the requested end lands before the partition start".to_owned(),
+            why: "the requested resize lands before the partition start — refusing a zero-length \
+                  or reversed partition"
+                .to_owned(),
         });
     }
     // 表终点已经达到时，不能先落入 `Unchanged`：表后可能还差 FS/PV。
@@ -180,7 +187,16 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     if let Some(refusal) = super::resume::filesystem_exceeds_current(snapshot, current) {
         return Decision::Refuse(refusal);
     }
-    if new_end == old_end && super::resume::enter_content_resume(snapshot, resize, free == 0) {
+    let zero_increment = explicit_zero_increment(resize, current);
+    if new_end == old_end
+        && !zero_increment
+        && super::resume::enter_content_resume(snapshot, resize, free == 0)
+    {
+        if matches!(snapshot.prior, PriorState::Absent)
+            && let Some(refusal) = unconsumed_flags(resize)
+        {
+            return Decision::Refuse(refusal);
+        }
         let geometry = FsGeometry {
             number,
             start_lba: start,
@@ -192,6 +208,26 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     }
     let grow = new_end > old_end;
     let shrink = new_end < old_end;
+    if shrink {
+        if resize.allow_move {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "--allow-move cannot be honoured when shrinking: shrinking moves no blocking \
+                      partition"
+                    .to_owned(),
+            });
+        }
+        if resize.chunk.is_some() {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "--chunk has no effect when shrinking: no partition data is relocated"
+                    .to_owned(),
+            });
+        }
+        if resize.lv.is_some() {
+            return Decision::Refuse(Refusal::TableEdit {
+                why: "--lv/--grow-lv cannot be honoured when shrinking a PV".to_owned(),
+            });
+        }
+    }
     // 裸 `grow` 无空间且没有 pending/可判定的剩余内容：保持原有两种拒绝。
     // 显式 SIZE/--end 等于现状才是空操作。
     if resize.size.as_ref() == Some(&SizeSpec::Grow) && !grow && !shrink {
@@ -255,6 +291,10 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         return Decision::Refuse(Refusal::TableEdit {
             why: "no partition to relocate (right side is free — no --allow-move needed)"
                 .to_owned(),
+        });
+    } else if resize.chunk.is_some() && grow && moves.is_empty() {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "--chunk has no effect for this resize: no partition is relocated".to_owned(),
         });
     }
 
@@ -324,6 +364,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             shrink,
             &geometry,
             &snapshot.tools,
+            None,
         ) {
             Ok(step) => step,
             Err(refusal) => return Decision::Refuse(refusal),
@@ -333,6 +374,17 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
     if !grow && !shrink && !resize.dry_run {
         if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
             return decision;
+        }
+        if let Some(refusal) = unconsumed_flags(resize) {
+            return Decision::Refuse(refusal);
+        }
+        if zero_increment {
+            return Decision::Unchanged {
+                note: format!(
+                    "partition #{number} already ends at LBA {old_end} and the requested size \
+                     changes it by zero bytes — nothing to resize"
+                ),
+            };
         }
         return Decision::Unchanged {
             note: format!("partition #{number} already ends at LBA {old_end} — nothing to resize"),
@@ -372,6 +424,22 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         }
     }
     let plan = match super::write_plan(snapshot, steps, identity, snapshot.stamp) {
+        Ok(plan) => plan,
+        Err(refusal) => return Decision::Refuse(refusal),
+    };
+    let plan = match super::attach_resize_binding(
+        plan,
+        resize,
+        super::ResizeBindingGeometry {
+            partition: number,
+            sector,
+            start_lba: start,
+            old_end_lba: old_end,
+            old_bytes: current,
+            target_end_lba: new_end,
+            target_bytes: new_bytes,
+        },
+    ) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -547,9 +615,17 @@ pub(super) fn resolve_end(resize: &ResizeRequest, context: EndContext) -> Result
         } else {
             let bytes = resolve_bytes(*size, current)?;
             if bytes < sector {
-                return Err(beyond_table(format!(
-                    "size {bytes} < one sector ({sector})"
-                )));
+                let direction = match bytes.cmp(&current) {
+                    std::cmp::Ordering::Less => "shrink",
+                    std::cmp::Ordering::Equal => "resize",
+                    std::cmp::Ordering::Greater => "grow",
+                };
+                return Err(Refusal::TableEdit {
+                    why: format!(
+                        "the requested {direction} to {bytes} bytes rounds to zero sectors (less \
+                         than one {sector}-byte sector); refusing a zero-length partition"
+                    ),
+                });
             }
             let sectors = sectors_floor(bytes, sector)
                 .ok_or_else(|| beyond_table("the sector size is zero"))?;
@@ -610,11 +686,61 @@ pub(super) fn resolve_end(resize: &ResizeRequest, context: EndContext) -> Result
         });
     }
     if end < start {
+        let direction = match requested {
+            std::cmp::Ordering::Less => "shrink",
+            std::cmp::Ordering::Greater => "grow",
+            std::cmp::Ordering::Equal => "resize",
+        };
         return Err(Refusal::TableEdit {
-            why: format!("the requested end {end} is before the partition start {start}"),
+            why: format!(
+                "the requested {direction} to LBA {end} lands before the partition start {start}; \
+                 refusing a zero-length or reversed partition"
+            ),
         });
     }
     Ok(end)
+}
+
+/// 显式 SIZE 请求是否换算为零增量（终值等于当前尺寸）；裸 `grow` 与绝对/终点等值
+/// 请求不属于这一类，各有自己的内容完成或 no-op 契约。
+fn explicit_zero_increment(resize: &ResizeRequest, current: u64) -> bool {
+    if resize.end.is_some() || resize.grow_to_end {
+        return false;
+    }
+    match resize.size {
+        Some(SizeSpec::Delta { bytes: 0, .. }) => true,
+        Some(SizeSpec::Percent { .. }) => {
+            matches!(resolve_bytes(*resize.size.as_ref().expect("已检查 Some"), current), Ok(bytes) if bytes == current)
+        }
+        Some(SizeSpec::Grow)
+        | Some(SizeSpec::Absolute(_))
+        | Some(SizeSpec::Delta { .. })
+        | None => false,
+    }
+}
+
+/// 显式旗标在当前分支无从兑现时按拒绝处理，不能静默忽略。
+pub(super) fn unconsumed_flags(resize: &ResizeRequest) -> Option<Refusal> {
+    if resize.allow_move {
+        return Some(Refusal::TableEdit {
+            why: "--allow-move cannot be honoured for this resize: it would relocate no blocking \
+                  partition"
+                .to_owned(),
+        });
+    }
+    if resize.chunk.is_some() {
+        return Some(Refusal::TableEdit {
+            why: "--chunk has no effect for this resize: it relocates no partition data".to_owned(),
+        });
+    }
+    if resize.grow_lv || resize.lv.is_some() {
+        return Some(Refusal::TableEdit {
+            why: "--grow-lv/--lv cannot be honoured for this resize: no partition growth is \
+                  available to extend the LV"
+                .to_owned(),
+        });
+    }
+    None
 }
 
 /// SIZE 解析为目标字节数：`Absolute` 是绝对值，`Delta` 与 `Percent` 在当前尺寸上换算。
@@ -755,6 +881,13 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
             why: "--chunk has no effect on a superfloppy — there is nothing to relocate".to_owned(),
         });
     }
+    if resize.align.is_some() {
+        return Decision::Refuse(Refusal::TableEdit {
+            why: "--align has no partition boundary to align on a superfloppy — the filesystem \
+                  occupies the whole device"
+                .to_owned(),
+        });
+    }
     let Some(fingerprint) = snapshot.target.identity else {
         return Decision::Refuse(Refusal::IdentityUnprovable {
             why: "the target gives no comparable identity".to_owned(),
@@ -811,7 +944,12 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
     let profile = catalog::profile(content);
     match profile.support(Verb::Grow) {
         Support::Tools(_) => {
-            for program in profile.required_programs(Verb::Grow) {
+            let kind = StepKind::GrowFilesystem {
+                partition: 0,
+                filesystem,
+                bytes: current,
+            };
+            for program in kind.required_programs() {
                 if !snapshot
                     .tools
                     .iter()
@@ -851,7 +989,7 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let sector = snapshot.target.sector_size;
+    let sector = snapshot.target.sector_size();
     let end_lba = current
         .checked_div(sector)
         .and_then(|sectors| sectors.checked_sub(1))
@@ -957,8 +1095,9 @@ pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> 
     ) {
         return Some(block.into_refusal());
     }
-    // 选中号由下面的在线专项规则或随后的离线 admission 判定；这里只给它保留
-    // 既有例外。内核表外分区、其他挂载/swap/holders 与全集 Unknown 一律在此拒绝。
+    // 选中号没有绕过路径：其余分区先按普通占用规则逐项过；选中分区自身随后用
+    // 在线专项判据核挂载（只允许本命名空间）、swap 与设备占用（只允许明确空闲或
+    // 仅挂载占用的 Mounted，任何 holder/多设备成员/未知都拒绝）。
     if let Err(block) = crate::app::decide::admission::usage::admit_table_partition_usage_set(
         &snapshot.table_partitions,
         Some(number),
@@ -978,6 +1117,18 @@ pub(super) fn online_precondition(snapshot: &ResizeSnapshot) -> Option<Refusal> 
             if let Some(swap_active) = usage.swap_active()
                 && let Some(block) =
                     crate::app::decide::admission::usage::admit_partition_swap(number, swap_active)
+            {
+                return Some(block.into_refusal());
+            }
+            let dm_compatible =
+                selected.is_some_and(|partition| partition.content == ContentKind::Lvm2Pv);
+            if let Some(occupancy) = usage.occupancy()
+                && let Some(block) =
+                    crate::app::decide::admission::usage::admit_online_partition_occupancy(
+                        number,
+                        occupancy,
+                        dm_compatible,
+                    )
             {
                 return Some(block.into_refusal());
             }
@@ -1047,7 +1198,11 @@ mod tests {
                 path: std::path::PathBuf::from("disk.img"),
                 bytes: total_lba * sector_size,
                 kind: crate::platform::TargetKind::File,
-                sector_size,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    sector_size,
+                    crate::app::observe::SectorSource::TableProbed,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
                 is_partition_node: Some(false),
             },
@@ -1079,6 +1234,7 @@ mod tests {
             table_partitions: crate::app::observe::Probe::Known(Vec::new()),
             relocation_usage: Vec::new(),
             min_bytes: None,
+            carrier: crate::app::observe::CarrierStatus::Absent,
         };
         let request = Request::new(
             crate::app::observe::TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
@@ -1288,7 +1444,11 @@ mod tests {
                 path: std::path::PathBuf::from("disk.img"),
                 bytes,
                 kind: crate::platform::TargetKind::File,
-                sector_size: 512,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
                 is_partition_node: Some(false),
             },
@@ -1321,6 +1481,7 @@ mod tests {
             table_partitions: crate::app::observe::Probe::Known(Vec::new()),
             relocation_usage: Vec::new(),
             min_bytes: None,
+            carrier: crate::app::observe::CarrierStatus::Absent,
         }
     }
 
@@ -1369,6 +1530,48 @@ mod tests {
         assert!(
             matches!(decision, Decision::Execute { .. }),
             "非 dry-run 的 superfloppy 仍应生成执行计划：{decision:?}"
+        );
+    }
+
+    #[test]
+    fn superfloppy_refuses_explicit_alignment_instead_of_ignoring_it() {
+        let snapshot = superfloppy_snapshot();
+        let mut resize = ResizeRequest {
+            partition: None,
+            size: Some(SizeSpec::Grow),
+            end: None,
+            grow_to_end: false,
+            align: Some(1 << 20),
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: false,
+            fs_only: false,
+            dry_run: false,
+        };
+        let request = Request::new(
+            crate::app::observe::TargetSpec::new("disk.img", None),
+            Command::Resize(resize.clone()),
+        )
+        .with_confirmation(true);
+        let decision = decide(&snapshot, &request);
+        let Decision::Refuse(Refusal::TableEdit { why }) = decision else {
+            panic!("superfloppy 的显式 --align 必须拒绝而不是静默忽略：{decision:?}");
+        };
+        assert!(why.contains("--align"), "{why}");
+        resize.align = None;
+        let accepted = decide(
+            &snapshot,
+            &Request::new(
+                crate::app::observe::TargetSpec::new("disk.img", None),
+                Command::Resize(resize),
+            )
+            .with_confirmation(true),
+        );
+        assert!(
+            matches!(accepted, Decision::Execute { .. }),
+            "未给 --align 的 superfloppy grow 仍应生成计划：{accepted:?}"
         );
     }
 
@@ -1512,5 +1715,219 @@ mod tests {
             panic!("应作为表编辑拒绝");
         };
         assert!(why.contains("either direction"), "{why}");
+    }
+    #[test]
+    fn an_online_resize_after_table_commit_refuses_stale_kernel_and_resumes_when_current() {
+        use crate::app::observe::table::{MbrView, PartitionView};
+        use crate::app::observe::{ContentSize, OnlineFacts, PriorRecord, PriorState, TargetFacts};
+        use crate::platform::Occupancy;
+        use diskedit_core::fingerprint::Fingerprint;
+        use diskedit_core::fs::{FsKind, Program, ProgramKind};
+        use diskedit_core::record::{Frame, FrameKind, RecordBody, encode, length_generation};
+        use diskedit_core::region::Region;
+
+        let fp = Fingerprint::strong([0x21; 32]);
+        let disk_bytes = 4096 * 512u64;
+        let start_lba = 2048u64;
+        let old_end_lba = 3071u64;
+        let target_end_lba = 4095u64;
+        let old_bytes = (old_end_lba - start_lba + 1) * 512;
+        let target_bytes = (target_end_lba - start_lba + 1) * 512;
+        let partition = PartitionView {
+            number: 1,
+            first_lba: start_lba,
+            last_lba: target_end_lba,
+            type_text: "Linux".to_owned(),
+            name: String::new(),
+            base_bytes: start_lba * 512,
+            bytes: target_bytes,
+            content: ContentKind::Filesystem(FsKind::Ext),
+        };
+        let mut resize = ResizeRequest {
+            partition: Some(PartitionSelector::Number(1)),
+            size: None,
+            end: Some(target_end_lba),
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: false,
+            fs_only: false,
+            dry_run: false,
+        };
+        let operation = [0xAB; 32];
+        let request_digest = super::super::request_digest(&resize, 1, 512);
+        let step = Step::new(
+            StepKind::GrowFilesystemOnline {
+                mount_point: std::path::PathBuf::from("/mnt"),
+                device: std::path::PathBuf::from("/dev/sda1"),
+                disk: std::path::PathBuf::from("/dev/sda"),
+                partition: 1,
+                filesystem: FsKind::Ext,
+                bytes: target_bytes,
+            },
+            vec![Region::sized(start_lba * 512, target_bytes).expect("在线区间")],
+        );
+        let stage = crate::app::decide::plan::digest::stage_request_digest(fp, &[step]);
+        let intent = crate::app::recovery::bind_stage_intent_parts(
+            b"online-filesystem-resize\ndirection=grow\n",
+            stage,
+            operation,
+            0,
+        );
+        let binding = crate::app::recovery::encode_resize_stage_binding(
+            &crate::app::recovery::ResizeStageBinding {
+                request: request_digest,
+                operation,
+                partition: 1,
+                sector_size: 512,
+                start_lba,
+                old_end_lba,
+                old_bytes,
+                target_end_lba,
+                target_bytes,
+                grow: true,
+            },
+        )
+        .expect("阶段绑定自洽");
+        let record = encode(
+            &RecordBody {
+                target: fp,
+                length_generation: length_generation(disk_bytes),
+                plan_digest: operation,
+            },
+            &[
+                Frame {
+                    seq: 0,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: false,
+                    intent: binding,
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 1,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: true,
+                    intent: intent.clone(),
+                    regions: Vec::new(),
+                },
+            ],
+        )
+        .expect("记录可编码");
+        let mut lba0 = vec![0u8; 512];
+        lba0[446 + 4] = 0x83;
+        lba0[446 + 8..446 + 12].copy_from_slice(&(2048u32).to_le_bytes());
+        lba0[446 + 12..446 + 16].copy_from_slice(&(2048u32).to_le_bytes());
+        lba0[510] = 0x55;
+        lba0[511] = 0xAA;
+        let mut snapshot = crate::app::observe::ResizeSnapshot {
+            target: TargetFacts {
+                display: "/dev/sda".to_owned(),
+                path: std::path::PathBuf::from("/dev/sda"),
+                bytes: disk_bytes,
+                kind: crate::platform::TargetKind::File,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
+                identity: Some(fp),
+                is_partition_node: Some(false),
+            },
+            occupancy: Occupancy::Idle,
+            record: crate::app::observe::records::RecordState {
+                directory: None,
+                directory_exists: true,
+                file: Some("/state/images/pending/record".into()),
+                bytes: Some(record),
+                unavailable: None,
+            },
+            prior: PriorState::Present(PriorRecord {
+                target: fp,
+                plan_digest: operation,
+                pending: true,
+                intent: Some(intent),
+                table_preimage: false,
+                create_intent: false,
+                relocation_chunk: None,
+            }),
+            view: TableView::Mbr(MbrView {
+                sector_size: 512,
+                partitions: vec![partition.clone()],
+                damage: None,
+                stamp_regions: vec![Region::sized(0, 512).expect("主引导扇区")],
+            }),
+            facts: Some(TableFacts::Mbr {
+                lba0,
+                total_lba: disk_bytes / 512,
+            }),
+            whole_content: None,
+            stamp: [0u8; 32],
+            is_partition_node: false,
+            selector: Some(PartitionSelector::Number(1)),
+            selected: Some(partition),
+            tools: vec![
+                (Program::from_kind(ProgramKind::E2fsck), true),
+                (Program::from_kind(ProgramKind::Resize2fs), true),
+                (Program::from_kind(ProgramKind::Dumpe2fs), true),
+            ],
+            lvm: None,
+            online: Some(OnlineFacts {
+                mount_point: std::path::PathBuf::from("/mnt"),
+                device: std::path::PathBuf::from("/dev/sda1"),
+                disk: std::path::PathBuf::from("/dev/sda"),
+                partition: 1,
+            }),
+            kernel_partition: Some(Ok(Some((start_lba * 512, old_bytes)))),
+            content_size: Some(Ok(ContentSize::Filesystem {
+                bytes: old_bytes,
+                unit: 4096,
+            })),
+            partition_usage: None,
+            table_partitions: crate::app::observe::Probe::Known(Vec::new()),
+            relocation_usage: Vec::new(),
+            min_bytes: None,
+            carrier: crate::app::observe::CarrierStatus::Absent,
+        };
+        let request = Request::new(
+            crate::app::observe::TargetSpec::new("/dev/sda", Some(PartitionSelector::Number(1))),
+            Command::Resize(resize.clone()),
+        );
+
+        let stale = decide(&snapshot, &request);
+        let crate::app::decide::Decision::Refuse(Refusal::RecoveryRefused { why }) = stale else {
+            panic!("表已提交但内核仍是旧长度时必须拒绝：{stale:?}");
+        };
+        assert!(
+            why.contains("kernel still exposes the old partition length"),
+            "{why}"
+        );
+        assert!(why.contains("no filesystem/PV write was planned"), "{why}");
+
+        snapshot.kernel_partition = Some(Ok(Some((start_lba * 512, target_bytes))));
+        let resumed = decide(&snapshot, &request);
+        let crate::app::decide::Decision::Execute { plan, note } = resumed else {
+            panic!("内核已刷新时必须能续完在线内容阶段：{resumed:?}");
+        };
+        assert_eq!(plan.steps().len(), 1, "{:?}", plan.steps());
+        assert!(
+            matches!(plan.steps()[0].kind, StepKind::GrowFilesystemOnline { .. }),
+            "{:?}",
+            plan.steps()
+        );
+        assert!(note.contains("kernel partition view verified"), "{note}");
+        resize.dry_run = true;
+        let preview_request = Request::new(
+            crate::app::observe::TargetSpec::new("/dev/sda", Some(PartitionSelector::Number(1))),
+            Command::Resize(resize),
+        );
+        assert!(matches!(
+            decide(&snapshot, &preview_request),
+            crate::app::decide::Decision::Report { .. }
+        ));
     }
 }

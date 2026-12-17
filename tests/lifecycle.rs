@@ -257,6 +257,25 @@ impl diskedit::platform::OccupancyProbe for Memory {
         Ok(Occupancy::Idle)
     }
 
+    fn occupancy_attached_to(
+        &self,
+        _path: &Path,
+        _handle: &dyn diskedit::platform::TargetHandle,
+        _request: diskedit::platform::OccupancyRequest,
+    ) -> PlatformResult<Occupancy> {
+        Ok(Occupancy::Idle)
+    }
+
+    fn partition_occupancy(
+        &self,
+        _disk: &std::path::Path,
+        _number: u32,
+    ) -> diskedit::platform::PlatformResult<diskedit::platform::Occupancy> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this test host cannot enumerate partition holders",
+        ))
+    }
+
     fn minimum_content_bytes(
         &self,
         _path: &std::path::Path,
@@ -472,6 +491,7 @@ fn a_failed_swap_rebuild_is_not_success_and_leaves_no_completed_marker() {
 struct FailingReads {
     bytes: Vec<u8>,
     fail_offsets: Vec<u64>,
+    sector: Option<u64>,
 }
 
 impl TargetHandle for FailingReads {
@@ -488,7 +508,7 @@ impl TargetHandle for FailingReads {
     }
 
     fn sector_size(&self) -> Option<u64> {
-        Some(4096)
+        self.sector
     }
 
     fn raw_fd(&self) -> Option<i32> {
@@ -549,8 +569,13 @@ fn a_failed_gpt_candidate_falls_through_to_the_next_sector_size() {
     let handle = FailingReads {
         bytes: bytes.clone(),
         fail_offsets: vec![512],
+        sector: None,
     };
-    let view = observe(&handle, None, None).expect("第二个候选应读出 GPT");
+    let geometry = diskedit::app::observe::GeometryContext::resolve_override(&handle, None)
+        .expect("测试几何应可解析");
+    let view = observe(&handle, &geometry)
+        .expect("第二个候选应读出 GPT")
+        .view;
     let TableView::Gpt(view) = view else {
         panic!("应识别为 GPT：{view:?}");
     };
@@ -558,12 +583,19 @@ fn a_failed_gpt_candidate_falls_through_to_the_next_sector_size() {
     assert_eq!(view.disk_guid, guid_text(disk_guid));
     assert!(view.partitions.is_empty(), "空 GPT 没有分区");
 
-    // 全部候选的首个读取都失败：错误要逐个列出候选与原因。
+    // 全部候选读取 GPT 都失败：错误要逐个列出候选与原因。
     let handle = FailingReads {
         bytes,
         fail_offsets: vec![512, 4096, 2048, 1024],
+        sector: None,
     };
-    let error = observe(&handle, None, None).expect_err("全部候选失败必须报错");
+    let geometry = diskedit::app::observe::GeometryContext::resolve_override(&handle, None)
+        .expect("测试几何应可解析");
+    let error = observe(&handle, &geometry).expect_err("全部候选失败必须报错");
+    let error = match error {
+        diskedit::app::observe::table::ObserveError::Platform(error) => error,
+        other => panic!("读取失败的汇总应归入宿主 I/O 错误：{other:?}"),
+    };
     assert!(
         matches!(error, PlatformError::Io { .. }),
         "读取失败的汇总应归入 I/O 错误：{error:?}"

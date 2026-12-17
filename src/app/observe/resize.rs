@@ -7,12 +7,14 @@ use std::path::PathBuf;
 
 use diskedit_core::fs::{
     ContentKind, MinSizeParse, ProbeTarget, Program, ShrinkFloor, SizeParse, Verb, catalog,
+    filesystem_resize_programs, lvm_shrink_programs, online_filesystem_programs,
+    swap_rebuild_programs,
 };
 
 use crate::app::lvm::{self, LvSelection, LvmError};
 use crate::platform::{
-    LoopBinding, MountControl, MountFacts, Occupancy, OccupancyProbe, PartitionMount, RecordStore,
-    TargetIo, TargetKind, ToolRunner,
+    HostEnvironment, LoopBinding, MountControl, MountFacts, Occupancy, OccupancyProbe,
+    PartitionMount, RecordStore, TargetIo, TargetKind, ToolRunner,
 };
 
 use super::content;
@@ -25,7 +27,7 @@ use super::snapshot::{
     record_state,
 };
 use super::table::{self, PartitionView, TableView};
-use super::{Command, PartitionSelector, Request, ResizeRequest, SizeSpec};
+use super::{CarrierStatus, Command, PartitionSelector, Request, ResizeRequest, SizeSpec};
 
 /// `resize` 消费的现场。
 #[derive(Clone, Debug)]
@@ -65,6 +67,8 @@ pub struct ResizeSnapshot {
     /// `--no-fs`、在线形态为 `None`；需要下限却没取到时是 `Some(Err(..))`，由判定层
     /// 按"缺工具"或"探针失败"分别拒绝。
     pub min_bytes: Option<Result<u64, MinimumSizeError>>,
+    /// 宿主 VM 载体的可用状态；在线扩容缺少本地工具时判定层据此决定是否交给载体。
+    pub carrier: CarrierStatus,
 }
 
 /// 收缩下限读不到的原因：与判定层的拒绝一一对应。
@@ -130,7 +134,7 @@ impl ResizeRequest {
 
 /// 采集一次 `resize` 现场。
 pub fn capture_resize<
-    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + HostEnvironment + ?Sized,
 >(
     platform: &P,
     request: &Request,
@@ -147,14 +151,16 @@ pub fn capture_resize<
     }
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-            why: error.to_string(),
-        })?;
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
+    let view = observed.view;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     let is_partition_node = opened_partition_node(&target)?;
-    let sector_size = view.sector_size().unwrap_or(target.sector_size);
+    let sector_size = target.sector_size();
     let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
     let facts = match &view {
         TableView::Gpt(_) => Some(edit::capture_gpt_view(
@@ -278,7 +284,7 @@ pub fn capture_resize<
     let content_size = if resize.fs_only {
         None
     } else if let Some(partition) = &selected {
-        let requested_end = requested_end_for_probe(resize, partition, target.sector_size);
+        let requested_end = requested_end_for_probe(resize, partition, target.sector_size());
         content_probe_needed(
             requested_end,
             resize,
@@ -312,11 +318,9 @@ pub fn capture_resize<
         online.as_ref(),
         &tools,
     );
+    let carrier = super::capture_carrier(platform);
     Ok(ResizeSnapshot {
-        target: TargetFacts {
-            sector_size,
-            ..target
-        },
+        target,
         occupancy,
         record,
         prior,
@@ -336,12 +340,13 @@ pub fn capture_resize<
         table_partitions,
         relocation_usage,
         min_bytes,
+        carrier,
     })
 }
 
 /// 挂载点形态：先反查挂载事实，再以所在整盘为现场；判定层按在线几何调整处理。
 fn capture_mounted<
-    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + ?Sized,
+    P: TargetIo + RecordStore + OccupancyProbe + MountControl + ToolRunner + HostEnvironment + ?Sized,
 >(
     platform: &P,
     request: &Request,
@@ -381,13 +386,22 @@ fn capture_mounted<
     };
     let target = super::filesystem::open_disk(platform, &disk, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let view = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-            why: error.to_string(),
-        })?;
+    if handle.kind() == TargetKind::BlockDevice {
+        platform
+            .verify_online_mount_device(&facts, handle.block_device_number())
+            .map_err(|error| CaptureError::Unreadable {
+                why: error.to_string(),
+            })?;
+    }
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
+    let view = observed.view;
     let record = record_state(platform, &target)?;
     let prior = prior_state(&record);
-    let sector_size = view.sector_size().unwrap_or(target.sector_size);
+    let sector_size = target.sector_size();
     let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
     let table_facts = match &view {
         TableView::Gpt(_) => Some(edit::capture_gpt_view(
@@ -444,7 +458,7 @@ fn capture_mounted<
     let content_size = match (&selected, online.as_ref()) {
         (Some(partition), Some(online))
             if content_probe_needed(
-                requested_end_for_probe(resize, partition, target.sector_size),
+                requested_end_for_probe(resize, partition, target.sector_size()),
                 resize,
                 partition,
                 ContentProbeTable {
@@ -468,10 +482,7 @@ fn capture_mounted<
         _ => None,
     };
     Ok(ResizeSnapshot {
-        target: TargetFacts {
-            sector_size,
-            ..target
-        },
+        target,
         occupancy,
         record,
         prior,
@@ -491,6 +502,7 @@ fn capture_mounted<
         table_partitions,
         relocation_usage: Vec::new(),
         min_bytes: None,
+        carrier: super::capture_carrier(platform),
     })
 }
 
@@ -520,7 +532,7 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
             current: Some(Err(error)),
         };
     }
-    let start = partition.first_lba.saturating_mul(target.sector_size);
+    let start = partition.first_lba.saturating_mul(target.sector_size());
     let bytes = partition.bytes;
     let device = match target.kind {
         TargetKind::BlockDevice => platform
@@ -643,7 +655,7 @@ fn probe_device<P: MountControl + ?Sized>(
     target: &TargetFacts,
     partition: &PartitionView,
 ) -> Result<ProbeDevice, String> {
-    let start = partition.first_lba.saturating_mul(target.sector_size);
+    let start = partition.first_lba.saturating_mul(target.sector_size());
     let bytes = partition.bytes;
     let (path, binding) = match target.kind {
         TargetKind::BlockDevice => (
@@ -683,10 +695,12 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
         return Err("the ext minimum-size probe needs two programs".to_owned());
     };
     let device = probe_device(platform, target, partition)?;
+    let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
+        .map_err(|error| error.to_string())?;
     let run = platform
         .run(
             *resize,
-            &["-P".to_owned(), device.path().to_owned()],
+            &["-P".to_owned(), target_operand.clone()],
             crate::platform::TOOL_DEADLINE,
         )
         .map_err(|error| error.to_string())?;
@@ -705,10 +719,13 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
         "the minimum-size probe (-P) did not report \"Estimated minimum size of the filesystem\""
             .to_owned()
     })?;
+    if blocks == 0 {
+        return Err("the minimum-size probe (-P) reported zero minimum blocks".to_owned());
+    }
     let run = platform
         .run(
             *dumpe,
-            &["-h".to_owned(), device.path().to_owned()],
+            &["-h".to_owned(), target_operand],
             crate::platform::TOOL_DEADLINE,
         )
         .map_err(|error| error.to_string())?;
@@ -721,6 +738,9 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     }
     let block_size = leading_number(&format!("{}{}", run.stdout, run.stderr), "Block size:")
         .ok_or_else(|| "the superblock probe (-h) did not report \"Block size\"".to_owned())?;
+    if block_size == 0 {
+        return Err("the superblock probe (-h) reported a zero block size".to_owned());
+    }
     blocks.checked_mul(block_size).ok_or_else(|| {
         format!("minimum-size probe × block size overflows ({blocks} × {block_size})")
     })
@@ -739,14 +759,12 @@ fn probe_ntfs_min_bytes<P: ToolRunner + MountControl + ?Sized>(
         return Err("the ntfs minimum-size probe needs one program".to_owned());
     };
     let device = probe_device(platform, target, partition)?;
+    let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
+        .map_err(|error| error.to_string())?;
     let run = platform
         .run(
             *tool,
-            &[
-                "--info".to_owned(),
-                "--force".to_owned(),
-                device.path().to_owned(),
-            ],
+            &["--info".to_owned(), "--force".to_owned(), target_operand],
             crate::platform::TOOL_DEADLINE,
         )
         .map_err(|error| error.to_string())?;
@@ -757,13 +775,17 @@ fn probe_ntfs_min_bytes<P: ToolRunner + MountControl + ?Sized>(
             run.stderr.trim()
         ));
     }
-    leading_number(
+    let bytes = leading_number(
         &format!("{}{}", run.stdout, run.stderr),
         "You might resize at",
     )
     .ok_or_else(|| {
         "the ntfs minimum-size probe (--info) did not report \"You might resize at\"".to_owned()
-    })
+    })?;
+    if bytes == 0 {
+        return Err("the ntfs minimum-size probe (--info) reported zero bytes".to_owned());
+    }
+    Ok(bytes)
 }
 
 /// btrfs 只读探针：平台从超级块读出的本设备已分配字节数。
@@ -777,6 +799,10 @@ fn probe_btrfs_min_bytes<P: MountControl + OccupancyProbe + ?Sized>(
 ) -> Result<u64, String> {
     let device = probe_device(platform, target, partition)?;
     match platform.minimum_content_bytes(std::path::Path::new(device.path())) {
+        Ok(Some(0)) => Err(format!(
+            "the btrfs superblock of {} reports zero allocated bytes, which cannot be a shrink floor",
+            device.path()
+        )),
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Err(format!(
             "the btrfs superblock of {} does not carry a usable minimum size",
@@ -947,16 +973,22 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
         None
     };
     let probe_path = match probe_target {
-        ProbeTarget::Device => device.expect("设备探针已建立").path().to_owned(),
-        ProbeTarget::MountPoint => online
-            .map(|facts| facts.mount_point.display().to_string())
-            .ok_or_else(|| {
-                format!(
-                    "the {} size probe for partition #{} requires its mount point",
-                    filesystem.as_str(),
-                    partition.number
-                )
-            })?,
+        ProbeTarget::Device => diskedit_core::fs::path_operand(std::path::Path::new(
+            device.expect("设备探针已建立").path(),
+        ))
+        .map_err(|error| error.to_string())?,
+        ProbeTarget::MountPoint => {
+            let path = online
+                .map(|facts| facts.mount_point.as_path())
+                .ok_or_else(|| {
+                    format!(
+                        "the {} size probe for partition #{} requires its mount point",
+                        filesystem.as_str(),
+                        partition.number
+                    )
+                })?;
+            diskedit_core::fs::path_operand(path).map_err(|error| error.to_string())?
+        }
     };
     let mut args = flags
         .iter()
@@ -982,6 +1014,12 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
                 content::xfs_geometry(&run.stdout)
             }
             .ok_or_else(|| "the filesystem probe did not report its geometry".to_owned())?;
+            if blocks == 0 || unit == 0 {
+                return Err(
+                    "the filesystem probe reported a zero block count or block size; the value is untrusted"
+                        .to_owned(),
+                );
+            }
             (
                 blocks
                     .checked_mul(unit)
@@ -993,8 +1031,13 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
             let bytes = content::leading_field(&run.stdout, "total_bytes")
                 .ok_or_else(|| "the btrfs probe did not report total_bytes".to_owned())?;
             let unit = content::leading_field(&run.stdout, "sectorsize")
-                .ok_or_else(|| "the btrfs probe did not report sectorsize".to_owned())?
-                .max(1);
+                .ok_or_else(|| "the btrfs probe did not report sectorsize".to_owned())?;
+            if bytes == 0 || unit == 0 {
+                return Err(
+                    "the btrfs probe reported a zero size or sectorsize; the value is untrusted"
+                        .to_owned(),
+                );
+            }
             (bytes, unit)
         }
         SizeParse::NtfsVolume => {
@@ -1002,6 +1045,12 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
                 .ok_or_else(|| "the NTFS probe did not report Current volume size".to_owned())?;
             let unit = content::ntfs_cluster_size(&run.stdout)
                 .ok_or_else(|| "the NTFS probe did not report its cluster size".to_owned())?;
+            if bytes == 0 || unit == 0 {
+                return Err(
+                    "the NTFS probe reported a zero volume size or cluster size; the value is untrusted"
+                        .to_owned(),
+                );
+            }
             (bytes, unit)
         }
     };
@@ -1009,14 +1058,27 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
 }
 
 fn programs_for(content: ContentKind) -> Vec<Program> {
-    let profile = catalog::profile(content);
     let mut programs: Vec<Program> = Vec::new();
-    for verb in [Verb::Grow, Verb::Shrink] {
-        for program in profile.required_programs(verb) {
+    let mut add = |candidates: Vec<Program>| {
+        for program in candidates {
             if !programs.contains(&program) {
                 programs.push(program);
             }
         }
+    };
+    if let Some(filesystem) = content.filesystem() {
+        add(filesystem_resize_programs(filesystem, Verb::Grow));
+        add(filesystem_resize_programs(filesystem, Verb::Shrink));
+        add(online_filesystem_programs(filesystem, false));
+        add(online_filesystem_programs(filesystem, true));
+    }
+    match content {
+        ContentKind::Swap => add(swap_rebuild_programs()),
+        ContentKind::Lvm2Pv => add(lvm_shrink_programs()),
+        ContentKind::Filesystem(_)
+        | ContentKind::Luks
+        | ContentKind::BitLocker
+        | ContentKind::Unknown => {}
     }
     programs
 }

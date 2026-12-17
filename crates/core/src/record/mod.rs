@@ -138,7 +138,7 @@ pub use codec::{
     DecodedPrefix, DecodedRecord, RecordError, decode, decode_prefix, encode, encode_frame,
     push_frame,
 };
-pub use frame::{Frame, FrameKind, Preimage};
+pub use frame::{Frame, FrameKind, Preimage, trailing_is_single_truncated_frame};
 pub use header::{HEADER_LEN, MAGIC, RecordHeader};
 pub use recover::{CleanupPermit, Disposition, ManualReason, RecoveryExpectation, recover};
 pub use relocation::{

@@ -101,9 +101,18 @@ fn json_keys_follow_the_label_branch() {
     let mbr = copy("keys-mbr", "blank.img");
     let (code, _stdout, stderr) = run(&["new", &mbr, "--table", "mbr", "--yes"]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, _stdout, stderr) = run(&["add", &mbr, "1M", "--type-guid", "0x83", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "add",
+        &mbr,
+        "1M",
+        "--type-guid",
+        "0x83",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, mbr_json, stderr) = run(&["layout", &mbr, "--json"]);
+    let (code, mbr_json, stderr) = run(&["layout", &mbr, "--json", "--sector-size", "512"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(mbr_json.contains("\"last_part\""), "{mbr_json}");
     assert!(mbr_json.contains("\"disk_guid\":null"), "{mbr_json}");
@@ -133,16 +142,22 @@ fn new_msdos_over_gpt_is_recognized_as_msdos() {
 }
 
 #[test]
-fn layout_uses_the_table_sector_size_not_the_container() {
+fn layout_uses_the_table_sector_size_for_a_default_probe_and_refuses_a_wrong_explicit_sector() {
     let image = copy("sector-table", "blank.img");
     let (code, _stdout, stderr) = run(&["new", &image, "--sector-size", "4096", "--yes"]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, stdout, stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
+    let (code, stdout, stderr) = run(&["layout", &image, "--json"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(
         stdout.contains("\"sector_size\":4096"),
-        "报告必须用表自身的扇区尺寸：{stdout}"
+        "默认探测必须报告表自身的扇区尺寸：{stdout}"
     );
+    let (code, stdout, stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
+    assert_eq!(
+        code, 3,
+        "显式错误的 --sector-size 不得回退成表自身的 4096：{stdout} {stderr}"
+    );
+    assert!(stdout.is_empty(), "拒绝时不得输出部分 JSON：{stdout}");
 }
 
 #[test]
@@ -169,22 +184,55 @@ fn new_probes_only_the_sectors_it_will_stamp() {
 fn mbr_type_and_flag_round_trip_through_the_cli() {
     let image = copy("mbr-types", "blank.img");
     run(&["new", &image, "--table", "mbr", "--yes"]);
-    run(&["add", &image, "1M", "--type-guid", "0x83", "--yes"]);
+    run(&[
+        "add",
+        &image,
+        "1M",
+        "--type-guid",
+        "0x83",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
 
-    let (code, _stdout, stderr) = run(&["set", &format!("{image}:1"), "type", "0X07", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "set",
+        &format!("{image}:1"),
+        "type",
+        "0X07",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "大写前缀与前导零必须可解析：{stderr}");
-    let (code, stdout, _stderr) = run(&["layout", &image, "--json"]);
+    let (code, stdout, _stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"type\":\"0x07\""), "{stdout}");
 
-    let (code, _stdout, stderr) = run(&["set", &format!("{image}:1"), "type", "0x1C", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "set",
+        &format!("{image}:1"),
+        "type",
+        "0x1C",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, stdout, _stderr) = run(&["layout", &image, "--json"]);
+    let (code, stdout, _stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"type\":\"0x1C\""), "{stdout}");
 
-    let (code, _stdout, stderr) =
-        run(&["set", &format!("{image}:1"), "flag", "boot", "on", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "set",
+        &format!("{image}:1"),
+        "flag",
+        "boot",
+        "on",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "{stderr}");
     assert!(
         std::fs::read(&image).expect("镜像可读")[446] & 0x80 != 0,
@@ -348,6 +396,8 @@ fn mbr_in_container_empty_residue_still_blocks_cli_add() {
         "none",
         "--part-number",
         "3",
+        "--sector-size",
+        "512",
         "--yes",
     ]);
     assert_eq!(code, 3, "容器内残留仍必须避让：{stderr}");
@@ -363,8 +413,15 @@ fn mbr_completely_outside_empty_residue_keeps_last_usable_and_add_available() {
         &[(0x83, 100, 20), (0, 5000, 100)],
     );
     let selector = format!("{image}:1");
-    let (code, stdout, stderr) =
-        run(&["resize", &selector, "--grow-to-end", "--no-fs", "--dry-run"]);
+    let (code, stdout, stderr) = run(&[
+        "resize",
+        &selector,
+        "--grow-to-end",
+        "--no-fs",
+        "--sector-size",
+        "512",
+        "--dry-run",
+    ]);
     assert_eq!(code, 0, "完全盘外空槽不得造成表损伤：{stderr}");
     assert!(stdout.contains("100..119 -> 100..1023"), "{stdout}");
 
@@ -380,6 +437,8 @@ fn mbr_completely_outside_empty_residue_keeps_last_usable_and_add_available() {
         "none",
         "--part-number",
         "3",
+        "--sector-size",
+        "512",
         "--dry-run",
     ]);
     assert_eq!(code, 0, "完全盘外空槽不应阻挡其他槽位：{stderr}");
@@ -389,19 +448,41 @@ fn mbr_completely_outside_empty_residue_keeps_last_usable_and_add_available() {
 #[test]
 fn an_mbr_partition_grows_in_place_and_refuses_to_shrink_without_the_filesystem() {
     let image = copy_from("mbr-resize", fixtures::BASE, "mbr.img");
-    let (code, _stdout, stderr) = run(&["resize", &format!("{image}:1"), "1M", "--no-fs", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "resize",
+        &format!("{image}:1"),
+        "1M",
+        "--no-fs",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 0, "{stderr}");
-    let (code, stdout, _stderr) = run(&["layout", &image, "--json"]);
+    let (code, stdout, _stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"last_lba\":4095"), "{stdout}");
     assert!(stdout.contains("\"size_bytes\":1048576"), "{stdout}");
 
-    let (code, _stdout, stderr) =
-        run(&["resize", &format!("{image}:1"), "512K", "--no-fs", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "resize",
+        &format!("{image}:1"),
+        "512K",
+        "--no-fs",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 3, "没有文件系统信息时不得收缩：{stderr}");
     assert!(stderr.contains("--no-fs cannot shrink"), "{stderr}");
 
-    let (code, _stdout, stderr) = run(&["resize", &format!("{image}:1"), "--grow-to-end", "--yes"]);
+    let (code, _stdout, stderr) = run(&[
+        "resize",
+        &format!("{image}:1"),
+        "--grow-to-end",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
     assert_eq!(code, 3, "内容未识别时不得 grow-to-end：{stderr}");
     assert!(stderr.contains("not identified"), "{stderr}");
 }

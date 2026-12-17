@@ -479,7 +479,7 @@ enum DirectoryState {
 }
 
 /// 读取直接候选的 `dev`；只有该属性本身缺失才返回 `None`。
-fn read_candidate_dev_number(directory: &Path) -> io::Result<Option<(u32, u32)>> {
+pub(super) fn read_candidate_dev_number(directory: &Path) -> io::Result<Option<(u32, u32)>> {
     let path = directory.join("dev");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

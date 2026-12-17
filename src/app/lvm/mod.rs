@@ -187,23 +187,44 @@ fn parse_pv_vg(
     part_dev: &str,
     device_matches: &dyn Fn(&str) -> DeviceMatch,
 ) -> Result<Option<String>, LvmError> {
-    let mut saw_target = false;
+    let mut saw_target: Option<Option<String>> = None;
     for row in report_rows(json, "pv")? {
         let Some(name) = row.get("pv_name").and_then(|value| value.as_str()) else {
-            continue;
+            return Err(LvmError::Failed(
+                "pvs report row has no pv_name although the report asked for it — refusing to trust it"
+                    .to_string(),
+            ));
         };
         report_device(name, "pv_name")?;
         match device_matches(name) {
             DeviceMatch::Same => {
-                saw_target = true;
-                if let Some(vg) = row.get("vg_name").and_then(|value| value.as_str()) {
-                    // 空 vg_name 是"不属于任何 VG"的既有报表表达；非空值将作为
-                    // lvs/vgs 的位置参数，必须在离开报表解析前拒绝危险形状。
-                    if vg.is_empty() {
-                        continue;
+                let vg = match row.get("vg_name") {
+                    Some(value) => {
+                        let Some(vg) = value.as_str() else {
+                            return Err(LvmError::Failed(
+                                "pvs: vg_name is not a string in the report — refusing to trust it"
+                                    .to_string(),
+                            ));
+                        };
+                        // 空 vg_name 是"不属于任何 VG"的既有报表表达；非空值将作为
+                        // lvs/vgs 的位置参数，必须在离开报表解析前拒绝危险形状。
+                        if vg.is_empty() {
+                            None
+                        } else {
+                            report_name(vg, "vg_name")?;
+                            Some(vg.to_string())
+                        }
                     }
-                    report_name(vg, "vg_name")?;
-                    return Ok(Some(vg.to_string()));
+                    None => None,
+                };
+                match &saw_target {
+                    Some(previous) if *previous != vg => {
+                        return Err(LvmError::Failed(format!(
+                            "pvs: contradictory vg_name values for {part_dev}: {previous:?} and {vg:?} — refusing to trust the report"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => saw_target = Some(vg),
                 }
             }
             DeviceMatch::Different => {}
@@ -214,12 +235,11 @@ fn parse_pv_vg(
             }
         }
     }
-    if saw_target {
-        Ok(None)
-    } else {
-        Err(LvmError::Failed(format!(
+    match saw_target {
+        Some(vg) => Ok(vg),
+        None => Err(LvmError::Failed(format!(
             "pvs: no report for {part_dev} — is it an LVM2 PV?"
-        )))
+        ))),
     }
 }
 
@@ -230,6 +250,7 @@ fn parse_lvs_on_pv(
     device_matches: &dyn Fn(&str) -> DeviceMatch,
 ) -> Result<Vec<(String, String)>, LvmError> {
     let mut seen = std::collections::HashSet::new();
+    let mut names_to_paths = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for row in report_rows(json, "lv")? {
         let Some(name) = row
@@ -279,6 +300,21 @@ fn parse_lvs_on_pv(
             }
         }
         if on_target && seen.insert((name.clone(), path.clone())) {
+            if let Some(previous) = names_to_paths.insert(name.clone(), path.clone())
+                && previous != path
+            {
+                return Err(LvmError::Failed(format!(
+                    "lvs: contradictory lv_path values for LV {name}: {previous} and {path} — refusing to trust the report"
+                )));
+            }
+            if let Some((other, _)) = out
+                .iter()
+                .find(|(other_name, other_path)| other_path == &path && other_name != &name)
+            {
+                return Err(LvmError::Failed(format!(
+                    "lvs: contradictory lv_name values for {path}: {other} and {name} — refusing to trust the report"
+                )));
+            }
             out.push((name, path));
         }
     }
@@ -287,17 +323,27 @@ fn parse_lvs_on_pv(
 
 /// 从 `vgs` JSON 解析 VG extent 字节数；非正整数按不可解析拒绝（下一步要拿它作除数）。
 fn parse_extent_size(json: &str) -> Result<u64, LvmError> {
-    let row = report_rows(json, "vg")?
-        .into_iter()
+    let rows = report_rows(json, "vg")?;
+    let mut rows = rows.into_iter();
+    let row = rows
         .next()
         .ok_or_else(|| LvmError::Failed("vgs: report has no VG row".to_string()))?;
+    if rows.next().is_some() {
+        return Err(LvmError::Failed(
+            "vgs: expected exactly one VG row — refusing to trust the report".to_string(),
+        ));
+    }
     let token = row
         .get("vg_extent_size")
         .and_then(|value| value.as_str())
         .ok_or_else(|| LvmError::Failed("vgs: no vg_extent_size in report".to_string()))?;
-    let int_part = token.trim().split('.').next().unwrap_or("");
-    match int_part.parse() {
-        Ok(extent @ 1..) => Ok(extent),
+    if token.chars().any(char::is_control) {
+        return Err(LvmError::Failed(format!(
+            "vgs: vg_extent_size contains a control character: {token:?}"
+        )));
+    }
+    match parse_num_field(token.trim()) {
+        Some(extent @ 1..) => Ok(extent),
         _ => Err(LvmError::Failed(format!(
             "vgs: vg_extent_size is not a positive integer: {token}"
         ))),
@@ -379,9 +425,27 @@ fn parse_pv_size(
         pv_pe_count: num(4, "pv_pe_count")?,
         pv_pe_alloc_count: num(5, "pv_pe_alloc_count")?,
     };
-    if report.dev_size == 0 || report.pv_pe_count == 0 {
+    if report.dev_size == 0 || report.pv_size == 0 || report.pv_pe_count == 0 {
         return Err(LvmError::Failed(format!(
             "pvs: report describes a zero-size PV ({row:?}) — the device is unreadable or mapped twice; cannot trust the report"
+        )));
+    }
+    if report.pv_pe_alloc_count > report.pv_pe_count {
+        return Err(LvmError::Failed(format!(
+            "pvs: report allocates {} extents of {} on {part_dev} — contradictory fields; cannot trust the report",
+            report.pv_pe_alloc_count, report.pv_pe_count
+        )));
+    }
+    if report.pv_size > report.dev_size {
+        return Err(LvmError::Failed(format!(
+            "pvs: report says pv_size {} exceeds dev_size {} on {part_dev} — contradictory fields; cannot trust the report",
+            report.pv_size, report.dev_size
+        )));
+    }
+    if report.pe_start >= report.pv_size {
+        return Err(LvmError::Failed(format!(
+            "pvs: report says pe_start {} is not below pv_size {} on {part_dev} — contradictory fields; cannot trust the report",
+            report.pe_start, report.pv_size
         )));
     }
     Ok(report)
@@ -501,6 +565,16 @@ fn parse_lv_rows(stdout: &str) -> Result<Vec<LvRow>, LvmError> {
         report_name(name, "lv_name")?;
         report_name(vg, "vg_name")?;
         report_device(path, "lv_path")?;
+        if attr.len() != 10 || attr.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(LvmError::Failed(format!(
+                "lvs: lv_attr is not the 10-character flag string: {attr:?} in {line:?}"
+            )));
+        }
+        if size == 0 {
+            return Err(LvmError::Failed(format!(
+                "lvs: report describes a zero-size LV in {line:?} — cannot extend it"
+            )));
+        }
         rows.push(LvRow {
             name: name.to_string(),
             vg: vg.to_string(),
@@ -767,22 +841,41 @@ pub fn select_lv<P: ToolRunner + TargetIo + ?Sized>(
         ))
     })?;
     let lvs = lvs_on_pv(platform, &vg, part_dev)?;
-    let (_, path) = match want_lv {
-        Some(selection) => match lvs.iter().find(|(name, path)| {
-            name == selection || path == selection || path.ends_with(&format!("/{selection}"))
-        }) {
-            Some(found) => found.clone(),
-            None => {
-                let names = lvs
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(LvmError::Refused(format!(
-                    "LV {selection:?} not found on {part_dev} in VG {vg} (top-level LVs: {names})"
-                )));
+    let (name, path) = match want_lv {
+        Some(selection) => {
+            let matches: Vec<(String, String)> = lvs
+                .iter()
+                .filter(|(name, path)| {
+                    name == selection
+                        || path == selection
+                        || path.ends_with(&format!("/{selection}"))
+                })
+                .cloned()
+                .collect();
+            match matches.as_slice() {
+                [(name, path)] => (name.clone(), path.clone()),
+                [] => {
+                    let names = lvs
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(LvmError::Refused(format!(
+                        "LV {selection:?} not found on {part_dev} in VG {vg} (top-level LVs: {names})"
+                    )));
+                }
+                many => {
+                    let names = many
+                        .iter()
+                        .map(|(name, path)| format!("{name} ({path})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(LvmError::Refused(format!(
+                        "LV selection {selection:?} is ambiguous on {part_dev} in VG {vg}: {names}"
+                    )));
+                }
             }
-        },
+        }
         None => match lvs.len() {
             1 => lvs[0].clone(),
             0 => {
@@ -804,6 +897,12 @@ pub fn select_lv<P: ToolRunner + TargetIo + ?Sized>(
     };
     let extent_bytes = vg_extent_size(platform, &vg)?;
     let state = lv_state(platform, part_dev, &path)?;
+    if state.name != name {
+        return Err(LvmError::Failed(format!(
+            "lvs: selected LV {path} is reported as name {:?} rather than {name:?} — contradictory report",
+            state.name
+        )));
+    }
     if !state.active {
         return Err(LvmError::Inactive(format!(
             "LV {path} is not active — --grow-lv extends an active LV only (lvextend -r resizes the live filesystem)"
@@ -885,12 +984,13 @@ mod tests {
         use crate::platform::testing::FakePlatform;
         use crate::platform::{DeviceMatch, ToolOutcome, ToolRun};
 
+        let single_pv = r#"{"report":[{"pv":[{"pv_name":"dev/sda3","vg_name":"vg0"}]}]}"#;
         let platform = FakePlatform {
             device_match: DeviceMatch::Same,
             ..FakePlatform::with_replies(vec![
                 ToolRun {
                     outcome: ToolOutcome::Succeeded,
-                    stdout: PVS_JSON.to_owned(),
+                    stdout: single_pv.to_owned(),
                     stderr: String::new(),
                 },
                 ToolRun {

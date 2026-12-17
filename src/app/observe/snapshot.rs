@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 
 use diskedit_core::fingerprint::{Fingerprint, Strength};
-use diskedit_core::geometry::SectorSize;
 
 use crate::platform::{
     MountControl, Occupancy, OccupancyProbe, PartitionMount, PlatformError, PlatformResult,
@@ -15,8 +14,9 @@ use crate::platform::{
 };
 use std::io::ErrorKind;
 
+use super::geometry::GeometryContext;
 use super::records::{self, RecordState};
-use super::table::{self, TableView};
+use super::table::{self, ObserveError, TableView};
 use super::{Command, Request};
 
 /// 一项"采集可能失败"的事实。
@@ -66,12 +66,13 @@ pub enum PartitionUsageFacts {
         swap_active: Probe<bool>,
         occupancy: Probe<Occupancy>,
     },
-    /// 设备节点确认不存在：仍须由 sysfs/proc 等来源证明未挂载且不是活动 swap。
-    /// 节点缺失使逐节点 holders 与内容探测无从执行，整目标占用检查不因此豁免。
+    /// 设备节点确认不存在：仍须由 sysfs/proc 等来源证明未挂载、不是活动 swap，
+    /// 并通过内核分区拓扑证明 holders 与内容成员关系为空闲。
     DeviceNodeAbsent {
         number: u32,
         mount: Probe<PartitionMount>,
         swap_active: Probe<bool>,
+        occupancy: Probe<Occupancy>,
     },
     /// 镜像里的分区：没有设备节点与独立挂载，只按偏移核内容占用。
     ImageContent {
@@ -110,10 +111,9 @@ impl PartitionUsageFacts {
 
     pub fn occupancy(&self) -> Option<&Probe<Occupancy>> {
         match self {
-            Self::Device { occupancy, .. } | Self::ImageContent { occupancy, .. } => {
-                Some(occupancy)
-            }
-            Self::DeviceNodeAbsent { .. } => None,
+            Self::Device { occupancy, .. }
+            | Self::DeviceNodeAbsent { occupancy, .. }
+            | Self::ImageContent { occupancy, .. } => Some(occupancy),
         }
     }
 }
@@ -145,10 +145,15 @@ pub fn capture_partition_usage<P: MountControl + OccupancyProbe + ?Sized>(
             }
         }
         Err(error) if error.kind() == Some(ErrorKind::NotFound) => {
+            let occupancy = Probe::from_result(
+                platform.partition_occupancy(disk, number),
+                "the partition usage",
+            );
             PartitionUsageFacts::DeviceNodeAbsent {
                 number,
                 mount,
                 swap_active,
+                occupancy,
             }
         }
         Err(error) => PartitionUsageFacts::Device {
@@ -224,11 +229,24 @@ pub enum CaptureError {
     SectorSizeUnknown,
     /// `--sector-size` 只命名镜像的扇区尺寸；块设备的逻辑扇区由内核给出。
     SectorSizeOnBlockDevice,
+    /// 多个候选扇区产生互相矛盾的表几何：需要显式 `--sector-size` 或人工检查。
+    AmbiguousSector { candidates: Vec<u64> },
 }
 
 impl From<PlatformError> for CaptureError {
     fn from(error: PlatformError) -> Self {
         Self::Platform(error)
+    }
+}
+
+impl From<ObserveError> for CaptureError {
+    fn from(error: ObserveError) -> Self {
+        match error {
+            ObserveError::Platform(error) => Self::Unreadable {
+                why: error.to_string(),
+            },
+            ObserveError::AmbiguousSector { candidates } => Self::AmbiguousSector { candidates },
+        }
     }
 }
 
@@ -261,6 +279,18 @@ impl std::fmt::Display for CaptureError {
                 "--sector-size applies to image files only; a block device's logical sector size \
                  is reported by the kernel (BLKSSZGET) and cannot be overridden",
             ),
+            Self::AmbiguousSector { candidates } => {
+                let list = candidates
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "the partition table geometry is ambiguous across candidate sector sizes ({list} bytes); \
+                     pass --sector-size with the target's logical sector size or inspect the image manually"
+                )
+            }
         }
     }
 }
@@ -282,12 +312,19 @@ pub struct TargetFacts {
     pub path: PathBuf,
     pub bytes: u64,
     pub kind: TargetKind,
-    /// 容器逻辑块大小；普通文件没有内核值时为 512。
-    pub sector_size: u64,
+    /// 一次观察内唯一的扇区几何：有效扇区、来源、表扇区与候选集合。
+    pub geometry: GeometryContext,
     /// 目标自身证明的稳定身份；读不到或等级不足时为 `None`。
     pub identity: Option<Fingerprint>,
     /// 本次打开句柄上的分区拓扑结论；只读布局/记录入口未请求时为 `None`。
     pub is_partition_node: Option<bool>,
+}
+
+impl TargetFacts {
+    /// 本次观察的统一有效扇区大小。
+    pub fn sector_size(&self) -> u64 {
+        self.geometry.sector_size()
+    }
 }
 
 /// 一次完整观察的结果：`layout` 与 `check` 消费。
@@ -300,9 +337,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// 快照的逻辑块大小：表命中时用表的值，否则用容器的值。
+    /// 快照的统一逻辑块大小；表命中时已在几何上下文中回写为表扇区。
     pub fn sector_size(&self) -> u64 {
-        self.table.sector_size().unwrap_or(self.target.sector_size)
+        self.target.sector_size()
     }
 }
 
@@ -343,27 +380,21 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
 ) -> Result<Snapshot, CaptureError> {
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let sector_size = handle
-        .resolved_sector_size()
-        .or(request.sector_size())
-        .ok_or(CaptureError::SectorSizeUnknown)?;
     if handle.len() < 512 {
         return Err(CaptureError::TooSmall {
             bytes: handle.len(),
         });
     }
-    let table = table::observe(handle.as_ref(), request.sector_size(), handle.sector_size())
-        .map_err(|error| CaptureError::Unreadable {
-            why: error.to_string(),
-        })?;
+    let observed = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts {
+        geometry: observed.geometry,
+        ..target
+    };
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     Ok(Snapshot {
-        target: TargetFacts {
-            sector_size,
-            ..target
-        },
-        table,
+        target,
+        table: observed.view,
         record,
         occupancy,
     })
@@ -403,7 +434,7 @@ pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + MountControl
     let is_partition_node = opened_partition_node(&target)?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
-    let partition_usage = partition_facts(platform, &target);
+    let (target, partition_usage) = partition_facts(platform, target);
     Ok(RecoverSnapshot {
         target,
         record,
@@ -414,23 +445,34 @@ pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + MountControl
 }
 
 /// 目标上每个分区的使用事实；表读不出时如实报 `Unknown`，不折成"没有分区"。
+///
+/// 门禁观察与文件系统命令一样只消费 `TargetFacts` 的统一几何上下文，并把它观察到
+/// 的表扇区回写进目标事实，后续消费者不再各自猜测。
 fn partition_facts<P: TargetIo + OccupancyProbe + MountControl + ?Sized>(
     platform: &P,
-    target: &TargetFacts,
-) -> Probe<Vec<PartitionUsageFacts>> {
+    mut target: TargetFacts,
+) -> (TargetFacts, Probe<Vec<PartitionUsageFacts>>) {
     let handle = match platform.open_target_read_only(&target.path) {
         Ok(handle) => handle,
         Err(error) => {
-            return Probe::unknown(format!("the partition table could not be opened: {error}"));
+            return (
+                target,
+                Probe::unknown(format!("the partition table could not be opened: {error}")),
+            );
         }
     };
-    let view = match table::observe(handle.as_ref(), None, handle.sector_size()) {
-        Ok(view) => view,
+    let observed = match table::observe(handle.as_ref(), &target.geometry) {
+        Ok(observed) => observed,
         Err(error) => {
-            return Probe::unknown(format!("the partition table could not be read: {error}"));
+            return (
+                target,
+                Probe::unknown(format!("the partition table could not be read: {error}")),
+            );
         }
     };
-    partition_facts_for_view(platform, target, &view)
+    let usage = partition_facts_for_view(platform, &target, &observed.view);
+    target.geometry = observed.geometry;
+    (target, usage)
 }
 
 /// 按表项采集，并核对内核实际子分区全集。
@@ -535,8 +577,9 @@ pub(crate) fn open_target<P: TargetIo + ?Sized>(
 ) -> Result<TargetFacts, CaptureError> {
     let spec = request.target_spec().ok_or(CaptureError::NoTarget)?;
     let declared = request.alias();
+    let sector_override = GeometryContext::requested_override(request);
     // 覆盖值只命名镜像：块设备上先于打开拒绝，盘被占用时也报拒绝而不是打开失败。
-    if overrides_block_sector(platform.path_kind(&spec.path), request.sector_size()) {
+    if overrides_block_sector(platform.path_kind(&spec.path), sector_override) {
         return Err(CaptureError::SectorSizeOnBlockDevice);
     }
     // 探测失败是读故障，不能折成"没有身份"：那会让 `--alias` 变成兜底。
@@ -562,7 +605,7 @@ pub(crate) fn open_target<P: TargetIo + ?Sized>(
         platform,
         &spec.path,
         declared,
-        request.sector_size(),
+        sector_override,
         strong,
         strict_partition_topology,
     )
@@ -643,21 +686,15 @@ fn open_with_identity<P: TargetIo + ?Sized>(
     }
     // 声明名只在自动身份不可得时生效；它与自动身份走同一个记录键空间。
     let identity = declared.map(Fingerprint::declared).or(strong);
-    // 内核回报的逻辑扇区尺寸先过允许集合：集合外的值（520/524/528 等）会让全部
-    // LBA 换算失去依据，按能力不支持拒绝，而不是静默当作 512。块设备读不出扇区
-    // 尺寸时没有任何可信值，同样拒绝；只有镜像按固定块大小回退。
-    let sector_size = match handle.resolved_sector_size().or(sector_override) {
-        None => return Err(CaptureError::SectorSizeUnknown),
-        Some(bytes) => SectorSize::new(bytes)
-            .map(SectorSize::bytes)
-            .map_err(|_| CaptureError::UnsupportedSector { bytes })?,
-    };
+    // 扇区解析只在几何上下文里发生：显式请求优先于镜像回退，块设备必须由内核
+    // 报告，集合外的值按能力不支持拒绝。
+    let geometry = GeometryContext::resolve_override(handle.as_ref(), sector_override)?;
     Ok(TargetFacts {
         display: path.display().to_string(),
         path: path.to_path_buf(),
         bytes: handle.len(),
         kind,
-        sector_size,
+        geometry,
         identity,
         is_partition_node,
     })
@@ -696,6 +733,7 @@ mod tests {
         kernel_start: Option<(u64, u64)>,
         kernel_geometry_missing: bool,
         kernel_geometry_error: bool,
+        partition_occupancy: std::sync::Mutex<Option<Occupancy>>,
     }
 
     impl PartitionProbe {
@@ -711,7 +749,16 @@ mod tests {
                 kernel_start: None,
                 kernel_geometry_missing: false,
                 kernel_geometry_error: false,
+                partition_occupancy: std::sync::Mutex::new(None),
             }
+        }
+
+        fn with_partition_occupancy(self, occupancy: Occupancy) -> Self {
+            *self
+                .partition_occupancy
+                .lock()
+                .expect("partition occupancy lock") = Some(occupancy);
+            self
         }
     }
 
@@ -721,6 +768,30 @@ mod tests {
         fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
             self.occupancy_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Occupancy::Idle)
+        }
+
+        fn occupancy_attached_to(
+            &self,
+            path: &Path,
+            _handle: &dyn TargetHandle,
+            request: crate::platform::OccupancyRequest,
+        ) -> PlatformResult<Occupancy> {
+            match request {
+                crate::platform::OccupancyRequest::Content { offset } => {
+                    self.content_occupancy_at(path, offset)
+                }
+                crate::platform::OccupancyRequest::Target
+                | crate::platform::OccupancyRequest::Lvm => self.occupancy(path),
+            }
+        }
+
+        fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
+            Ok(self
+                .partition_occupancy
+                .lock()
+                .expect("partition occupancy lock")
+                .clone()
+                .unwrap_or(Occupancy::Idle))
         }
 
         fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
@@ -875,13 +946,70 @@ mod tests {
         assert!(matches!(mount, Probe::Unknown { .. }));
     }
 
+    #[test]
+    fn an_absent_device_node_still_refuses_when_holders_are_occupied_or_unknown() {
+        for (occupancy, occupied) in [
+            (
+                Occupancy::Used {
+                    evidence: "held by dm-0".to_owned(),
+                },
+                true,
+            ),
+            (
+                Occupancy::UsedByDeviceMapper {
+                    evidence: "held by dm-0".to_owned(),
+                },
+                true,
+            ),
+            (
+                Occupancy::Unknown {
+                    why: "sysfs holders unreadable".to_owned(),
+                },
+                false,
+            ),
+        ] {
+            let probe = PartitionProbe::new(Some(ErrorKind::NotFound), false)
+                .with_partition_occupancy(occupancy);
+            let usage = capture_partition_usage(&probe, Path::new("/dev/sda"), 1);
+            let PartitionUsageFacts::DeviceNodeAbsent {
+                occupancy: Probe::Known(_) | Probe::Unknown { .. },
+                ..
+            } = &usage
+            else {
+                panic!("节点缺失仍须带内核拓扑占用结论：{usage:?}");
+            };
+            let verdict = crate::app::decide::admission::usage::admit_partition_usage(&usage);
+            assert!(
+                verdict.is_some(),
+                "节点缺失不得豁免 occupied/unknown：{usage:?}"
+            );
+            if occupied {
+                assert!(matches!(
+                    verdict,
+                    Some(crate::app::decide::admission::usage::UsageBlock::Occupied(
+                        _
+                    )) | Some(crate::app::decide::admission::usage::UsageBlock::Unknown(_))
+                ));
+            } else {
+                assert!(matches!(
+                    verdict,
+                    Some(crate::app::decide::admission::usage::UsageBlock::Unknown(_))
+                ));
+            }
+        }
+    }
+
     fn block_target() -> TargetFacts {
         TargetFacts {
             display: "disk".to_owned(),
             path: PathBuf::from("/dev/sda"),
             bytes: 4096,
             kind: TargetKind::BlockDevice,
-            sector_size: 512,
+            geometry: GeometryContext::fixed(
+                512,
+                crate::app::observe::geometry::SectorSource::PlatformReported,
+            )
+            .expect("测试扇区应合法"),
             identity: None,
             is_partition_node: Some(false),
         }
@@ -1153,6 +1281,23 @@ mod tests {
             fn occupancy(
                 &self,
                 _path: &Path,
+            ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+                Ok(crate::platform::Occupancy::Idle)
+            }
+
+            fn occupancy_attached_to(
+                &self,
+                _path: &Path,
+                _handle: &dyn TargetHandle,
+                _request: crate::platform::OccupancyRequest,
+            ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+                Ok(crate::platform::Occupancy::Idle)
+            }
+
+            fn partition_occupancy(
+                &self,
+                _disk: &Path,
+                _number: u32,
             ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
                 Ok(crate::platform::Occupancy::Idle)
             }

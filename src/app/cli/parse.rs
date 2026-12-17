@@ -11,25 +11,11 @@ use diskedit_core::fs::MkfsKind;
 use diskedit_core::geometry::SectorSize;
 use diskedit_core::table::Guid;
 
-use super::declare::{self, Arity};
+use super::declare::{self, Arity, Constraint, Domain};
 use crate::app::observe::{
     Alignment, Command, CopyRequest, MoveRequest, PartitionSelector, Request, ResizeRequest,
     SetKey, SetRequest, SizeSpec, StartSpec, TableFormat, TargetSpec, TypeSelector,
 };
-
-/// `resize --fs-only` 不接受的几何旗标，以及每个旗标在测试里需要的取值。
-///
-/// 解析器的拒绝循环与测试都读这一份：新增旗标只改这里，测试不会因为漏抄而继续绿。
-const FS_ONLY_REJECTED: &[(&str, Option<&str>)] = &[
-    ("--align", Some("1")),
-    ("--allow-move", None),
-    ("--chunk", Some("1")),
-    ("--dry-run", None),
-    ("--end", Some("1")),
-    ("--grow-lv", None),
-    ("--grow-to-end", None),
-    ("--lv", Some("vg/lv")),
-];
 
 /// 用法错误：外层打印到 stderr 并以 2 退出。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,19 +31,122 @@ impl UsageError {
     }
 }
 
+fn command_def(name: &str) -> Result<&'static declare::CommandDef, UsageError> {
+    declare::find(name).ok_or_else(|| UsageError::new(format!("unknown command `{name}`")))
+}
+
+fn single_variant(command: &'static declare::CommandDef) -> &'static declare::Variant {
+    &command.variants[0]
+}
+
 /// 确认门：写命令在解析期必须拿到 `--yes`。
 ///
-/// "哪些命令需要确认"只由命令面声明的 effect 回答；`--dry-run` 形态不写盘，由
-/// 调用方把 `dry_run` 传进来放宽。解析器各自声明可接受的选项，但不得另行决定
-/// 何时需要确认——那样每加一条写命令都要记得补一处。
-fn confirm_gate(tokens: &Tokens, name: &str, dry_run: bool) -> Result<(), UsageError> {
-    if !dry_run
-        && crate::app::cli::declare::effect_of(name).needs_confirmation()
-        && !tokens.has("--yes")
-    {
-        return Err(UsageError::new(format!("`{name}` needs --yes")));
+/// "哪些命令需要确认"只由命令面声明的 effect 与形态是否声明 `--dry-run` 回答；
+/// 解析器不得另行决定何时需要确认。
+fn confirm_gate(
+    tokens: &Tokens,
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+) -> Result<(), UsageError> {
+    let waived = tokens.has("--dry-run") && command.variant_accepts_dry_run(variant);
+    if !waived && command.effect.needs_confirmation() && !tokens.has("--yes") {
+        return Err(UsageError::new(format!("`{}` needs --yes", command.name)));
     }
     Ok(())
+}
+
+/// 执行命令级声明约束：互斥、依赖与位置参数关系。
+fn validate_constraints(
+    command: &'static declare::CommandDef,
+    tokens: &Tokens,
+) -> Result<(), UsageError> {
+    for constraint in command.constraints {
+        match constraint {
+            Constraint::Exclusive(first, second) => {
+                if tokens.has(first) && tokens.has(second) {
+                    return Err(UsageError::new(format!(
+                        "`{first}` and `{second}` are mutually exclusive"
+                    )));
+                }
+            }
+            Constraint::Implies(_, _) | Constraint::Equivalent(_, _) => {}
+            Constraint::Requires(required) => {
+                if !tokens.has(required) {
+                    return Err(UsageError::new(format!(
+                        "`{}` needs {required}",
+                        command.name
+                    )));
+                }
+            }
+            Constraint::NeedsPositional(option, index) => {
+                if tokens.has(option) && tokens.positionals.get(*index).is_none() {
+                    return Err(UsageError::new(format!("`{option}` needs a target")));
+                }
+            }
+            Constraint::ForbidsPositional(option, index, what) => {
+                if tokens.has(option) && tokens.positionals.get(*index).is_some() {
+                    return Err(UsageError::new(format!(
+                        "`{option}` cannot be combined with {what}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 执行形态级声明白名单：形态不接受但命令并集里有的选项在这里拒绝。
+fn validate_form_options(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    tokens: &Tokens,
+) -> Result<(), UsageError> {
+    for (name, _) in &tokens.options {
+        if !command.accepts_in(variant, name) {
+            return Err(UsageError::new(format!(
+                "`{name}` is not accepted by this form of `{}`",
+                command.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn option_domain(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    option: &str,
+) -> Result<Domain, UsageError> {
+    command
+        .option_domain(variant, option)
+        .ok_or_else(|| UsageError::new(format!("option `{option}` has no declared domain")))
+}
+
+/// 整数取值域的下界、上界与显示名。
+fn integer_domain(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    option: &str,
+) -> Result<(&'static str, u64, Option<u64>), UsageError> {
+    match option_domain(command, variant, option)? {
+        Domain::Integer {
+            placeholder,
+            min,
+            max,
+        } => Ok((placeholder, min, max)),
+        Domain::Switch
+        | Domain::TableFormat
+        | Domain::Alignment
+        | Domain::Start(_)
+        | Domain::Parsed(_) => Err(UsageError::new(format!(
+            "option `{option}` is not a declared integer domain"
+        ))),
+    }
+}
+
+/// 某个选项是否允许空取值；由声明里的语义决定。
+fn option_allows_empty(option: &str) -> bool {
+    declare::allows_empty_value(option)
 }
 
 /// 按命令面声明扫描参数：收下哪些选项来自 [`declare::CommandDef::options`]，
@@ -80,7 +169,7 @@ fn command_tokens(args: &[String], name: &str) -> Result<Tokens, UsageError> {
     }
     // 哪些位置参数按值收下以 `-` 开头的相对尺寸，由命令声明给出；其余位置上的
     // 单横线记号是旗标笔误。
-    Tokens::scan(args, name, &values, &switches, command.hyphen_values)
+    Tokens::scan(args, &values, &switches, command.hyphen_values)
 }
 
 /// 解析一条命令：路由与解析器都取自命令面声明。
@@ -96,7 +185,11 @@ pub fn parse(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_layout(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("layout")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "layout")?;
+    validate_constraints(command, &tokens)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "layout")?;
     if target.partition.is_some() {
         return Err(UsageError::new(
@@ -118,10 +211,13 @@ pub(super) fn parse_records(args: &[String]) -> Result<Request, UsageError> {
     };
     match subcommand.as_str() {
         "list" => {
+            let command = command_def("records list")?;
+            let variant = single_variant(command);
             let tokens = command_tokens(&args[1..], "records list")?;
+            validate_constraints(command, &tokens)?;
+            validate_form_options(command, variant, &tokens)?;
             let root = tokens.value("--root").map(PathBuf::from);
             if root.is_some() {
-                // `--root` 形态扫描一个记录容器目录，与目标形态互斥。
                 if !tokens.positionals.is_empty() {
                     return Err(UsageError::new("give either a target or --root, not both"));
                 }
@@ -150,7 +246,11 @@ pub(super) fn parse_records(args: &[String]) -> Result<Request, UsageError> {
             .with_alias(alias(&tokens)))
         }
         "verify" => {
+            let command = command_def("records verify")?;
+            let variant = single_variant(command);
             let tokens = command_tokens(&args[1..], "records verify")?;
+            validate_constraints(command, &tokens)?;
+            validate_form_options(command, variant, &tokens)?;
             if tokens.positionals.len() != 2 {
                 return Err(UsageError::new("records verify needs <TARGET> <ID>"));
             }
@@ -164,7 +264,11 @@ pub(super) fn parse_records(args: &[String]) -> Result<Request, UsageError> {
             Ok(Request::new(target, Command::RecordsVerify { token }).with_alias(alias(&tokens)))
         }
         "show" => {
+            let command = command_def("records show")?;
+            let variant = single_variant(command);
             let tokens = command_tokens(&args[1..], "records show")?;
+            validate_constraints(command, &tokens)?;
+            validate_form_options(command, variant, &tokens)?;
             let target = one_target(&tokens, "records show")?;
             if target.partition.is_some() {
                 return Err(UsageError::new(
@@ -180,7 +284,11 @@ pub(super) fn parse_records(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_check(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("check")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "check")?;
+    validate_constraints(command, &tokens)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "check")?;
     let partition = target
         .partition
@@ -196,8 +304,12 @@ pub(super) fn parse_check(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_mkfs(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("mkfs")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "mkfs")?;
-    confirm_gate(&tokens, "mkfs", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     if tokens.positionals.len() != 2 {
         return Err(UsageError::new("mkfs needs <TARGET>:N <FS>"));
     }
@@ -221,8 +333,12 @@ pub(super) fn parse_mkfs(args: &[String]) -> Result<Request, UsageError> {
 
 /// `undo`/`replay`/`release`：三个恢复入口，各自回滚、回放或放弃记录。
 pub(super) fn parse_undo(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("undo")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "undo")?;
-    confirm_gate(&tokens, "undo", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "undo")?;
     if target.partition.is_some() {
         return Err(UsageError::new(
@@ -236,8 +352,12 @@ pub(super) fn parse_undo(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_replay(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("replay")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "replay")?;
-    confirm_gate(&tokens, "replay", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "replay")?;
     if target.partition.is_some() {
         return Err(UsageError::new(
@@ -251,8 +371,12 @@ pub(super) fn parse_replay(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_release(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("release")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "release")?;
-    confirm_gate(&tokens, "release", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "release")?;
     if target.partition.is_some() {
         return Err(UsageError::new(
@@ -270,25 +394,83 @@ pub(super) fn parse_release(args: &[String]) -> Result<Request, UsageError> {
     .with_confirmation(true))
 }
 
+fn variant_with_flag(
+    command: &'static declare::CommandDef,
+    flag: &str,
+) -> Option<&'static declare::Variant> {
+    command.variants.iter().find(|variant| {
+        variant
+            .selects
+            .iter()
+            .any(|selector| matches!(selector, declare::Selector::Flag(name) if *name == flag))
+    })
+}
+
+fn variant_matching_flag_and_target(
+    command: &'static declare::CommandDef,
+    flag: &str,
+    target: declare::TargetSuffix,
+) -> Option<&'static declare::Variant> {
+    command.variants.iter().find(|variant| {
+        variant.target == target
+            && variant
+                .selects
+                .iter()
+                .any(|selector| matches!(selector, declare::Selector::Flag(name) if *name == flag))
+    })
+}
+
+/// 某个选项的生效状态：显式出现、被其他选项蕴含，或声明了等价别名。
+fn effective_has(command: &'static declare::CommandDef, tokens: &Tokens, name: &str) -> bool {
+    if tokens.has(name) {
+        return true;
+    }
+    command
+        .constraints
+        .iter()
+        .any(|constraint| match constraint {
+            Constraint::Implies(when, then) => *then == name && tokens.has(when),
+            Constraint::Equivalent(first, second) => {
+                (*first == name && tokens.has(second)) || (*second == name && tokens.has(first))
+            }
+            Constraint::Exclusive(..)
+            | Constraint::Requires(_)
+            | Constraint::NeedsPositional(..)
+            | Constraint::ForbidsPositional(..) => false,
+        })
+}
+
 /// `resize`：分区与文件系统一起扩缩；SIZE、`--end` 与 `--grow-to-end` 三选一。
 /// `--fs-only` 走文件系统形态：离线 `<TARGET>:N`，或挂载点在线 `<MOUNTPOINT> [BYTES]`。
 pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("resize")?;
     let tokens = command_tokens(args, "resize")?;
-    let fs_only = tokens.has("--fs-only");
-    let no_fs = tokens.has("--no-fs");
-    // 两者一起给出时用户意图自相矛盾：一个只动文件系统，一个又要求不动文件系统。
-    // 收下旗标再静默丢弃其中一个会让命令行与实际行为不一致，按用法错误拒绝。
-    if fs_only && no_fs {
-        return Err(UsageError::new(
-            "--fs-only and --no-fs are mutually exclusive",
-        ));
+    validate_constraints(command, &tokens)?;
+    if tokens.has("--fs-only") {
+        return parse_resize_fs_only(command, &tokens);
     }
-    if fs_only {
-        return parse_resize_fs_only(&tokens);
-    }
-    let dry_run = tokens.has("--dry-run");
-    confirm_gate(&tokens, "resize", dry_run)?;
-    if tokens.positionals.is_empty() || tokens.positionals.len() > 2 {
+    let variant = if tokens.has("--end") {
+        variant_with_flag(command, "--end")
+            .ok_or_else(|| UsageError::new("resize has no declared --end form"))?
+    } else if tokens.has("--grow-to-end") {
+        variant_with_flag(command, "--grow-to-end")
+            .ok_or_else(|| UsageError::new("resize has no declared --grow-to-end form"))?
+    } else {
+        command
+            .variants
+            .iter()
+            .find(|variant| variant.default)
+            .ok_or_else(|| UsageError::new("resize has no declared default form"))?
+    };
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
+    let count = tokens.positionals.len();
+    if count < variant.positionals.min || count > variant.positionals.max {
+        if tokens.has("--end") || tokens.has("--grow-to-end") {
+            return Err(UsageError::new(
+                "give either a SIZE or --end/--grow-to-end, not both",
+            ));
+        }
         return Err(UsageError::new(
             "resize needs <TARGET>[:N] <SIZE>, or <TARGET>:N --end LBA / --grow-to-end",
         ));
@@ -303,16 +485,17 @@ pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
     let end = tokens
         .value("--end")
         .map(|raw| {
-            raw.parse::<u64>()
-                .map_err(|_| UsageError::new(format!("`{raw}` is not an LBA")))
+            let (placeholder, min, _) = integer_domain(command, variant, "--end")?;
+            let value: u64 = raw
+                .parse()
+                .map_err(|_| UsageError::new(format!("`{raw}` is not an {placeholder}")))?;
+            if value < min {
+                return Err(UsageError::new(format!("`{raw}` is not an {placeholder}")));
+            }
+            Ok(value)
         })
         .transpose()?;
     let grow_to_end = tokens.has("--grow-to-end");
-    if end.is_some() && grow_to_end {
-        return Err(UsageError::new(
-            "--end and --grow-to-end are mutually exclusive",
-        ));
-    }
     if size.is_some() && (end.is_some() || grow_to_end) {
         return Err(UsageError::new(
             "give either a SIZE or --end/--grow-to-end, not both",
@@ -328,17 +511,14 @@ pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
             "`resize` --end and --grow-to-end need :N (the partition to resize)",
         ));
     }
-    let align = match alignment(&tokens)? {
+    let align = match alignment(command, variant, &tokens)? {
         Alignment::Mib => Some(1u64 << 20),
         Alignment::Default | Alignment::None => None,
     };
     let lv = tokens.value("--lv").map(str::to_owned);
-    let grow_lv = tokens.has("--grow-lv");
-    if lv.is_some() && !grow_lv {
-        return Err(UsageError::new(
-            "`--lv` only applies together with `--grow-lv`",
-        ));
-    }
+    let grow_lv = effective_has(command, &tokens, "--grow-lv");
+    let no_fs = effective_has(command, &tokens, "--no-fs");
+    let dry_run = tokens.has("--dry-run");
     let command = Command::Resize(ResizeRequest {
         partition,
         size,
@@ -346,10 +526,10 @@ pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
         grow_to_end,
         align,
         allow_move: tokens.has("--allow-move"),
-        chunk: chunk_bytes(&tokens)?,
+        chunk: chunk_bytes(command, variant, &tokens)?,
         grow_lv,
         lv,
-        no_fs: tokens.has("--no-fs"),
+        no_fs,
         fs_only: false,
         dry_run,
     });
@@ -360,16 +540,18 @@ pub(super) fn parse_resize(args: &[String]) -> Result<Request, UsageError> {
 }
 
 /// `resize --fs-only`：只动文件系统。离线形态 `<TARGET>:N`（长满分区），或
-/// 挂载点在线形态 `<MOUNTPOINT> [BYTES]`；两者都不接受分区几何旗标。
-fn parse_resize_fs_only(tokens: &Tokens) -> Result<Request, UsageError> {
-    confirm_gate(tokens, "resize", false)?;
-    for &(flag, _) in FS_ONLY_REJECTED {
-        if tokens.has(flag) {
-            return Err(UsageError::new(format!(
-                "`--fs-only` does not accept `{flag}`"
-            )));
-        }
-    }
+/// 挂载点在线形态 `<MOUNTPOINT> [BYTES]`；形态白名单取自命令声明。
+fn parse_resize_fs_only(
+    command: &'static declare::CommandDef,
+    tokens: &Tokens,
+) -> Result<Request, UsageError> {
+    let offline =
+        variant_matching_flag_and_target(command, "--fs-only", declare::TargetSuffix::Partition)
+            .ok_or_else(|| UsageError::new("resize has no declared offline --fs-only form"))?;
+    let online =
+        variant_matching_flag_and_target(command, "--fs-only", declare::TargetSuffix::Whole)
+            .ok_or_else(|| UsageError::new("resize has no declared online --fs-only form"))?;
+    confirm_gate(tokens, command, offline)?;
     if tokens.positionals.is_empty() || tokens.positionals.len() > 2 {
         return Err(UsageError::new(
             "resize --fs-only needs <TARGET>:N or <MOUNTPOINT> [BYTES]",
@@ -377,14 +559,17 @@ fn parse_resize_fs_only(tokens: &Tokens) -> Result<Request, UsageError> {
     }
     let target = target_spec(&tokens.positionals[0])?;
     let partition = target.partition;
-    if partition.is_none() && tokens.has("--sector-size") {
+    let variant = if partition.is_some() { offline } else { online };
+    validate_form_options(command, variant, tokens)?;
+    let count = tokens.positionals.len();
+    if count < variant.positionals.min || count > variant.positionals.max {
+        if partition.is_some() {
+            return Err(UsageError::new(
+                "a size only applies to the mountpoint form — offline --fs-only grows the filesystem into its partition",
+            ));
+        }
         return Err(UsageError::new(
-            "--sector-size only applies to image targets — a mountpoint form takes no sector size",
-        ));
-    }
-    if partition.is_some() && tokens.positionals.len() > 1 {
-        return Err(UsageError::new(
-            "a size only applies to the mountpoint form — offline --fs-only grows the filesystem into its partition",
+            "resize --fs-only needs <TARGET>:N or <MOUNTPOINT> [BYTES]",
         ));
     }
     let bytes = tokens
@@ -402,7 +587,7 @@ fn parse_resize_fs_only(tokens: &Tokens) -> Result<Request, UsageError> {
         chunk: None,
         grow_lv: false,
         lv: None,
-        no_fs: tokens.has("--no-fs"),
+        no_fs: false,
         fs_only: true,
         dry_run: false,
     });
@@ -447,23 +632,19 @@ fn parse_size_spec(raw: &str) -> Result<SizeSpec, UsageError> {
 }
 
 pub(super) fn parse_new(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("new")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "new")?;
-    confirm_gate(&tokens, "new", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "new")?;
     if target.partition.is_some() {
         return Err(UsageError::new(
             "new takes a whole target — drop the :N suffix",
         ));
     }
-    let table = match tokens.value("--table") {
-        None | Some("gpt") => TableFormat::Gpt,
-        Some("mbr") => TableFormat::Mbr,
-        Some(other) => {
-            return Err(UsageError::new(format!(
-                "bad value `{other}` for --table (gpt|mbr)"
-            )));
-        }
-    };
+    let table = table_format(&tokens, command, variant)?;
     let command = Command::New {
         table,
         overwrite: tokens.has("--overwrite-data"),
@@ -475,9 +656,13 @@ pub(super) fn parse_new(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_add(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("add")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "add")?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let dry_run = tokens.has("--dry-run");
-    confirm_gate(&tokens, "add", dry_run)?;
     if tokens.positionals.len() != 2 {
         return Err(UsageError::new("add needs <TARGET> <SIZE>"));
     }
@@ -488,20 +673,11 @@ pub(super) fn parse_add(args: &[String]) -> Result<Request, UsageError> {
         ));
     }
     let size = absolute_size(&tokens.positionals[1])?;
-    let align = match tokens.value("--align") {
-        None => Alignment::Default,
-        Some("mib") => Alignment::Mib,
-        Some("none") => Alignment::None,
-        Some(other) => {
-            return Err(UsageError::new(format!(
-                "bad value `{other}` for --align (mib|none)"
-            )));
-        }
-    };
-    let start = tokens.value("--start").map(parse_start).transpose()?;
+    let align = alignment(command, variant, &tokens)?;
+    let start = parse_start_option(command, variant, &tokens)?;
     let part_number = tokens
         .value("--part-number")
-        .map(parse_part_number)
+        .map(|raw| parse_part_number(command, variant, raw))
         .transpose()?;
     let type_guid = tokens
         .value("--type-guid")
@@ -524,8 +700,12 @@ pub(super) fn parse_add(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_delete(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("delete")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "delete")?;
-    confirm_gate(&tokens, "delete", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "delete")?;
     let Some(partition) = target.partition else {
         return Err(UsageError::new(
@@ -539,8 +719,10 @@ pub(super) fn parse_delete(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("set")?;
     let tokens = command_tokens(args, "set")?;
-    confirm_gate(&tokens, "set", false)?;
+    let first_variant = single_variant(command);
+    confirm_gate(&tokens, command, first_variant)?;
     if tokens.positionals.len() < 2 {
         return Err(UsageError::new(
             "set needs <TARGET>:N <PROPERTY> [VALUE] [on|off]",
@@ -556,6 +738,21 @@ pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
             tokens.positionals[1]
         )));
     };
+    let variant = command
+        .variants
+        .iter()
+        .find(|variant| {
+            variant.selects.iter().any(|selector| {
+                matches!(
+                    selector,
+                    declare::Selector::Positional { index, literal }
+                        if tokens.positionals.get(*index).map(String::as_str) == Some(*literal)
+                )
+            })
+        })
+        .unwrap_or(first_variant);
+    validate_form_options(command, variant, &tokens)?;
+    validate_constraints(command, &tokens)?;
     let extras = &tokens.positionals[2..];
     let (value, state) = match key {
         SetKey::Name | SetKey::Label | SetKey::Type => {
@@ -590,19 +787,6 @@ pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
         .value("--type-guid")
         .map(parse_type_selector)
         .transpose()?;
-    if type_guid.is_some() && key != SetKey::Flag {
-        return Err(UsageError::new(
-            "`--type-guid` applies to `add` and `set flag`; use `set type` to change only the type",
-        ));
-    }
-    if tokens.has("--random") && key != SetKey::Uuid {
-        return Err(UsageError::new("`--random` only applies to `set uuid`"));
-    }
-    if key == SetKey::Uuid && tokens.has("--random") && !value.is_empty() {
-        return Err(UsageError::new(
-            "`set uuid` takes a value or --random, not both",
-        ));
-    }
     let command = Command::Set(SetRequest {
         partition,
         key,
@@ -618,22 +802,26 @@ pub(super) fn parse_set(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_move(args: &[String]) -> Result<Request, UsageError> {
+    let command = command_def("move")?;
+    let variant = single_variant(command);
     let tokens = command_tokens(args, "move")?;
-    confirm_gate(&tokens, "move", false)?;
+    validate_constraints(command, &tokens)?;
+    confirm_gate(&tokens, command, variant)?;
+    validate_form_options(command, variant, &tokens)?;
     let target = one_target(&tokens, "move")?;
     let Some(partition) = target.partition else {
         return Err(UsageError::new(
             "`move` needs a partition: write <TARGET>:N",
         ));
     };
-    let Some(raw) = tokens.value("--start") else {
+    let Some(start) = parse_start_option(command, variant, &tokens)? else {
         return Err(UsageError::new("`move` needs --start <LBA|end|align>"));
     };
     let command = Command::Move(MoveRequest {
         partition,
-        start: parse_start(raw)?,
-        align: alignment(&tokens)?,
-        chunk: chunk_bytes(&tokens)?,
+        start,
+        align: alignment(command, variant, &tokens)?,
+        chunk: chunk_bytes(command, variant, &tokens)?,
     });
     Ok(Request::new(target, command)
         .with_sector_size(sector_size(&tokens)?)
@@ -642,22 +830,26 @@ pub(super) fn parse_move(args: &[String]) -> Result<Request, UsageError> {
 }
 
 pub(super) fn parse_copy(args: &[String]) -> Result<Request, UsageError> {
+    let command_def = command_def("copy")?;
+    let variant = single_variant(command_def);
     let tokens = command_tokens(args, "copy")?;
-    confirm_gate(&tokens, "copy", false)?;
+    validate_constraints(command_def, &tokens)?;
+    confirm_gate(&tokens, command_def, variant)?;
+    validate_form_options(command_def, variant, &tokens)?;
     let target = one_target(&tokens, "copy")?;
     let Some(partition) = target.partition else {
         return Err(UsageError::new(
             "`copy` needs a partition: write <TARGET>:N",
         ));
     };
-    let Some(raw) = tokens.value("--start") else {
+    let Some(start) = parse_start_option(command_def, variant, &tokens)? else {
         return Err(UsageError::new("`copy` needs --start <LBA|end>"));
     };
     let command = Command::Copy(CopyRequest {
         partition,
-        start: parse_start(raw)?,
-        align: alignment(&tokens)?,
-        chunk: chunk_bytes(&tokens)?,
+        start,
+        align: alignment(command_def, variant, &tokens)?,
+        chunk: chunk_bytes(command_def, variant, &tokens)?,
         name: tokens.value("--name").map(str::to_owned),
         keep_partuuid: tokens.has("--keep-partuuid"),
     });
@@ -667,51 +859,149 @@ pub(super) fn parse_copy(args: &[String]) -> Result<Request, UsageError> {
         .with_confirmation(true))
 }
 
-/// `--align` 的取值；未给出时按不对齐。
-fn alignment(tokens: &Tokens) -> Result<Alignment, UsageError> {
-    match tokens.value("--align") {
-        None => Ok(Alignment::Default),
-        Some("mib") => Ok(Alignment::Mib),
-        Some("none") => Ok(Alignment::None),
-        Some(other) => Err(UsageError::new(format!(
-            "bad value `{other}` for --align (mib|none)"
-        ))),
+/// `--table` 的取值；未给出时为 GPT。
+fn table_format(
+    tokens: &Tokens,
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+) -> Result<TableFormat, UsageError> {
+    let Some(raw) = tokens.value("--table") else {
+        return Ok(TableFormat::Gpt);
+    };
+    match option_domain(command, variant, "--table")? {
+        Domain::TableFormat => match raw {
+            "gpt" => Ok(TableFormat::Gpt),
+            "mbr" => Ok(TableFormat::Mbr),
+            other => Err(UsageError::new(format!(
+                "bad value `{other}` for --table (gpt|mbr)"
+            ))),
+        },
+        Domain::Switch
+        | Domain::Alignment
+        | Domain::Integer { .. }
+        | Domain::Start(_)
+        | Domain::Parsed(_) => Err(UsageError::new(
+            "option `--table` is not a declared table format domain",
+        )),
     }
 }
 
-/// `--chunk` 以 MiB 计，取值 1..=64；返回字节数。
-fn chunk_bytes(tokens: &Tokens) -> Result<Option<u64>, UsageError> {
+/// `--align` 的取值；未给出时按不对齐。
+fn alignment(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    tokens: &Tokens,
+) -> Result<Alignment, UsageError> {
+    let Some(raw) = tokens.value("--align") else {
+        return Ok(Alignment::Default);
+    };
+    match option_domain(command, variant, "--align")? {
+        Domain::Alignment => match raw {
+            "mib" => Ok(Alignment::Mib),
+            "none" => Ok(Alignment::None),
+            other => Err(UsageError::new(format!(
+                "bad value `{other}` for --align (mib|none)"
+            ))),
+        },
+        Domain::Switch
+        | Domain::TableFormat
+        | Domain::Integer { .. }
+        | Domain::Start(_)
+        | Domain::Parsed(_) => Err(UsageError::new(
+            "option `--align` is not a declared alignment domain",
+        )),
+    }
+}
+
+/// `--chunk` 以 MiB 计，范围取自声明；返回字节数。
+fn chunk_bytes(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    tokens: &Tokens,
+) -> Result<Option<u64>, UsageError> {
     let Some(raw) = tokens.value("--chunk") else {
         return Ok(None);
     };
+    let (placeholder, min, max) = integer_domain(command, variant, "--chunk")?;
     let mib: u64 = raw
         .parse()
-        .map_err(|_| UsageError::new(format!("`{raw}` is not a chunk size in MiB")))?;
-    if !(1..=64).contains(&mib) {
-        return Err(UsageError::new("--chunk must be in 1..=64 MiB"));
+        .map_err(|_| UsageError::new(format!("`{raw}` is not a chunk size in {placeholder}")))?;
+    let max = max.unwrap_or(u64::MAX);
+    if mib < min || mib > max {
+        return Err(UsageError::new(format!(
+            "--chunk must be in {min}..={max} {placeholder}"
+        )));
     }
     Ok(Some(mib << 20))
 }
 
-fn parse_start(raw: &str) -> Result<StartSpec, UsageError> {
+/// `--start`：十进制 LBA 或该形态取值域允许的字面量词。
+fn parse_start_option(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    tokens: &Tokens,
+) -> Result<Option<StartSpec>, UsageError> {
+    let Some(raw) = tokens.value("--start") else {
+        return Ok(None);
+    };
+    let domain = option_domain(command, variant, "--start")?;
+    let Domain::Start(words) = domain else {
+        return Err(UsageError::new("`--start` has no declared literal domain"));
+    };
+    if let Ok(lba) = raw.parse::<u64>() {
+        return Ok(Some(StartSpec::Lba(lba)));
+    }
     match raw {
-        "end" => Ok(StartSpec::End),
-        "align" => Ok(StartSpec::Align),
-        _ => raw
-            .parse::<u64>()
-            .map(StartSpec::Lba)
-            .map_err(|_| UsageError::new(format!("`{raw}` is not an LBA or end|align"))),
+        "end" if words.contains(&"end") => Ok(Some(StartSpec::End)),
+        "align" if words.contains(&"align") => Ok(Some(StartSpec::Align)),
+        "end" => Err(UsageError::new(format!(
+            "`--start end` is not valid for `{}` — give an LBA or omit `--start`",
+            command.name
+        ))),
+        "align" => {
+            let hint = if words.contains(&"end") {
+                "give a destination LBA or `end`"
+            } else {
+                "give an LBA"
+            };
+            Err(UsageError::new(format!(
+                "`--start align` is not valid for `{}` — {hint}",
+                command.name
+            )))
+        }
+        _ => {
+            let hint = if words.is_empty() {
+                format!("`{raw}` is not an LBA")
+            } else {
+                format!("`{raw}` is not an LBA or {}", words.join("|"))
+            };
+            Err(UsageError::new(hint))
+        }
     }
 }
 
-fn parse_part_number(raw: &str) -> Result<u32, UsageError> {
-    let number: u32 = raw
+fn parse_part_number(
+    command: &'static declare::CommandDef,
+    variant: &declare::Variant,
+    raw: &str,
+) -> Result<u32, UsageError> {
+    let (_, min, max) = integer_domain(command, variant, "--part-number")?;
+    let number: u64 = raw
         .parse()
         .map_err(|_| UsageError::new(format!("`{raw}` is not a partition number")))?;
-    if number == 0 {
-        return Err(UsageError::new("partition numbers start at 1"));
+    if number < min {
+        return Err(UsageError::new(if min == 1 {
+            "partition numbers start at 1".to_owned()
+        } else {
+            format!("partition numbers start at {min}")
+        }));
     }
-    Ok(number)
+    if number > max.unwrap_or(u64::MAX) {
+        return Err(UsageError::new(format!(
+            "`{raw}` is not a partition number"
+        )));
+    }
+    u32::try_from(number).map_err(|_| UsageError::new(format!("`{raw}` is not a partition number")))
 }
 
 fn parse_type_selector(raw: &str) -> Result<TypeSelector, UsageError> {
@@ -890,7 +1180,6 @@ struct Tokens {
 impl Tokens {
     fn scan(
         args: &[String],
-        command: &str,
         value_flags: &[&str],
         bool_flags: &[&str],
         hyphen_slots: &[usize],
@@ -939,7 +1228,7 @@ impl Tokens {
                             value
                         }
                     };
-                    if value.is_empty() && !option_allows_empty(command, &name) {
+                    if value.is_empty() && !option_allows_empty(&name) {
                         return Err(UsageError::new(format!(
                             "{name} requires a non-empty value"
                         )));
@@ -978,15 +1267,6 @@ impl Tokens {
             .find(|(option, _)| option == name)
             .map(|(_, value)| value.as_str())
     }
-}
-
-/// 空卷标表示无卷标；`add --name ""` 建立无名条目，`copy --name ""` 清除源名称。
-/// 其他取值选项没有已声明的空值语义。
-fn option_allows_empty(command: &str, name: &str) -> bool {
-    matches!(
-        (command, name),
-        ("mkfs", "--label") | ("add" | "copy", "--name")
-    )
 }
 
 fn push_option(
@@ -1087,14 +1367,53 @@ mod tests {
         assert_eq!(error.message, "unknown flag `-x`");
     }
 
+    fn sample_option_value(option: &str) -> Option<String> {
+        let definition = declare::option(option).expect("选项已声明");
+        match definition.domain {
+            Domain::Switch => None,
+            Domain::TableFormat => Some("gpt".to_owned()),
+            Domain::Alignment => Some("mib".to_owned()),
+            Domain::Integer { min, .. } => Some(min.to_string()),
+            Domain::Start(_) => Some("2048".to_owned()),
+            Domain::Parsed(placeholder) => Some(
+                match placeholder {
+                    "NAME" => "name",
+                    "S" => "value",
+                    "ROOT" => "/path/to/state",
+                    "N" => "512",
+                    "GUID|0xNN" => "0x83",
+                    _ => "value",
+                }
+                .to_owned(),
+            ),
+        }
+    }
+
     #[test]
-    fn fs_only_rejects_every_geometry_flag() {
-        // 拒绝循环里的每个旗标都要真的被拒绝，否则 `--fs-only` 会带着几何参数
-        // 静默走文件系统分支。
-        // 拒绝循环与解析器共用同一份旗标表：新增旗标只改表，测试不会漏抄。
-        for &(flag, value) in FS_ONLY_REJECTED {
+    fn fs_only_rejects_every_option_outside_its_declared_form() {
+        // 离线 --fs-only 形态的白名单来自声明：命令并集里每个不属于该形态的选项
+        // 都必须被它拒绝，不能带着几何或内容参数静默走文件系统分支。
+        let command = declare::find("resize").expect("resize 已声明");
+        let offline = command
+            .variants
+            .iter()
+            .find(|variant| {
+                variant.target == declare::TargetSuffix::Partition
+                    && variant
+                        .selects
+                        .iter()
+                        .any(|selector| matches!(selector, declare::Selector::Flag("--fs-only")))
+            })
+            .expect("离线 fs-only 形态已声明");
+        let mut rejected = 0usize;
+        for flag in command.options() {
+            if command.accepts_in(offline, flag) {
+                continue;
+            }
+            rejected += 1;
             let mut words = vec!["resize", "disk.img:1", "--fs-only", "--yes", flag];
-            if let Some(value) = value {
+            let value = sample_option_value(flag);
+            if let Some(value) = &value {
                 words.push(value);
             }
             let error = parse_words(&words)
@@ -1106,6 +1425,116 @@ mod tests {
                 error.message
             );
         }
+        assert!(rejected > 0, "拒绝样本不得为空");
+    }
+
+    #[test]
+    fn lv_implies_grow_lv_and_table_only_equals_no_fs() {
+        let request = parse_words(&[
+            "resize",
+            "disk.img:1",
+            "+1M",
+            "--lv",
+            "vg/data",
+            "--dry-run",
+        ])
+        .expect("--lv 自动蕴含 --grow-lv");
+        let Command::Resize(resize) = request.command() else {
+            panic!("expected resize");
+        };
+        assert!(resize.grow_lv, "--lv 必须启用 grow_lv");
+        assert_eq!(resize.lv.as_deref(), Some("vg/data"));
+        let request = parse_words(&[
+            "resize",
+            "disk.img:1",
+            "--grow-to-end",
+            "--table-only",
+            "--dry-run",
+        ])
+        .expect("--table-only 是 --no-fs 的等价别名");
+        let Command::Resize(resize) = request.command() else {
+            panic!("expected resize");
+        };
+        assert!(resize.no_fs, "--table-only 必须等价于 --no-fs");
+        assert!(!resize.fs_only);
+    }
+
+    #[test]
+    fn set_uuid_random_refuses_an_explicit_value_with_a_specific_message() {
+        let error = parse_words(&[
+            "set",
+            "disk.img:1",
+            "uuid",
+            "00000000-0000-0000-0000-000000000000",
+            "--random",
+            "--yes",
+        ])
+        .expect_err("--random 与显式 UUID 必须互斥");
+        assert_eq!(
+            error.message,
+            "`--random` cannot be combined with an explicit UUID value"
+        );
+        let request = parse_words(&["set", "disk.img:1", "uuid", "--random", "--yes"])
+            .expect("没有显式取值时 --random 合法");
+        let Command::Set(set) = request.command() else {
+            panic!("set 走到了别的命令");
+        };
+        assert!(set.random);
+        assert!(set.value.is_empty());
+
+        let error = parse_words(&["records", "list", "--root", "/state", "disk.img"])
+            .expect_err("--root 与目标必须互斥");
+        assert_eq!(error.message, "`--root` cannot be combined with a target");
+    }
+
+    #[test]
+    fn table_and_align_reject_unlisted_literals() {
+        for words in [
+            &["new", "disk.img", "--table", "sun", "--yes"][..],
+            &["add", "disk.img", "1M", "--align", "2mib", "--yes"][..],
+        ] {
+            let error = parse_words(words).expect_err("未声明的字面量必须在解析期拒绝");
+            assert!(
+                error.message.starts_with("bad value `"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn copy_align_and_add_end_or_align_are_parse_errors() {
+        for words in [
+            &["copy", "disk.img:1", "--start", "align", "--yes"][..],
+            &[
+                "add",
+                "disk.img",
+                "1M",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                "--start",
+                "end",
+                "--yes",
+            ][..],
+            &[
+                "add",
+                "disk.img",
+                "1M",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                "--start",
+                "align",
+                "--yes",
+            ][..],
+        ] {
+            assert!(
+                parse_words(words).is_err(),
+                "不支持的 --start 值必须在解析期拒绝：{words:?}"
+            );
+        }
+        assert!(parse_words(&["copy", "disk.img:1", "--start", "end", "--yes"]).is_ok());
+        assert!(parse_words(&["move", "disk.img:1", "--start", "align", "--yes"]).is_ok());
+        assert!(parse_words(&["add", "disk.img", "1M", "--start", "2048", "--yes"]).is_ok());
     }
 
     #[test]
@@ -1216,7 +1645,8 @@ mod tests {
                     command.name
                 );
             }
-            for option in declare::OPTIONS.iter().map(|(name, _)| *name) {
+            for definition in declare::OPTIONS {
+                let option = definition.name;
                 if declared.contains(&option) {
                     continue;
                 }

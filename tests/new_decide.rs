@@ -40,7 +40,11 @@ fn snapshot(prior: PriorState) -> NewSnapshot {
             path: PathBuf::from("memory"),
             bytes: TOTAL,
             kind: TargetKind::File,
-            sector_size: 512,
+            geometry: diskedit::app::observe::GeometryContext::fixed(
+                512,
+                diskedit::app::observe::SectorSource::ImageDefault,
+            )
+            .expect("测试扇区应合法"),
             identity: Some(identity()),
             is_partition_node: Some(false),
         },
@@ -125,6 +129,8 @@ fn a_matching_request_continues_the_pending_table_record() {
         relocation_chunk: None,
     }));
     snapshot.resume_segments = Some(recorded);
+    snapshot.record.file = Some(PathBuf::from("/state/images/pending/record"));
+    snapshot.record.bytes = Some(b"record".to_vec());
     assert!(
         matches!(decide(&snapshot, &request), Decision::Execute { .. }),
         "同一请求的待续跑记录应被继续"

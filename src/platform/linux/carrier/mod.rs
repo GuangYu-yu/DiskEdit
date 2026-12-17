@@ -3,6 +3,10 @@
 //! 宿主做不了的在线文件系统操作交给来宾；记录、锁与退出码仍留在宿主。来宾是同一
 //! 二进制的隐藏入口 `__worker`，不对用户开放。只有配置了 `DISKEDIT_VM_BUNDLE`
 //! 才存在载体，未配置时上层照常走本机路径。
+//!
+//! accepted-residual: D-GUEST-SCOPE
+//! 威胁模型：宿主信任受保护的 worker 与 bundle，并在事后回读核验计划内分段；
+//! 来宾持有整盘块设备描述符，恶意或被控 guest 的越界写不能由宿主侧约束。
 
 pub mod manifest;
 pub mod protocol;
@@ -10,7 +14,11 @@ pub mod qemu;
 pub mod session;
 pub mod worker;
 
+use std::collections::HashSet;
 use std::os::fd::RawFd;
+use std::sync::{Mutex, OnceLock};
+
+use diskedit_core::fingerprint::Fingerprint;
 
 use crate::platform::{
     Carrier, DiskWriteRequest, OnlineReport, OnlineRequest, PlatformError, PlatformResult,
@@ -36,8 +44,44 @@ struct VmCarrier {
     bundle: manifest::Bundle,
 }
 
+/// 进程内所有载体实例共用的目标互斥集合：同一实际目标不能由两个会话同时
+/// 进入 QEMU。这是进程内门，不提供跨进程文件锁。
+type CarrierTargetKey = (u8, [u8; 32]);
+static ACTIVE_TARGETS: OnceLock<Mutex<HashSet<CarrierTargetKey>>> = OnceLock::new();
+
+struct CarrierGate {
+    key: CarrierTargetKey,
+}
+
+impl Drop for CarrierGate {
+    fn drop(&mut self) {
+        if let Some(active) = ACTIVE_TARGETS.get()
+            && let Ok(mut active) = active.lock()
+        {
+            active.remove(&self.key);
+        }
+    }
+}
+
+/// 进入载体前按计划绑定的目标身份占位；占位失败说明另一载体实例或会话正在
+/// 操作同一目标，直接拒绝而不是并行启动两台来宾。
+fn acquire_carrier_slot(identity: Fingerprint) -> PlatformResult<CarrierGate> {
+    let key = (identity.source_flags(), identity.bytes());
+    let active = ACTIVE_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut active = active
+        .lock()
+        .map_err(|_| PlatformError::parse("the carrier target gate lock is poisoned"))?;
+    if !active.insert(key) {
+        return Err(PlatformError::not_applicable(
+            "another carrier request is already in progress for this target",
+        ));
+    }
+    Ok(CarrierGate { key })
+}
+
 impl Carrier for VmCarrier {
     fn online_grow(&self, request: &OnlineRequest) -> PlatformResult<OnlineReport> {
+        let _request = acquire_carrier_slot(request.planned_identity)?;
         let disk = session::Disk::open_verified(
             &request.disk,
             request.planned_identity,
@@ -60,6 +104,7 @@ impl Carrier for VmCarrier {
     }
 
     fn write_disk(&self, request: &DiskWriteRequest) -> PlatformResult<()> {
+        let _request = acquire_carrier_slot(request.planned_identity())?;
         let disk = session::Disk::open_verified(
             request.disk(),
             request.planned_identity(),
@@ -106,4 +151,23 @@ fn carrier_token() -> String {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u64(seed ^ u64::from(std::process::id()));
     format!("{seed:016x}{:016x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_carrier_slots_for_the_same_target_are_refused_across_instances() {
+        let identity = Fingerprint::strong([0x71; 32]);
+        let other = Fingerprint::strong([0x72; 32]);
+        let first = acquire_carrier_slot(identity).expect("首个占位应成功");
+        let error = acquire_carrier_slot(identity)
+            .err()
+            .expect("同一目标的第二个载体实例必须拒绝");
+        assert!(error.to_string().contains("already in progress"), "{error}");
+        assert!(acquire_carrier_slot(other).is_ok(), "不同目标仍可各自占位");
+        drop(first);
+        acquire_carrier_slot(identity).expect("释放后同一目标可再次占位");
+    }
 }

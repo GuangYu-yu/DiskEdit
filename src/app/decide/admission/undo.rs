@@ -17,7 +17,7 @@ use crate::app::observe::{
 use crate::platform::Occupancy;
 
 use super::super::plan::step::{Step, StepKind};
-use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, Refusal};
+use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, RecordBinding, Refusal};
 use super::usage::{UsageBlock, admit_partition_usage, admit_whole_occupancy};
 
 /// 判定 `undo` 的一次调用。
@@ -93,22 +93,26 @@ pub(crate) fn rollback_entry(
     );
     rollback(
         plan,
+        bytes,
         mode,
         identity,
-        &path,
-        snapshot.target.bytes,
-        command,
         RecoveryUsage {
             occupancy: &snapshot.occupancy,
             partitions: &snapshot.partition_usage,
+            path: &path,
+            target_bytes: snapshot.target.bytes,
+            command,
         },
     )
 }
 
-/// 恢复回写前的占用现场：整目标与逐分区事实。
+/// 恢复回写前的占用现场与记录展示信息。
 struct RecoveryUsage<'a> {
     occupancy: &'a Occupancy,
     partitions: &'a Probe<Vec<PartitionUsageFacts>>,
+    path: &'a str,
+    target_bytes: u64,
+    command: &'a str,
 }
 
 /// 记录文件路径的展示值；缺文件时退回目标名。
@@ -124,16 +128,17 @@ pub(crate) fn record_path(snapshot: &RecoverSnapshot) -> String {
 /// 已经提交的记录只清理；有原像的按记录回写。
 fn rollback(
     disposition: Disposition,
+    bytes: &[u8],
     mode: RecoverMode,
     identity: Fingerprint,
-    path: &str,
-    target_bytes: u64,
-    command: &str,
     usage: RecoveryUsage<'_>,
 ) -> Decision {
     let RecoveryUsage {
         occupancy,
         partitions: partition_usage,
+        path,
+        target_bytes,
+        command,
     } = usage;
     match disposition {
         Disposition::Absent => Decision::Refuse(Refusal::RecoveryRefused {
@@ -142,6 +147,7 @@ fn rollback(
         Disposition::Discard { .. } => external_cleanup(
             mode,
             identity,
+            RecordBinding::for_record(identity, bytes),
             "the recorded operation had already committed — the recovery record was removed",
         ),
         Disposition::Foreign { magic } => Decision::Refuse(Refusal::RecoveryRefused {
@@ -238,11 +244,20 @@ fn rollback(
                     partition: None,
                     extra_partitions: partitions,
                 },
+                RecordBinding::for_record(identity, bytes),
             ) {
                 Ok(plan) => Decision::Execute {
                     plan,
-                    note: "rolled back the recorded write and removed the recovery record"
-                        .to_owned(),
+                    note: match mode {
+                        RecoverMode::ReplayTableOnly => {
+                            "replayed the recorded table write forward and removed the recovery record"
+                                .to_owned()
+                        }
+                        RecoverMode::Undo | RecoverMode::Release { .. } => {
+                            "rolled back the recorded write and removed the recovery record"
+                                .to_owned()
+                        }
+                    },
                 },
                 Err(refusal) => Decision::Refuse(refusal),
             }
@@ -250,13 +265,18 @@ fn rollback(
     }
 }
 
-fn external_cleanup(mode: RecoverMode, identity: Fingerprint, note: &str) -> Decision {
+fn external_cleanup(
+    mode: RecoverMode,
+    identity: Fingerprint,
+    binding: RecordBinding,
+    note: &str,
+) -> Decision {
     let step = Step::new(StepKind::RecoverRecords { mode }, Vec::new());
     let strong = match super::super::write_identity(identity) {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    match Plan::external(vec![step], strong) {
+    match Plan::recover_external(vec![step], strong, binding) {
         Ok(plan) => Decision::Execute {
             plan,
             note: note.to_owned(),
@@ -279,15 +299,12 @@ fn data_may_have_moved(frames: &[Frame]) -> bool {
 fn collect_regions(frames: &[Frame]) -> Result<Vec<Region>, Refusal> {
     let mut regions = Vec::new();
     for frame in frames.iter().filter(|frame| frame.is_restorable_preimage()) {
+        frame
+            .verify_regions()
+            .map_err(|error| Refusal::RecoveryRefused {
+                why: format!("the recorded preimage is not replayable: {error}"),
+            })?;
         for preimage in &frame.regions {
-            if preimage.data.is_empty() {
-                continue;
-            }
-            preimage
-                .verify()
-                .map_err(|error| Refusal::RecoveryRefused {
-                    why: format!("the recorded preimage is not replayable: {error}"),
-                })?;
             let region = Region::sized(preimage.offset, preimage.len).map_err(|_| {
                 Refusal::RecoveryRefused {
                     why: "the recorded preimage region is inverted or out of range".to_owned(),
@@ -319,7 +336,11 @@ mod tests {
                 path: "disk.img".into(),
                 bytes: MIB,
                 kind: TargetKind::File,
-                sector_size: 512,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .expect("测试扇区应合法"),
                 identity: Some(TARGET),
                 is_partition_node: Some(false),
             },
@@ -427,6 +448,7 @@ mod tests {
             number: 1,
             mount,
             swap_active: Probe::Known(false),
+            occupancy: Probe::Known(crate::platform::Occupancy::Idle),
         }
     }
 

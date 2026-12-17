@@ -390,21 +390,23 @@ impl ProgramKind {
             | Self::MkfsXfs
             | Self::MkfsBtrfs
             | Self::MkfsF2fs
-            | Self::Mkswap => Determinism::Nondeterministic,
+            | Self::Mkswap
+            // 这些工具的身份写入口含随机生成形式（tune2fs -U random、xfs_admin -U generate、
+            // btrfstune -u、ntfslabel --new-serial），同参重跑不保证得到相同字节。
+            | Self::Tune2fs
+            | Self::XfsAdmin
+            | Self::Btrfstune
+            | Self::Ntfslabel => Determinism::Nondeterministic,
             Self::E2fsck
             | Self::Resize2fs
             | Self::Dumpe2fs
-            | Self::Tune2fs
             | Self::Ntfsresize
             | Self::Ntfsfix
-            | Self::Ntfslabel
             | Self::FsckF2fs
             | Self::ResizeF2fs
             | Self::XfsGrowfs
             | Self::XfsRepair
-            | Self::XfsAdmin
             | Self::Btrfs
-            | Self::Btrfstune
             | Self::Fatresize
             | Self::Fatlabel
             | Self::FsckVfat
@@ -496,5 +498,21 @@ mod tests {
         assert_eq!(Program::Mount.access(), Access::WritesExternalState);
         assert_eq!(Program::Mke2fs.determinism(), Determinism::Nondeterministic);
         assert_eq!(Program::Resize2fs.determinism(), Determinism::Deterministic);
+    }
+
+    #[test]
+    fn programs_that_can_generate_random_identities_are_not_deterministic() {
+        for program in [
+            Program::Tune2fs,
+            Program::XfsAdmin,
+            Program::Btrfstune,
+            Program::Ntfslabel,
+        ] {
+            assert_eq!(
+                program.determinism(),
+                Determinism::Nondeterministic,
+                "{program:?} has invocations that generate a random identity"
+            );
+        }
     }
 }
