@@ -968,19 +968,18 @@ fn new_gpt_overwrite_data_still_refuses_hybrid_and_damaged_mbrs() {
 }
 
 #[test]
-fn layout_refuses_an_mbr_whose_sector_geometry_is_ambiguous() {
-    let scene = custom_scene("ambiguous-4k-mbr", |image| {
+fn default_image_mbr_uses_the_512_byte_layout_and_explicit_4096_overrides() {
+    let scene = custom_scene("mbr-default-and-explicit-4k", |image| {
         let bytes = build_mbr_sector_image(2048, 4096, 34, 100);
-        std::fs::write(image, bytes).expect("4K MBR 镜像可写");
+        std::fs::write(image, bytes).expect("MBR 镜像可写");
     });
     let before = std::fs::read(&scene.image).expect("镜像可读");
     let (code, stdout, stderr) = run(&["layout", &scene.image, "--json"], &scene.state);
-    assert_eq!(code, 3, "候选扇区下几何不唯一的 MBR 必须拒绝：{stderr}");
-    assert!(stdout.is_empty(), "拒绝时不得输出部分 JSON：{stdout}");
-    assert!(
-        stderr.contains("--sector-size"),
-        "拒绝应要求显式 --sector-size 或人工检查：{stderr}"
-    );
+    assert_eq!(code, 0, "镜像默认扇区应照常读出 MBR：{stderr}");
+    assert!(stdout.contains("\"sector_size\":512"), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("完整 JSON");
+    assert_eq!(report["partitions"][0]["first_lba"], 34);
+    assert_eq!(report["partitions"][0]["size_bytes"], 100 * 512);
     assert_eq!(std::fs::read(&scene.image).expect("镜像可读"), before);
 }
 
@@ -1001,13 +1000,10 @@ fn layout_reads_a_4k_mbr_with_the_explicit_sector_size() {
     assert_eq!(report["partitions"][0]["size_bytes"], 100 * 4096);
 
     let selector = format!("{}:1", scene.image);
-    let (code, _stdout, stderr) = run(&["check", &selector], &scene.state);
-    assert_eq!(code, 3, "无显式扇区的歧义 MBR 必须拒绝：{stderr}");
-    assert!(stderr.contains("--sector-size"), "{stderr}");
     let (code, stdout, stderr) = run(&["check", &selector, "--sector-size", "4096"], &scene.state);
     assert_eq!(
         code, 6,
-        "显式 4096 下几何已确定，检查只按未识别内容拒绝（退出码 6），不再报扇区歧义：stdout={stdout} stderr={stderr}"
+        "显式 4096 下几何已确定，检查只按未识别内容拒绝（退出码 6）：stdout={stdout} stderr={stderr}"
     );
     assert!(
         stderr.contains("check on unknown is not supported")

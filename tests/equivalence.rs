@@ -651,7 +651,31 @@ const DRIFTS: &[Drift] = &[
         baseline: 0,
         candidate: 3,
     },
+    Drift {
+        scenario: "layout with a 4096 sector size",
+        baseline: 0,
+        candidate: 3,
+    },
+    Drift {
+        scenario: "check on a directory",
+        baseline: 3,
+        candidate: 4,
+    },
 ];
+
+/// 只读布局 JSON 对照里已登记的退出码偏差：显式 `--sector-size` 是不可覆盖的
+/// 权威扇区；旧基线忽略镜像的显式扇区而按 512 继续，现行实现按显式几何拒绝。
+const LAYOUT_JSON_DRIFTS: &[(&[&str], i32, i32)] = &[(
+    &[
+        "layout",
+        "target/fixtures/s1/gpt.img",
+        "--sector-size",
+        "4096",
+        "--json",
+    ],
+    0,
+    3,
+)];
 
 /// 偏差上限：超过就说明对照正在失去约束力，必须重新审视而不是继续登记。
 const DRIFT_LIMIT: usize = 4;
@@ -785,6 +809,22 @@ fn both_binaries_agree_on_layout_json_fields() {
         };
         let base = capture_owned(&baseline, &reference);
         let cand = capture(&candidate, argv);
+        if let Some((_, expected_base, expected_candidate)) = LAYOUT_JSON_DRIFTS
+            .iter()
+            .find(|(drift, _, _)| *drift == *argv)
+        {
+            assert_eq!(
+                base.status.code(),
+                Some(*expected_base),
+                "{argv:?} 的基线退出码偏离登记值"
+            );
+            assert_eq!(
+                cand.status.code(),
+                Some(*expected_candidate),
+                "{argv:?} 的候选退出码偏离登记值"
+            );
+            continue;
+        }
         assert_eq!(
             cand.status.code(),
             base.status.code(),

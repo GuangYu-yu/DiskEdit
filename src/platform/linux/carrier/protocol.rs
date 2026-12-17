@@ -197,7 +197,13 @@ fn parse_frame(line: Vec<u8>) -> PlatformResult<Value> {
             "a carrier frame is truncated: no trailing newline",
         ));
     }
-    let text = String::from_utf8(line[..line.len() - 1].to_vec())
+    let mut content = &line[..line.len() - 1];
+    // 串口 tty 的 ONLCR 会把来宾写出的 `\n` 变成 `\r\n`；只剥掉行尾这一个
+    // 终止符 `\r`，内容中任何其它 `\r`/`\n` 仍按嵌入换行拒绝。
+    if content.last() == Some(&b'\r') {
+        content = &content[..content.len() - 1];
+    }
+    let text = String::from_utf8(content.to_vec())
         .map_err(|_| PlatformError::parse("a carrier frame is not valid UTF-8"))?;
     if text.contains(['\n', '\r']) {
         return Err(PlatformError::parse(
@@ -643,6 +649,17 @@ mod tests {
             decode_result(&frame, 3, "sid").is_ok(),
             "单侧 null 由上层拒绝"
         );
+    }
+
+    #[test]
+    fn a_tty_crlf_terminator_is_accepted_but_an_embedded_cr_is_rejected() {
+        let mut stream = std::io::Cursor::new(b"{\"v\":1,\"type\":\"ready\"}\r\n".to_vec());
+        let frame = read_frame(&mut stream).expect("串口 ONLCR 产生的 CRLF 行尾应接受");
+        assert_eq!(frame["type"], "ready");
+
+        let mut stream = std::io::Cursor::new(b"{\"v\":1,\"type\":\"ready\"\r}\n".to_vec());
+        let error = read_frame(&mut stream).expect_err("内容中的裸 CR 必须拒绝");
+        assert!(error.to_string().contains("embedded line break"), "{error}");
     }
 
     #[test]
