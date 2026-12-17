@@ -656,11 +656,6 @@ const DRIFTS: &[Drift] = &[
         baseline: 0,
         candidate: 3,
     },
-    Drift {
-        scenario: "check on a directory",
-        baseline: 3,
-        candidate: 4,
-    },
 ];
 
 /// 只读布局 JSON 对照里已登记的退出码偏差：显式 `--sector-size` 是不可覆盖的
@@ -1042,6 +1037,19 @@ fn both_binaries_agree_on_every_scenario() {
                     actual, drift.candidate,
                     "{} 的候选退出码偏离登记值：有意偏差变成了别的行为",
                     scenario.name
+                );
+            }
+            None if scenario.name == "check on a directory" => {
+                // 旧基线在不同宿主文件系统上打开目录得到不同错误（tmpfs 按无表拒绝 3，
+                // ext4/9p 报 EISDIR 4）；现行实现固定按环境失败关闭为 4。这里钉住候选，
+                // 基线只接受这两种实际观测到的结果，不登记为固定漂移。
+                assert_eq!(
+                    actual, 4,
+                    "check on a directory 的候选退出码必须稳定为环境失败 4"
+                );
+                assert!(
+                    matches!(expected, 3 | 4),
+                    "check on a directory 的基线退出码只观测到 3 或 4，实际 {expected}"
                 );
             }
             None => assert_eq!(

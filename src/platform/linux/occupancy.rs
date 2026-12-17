@@ -437,15 +437,28 @@ fn loop_backing_identity(name: &str) -> io::Result<LoopBacking> {
     }
 }
 
+/// 内核 loop 属性里的 `backing_file` 为空时，该 loop 设备没有绑定任何文件。
+/// 这是 sysfs 的内核属性，不是可被替换的路径文本；只用于节点不可打开时的未绑定判定。
+fn loop_sysfs_reports_unbound(sysfs: &std::path::Path, name: &str) -> io::Result<bool> {
+    let backing = std::fs::read_to_string(
+        sysfs
+            .join("block")
+            .join(name)
+            .join("loop")
+            .join("backing_file"),
+    )?;
+    Ok(backing.trim().is_empty())
+}
+
 /// 镜像的占用判定：活动 swap、任何 loop 绑定、任何多设备 btrfs 成员都算占用。
 ///
 /// `allow_dm` 时只为 DM 栈持有的 loop 不计入。
 /// `/proc/swaps` 只列出本进程可见命名空间；其他命名空间里不可见的文件 swap
 /// 不在此来源的覆盖范围内，不能据此声称所有命名空间都已排除。
 ///
-/// loop 节点自身打开失败时没有可证明的活动映射身份：sysfs 的 `backing_file`
-/// 只是可替换的路径文本，不能证明当前路径解析出的文件就是 loop 持有的对象；
-/// 读不到节点身份一律 `Unknown`，不按路径回退成空闲。
+/// loop 节点自身打开失败时没有可证明的活动映射身份：若内核 sysfs 的
+/// `backing_file` 明确为空，则内核直接证明该 loop 未绑定，可跳过；非空或不可读
+/// 一律 `Unknown`，不按路径解析回退成空闲。
 #[cfg(test)]
 fn image_occupancy_with(
     sysfs: &std::path::Path,
@@ -538,6 +551,12 @@ fn image_occupancy_source(
         let backing_identity = match read_loop_identity(&name) {
             Ok(identity) => identity,
             Err(error) => {
+                // 节点不可打开（如非 root 无权打开 /dev/loopN）时，内核 sysfs 的
+                // `backing_file` 为空才是“该 loop 未绑定”的直接事实；非空或不可读
+                // 都无法证明该 loop 与目标无关，仍按未知关闭。路径文本本身不参与身份比较。
+                if matches!(loop_sysfs_reports_unbound(sysfs, &name), Ok(true)) {
+                    continue;
+                }
                 return Ok(Occupancy::Unknown {
                     why: format!(
                         "cannot read the backing identity of loop {name}: {error}; \
@@ -1607,11 +1626,8 @@ mod tests {
         );
         std::fs::write(loop_node.join("loop/backing_file"), b"\n").expect("空 backing_file 可写");
         assert!(
-            matches!(
-                probe(io::ErrorKind::PermissionDenied),
-                Occupancy::Unknown { .. }
-            ),
-            "空 backing_file 也不能提供绑定身份"
+            matches!(probe(io::ErrorKind::PermissionDenied), Occupancy::Idle),
+            "内核 sysfs 明确显示未绑定时，无权限打开节点不应让无关目标被阻断"
         );
         std::fs::write(
             loop_node.join("loop/backing_file"),
@@ -1623,7 +1639,7 @@ mod tests {
                 probe(io::ErrorKind::PermissionDenied),
                 Occupancy::Unknown { .. }
             ),
-            "backing path 只是可替换路径，不能代替已打开节点的映射身份"
+            "非空 backing path 只是可替换路径，不能代替已打开节点的映射身份"
         );
 
         let unbound = image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {

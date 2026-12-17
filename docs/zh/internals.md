@@ -166,7 +166,7 @@ NTFS 卷把卷起点写在引导扇区偏移 `0x1C` 的 `HiddenSectors`。平移
 
 swap 没有原地 resize：写表之后按新尺寸重建分区上的 swap 签名，并保留原 UUID 与卷标，使 `fstab` 与 `resume` 的引用继续有效；重建后会回读首部，UUID/卷标缺失或改变按写后错误处理。旧 swap 首部读不出来，或其卷标无法安全保留时，本次运行在写表之前停止。
 
-loop 节点可能陈旧：占用判定优先用 `LOOP_GET_STATUS64` 返回的 `(lo_device, lo_inode)` 与目标的 `(st_dev, st_ino)` 比对；无法打开节点时给出 `Unknown`，可替换的 `backing_file` 路径不作为身份。挂载判定按内核设备号核对分区，不信任 `/dev/loopN` 的名字。
+loop 节点可能陈旧：占用判定优先用 `LOOP_GET_STATUS64` 返回的 `(lo_device, lo_inode)` 与目标的 `(st_dev, st_ino)` 比对；无法打开节点时给出 `Unknown`，除非内核 sysfs 的 `loop/backing_file` 可读且为空，这直接证明该 loop 未绑定；非空的 backing 路径不作为身份。挂载判定按内核设备号核对分区，不信任 `/dev/loopN` 的名字。
 
 `set label` 与 `set uuid` 写入由写后回读确认：同族登记的回读命令经同一条受控工具通道运行，读出的卷标必须与请求值逐字相等（不靠 trim 掩盖空白差异）；UUID 在显式给出时要求相等，生成时要求与写前值不同。卷标在 `mkfs` 与属性写入的首笔擦除前校验：首尾空白、控制字符、前导短横线与工具选项注入都被拒绝；f2fs 卷标限 512 字节（本机安装的 mkfs.f2fs 1.16.0 实测接受 512 字节、拒绝 513 字节，手册页未写该上限）。没有登记回读出口的内容在动任何目标字节之前拒绝；回读退出非零、解析不出取值或与请求不一致时，作为待人工处理的未完成交易报告，不宣布成功。
 
@@ -182,7 +182,7 @@ loop 节点可能陈旧：占用判定优先用 `LOOP_GET_STATUS64` 返回的 `(
 |---|---|
 | 已覆盖的测试层 | loop 身份比较与 UAPI 布局、硬链接和改名后的文件身份、注入的 `ENXIO`/ioctl 错误、rdev 到 sysfs 节点的解析、holders 完整性与结构化 DM-only 类别、procfs 解析、已退出进程、默认 hidepid=0、数字 `0/1/2/4` 与 `off/noaccess/invisible/ptraceable` 别名、egid/Groups 授权组、`CAP_SYS_PTRACE` 位与无权限 root 的临时 proc 根策略测试、普通 `holders`/`device`/`queue` 目录跳过、proc 在册项的 `partition` 或 `dev` 消失、proc 已摘除而双属性均消失的同 inode 残影、`read_dir` 漏报时 proc 与 sysfs 对账、盘名精确归属、并发摘除复查、非法 `dev`、补充候选消失/同名替换、已定位整盘无 `partition`，以及内核枚举/表外分区几何消失转为占用 Unknown 和拒绝写入。这些是单元、内存替身与临时普通文件/目录测试，不是真实 loop、挂载、hidepid 或 LVM 运行证据。 |
 | 未做运行时验证 | 真实 loop 的 ioctl、backing 改名或删除、真实块设备节点替换、`device_del` 删除 `partition` 属性与目录的先后竞态、其他挂载命名空间、活动 swap、`hidepid`、非 root 用户的 loop 节点权限、完整 LVM 链、真实挂载镜像上的写拒绝，以及上表以外的发行版与内核版本；容器内独立 PID 命名空间下 loop 枚举的完整性；**镜像内 PV 被另一个 loop 映射且 VG 有活动 LV 时完整的 `--grow-lv` 收尾链**（见上一节：LVM 的重复 PV 规则使针对临时映射的 `pvresize` 成为空操作，工具报告退出码 5 而不宣称成功）；`undo`/`replay` 仅在记录需要回写时按占用拒绝、`release` 不判占用的真实挂载场景。 |
-| 设计限制 | 占用闸门是写入前的时点判定，不阻止检查之后创建的外部 loop / swap / 挂载；镜像侧枚举只覆盖本进程可见的 loop 节点。节点因缺少权限（`root:disk`）或不存在而无法打开时无法证明绑定身份，给出 `Unknown`；可替换的 `backing_file` 路径不作为身份。`ENXIO` 表示未绑定，其他 ioctl 错误与无法确认身份的情形不按空闲处理；失败即拒绝同样适用于无关 loop 的探测失败；缺失的记录项（`None`）不参与比较。Windows 记录操作对锁、读、写、删与改名拒绝重解析点位置，枚举时跳过重解析点目录；父目录路径中的重解析组件不逐级解析 |
+| 设计限制 | 占用闸门是写入前的时点判定，不阻止检查之后创建的外部 loop / swap / 挂载；镜像侧枚举只覆盖本进程可见的 loop 节点。节点因缺少权限（`root:disk`）或不存在而无法打开时无法证明绑定身份，给出 `Unknown`，除非内核 sysfs 的 `loop/backing_file` 可读且为空（内核直接证明未绑定）；非空的 `backing_file` 路径不作为身份。`ENXIO` 表示未绑定，其他 ioctl 错误与无法确认身份的情形不按空闲处理；失败即拒绝同样适用于无关 loop 的探测失败；缺失的记录项（`None`）不参与比较。Windows 记录操作对锁、读、写、删与改名拒绝重解析点位置，枚举时跳过重解析点目录；父目录路径中的重解析组件不逐级解析 |
 
 ## 选项
 
