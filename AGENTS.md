@@ -36,6 +36,8 @@ The design principles behind most of the code are in [docs/policy.md](docs/polic
   invalid shape unconstructable. Do not leave one patched call site and a second old path.
   Before adding behaviour, identify which module, invariant, or contract owns it; if none
   does, stop and resolve that first rather than adding code and assigning ownership later.
+  Before starting work on a goal, name the check that fails now, the gate that will hold
+  it green, and the path that will be replaced or deleted.
 - **Remove what is replaced.** Do not keep dead branches, superseded implementations,
   compatibility shims, or unused fields as leftovers. A replaced path is deleted, and its
   callers, tests, declarations, and docs move to the single surviving path. Add no
@@ -118,7 +120,8 @@ call site.
 - Known limitations and reporting contracts are stated as current facts, not as items in a
   review ledger. Keep the matching markers on the implementation side and in both language
   docs (`accepted-residual: <ID>`, `report-contract: <ID>`), as checked by
-  `tests/declarations.rs`.
+  `tests/declarations.rs`. An accepted residual also states why it is accepted and what
+  would reopen it.
 - Decision records state the choice, scope, and reason; implementation details and line
   references belong in code and tests, not copied into decision prose. Do not create
   checklists, tables, or status ledgers that no test, generator, or consumer reads; a
@@ -186,6 +189,12 @@ remove a shared state directory or unknown process.
   or mutation that reintroduces the forbidden shape, observe red on the broken tree and
   green after restoring it. Scanning gates must derive their scope from directory traversal
   and assert a hit floor so a renamed path or dead check cannot silently match zero items.
+  A standing gate is recorded in the versioned tree with its command, its minimum passing
+  count, and the negative case it rejects; raising the count is routine, lowering it is a
+  decision that must be stated.
+- A wrapper around a check must forward the real exit status and report a countable number
+  of passed cases; an announcement of success, or a status taken from the last stage of a
+  pipeline, is not evidence.
 - Use the shared constructors in `tests/support/` for child processes, isolated
   directories, and environment setup instead of ad-hoc process or temporary-path code.
 - For fixes involving writes, recovery, or table editing, add a regression test that fails
@@ -206,6 +215,8 @@ remove a shared state directory or unknown process.
   opening surrounding source only to verify context. Each finding needs a concrete code
   location, trigger, observable impact, and its strongest counterexample; vague style
   preferences do not block a change.
+- State whether a review was self-review or independent; that label is a declaration, not
+  something a tool or gate verifies.
 - Fix substantive findings and re-review the resulting diff until the reviewer has no
   unresolved correctness, data-safety, root-cause, or clean-documentation concerns. Record
   reasoned refusals with evidence rather than looping on disagreement. If an issue remains
@@ -218,6 +229,9 @@ remove a shared state directory or unknown process.
 - Keep evidence and handoffs honest and tied to one tree state: identify the revision and
   command, distinguish "actually executed here" from "static reading" and "not verified in
   this environment", and draw untested boundaries explicitly (real block devices, QEMU
-  guests, power loss, other operating systems). Never upgrade a static conclusion to a
-  reproduction, and never describe an unrun, skipped, or filtered check as passing.
+  guests, power loss, other operating systems). Any new commit, including an empty or
+  record-only one, makes earlier evidence stale until the check is rerun against the
+  current tree. Never upgrade a static conclusion to a reproduction, never describe an
+  unrun, skipped, or filtered check as passing, and state the exact scope that passed:
+  unqualified "passing" is reserved for the full claimed scope.
 - Keep scratch review notes and logs out of the versioned tree.
