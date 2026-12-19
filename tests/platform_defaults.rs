@@ -306,6 +306,7 @@ fn platform_stub_sources_have_no_success_or_idle_defaults() {
             "fn content_occupancy_at(",
             "fn verify_online_mount_device(",
             "fn mount_facts(",
+            "fn device_mount_point(",
             "fn partition_mount(",
             "fn swap_active(",
             "fn resize_partition_live(",

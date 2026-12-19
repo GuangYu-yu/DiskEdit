@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, mkfs_invocation, path_operand};
+use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, catalog, mkfs_invocation, path_operand};
 use diskedit_core::region::Region;
 
 use super::failure;
@@ -14,6 +14,7 @@ use super::transaction::RecordSession;
 use super::{ExecError, Outcome, WriteChannel};
 use crate::app::decide::{ConfirmedPlan, PropertyValue, StepKind};
 use crate::app::observe::ContentProperty;
+use crate::app::readback::{self, ReadbackError};
 use crate::app::recovery::FS_INTENT;
 use crate::platform::{LoopBinding, MountControl, Platform, TargetHandle, TargetIo, TargetKind};
 
@@ -50,6 +51,7 @@ use wipe::wipe as wipe_bytes;
 
 pub(super) use online::{execute_online_step, online_base_intent, verify_online};
 pub(super) use swap::preflight_swap;
+pub(super) use verify::{SizeDirection, size_probe_mount, verify_size};
 
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
     match execute_plan(platform, target, plan) {
@@ -229,6 +231,40 @@ pub(super) fn execute_plan(
         | FsAction::Set { .. } => None,
     };
 
+    // 建卷的内容类型回读命令也必须在写前准备：缺探针或操作数不成立时不擦除、
+    // 不调用建卷工具，也不落不可逆记录。
+    let make_type_probe = match &action {
+        FsAction::Make { filesystem, .. } => {
+            let (probe_program, probe_args) = readback::prepare(
+                catalog::profile(filesystem.content()).type_readback,
+                device.device(),
+            )
+            .map_err(|error| match error {
+                ReadbackError::NoProbe(reason) => fail(ExecError::Unsupported(format!(
+                    "{} has no content-type read-back probe: {reason}",
+                    filesystem.as_str()
+                ))),
+                ReadbackError::Operand(reason) => fail(ExecError::InvalidPlan(reason)),
+                ReadbackError::ToolMissing { name, .. } => fail(ExecError::Unsupported(format!(
+                    "content-type read-back probe {name} is not available"
+                ))),
+                ReadbackError::Failed(reason) => fail(ExecError::InvalidPlan(reason)),
+            })?;
+            if !platform.tool_available(probe_program) {
+                return Err(fail(ExecError::Unsupported(format!(
+                    "{} content-type read-back probe {} is not available; refusing filesystem creation before erasing",
+                    filesystem.as_str(),
+                    platform.tool_name(probe_program)
+                ))));
+            }
+            Some((probe_program, probe_args))
+        }
+        FsAction::Grow { .. }
+        | FsAction::Shrink { .. }
+        | FsAction::RebuildSwap { .. }
+        | FsAction::Set { .. } => None,
+    };
+
     let intent = plan
         .bound_stage_intent(step_index, FS_INTENT)
         .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
@@ -280,6 +316,20 @@ pub(super) fn execute_plan(
             run_checked(platform, program, &args)
                 .map(|_| ())
                 .map_err(|(error, _)| written(error))?;
+            let (probe_program, probe_args) = make_type_probe.ok_or_else(|| {
+                written(ExecError::InvalidPlan(
+                    "the mkfs action has no prepared content-type probe".to_owned(),
+                ))
+            })?;
+            let actual_type = readback::run(platform, probe_program, &probe_args)
+                .map_err(|error| written(ExecError::Postcondition(error.to_string())))?;
+            let expected_type = filesystem.type_token();
+            if actual_type != expected_type {
+                return Err(written(ExecError::Postcondition(format!(
+                    "filesystem creation reported success but the target identifies as {actual_type:?}, expected {expected_type:?} for {}",
+                    filesystem.as_str()
+                ))));
+            }
             // 请求带卷标且该内容有已验证的回读出口时，工具退 0 之后还要从目标读回
             // 卷标逐字比对，才算建卷成功；没有回读出口的族（如 F2fs）维持退出码判据。
             if let Some(label) = label

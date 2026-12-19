@@ -11,7 +11,10 @@
 
 use std::path::Path;
 
-use diskedit_core::fs::{LVM_LV_REPORT, LVM_PV_REPORT, LVM_VG_REPORT, LvmPositional, Program};
+use diskedit_core::fs::{
+    CONTENT_TYPE_READ, FsKind, LVM_LV_REPORT, LVM_PV_REPORT, LVM_VG_REPORT, LvmPositional, Program,
+    filesystem_from_type_token,
+};
 
 use crate::platform::{DeviceMatch, PlatformError, TargetIo, ToolOutcome, ToolRunner};
 
@@ -63,6 +66,8 @@ pub struct LvSelection {
     pub path: String,
     pub extent_bytes: u64,
     pub size: u64,
+    /// LV 当前承载的文件系统族；`lvextend -r` 的写后回读按它选择尺寸探针。
+    pub content: FsKind,
 }
 
 /// `pvs` 的尺寸字段。
@@ -908,10 +913,36 @@ pub fn select_lv<P: ToolRunner + TargetIo + ?Sized>(
             "LV {path} is not active — --grow-lv extends an active LV only (lvextend -r resizes the live filesystem)"
         )));
     }
+    let content = probe_lv_content(platform, &path)?;
     Ok(LvSelection {
         path,
         extent_bytes,
         size: state.size,
+        content,
+    })
+}
+
+/// 从 LV 设备节点读回文件系统类型；无法识别或不是受支持文件系统一律拒绝，
+/// 不把未知内容带进 `lvextend -r` 的写后核对。
+fn probe_lv_content<P: ToolRunner + ?Sized>(platform: &P, path: &str) -> Result<FsKind, LvmError> {
+    let token = crate::app::readback::probe(platform, CONTENT_TYPE_READ, Path::new(path)).map_err(
+        |error| match error {
+            crate::app::readback::ReadbackError::ToolMissing { name, .. } => LvmError::ToolMissing(
+                format!("content-type probe tool is missing: {name} not found in PATH"),
+            ),
+            crate::app::readback::ReadbackError::NoProbe(reason) => LvmError::Failed(format!(
+                "cannot read back the filesystem type of LV {path}: no content-type read-back probe is registered: {reason}"
+            )),
+            crate::app::readback::ReadbackError::Operand(reason)
+            | crate::app::readback::ReadbackError::Failed(reason) => LvmError::Failed(format!(
+                "cannot read back the filesystem type of LV {path}: {reason}"
+            )),
+        },
+    )?;
+    filesystem_from_type_token(&token).ok_or_else(|| {
+        LvmError::Failed(format!(
+            "LV {path} identifies as {token:?}, not a supported filesystem whose size can be read back after lvextend -r"
+        ))
     })
 }
 
@@ -942,6 +973,39 @@ mod tests {
                 DeviceMatch::Different
             }
         }
+    }
+
+    #[test]
+    fn lv_content_type_probe_requires_a_known_filesystem_token() {
+        use crate::platform::testing::FakePlatform;
+        use crate::platform::{ToolOutcome, ToolRun};
+
+        let reply = |stdout: &str, outcome: ToolOutcome| ToolRun {
+            outcome,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        };
+        let platform = FakePlatform::with_replies(vec![reply("ext4\n", ToolOutcome::Succeeded)]);
+        assert_eq!(
+            probe_lv_content(&platform, "dev/vg0/root").expect("ext4 应被识别"),
+            FsKind::Ext
+        );
+        let calls = platform.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, Program::from_kind(ProgramKind::Blkid));
+        assert_eq!(
+            calls[0].1,
+            vec!["-p", "-o", "value", "-s", "TYPE", "--", "dev/vg0/root"]
+        );
+
+        let unknown =
+            FakePlatform::with_replies(vec![reply("LVM2_member\n", ToolOutcome::Succeeded)]);
+        let error = probe_lv_content(&unknown, "dev/vg0/root").expect_err("非文件系统必须拒绝");
+        assert!(error.to_string().contains("LVM2_member"), "{error}");
+
+        let failed = FakePlatform::with_replies(vec![reply("", ToolOutcome::Failed(2))]);
+        let error = probe_lv_content(&failed, "dev/vg0/root").expect_err("探针失败必须拒绝");
+        assert!(error.to_string().contains("cannot read back"), "{error}");
     }
 
     #[test]

@@ -437,9 +437,16 @@ fn loop_backing_identity(name: &str) -> io::Result<LoopBacking> {
     }
 }
 
-/// 内核 loop 属性里的 `backing_file` 为空时，该 loop 设备没有绑定任何文件。
-/// 这是 sysfs 的内核属性，不是可被替换的路径文本；只用于节点不可打开时的未绑定判定。
-fn loop_sysfs_reports_unbound(sysfs: &std::path::Path, name: &str) -> io::Result<bool> {
+/// 内核 loop 属性里的 `backing_file` 是当前绑定文件的实时路径（`file_path`）；
+/// 空串说明未绑定，非空路径可再取文件身份与目标比较。
+///
+/// 只在 loop 节点不可打开时使用；读取失败、路径带删除后缀或取不到身份都返回错误，
+/// 由调用方按未知处理，不把解析不出的路径判为空闲。
+fn loop_sysfs_backing_identity(
+    sysfs: &std::path::Path,
+    name: &str,
+    target_identity: (u64, u64),
+) -> io::Result<Option<(u64, u64)>> {
     let backing = std::fs::read_to_string(
         sysfs
             .join("block")
@@ -447,7 +454,58 @@ fn loop_sysfs_reports_unbound(sysfs: &std::path::Path, name: &str) -> io::Result
             .join("loop")
             .join("backing_file"),
     )?;
-    Ok(backing.trim().is_empty())
+    let backing = backing.trim_end_matches('\n');
+    if backing.is_empty() {
+        return Ok(None);
+    }
+    let backing_path = std::path::Path::new(backing);
+    let metadata = std::fs::metadata(backing_path)?;
+    let identity = (metadata.dev(), metadata.ino());
+    if identity == target_identity {
+        return Ok(Some(identity));
+    }
+    // 身份不同只说明此刻指向另一个文件；若当前用户可以替换该路径上的目录项，
+    // 目标文件仍可能在检查期间被换到这里，按未知处理，不判为空闲。
+    if backing_path_is_replaceable(backing_path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the sysfs backing path is replaceable by this user",
+        ));
+    }
+    Ok(Some(identity))
+}
+
+/// 当前有效用户是否能在该路径所在的父目录里替换目录项；root 一律视为可替换。
+fn backing_path_is_replaceable(backing: &std::path::Path) -> io::Result<bool> {
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        return Ok(true);
+    }
+    let egid = unsafe { libc::getegid() };
+    let mut groups = Vec::new();
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count > 0 {
+        groups.resize_with(count as usize, || 0);
+        let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if filled >= 0 {
+            groups.truncate(filled as usize);
+        } else {
+            groups.clear();
+        }
+    }
+    let parent = backing
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let metadata = std::fs::metadata(parent)?;
+    let needed = if metadata.uid() == euid {
+        0o200
+    } else if metadata.gid() == egid || groups.contains(&metadata.gid()) {
+        0o020
+    } else {
+        0o002
+    };
+    Ok(metadata.mode() & needed != 0)
 }
 
 /// 镜像的占用判定：活动 swap、任何 loop 绑定、任何多设备 btrfs 成员都算占用。
@@ -456,9 +514,9 @@ fn loop_sysfs_reports_unbound(sysfs: &std::path::Path, name: &str) -> io::Result
 /// `/proc/swaps` 只列出本进程可见命名空间；其他命名空间里不可见的文件 swap
 /// 不在此来源的覆盖范围内，不能据此声称所有命名空间都已排除。
 ///
-/// loop 节点自身打开失败时没有可证明的活动映射身份：若内核 sysfs 的
-/// `backing_file` 明确为空，则内核直接证明该 loop 未绑定，可跳过；非空或不可读
-/// 一律 `Unknown`，不按路径解析回退成空闲。
+/// loop 节点自身打开失败时，以 sysfs 的 `backing_file` 作为当前绑定路径：
+/// 空串跳过，非空路径解析出的 dev+ino 参与同一身份比较；读不到或解析不出按
+/// `Unknown` 处理，不凭路径名文本直接判为无关。
 #[cfg(test)]
 fn image_occupancy_with(
     sysfs: &std::path::Path,
@@ -551,19 +609,22 @@ fn image_occupancy_source(
         let backing_identity = match read_loop_identity(&name) {
             Ok(identity) => identity,
             Err(error) => {
-                // 节点不可打开（如非 root 无权打开 /dev/loopN）时，内核 sysfs 的
-                // `backing_file` 为空才是“该 loop 未绑定”的直接事实；非空或不可读
-                // 都无法证明该 loop 与目标无关，仍按未知关闭。路径文本本身不参与身份比较。
-                if matches!(loop_sysfs_reports_unbound(sysfs, &name), Ok(true)) {
-                    continue;
+                // loop 节点不可打开时，sysfs 的 `backing_file` 给出当前绑定文件路径：
+                // 空串表示未绑定，非空路径解析出的 dev+ino 与目标比较；解析失败按未知处理。
+                match loop_sysfs_backing_identity(sysfs, &name, target_identity) {
+                    Ok(Some(identity)) => LoopBacking::Identity(identity.0, identity.1),
+                    Ok(None) => continue,
+                    Err(fallback) => {
+                        return Ok(Occupancy::Unknown {
+                            why: format!(
+                                "cannot read the backing identity of loop {name}: {error}; \
+                                 sysfs backing_file is unusable: {fallback}; \
+                                 the loop node cannot be proven unrelated to {}",
+                                path.display()
+                            ),
+                        });
+                    }
                 }
-                return Ok(Occupancy::Unknown {
-                    why: format!(
-                        "cannot read the backing identity of loop {name}: {error}; \
-                         the loop node cannot be proven unrelated to {}",
-                        path.display()
-                    ),
-                });
             }
         };
         let backing_identity = match backing_identity {
@@ -1639,7 +1700,25 @@ mod tests {
                 probe(io::ErrorKind::PermissionDenied),
                 Occupancy::Unknown { .. }
             ),
-            "非空 backing path 只是可替换路径，不能代替已打开节点的映射身份"
+            "解析不出身份的 backing path 必须按未知关闭"
+        );
+        std::fs::write(
+            loop_node.join("loop/backing_file"),
+            format!("{}\n", image.display()),
+        )
+        .expect("目标 backing 路径可写");
+        assert!(
+            matches!(
+                probe(io::ErrorKind::PermissionDenied),
+                Occupancy::Used { .. }
+            ),
+            "sysfs 解析出的身份与目标一致时必须判为占用"
+        );
+        let other = root.join("other.img");
+        std::fs::write(&other, vec![0u8; 4096]).expect("另一文件可写");
+        assert!(
+            backing_path_is_replaceable(&other).expect("可判定"),
+            "当前用户可替换的目录项不能证明无关"
         );
 
         let unbound = image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {

@@ -812,6 +812,10 @@ mod tests {
             Err(PlatformError::not_supported("not probed"))
         }
 
+        fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<std::path::PathBuf>> {
+            Err(PlatformError::not_supported("not probed"))
+        }
+
         fn verify_online_mount_device(
             &self,
             _facts: &crate::platform::MountFacts,

@@ -368,7 +368,7 @@ fn persistent_write_primitives_stay_in_the_platform() {
 
 /// 只允许在 `tests/support` 定义的扫描原语。
 ///
-/// 名单按名字判，只挡同名重写；换个名字重写一份不会被这里挡住，那种情况靠评审。
+/// 名单按名字判，只覆盖同名重写；换名重写不在本检查范围内。
 const SCANNER_PRIMITIVES: &[&str] = &[
     "fn code_only(",
     "fn non_test_code(",

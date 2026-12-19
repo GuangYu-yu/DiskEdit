@@ -414,6 +414,55 @@ impl LabelReadback {
     }
 }
 
+/// 内容类型写后回读方式。
+///
+/// 程序身份、固定旗标与读取方式只在这里登记；解释器把输出当作单一类型标识，
+/// 不做猜测或归并，再由调用方与期望类型或已知识别表核对。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeReadback {
+    /// 写后用该程序按固定旗标加设备节点读回类型标识。
+    Verified {
+        program: Program,
+        flags: &'static [&'static str],
+    },
+    /// 本实现没有内容类型回读出口；理由随变体携带。
+    Unverified(&'static str),
+}
+
+impl TypeReadback {
+    /// 已登记的类型回读程序与固定旗标；不可回读时为 `None`。
+    pub const fn verified(self) -> Option<(Program, &'static [&'static str])> {
+        match self {
+            Self::Verified { program, flags } => Some((program, flags)),
+            Self::Unverified(_) => None,
+        }
+    }
+
+    /// 不可回读的固定原因；可回读时为 `None`。
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Verified { .. } => None,
+            Self::Unverified(why) => Some(why),
+        }
+    }
+
+    /// 展开一次类型回读 argv：登记的程序、固定旗标与安全校验后的设备。
+    pub fn expand(self, device: &str) -> Result<Option<(Program, Vec<String>)>, OperandError> {
+        let Self::Verified { program, flags } = self else {
+            return Ok(None);
+        };
+        let mut args: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+        args.push(target_operand(device)?);
+        Ok(Some((program, args)))
+    }
+}
+
+/// 从目标读回内容类型标识的探针；不预先假定目标属于哪一族。
+pub const CONTENT_TYPE_READ: TypeReadback = TypeReadback::Verified {
+    program: Program::Blkid,
+    flags: &["-p", "-o", "value", "-s", "TYPE", "--"],
+};
+
 /// 尺寸探针读哪个对象。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeTarget {
@@ -588,6 +637,248 @@ pub enum CheckGrammar {
     None,
 }
 
+/// 一次检查退出码所表达的结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckExitClass {
+    /// 检查完成且没有发现错误。
+    Clean,
+    /// 退出码本身证明检查发现了文件系统问题。
+    Problems,
+    /// 工具在检查文件系统之前拒绝了请求。
+    Refused,
+    /// 退出码不足以区分目标损坏与工具故障。
+    Unknown,
+}
+
+/// 检查器退出码契约；依据各工具手册与只读检查参数登记。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckExitContract {
+    /// e2fsck(8) 只读模式位掩码：0 无错误；1/2/4 位表示发现错误；16 用法错误；
+    /// 其余非零码表示运行故障或取消。
+    E2fsckBits,
+    /// fsck.fat(8)：0 无错误；1 发现错误或内部不一致；2 用法错误且未访问卷。
+    FsckFat,
+    /// xfs_repair -n：0 未发现损坏；1 损坏或运行错误（两者须由输出区分）；2 脏日志无法继续。
+    XfsRepairNoModify,
+    /// 工具以 0 表示检查完成且未报错，非零不足以判定是目标损坏还是工具故障。
+    ZeroClean,
+    /// 没有登记的退出码契约，只能依据输出终态语法判断。
+    OutputOnly,
+}
+
+impl CheckExitContract {
+    /// 按契约把退出码归类；未登记的码不反推目标损坏。
+    pub const fn class(self, code: i32) -> CheckExitClass {
+        match self {
+            Self::E2fsckBits => {
+                if code == 0 {
+                    CheckExitClass::Clean
+                } else if code & (1 | 2 | 4) != 0 {
+                    CheckExitClass::Problems
+                } else if code & 16 != 0 {
+                    CheckExitClass::Refused
+                } else {
+                    CheckExitClass::Unknown
+                }
+            }
+            Self::FsckFat => match code {
+                0 => CheckExitClass::Clean,
+                1 => CheckExitClass::Problems,
+                2 => CheckExitClass::Refused,
+                _ => CheckExitClass::Unknown,
+            },
+            Self::XfsRepairNoModify => match code {
+                0 => CheckExitClass::Clean,
+                2 => CheckExitClass::Refused,
+                _ => CheckExitClass::Unknown,
+            },
+            Self::ZeroClean => {
+                if code == 0 {
+                    CheckExitClass::Clean
+                } else {
+                    CheckExitClass::Unknown
+                }
+            }
+            Self::OutputOnly => CheckExitClass::Unknown,
+        }
+    }
+}
+
+/// 检查器输出语法：退出码契约、否定句、问题行、明确干净终态与拒绝运行行。
+///
+/// `clean_final` 的每个元素是一组标记，同一行必须同时包含组内所有标记才算命中，
+/// 避免靠单个进度词（如 "checking"、"blocks"）认证完成。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckRules {
+    pub exit: CheckExitContract,
+    pub negations: &'static [&'static str],
+    pub problems: &'static [&'static str],
+    pub clean_final: &'static [&'static [&'static str]],
+    pub refusals: &'static [&'static str],
+}
+
+const CHECK_NEGATIONS: &[&str] = &[
+    "no errors detected",
+    "0 errors detected",
+    "no error found",
+    "no errors found",
+    "0 errors found",
+    "no problems",
+    "0 problems",
+    "no corruption",
+    "no errors",
+];
+
+const CHECK_PROBLEMS: &[&str] = &[
+    "corrupt",
+    "corruption",
+    "damage",
+    "damaged",
+    "bad block",
+    "bad inode",
+    "bad ",
+    "orphan",
+    "errors detected",
+    "error:",
+    "errors:",
+    "checksum",
+    "wrong fs",
+    "invalid",
+    "failed",
+    "not clean",
+];
+
+const CHECK_REFUSALS: &[&str] = &[
+    "is mounted",
+    "already mounted",
+    "device is busy",
+    "is busy",
+    "permission denied",
+    "operation not permitted",
+    "could not open",
+    "cannot open",
+    "no such file or directory",
+    "not a valid",
+    "bad magic",
+    "invalid argument",
+    "usage:",
+];
+
+/// 某套检查语法登记的退出码契约与输出语法。
+pub const fn check_rules(grammar: CheckGrammar) -> CheckRules {
+    match grammar {
+        CheckGrammar::E2fsck => CheckRules {
+            exit: CheckExitContract::E2fsckBits,
+            negations: CHECK_NEGATIONS,
+            problems: &[
+                "corrupt",
+                "corruption",
+                "damage",
+                "bad block",
+                "bad inode",
+                "bad ",
+                "orphan",
+                "errors detected",
+                "error:",
+                "errors:",
+                "checksum",
+                "wrong fs",
+                "unattached",
+                "duplicate",
+                "illegal",
+                "invalid",
+                "inode ",
+                "should be",
+                "not clean",
+            ],
+            clean_final: &[&["non-contiguous"], &[": clean,", " blocks"]],
+            refusals: CHECK_REFUSALS,
+        },
+        CheckGrammar::XfsRepair => CheckRules {
+            exit: CheckExitContract::XfsRepairNoModify,
+            negations: CHECK_NEGATIONS,
+            problems: CHECK_PROBLEMS,
+            clean_final: &[&["no modify flag set"]],
+            refusals: &[
+                "is mounted",
+                "already mounted",
+                "device is busy",
+                "is busy",
+                "permission denied",
+                "operation not permitted",
+                "could not open",
+                "cannot open",
+                "no such file or directory",
+                "not a valid",
+                "bad magic",
+                "invalid argument",
+                "usage:",
+                "dirty log",
+                "unable to proceed",
+            ],
+        },
+        CheckGrammar::BtrfsCheck => CheckRules {
+            exit: CheckExitContract::ZeroClean,
+            negations: CHECK_NEGATIONS,
+            problems: CHECK_PROBLEMS,
+            clean_final: &[&["bytes used", "no error found"]],
+            refusals: CHECK_REFUSALS,
+        },
+        CheckGrammar::NtfsFix => CheckRules {
+            exit: CheckExitContract::OutputOnly,
+            negations: CHECK_NEGATIONS,
+            problems: &[
+                "error",
+                "corrupt",
+                "damage",
+                "damaged",
+                "bad ",
+                "invalid",
+                "failed",
+                "missing",
+                "dirty",
+                "not clean",
+            ],
+            clean_final: &[&["was processed successfully"], &["volume is clean"]],
+            refusals: CHECK_REFUSALS,
+        },
+        CheckGrammar::FsckVfat => CheckRules {
+            exit: CheckExitContract::FsckFat,
+            negations: CHECK_NEGATIONS,
+            problems: &[
+                "error",
+                "corrupt",
+                "damage",
+                "damaged",
+                "bad ",
+                "invalid",
+                "failed",
+                "unable",
+                "differ",
+                "orphan",
+                "reclaimed",
+                "broken",
+            ],
+            clean_final: &[&["files,", "clusters"]],
+            refusals: CHECK_REFUSALS,
+        },
+        CheckGrammar::FsckExfat => CheckRules {
+            exit: CheckExitContract::ZeroClean,
+            negations: CHECK_NEGATIONS,
+            problems: CHECK_PROBLEMS,
+            clean_final: &[&["clean.", "directories"], &["clean,", "clusters"]],
+            refusals: CHECK_REFUSALS,
+        },
+        CheckGrammar::None => CheckRules {
+            exit: CheckExitContract::OutputOnly,
+            negations: &[],
+            problems: &[],
+            clean_final: &[],
+            refusals: &[],
+        },
+    }
+}
+
 /// 平移后需要随新起点修复的表内附加字段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveRepair {
@@ -618,6 +909,8 @@ pub struct Profile {
     pub shrink_floor: ShrinkFloor,
     /// 卷标写后的回读核对方式。
     pub label_readback: LabelReadback,
+    /// 内容类型写后的回读核对方式。
+    pub type_readback: TypeReadback,
     /// 尺寸写后的回读核对方式。
     pub size_readback: SizeReadback,
     /// 卷标写入的命令与参数；本实现不写卷标时为 `None`。
@@ -900,11 +1193,14 @@ fn push_size_readback(programs: &mut Vec<Program>, content: ContentKind) {
     }
 }
 
-/// 建卷步骤会调用的外部程序。
+/// 建卷步骤会调用的外部程序，包含写后内容类型回读探针。
 pub fn mkfs_programs(filesystem: MkfsKind) -> Vec<Program> {
     let mut programs = Vec::new();
     if let Some(steps) = profile(filesystem.content()).support(Verb::Mkfs).steps() {
         push_steps(&mut programs, steps);
+    }
+    if let Some((program, _)) = profile(filesystem.content()).type_readback.verified() {
+        push_program(&mut programs, program);
     }
     programs
 }
@@ -968,6 +1264,9 @@ pub fn lvm_grow_chain_programs(grow_lv: bool) -> Vec<Program> {
     if grow_lv {
         push_program(&mut programs, LVM_LV_REPORT.program);
         push_program(&mut programs, LVM_LV_EXTEND.program);
+        if let Some((program, _)) = CONTENT_TYPE_READ.verified() {
+            push_program(&mut programs, program);
+        }
     }
     programs
 }
@@ -1018,6 +1317,7 @@ pub const fn lvm_observation_programs(grow_lv: bool, image: bool) -> &'static [P
             LVM_PV_RESIZE.program,
             LVM_LV_REPORT.program,
             LVM_LV_EXTEND.program,
+            Program::Blkid,
         ],
         (false, true) => &[
             LVM_PV_REPORT.program,
@@ -1032,6 +1332,7 @@ pub const fn lvm_observation_programs(grow_lv: bool, image: bool) -> &'static [P
             LVM_LV_REPORT.program,
             LVM_LV_EXTEND.program,
             Program::Losetup,
+            Program::Blkid,
         ],
     }
 }
@@ -1195,6 +1496,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: EXT_SHRINK_FLOOR,
             label_readback: EXT_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: EXT_SIZE_READ,
             label_write: Some(EXT_LABEL_WRITE),
             uuid_write: Some(EXT_UUID_WRITE),
@@ -1214,6 +1516,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Grow,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: XFS_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: XFS_SIZE_READ,
             label_write: Some(XFS_LABEL_WRITE),
             uuid_write: Some(XFS_UUID_WRITE),
@@ -1231,6 +1534,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::GrowAndShrink,
             shrink_floor: BTRFS_SHRINK_FLOOR,
             label_readback: BTRFS_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: BTRFS_SIZE_READ,
             label_write: Some(BTRFS_LABEL_WRITE),
             uuid_write: Some(BTRFS_UUID_WRITE),
@@ -1250,6 +1554,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             label_readback: LabelReadback::Unverified(
                 "f2fs labels are not wired to a read-back tool",
             ),
+            type_readback: CONTENT_TYPE_READ,
             size_readback: F2FS_SIZE_READ,
             label_write: None,
             uuid_write: None,
@@ -1267,6 +1572,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: NTFS_SHRINK_FLOOR,
             label_readback: NTFS_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NTFS_SIZE_READ,
             label_write: Some(NTFS_LABEL_WRITE),
             uuid_write: Some(NTFS_UUID_WRITE),
@@ -1286,6 +1592,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: VFAT_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: Some(VFAT_LABEL_WRITE),
             uuid_write: None,
@@ -1303,6 +1610,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: EXFAT_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: Some(EXFAT_LABEL_WRITE),
             uuid_write: None,
@@ -1329,6 +1637,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(READ_ONLY),
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: None,
             uuid_write: None,
@@ -1346,6 +1655,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: SWAP_LABEL_READ,
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: Some(SWAP_LABEL_WRITE),
             uuid_write: Some(SWAP_UUID_WRITE),
@@ -1363,6 +1673,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(NO_ATTRS),
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: None,
             uuid_write: None,
@@ -1380,6 +1691,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(NO_ATTRS),
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: None,
             uuid_write: None,
@@ -1397,6 +1709,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(NO_ATTRS),
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: None,
             uuid_write: None,
@@ -1414,6 +1727,7 @@ pub const fn profile(kind: ContentKind) -> Profile {
             mount: MountNeed::Never,
             shrink_floor: ShrinkFloor::Direct,
             label_readback: LabelReadback::Unverified(UNRECOGNIZED),
+            type_readback: CONTENT_TYPE_READ,
             size_readback: NO_SIZE_READ,
             label_write: None,
             uuid_write: None,
@@ -1475,6 +1789,7 @@ pub const fn online_shrink(kind: ContentKind) -> Option<Step> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::profile::filesystem_from_type_token;
     use super::*;
 
     fn steps(kind: ContentKind, verb: Verb) -> Option<&'static [Step]> {
@@ -1866,5 +2181,174 @@ mod tests {
             }
         );
         assert!(profile(ContentKind::Luks).label_readback.reason().is_some());
+    }
+
+    #[test]
+    fn every_content_kind_registers_the_blkid_type_probe() {
+        for content in ContentKind::ALL.into_iter().chain([ContentKind::Unknown]) {
+            let readback = profile(content).type_readback;
+            assert_eq!(
+                readback.verified(),
+                Some((
+                    Program::Blkid,
+                    &["-p", "-o", "value", "-s", "TYPE", "--"][..]
+                )),
+                "{} 缺少内容类型回读探针",
+                content.as_str()
+            );
+        }
+        let (program, args) = CONTENT_TYPE_READ
+            .expand("/dev/loop0")
+            .expect("合法设备可展开")
+            .expect("探针已登记");
+        assert_eq!(program, Program::Blkid);
+        assert_eq!(
+            args,
+            vec!["-p", "-o", "value", "-s", "TYPE", "--", "/dev/loop0"]
+        );
+        let (_, args) = CONTENT_TYPE_READ
+            .expand("-evil")
+            .expect("前导短横线应加前缀渲染")
+            .expect("探针已登记");
+        assert_eq!(args.last().map(String::as_str), Some("./-evil"));
+        assert!(CONTENT_TYPE_READ.expand("").is_err());
+    }
+
+    #[test]
+    fn every_mkfs_kind_has_a_read_back_type_token_that_matches_its_content() {
+        for kind in [
+            MkfsKind::Ext2,
+            MkfsKind::Ext3,
+            MkfsKind::Ext4,
+            MkfsKind::Xfs,
+            MkfsKind::Btrfs,
+            MkfsKind::F2fs,
+            MkfsKind::Vfat,
+            MkfsKind::Exfat,
+            MkfsKind::Ntfs,
+            MkfsKind::Swap,
+            MkfsKind::Lvm2Pv,
+        ] {
+            let token = kind.type_token();
+            assert!(!token.is_empty());
+            let profile = profile(kind.content());
+            assert!(
+                profile.type_readback.verified().is_some(),
+                "{} 的建卷缺少内容类型回读",
+                kind.as_str()
+            );
+            match kind.content().filesystem() {
+                Some(family) => {
+                    assert_eq!(
+                        filesystem_from_type_token(token),
+                        Some(family),
+                        "{} 的写后类型标识不能被同一族识别表解析",
+                        kind.as_str()
+                    );
+                }
+                None => assert!(filesystem_from_type_token(token).is_none()),
+            }
+        }
+        for (kind, token) in [
+            (MkfsKind::Ext2, "ext2"),
+            (MkfsKind::Ext3, "ext3"),
+            (MkfsKind::Ext4, "ext4"),
+            (MkfsKind::Xfs, "xfs"),
+            (MkfsKind::Btrfs, "btrfs"),
+            (MkfsKind::F2fs, "f2fs"),
+            (MkfsKind::Vfat, "vfat"),
+            (MkfsKind::Exfat, "exfat"),
+            (MkfsKind::Ntfs, "ntfs"),
+            (MkfsKind::Swap, "swap"),
+            (MkfsKind::Lvm2Pv, "LVM2_member"),
+        ] {
+            assert_eq!(kind.type_token(), token);
+        }
+    }
+
+    #[test]
+    fn mkfs_programs_include_the_content_type_probe() {
+        for kind in [
+            MkfsKind::Ext2,
+            MkfsKind::Ext3,
+            MkfsKind::Ext4,
+            MkfsKind::Xfs,
+            MkfsKind::Btrfs,
+            MkfsKind::F2fs,
+            MkfsKind::Vfat,
+            MkfsKind::Exfat,
+            MkfsKind::Ntfs,
+            MkfsKind::Swap,
+            MkfsKind::Lvm2Pv,
+        ] {
+            assert!(
+                mkfs_programs(kind).contains(&Program::Blkid),
+                "{} 的建卷预检缺少内容类型回读程序",
+                kind.as_str()
+            );
+        }
+        assert!(lvm_grow_chain_programs(true).contains(&Program::Blkid));
+        assert!(!lvm_grow_chain_programs(false).contains(&Program::Blkid));
+        assert!(lvm_observation_programs(true, false).contains(&Program::Blkid));
+        assert!(lvm_observation_programs(true, true).contains(&Program::Blkid));
+    }
+
+    #[test]
+    fn check_exit_contracts_follow_the_registered_tool_semantics() {
+        use CheckExitClass::{Clean, Problems, Refused, Unknown};
+        assert_eq!(CheckExitContract::E2fsckBits.class(0), Clean);
+        for code in [1, 2, 3, 4, 5, 6, 7] {
+            assert_eq!(CheckExitContract::E2fsckBits.class(code), Problems);
+        }
+        assert_eq!(CheckExitContract::E2fsckBits.class(16), Refused);
+        for code in [8, 32, 128] {
+            assert_eq!(CheckExitContract::E2fsckBits.class(code), Unknown);
+        }
+        assert_eq!(CheckExitContract::FsckFat.class(0), Clean);
+        assert_eq!(CheckExitContract::FsckFat.class(1), Problems);
+        assert_eq!(CheckExitContract::FsckFat.class(2), Refused);
+        assert_eq!(CheckExitContract::FsckFat.class(3), Unknown);
+        assert_eq!(CheckExitContract::XfsRepairNoModify.class(0), Clean);
+        assert_eq!(CheckExitContract::XfsRepairNoModify.class(1), Unknown);
+        assert_eq!(CheckExitContract::XfsRepairNoModify.class(2), Refused);
+        assert_eq!(CheckExitContract::ZeroClean.class(0), Clean);
+        assert_eq!(CheckExitContract::ZeroClean.class(1), Unknown);
+        assert_eq!(CheckExitContract::OutputOnly.class(0), Unknown);
+        assert_eq!(CheckExitContract::OutputOnly.class(1), Unknown);
+    }
+
+    #[test]
+    fn check_rules_never_use_progress_words_as_clean_terms() {
+        for grammar in [
+            CheckGrammar::E2fsck,
+            CheckGrammar::XfsRepair,
+            CheckGrammar::BtrfsCheck,
+            CheckGrammar::NtfsFix,
+            CheckGrammar::FsckVfat,
+            CheckGrammar::FsckExfat,
+        ] {
+            let rules = check_rules(grammar);
+            assert!(!rules.negations.is_empty(), "{grammar:?}");
+            assert!(!rules.problems.is_empty(), "{grammar:?}");
+            for forbidden in ["pass ", "checking", "phase ", "done", "found "] {
+                assert!(
+                    rules
+                        .clean_final
+                        .iter()
+                        .all(|group| group.iter().all(|marker| *marker != forbidden)),
+                    "{grammar:?} 把进度词 {forbidden:?} 当成干净终态"
+                );
+            }
+            if grammar == CheckGrammar::NtfsFix {
+                assert!(
+                    !rules.clean_final.is_empty(),
+                    "没有退出码契约的检查器必须有明确终态语法"
+                );
+            }
+        }
+        let none = check_rules(CheckGrammar::None);
+        assert!(none.clean_final.is_empty());
+        assert!(none.problems.is_empty());
+        assert!(none.negations.is_empty());
     }
 }

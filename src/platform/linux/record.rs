@@ -275,7 +275,7 @@ fn write_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
 
 fn create_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
     let (directory, name) = open_parent(path)?;
-    // O_CREAT|O_EXCL 把"不存在才创建"交给内核；已存在（含符号链接）直接失败。
+    // O_CREAT|O_EXCL 由内核原子判定目标不存在；已存在或遇到符号链接时直接失败。
     let raw = unsafe {
         libc::openat(
             directory.as_raw_fd(),
@@ -426,7 +426,7 @@ fn open_directory(path: &Path) -> io::Result<OwnedFd> {
     }
     for component in components {
         let name = match component {
-            // `.` 停在当前锚定的目录里，不改变位置；目录记录里不把它当作要打开的名字。
+            // `.` 不改变当前锚定目录，直接跳过。
             Component::CurDir => continue,
             Component::Normal(name) => c_name(name)?,
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -448,7 +448,7 @@ fn open_directory(path: &Path) -> io::Result<OwnedFd> {
     Ok(directory)
 }
 
-/// 记录路径只允许普通名字、当前目录 `.` 与开头的根；其余组件一律拒绝。
+/// 记录路径只允许普通名字、当前目录 `.` 以及开头的根目录组件；其余组件一律拒绝。
 fn not_plain_name() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

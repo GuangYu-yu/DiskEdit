@@ -334,6 +334,15 @@ macro_rules! unsupported_platform {
                 ))
             }
 
+            fn device_mount_point(
+                &self,
+                _device: &std::path::Path,
+            ) -> $crate::platform::PlatformResult<Option<std::path::PathBuf>> {
+                Err($crate::platform::PlatformError::not_supported(
+                    "this host does not resolve a device's mount point",
+                ))
+            }
+
             fn verify_online_mount_device(
                 &self,
                 _facts: &$crate::platform::MountFacts,
@@ -506,7 +515,7 @@ macro_rules! unsupported_platform {
     };
 }
 
-// 环境级 residual：下列路径只在具备对应能力的主机上验证，不进入默认测试环境。
+// 以下路径按宿主能力做环境门控，不在默认测试中运行。
 // accepted-residual: D-ENV-WSL — WSL 的挂载与路径语义只在真实 WSL 主机上验证。
 // accepted-residual: D-ENV-ROOT — 需要 root 与 loop 设备的端到端路径只在具备该能力的主机上验证。
 // accepted-residual: D-ENV-QEMU — 载体与 QEMU 的端到端接管只在具备 bundle 的主机上运行。
@@ -1129,7 +1138,7 @@ pub trait RecordStore: PlatformRole {
 
     /// 新建记录位置：目标已存在时以 `AlreadyExists` 失败，不改写已有内容。
     ///
-    /// 归档这类"不能覆盖"的写入走这里，把存在性检查与创建合并成一次原子操作。
+    /// 归档等不能覆盖已有位置的写入走这里，存在性检查与创建由后端一次原子完成。
     fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
 
     /// 删除记录位置；不存在视为成功。目录项是否随之落盘由后端决定：POSIX 后端
@@ -1267,6 +1276,12 @@ pub trait MountControl: PlatformRole {
 
     /// 把一个挂载点反查成挂载事实；本平台不做反查时按"不支持"返回。
     fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts>;
+
+    /// 从一个设备或文件反查它当前唯一的挂载点。
+    ///
+    /// 未挂载时返回成功且值为 `None`；同一对象挂在多个不同挂载点或无法读取
+    /// 挂载表时返回错误，调用方不得把它当成"未挂载"或任取一个挂载点。
+    fn device_mount_point(&self, device: &Path) -> PlatformResult<Option<PathBuf>>;
 
     /// 核对在线挂载来源、已打开整盘与计划分区仍是同一内核对象。
     /// Linux 实现中，`None` 表示句柄没有提供整盘设备号，无法证明时不得放行；

@@ -865,6 +865,13 @@ mod tests {
                 unsupported()
             }
 
+            fn device_mount_point(
+                &self,
+                _device: &Path,
+            ) -> PlatformResult<Option<std::path::PathBuf>> {
+                unsupported()
+            }
+
             fn verify_online_mount_device(
                 &self,
                 _facts: &MountFacts,

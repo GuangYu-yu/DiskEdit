@@ -866,7 +866,7 @@ pub(super) fn verify_kernel_partition_now<P: crate::platform::MountControl + ?Si
     }
 }
 
-/// 所有内核几何错误共用的中性事实。这里不能声称本表或上一轮表已提交：
+/// 所有内核几何错误共用的中性事实。这里不能声称当前表或写后表已提交：
 /// 独立 fs-only 也会经过同一读取与比较，表后上下文只能由归档外层补充。
 fn kernel_geometry_mismatch(partition: u32, detail: String) -> String {
     format!(

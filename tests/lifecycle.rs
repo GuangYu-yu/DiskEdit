@@ -315,6 +315,15 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn device_mount_point(
+        &self,
+        _device: &std::path::Path,
+    ) -> diskedit::platform::PlatformResult<Option<std::path::PathBuf>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve a device's mount point",
+        ))
+    }
+
     fn verify_online_mount_device(
         &self,
         _facts: &diskedit::platform::MountFacts,

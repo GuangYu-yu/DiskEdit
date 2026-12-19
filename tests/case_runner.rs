@@ -1391,7 +1391,7 @@ impl SwapRecordScene {
             0,
         );
 
-        // 只推进 MBR 表项，模拟上一轮已经提交的表阶段；镜像总长度与身份不变。
+        // 只推进 MBR 表项，模拟表阶段已经提交；镜像总长度与身份不变。
         let mut committed = image_bytes;
         committed[446 + 12..446 + 16]
             .copy_from_slice(&(SWAP_SATISFIED_SECTORS as u32).to_le_bytes());

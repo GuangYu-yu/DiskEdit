@@ -37,7 +37,7 @@ fn is_plain_file(metadata: &Metadata) -> bool {
     metadata.is_file() && !is_reparse_point(metadata)
 }
 
-/// 重解析点位置的拒绝错误；`activity` 说明哪种操作不跟随该位置。
+/// 构造重解析点位置的拒绝错误；`activity` 说明哪种操作不跟随该位置。
 pub(super) fn reparse_point_error(path: &Path, activity: &str) -> PlatformError {
     PlatformError::parse(format!(
         "{} is a link or reparse point; {activity}",
@@ -45,7 +45,7 @@ pub(super) fn reparse_point_error(path: &Path, activity: &str) -> PlatformError 
     ))
 }
 
-/// 拒绝在重解析点位置上执行文件操作；路径不存在按可创建/可删除处理。
+/// 路径存在且是重解析点时拒绝文件操作；路径不存在视为可继续。
 pub(super) fn reject_reparse_point(path: &Path, activity: &str) -> PlatformResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if is_reparse_point(&metadata) => Err(reparse_point_error(path, activity)),

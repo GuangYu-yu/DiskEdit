@@ -1,8 +1,7 @@
 //! Linux 宿主环境端口：目录生命周期与载体入口。
 //!
-//! 目录操作落在宿主文件系统上，目录链逐级锚定且不跟随符号链接；载体入口只是一次
-//! 委托——按 `DISKEDIT_VM_BUNDLE` 装配出来的载体在 `carrier` 子模块里，本文件
-//! 不碰 QEMU、串口与会话。
+//! 宿主目录操作与载体环境入口；目录链逐级锚定且不跟随符号链接，载体的装配、
+//! QEMU、串口与会话都在 `carrier` 子模块。
 
 use std::ffi::{CString, OsStr};
 use std::io;
@@ -20,11 +19,10 @@ impl HostEnvironment for LinuxPlatform {
     }
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
-        // 记录目录链 `<state_root>/images/<键>` 里存着写前的分区表。逐级从已打开的
-        // 父目录出发，每一级都用 `O_NOFOLLOW|O_DIRECTORY` 打开或建立，符号链接与
-        // 非目录一律失败；本次新建的目录只在自己的目录描述符上设 0700，上级已存在
-        // 的目录不动权限，只有末级目标目录本身无论新旧都收紧到 0700。
-        let created = create_directory_chain(path)?;
+        // 逐级从已打开的父目录出发，用 `O_NOFOLLOW|O_DIRECTORY` 打开或建立记录
+        // 目录链；符号链接与非目录一律失败，新建目录只在自己的目录描述符上设
+        // 0700，已存在的上级目录不改权限，末级目标目录无论新旧都收紧到 0700。
+        let created = create_directory_chain(path, true)?;
         for directory in created {
             super::record::sync_parent(&directory)
                 .map_err(|error| PlatformError::io(&directory, error))?;
@@ -49,20 +47,26 @@ impl HostEnvironment for LinuxPlatform {
     }
 
     fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf> {
+        let parent = std::env::temp_dir();
+        // 补齐缺失的上级目录，已存在的目录不改动权限。
+        for directory in create_directory_chain(&parent, false)? {
+            super::record::sync_parent(&directory)
+                .map_err(|error| PlatformError::io(&directory, error))?;
+        }
         let suffix = self.entropy(8)?;
         let name = format!("diskedit.{tag}.{}", hex(&suffix));
-        let path = std::env::temp_dir().join(name);
+        let path = parent.join(name);
         create_exclusive_private_directory(&path)?;
         Ok(path)
     }
 }
 
-/// 逐级建立目录链，返回本次新建的目录路径。
+/// 逐级建立目录链，返回由本次调用建立的目录路径。
 ///
-/// 每一级都从已打开的父目录出发，缺失的目录按 0700 建立；任何一级是符号链接或
-/// 非目录都失败。新建目录只在它自己的描述符上设 0700；上级已存在的目录不 chmod，
-/// 只有末级目标目录本身无论新旧都收紧到 0700。
-fn create_directory_chain(path: &Path) -> PlatformResult<Vec<PathBuf>> {
+/// 每一级都从已打开的父目录出发，缺失的目录按 0700 建立，符号链接与非目录
+/// 一律失败；新建目录只在自身的目录描述符上设 0700，上级已存在的目录不改
+/// 权限，`tighten_final` 为真时末级目标目录无论新旧都收紧到 0700。
+fn create_directory_chain(path: &Path, tighten_final: bool) -> PlatformResult<Vec<PathBuf>> {
     let absolute = path.is_absolute();
     let mut traversed = if absolute {
         PathBuf::from("/")
@@ -101,7 +105,7 @@ fn create_directory_chain(path: &Path) -> PlatformResult<Vec<PathBuf>> {
             }
             Component::Normal(name) => {
                 let component_path = traversed.join(name);
-                let tighten = final_index == Some(index);
+                let tighten = tighten_final && final_index == Some(index);
                 let (child, made) =
                     open_or_create_child(&directory, name, true, tighten, &component_path)?;
                 directory = child;
@@ -136,9 +140,9 @@ fn open_anchor(absolute: bool) -> PlatformResult<OwnedFd> {
 
 /// 在已锚定的父目录下打开一级目录；`create` 为真时以 0700 建立缺失目录。
 ///
-/// 返回目录描述符与"是否本次建立"。已存在的一级必须是非链接目录；新建目录只在
-/// 重开得到的描述符上 `fchmod` 到 0700，不按路径改权限。`tighten` 为真时，已存在
-/// 的目标目录也在自己的描述符上收紧到 0700。
+/// 返回目录描述符以及该级是否由本次调用建立。已存在的一级必须是非链接目录；
+/// 新建目录只在重开得到的描述符上 `fchmod` 到 0700，不按路径改权限。`tighten`
+/// 为真时，已存在的目标目录也在自己的描述符上收紧到 0700。
 fn open_or_create_child(
     parent: &OwnedFd,
     name: &OsStr,
@@ -188,7 +192,7 @@ fn open_or_create_child(
         if error.raw_os_error() != Some(libc::EEXIST) {
             return Err(PlatformError::io(path, error));
         }
-        // 并发建立：回到 openat 按现有目录处理；若对方放的是链接则被 O_NOFOLLOW 拒绝。
+        // 并发建立时回到 openat 按现有目录重新打开；若对方放的是链接则被 O_NOFOLLOW 拒绝。
     }
 }
 
@@ -281,6 +285,21 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "不应留下临时文件: {leftovers:?}");
         std::fs::remove_dir_all(&base).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_missing_temporary_parent_is_created_without_tightening_existing_directories() {
+        let base = temporary_root("temporary-parent");
+        let existing = base.join("existing");
+        std::fs::create_dir(&existing).expect("既有目录可建");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+            .expect("权限可设");
+        let parent = existing.join("missing").join("tmp");
+        let created = create_directory_chain(&parent, false).expect("缺失上级应可创建");
+        assert_eq!(created.len(), 2, "只报告本次新建的两级目录");
+        assert_eq!(mode_of(&parent), 0o700);
+        assert_eq!(mode_of(&existing), 0o755, "既有目录权限不变");
+        std::fs::remove_dir_all(&base).expect("清理测试根目录");
     }
 
     #[test]

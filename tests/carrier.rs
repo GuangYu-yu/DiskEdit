@@ -549,7 +549,7 @@ fn a_target_either_opens_with_direct_io_or_reports_the_gap() {
 }
 
 /// 隐藏 worker 入口的帧边界：缺少换行的 hello 必须立即按协议错误退出，
-/// 不能进入 token 校验或打开来宾磁盘。用错误 token 防止旧实现打开真实设备。
+/// 不能进入 token 校验或打开来宾磁盘；错误 token 也保证不会打开真实设备。
 #[cfg(target_os = "linux")]
 #[test]
 fn the_worker_rejects_a_hello_without_a_trailing_newline() {

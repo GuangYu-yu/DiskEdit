@@ -98,6 +98,8 @@ pub(crate) struct FakePlatform {
     pub partition_verification_calls: Mutex<Vec<(u32, u64, u64)>>,
     /// `compare_devices` 的答复；默认证明不了相同。
     pub device_match: DeviceMatch,
+    /// 设备反查到的唯一挂载点；`None` 表示未挂载。
+    pub device_mount_point: Option<PathBuf>,
 }
 
 impl Default for FakePlatform {
@@ -141,6 +143,7 @@ impl Default for FakePlatform {
             device_match: DeviceMatch::Unknown(
                 "this host cannot compare device identities".to_owned(),
             ),
+            device_mount_point: None,
         }
     }
 }
@@ -500,6 +503,10 @@ impl crate::platform::MountControl for FakePlatform {
         Err(PlatformError::not_supported(
             "this host does not resolve mount points",
         ))
+    }
+
+    fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
+        Ok(self.device_mount_point.clone())
     }
 
     fn verify_online_mount_device(

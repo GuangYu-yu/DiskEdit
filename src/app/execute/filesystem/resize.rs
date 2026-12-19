@@ -147,8 +147,7 @@ pub(super) fn shrink(
             Err((error, spawned)) => return Err((error, touched || spawned)),
         }
     }
-    // 与扩容共用同一判据：档案登记了只读探针才回读核对，没有探针的族以工具
-    // 退出码为结果。
+    // 与扩容共用同一判据：档案登记了只读探针才回读核对，没有探针的族只看工具退出码。
     if profile.size_readback.is_probe() {
         verify_size(platform, kind, device, None, bytes, SizeDirection::Shrink)
             .map_err(|error| (error, true))?;

@@ -258,7 +258,7 @@ pub fn capture_resize<
             }
         }
     }
-    let tools: Vec<(Program, bool)> = programs
+    let mut tools: Vec<(Program, bool)> = programs
         .into_iter()
         .map(|program| (program, platform.tool_available(program)))
         .collect();
@@ -273,6 +273,19 @@ pub fn capture_resize<
         )),
         _ => None,
     };
+    // 选中 LV 的写后尺寸探针按现场识别出的文件系统族登记，只补实际需要的那一个。
+    if let Some(LvmFacts {
+        selection: Some(Ok(selection)),
+        ..
+    }) = &lvm
+    {
+        let readback = catalog::profile(ContentKind::Filesystem(selection.content)).size_readback;
+        if let Some((program, _, _, _)) = readback.probe()
+            && !tools.iter().any(|(known, _)| *known == program)
+        {
+            tools.push((program, platform.tool_available(program)));
+        }
+    }
     let kernel_partition = match (&selected, target.kind, &online) {
         (Some(partition), TargetKind::BlockDevice, _) | (Some(partition), _, Some(_)) => Some(
             platform

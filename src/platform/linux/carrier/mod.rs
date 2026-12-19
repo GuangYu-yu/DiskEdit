@@ -111,7 +111,7 @@ impl Carrier for VmCarrier {
 }
 
 /// 来宾接受任何请求之前的失败：保留不支持，其余按载体未启动报告，避免上层把
-/// 启动前失败当成本次执行已写过目标。
+/// 启动前失败误认为目标已被写过。
 fn before_guest_start(error: PlatformError) -> PlatformError {
     match error {
         PlatformError::NotSupported(_) => error,

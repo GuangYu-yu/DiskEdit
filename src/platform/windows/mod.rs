@@ -243,6 +243,15 @@ impl crate::platform::MountControl for WindowsPlatform {
         ))
     }
 
+    fn device_mount_point(
+        &self,
+        _device: &std::path::Path,
+    ) -> crate::platform::PlatformResult<Option<std::path::PathBuf>> {
+        Err(crate::platform::PlatformError::not_supported(
+            "this host does not resolve a device's mount point",
+        ))
+    }
+
     fn verify_online_mount_device(
         &self,
         _facts: &crate::platform::MountFacts,

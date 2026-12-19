@@ -13,9 +13,12 @@ use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::app::lvm::{
     self, LvmError, PvSizeReport, lv_state, pv_size_report, select_lv, tool_stdout,
 };
+use crate::app::readback;
 use crate::app::recovery::LVM_INTENT;
-use crate::platform::{Platform, TargetIo, ToolRunner};
-use diskedit_core::fs::{LVM_LV_EXTEND, LVM_PV_RESIZE};
+use crate::platform::{MountControl, Platform, TargetIo, ToolRunner};
+use diskedit_core::fs::{
+    CONTENT_TYPE_READ, LVM_LV_EXTEND, LVM_PV_RESIZE, filesystem_from_type_token,
+};
 
 /// 执行一份只含 LVM 步骤的计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
@@ -398,7 +401,7 @@ fn growth_reached(after: u64, target: u64) -> bool {
 }
 
 /// 执行 PV 链；`grow_lv` 为真时按本次增量折算 extent 并扩 LV。
-fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
+fn grow_chain<P: ToolRunner + TargetIo + MountControl + ?Sized>(
     platform: &P,
     chain: &GrowRequest<'_>,
 ) -> Result<(), LvmError> {
@@ -483,7 +486,48 @@ fn grow_chain<P: ToolRunner + TargetIo + ?Sized>(
             selection.path, after.size
         )));
     }
-    Ok(())
+    verify_grown_lv_filesystem(platform, &selection.path, after.size)
+}
+
+/// `lvextend -r` 的写后核对：先按同一类型探针重新识别 LV 承载的文件系统，
+/// 再按该族登记的尺寸探针核对它已长到 LV 的实际字节数。类型未知、没有尺寸
+/// 探针、探针缺失或尺寸不匹配都不算成功。
+fn verify_grown_lv_filesystem<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
+    lv_path: &str,
+    expected_bytes: u64,
+) -> Result<(), LvmError> {
+    let device = Path::new(lv_path);
+    let token = readback::probe(platform, CONTENT_TYPE_READ, device).map_err(|error| {
+        LvmError::Failed(format!(
+            "lvextend -r reported success, but the filesystem type of {lv_path} could not be read back: {error}"
+        ))
+    })?;
+    let kind = filesystem_from_type_token(&token).ok_or_else(|| {
+        LvmError::Failed(format!(
+            "lvextend -r reported success, but {lv_path} identifies as {token:?}, which is not a filesystem whose resized size can be read back"
+        ))
+    })?;
+    let mounted = super::filesystem::size_probe_mount(platform, kind, device).map_err(|error| {
+        LvmError::Failed(format!(
+            "lvextend -r reported success, but the size of the {} filesystem on {lv_path} cannot be read back: {error}",
+            kind.as_str()
+        ))
+    })?;
+    super::filesystem::verify_size(
+        platform,
+        kind,
+        device,
+        mounted.as_deref(),
+        expected_bytes,
+        super::filesystem::SizeDirection::Grow,
+    )
+    .map_err(|error| {
+        LvmError::Failed(format!(
+            "lvextend -r reported success, but the {} filesystem on {lv_path} did not reach the expected {expected_bytes} bytes: {error}",
+            kind.as_str()
+        ))
+    })
 }
 
 /// 缩容方向的 PV 链：把 PV 元数据缩到 `bytes` 字节（调用方先证明已分配 extent 都在其内）。
@@ -522,6 +566,7 @@ fn shrink_pv<P: ToolRunner + TargetIo + ?Sized>(
 mod tests {
     use super::*;
     use crate::app::execute::FailureKind;
+    use diskedit_core::fs::{Program, ProgramKind};
 
     #[test]
     fn a_shrink_past_the_allocated_end_is_rejected() {
@@ -594,6 +639,101 @@ mod tests {
             Err(GrowthRefusal::ExceedsFree { want: 2, free: 1 })
         );
         assert_eq!(growth_extents(8 << 20, 4 << 20, 2), Ok(Some(2)));
+    }
+
+    #[test]
+    fn lvextend_r_verifies_inner_filesystem_type_and_size() {
+        use crate::platform::testing::FakePlatform;
+        use crate::platform::{ToolOutcome, ToolRun};
+        let reply = |stdout: &str| ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        };
+        let expected = 4096 * 25600;
+        let platform = FakePlatform::with_replies(vec![
+            reply("ext4\n"),
+            reply("Block count: 25600\nBlock size: 4096\n"),
+        ]);
+        verify_grown_lv_filesystem(&platform, "/dev/vg0/data", expected)
+            .expect("类型与尺寸都到位应通过");
+        let calls = platform.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, Program::from_kind(ProgramKind::Blkid));
+        assert_eq!(
+            calls[0].1,
+            vec!["-p", "-o", "value", "-s", "TYPE", "--", "/dev/vg0/data"]
+        );
+        assert_eq!(calls[1].0, Program::from_kind(ProgramKind::Dumpe2fs));
+        assert_eq!(
+            calls[1].1,
+            vec!["-h".to_owned(), "/dev/vg0/data".to_owned()]
+        );
+
+        let unknown = FakePlatform::with_replies(vec![reply("swap\n")]);
+        let error = verify_grown_lv_filesystem(&unknown, "/dev/vg0/data", expected)
+            .expect_err("未知内容不算成功");
+        assert!(error.to_string().contains("swap"), "{error}");
+
+        let no_probe = FakePlatform::with_replies(vec![reply("f2fs\n")]);
+        let error = verify_grown_lv_filesystem(&no_probe, "/dev/vg0/data", expected)
+            .expect_err("没有尺寸探针的族不算成功");
+        assert!(
+            error.to_string().contains("cannot be read back")
+                || error.to_string().contains("no read-back size probe"),
+            "{error}"
+        );
+
+        let short = FakePlatform::with_replies(vec![
+            reply("ext4\n"),
+            reply("Block count: 100\nBlock size: 1024\n"),
+        ]);
+        let error = verify_grown_lv_filesystem(&short, "/dev/vg0/data", expected)
+            .expect_err("文件系统未长到期望尺寸不算成功");
+        assert!(
+            error.to_string().contains("did not reach")
+                || error.to_string().contains("not the expected"),
+            "{error}"
+        );
+
+        let failed_probe = FakePlatform::with_replies(vec![ToolRun {
+            outcome: ToolOutcome::Failed(2),
+            stdout: String::new(),
+            stderr: String::new(),
+        }]);
+        let error = verify_grown_lv_filesystem(&failed_probe, "/dev/vg0/data", expected)
+            .expect_err("类型探针失败不算成功");
+        assert!(
+            error.to_string().contains("could not be read back"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn lvextend_r_reads_xfs_size_from_its_mount_point() {
+        use crate::platform::testing::FakePlatform;
+        use crate::platform::{ToolOutcome, ToolRun};
+        let reply = |stdout: &str| ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        };
+        let expected = 4096 * 25600;
+        let mut platform = FakePlatform::with_replies(vec![
+            reply("xfs\n"),
+            reply("data     bsize=4096 blocks=25600\n"),
+        ]);
+        platform.device_mount_point = Some(std::path::PathBuf::from("/mnt/lvdata"));
+        verify_grown_lv_filesystem(&platform, "/dev/vg0/data", expected)
+            .expect("XFS 尺寸经唯一挂载点回读");
+        let calls = platform.calls.lock().unwrap();
+        assert_eq!(calls[1].0, Program::from_kind(ProgramKind::XfsGrowfs));
+        assert_eq!(calls[1].1, vec!["-n".to_owned(), "/mnt/lvdata".to_owned()]);
+
+        let unmounted = FakePlatform::with_replies(vec![reply("xfs\n")]);
+        let error = verify_grown_lv_filesystem(&unmounted, "/dev/vg0/data", expected)
+            .expect_err("未挂载的 XFS 不能凭挂载点回读");
+        assert!(error.to_string().contains("not mounted"), "{error}");
     }
 
     #[test]

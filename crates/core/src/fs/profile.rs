@@ -134,6 +134,23 @@ impl MkfsKind {
         }
     }
 
+    /// 建卷完成后从目标读回的内容类型标识。
+    pub const fn type_token(self) -> &'static str {
+        match self {
+            Self::Ext2 => "ext2",
+            Self::Ext3 => "ext3",
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+            Self::Btrfs => "btrfs",
+            Self::F2fs => "f2fs",
+            Self::Vfat => "vfat",
+            Self::Exfat => "exfat",
+            Self::Ntfs => "ntfs",
+            Self::Swap => "swap",
+            Self::Lvm2Pv => "LVM2_member",
+        }
+    }
+
     /// 建卷请求对应的内容类别。
     pub const fn content(self) -> ContentKind {
         match self {
@@ -148,6 +165,14 @@ impl MkfsKind {
             Self::Lvm2Pv => ContentKind::Lvm2Pv,
         }
     }
+}
+
+/// 把内容类型探针输出的标识解析成文件系统族。
+///
+/// 非文件系统内容（如交换区、PV、LUKS）或未知标识返回 `None`，由调用方按
+/// 未知或未支持处理，不在应用层另写一份族名对应表。
+pub fn filesystem_from_type_token(token: &str) -> Option<FsKind> {
+    FsKind::parse(token)
 }
 
 /// 磁盘分区承载的内容类别。

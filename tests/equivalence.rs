@@ -440,7 +440,7 @@ fn legacy(argv: &[String]) -> Option<Vec<String>> {
         .collect();
     let command = tokens.first().map(String::as_str).unwrap_or_default();
     match command {
-        // layout（--json 承载结构化明细）↔ info（旧版恒为 JSON，且不认识 --json）。
+        // layout（--json 承载结构化明细）↔ info（基线恒为 JSON，且不认识 --json）。
         "layout" => {
             tokens.remove(0);
             tokens.retain(|token| token != "--json");
@@ -496,7 +496,7 @@ fn legacy(argv: &[String]) -> Option<Vec<String>> {
         }
         // add --dry-run 是仅本实现提供的预览通道，无等价物。
         "add" if tokens.iter().any(|token| token == "--dry-run") => None,
-        // --help 后带命令：旧版 --help 不接主题，等价于顶层帮助。
+        // --help 后带命令：基线 --help 不接主题，等价于顶层帮助。
         "--help" if tokens.len() > 1 => Some(vec!["--help".to_owned()]),
         // help <topic>：主题按改名映射。
         "help" if tokens.get(1).map(String::as_str) == Some("layout") => {
@@ -563,7 +563,7 @@ fn legacy_adapter_maps_the_renamed_surface() {
     );
     assert_eq!(map(&["help", "layout"]), Some(owned(&["help", "info"])));
     assert_eq!(map(&["--help", "layout"]), Some(owned(&["--help"])));
-    // 旧版没有预览通道：不伪造对照。
+    // 基线没有预览通道：不伪造对照。
     assert_eq!(
         map(&[
             "add",
@@ -618,27 +618,26 @@ fn code_owned(program: &std::path::Path, argv: &[String]) -> i32 {
         .expect("子进程应正常退出而不是被信号终止")
 }
 
-/// 有意偏差：旧版与现行实现对同一场景给出不同但各自正确的退出码。
+/// 已登记的有意偏差：基线与候选对同一场景给出不同但各自正确的退出码。
 ///
 /// 偏差集中登记，两侧都钉住：基线资产被换掉、候选语义漂移，任一方向都会红。
 /// 未登记场景仍要求严格相等，避免顺手放宽。
 struct Drift {
     /// 场景名，必须与 `SCENARIOS` 中的名字逐字一致。
     scenario: &'static str,
-    /// 旧基线在该场景的退出码。
+    /// 基线二进制在该场景的退出码。
     baseline: i32,
-    /// 现行实现在该场景的退出码。
+    /// 候选二进制在该场景的退出码。
     candidate: i32,
 }
 
 /// 有意偏差登记表。
 ///
-/// 缺失目标：旧版把读不到降级为成功 + 空列表，现行契约是拒绝（见 `contract.rs`
-/// 的缺失目标用例）。这不是回归，而是有意收紧；因此不能要求两侧相等，也不能
-/// 把断言放宽成"0 或 3 都行"。
+/// 缺失目标：基线把读不到降级为成功 + 空列表，候选契约是拒绝（见 `contract.rs`
+/// 的缺失目标用例）。两侧退出码不同，不能放宽成"0 或 3 都行"。
 ///
 /// 不带 target 的 `records list`：扫描根取状态目录（`state_root`，无 `--root`
-/// 时的默认根）。旧版在状态目录缺失时同样降级为成功 + 空列表，现行契约要求
+/// 时的默认根）。基线在状态目录缺失时同样降级为成功 + 空列表，候选契约要求
 /// 状态目录存在才列出，缺失即拒绝。
 const DRIFTS: &[Drift] = &[
     Drift {
@@ -659,7 +658,7 @@ const DRIFTS: &[Drift] = &[
 ];
 
 /// 只读布局 JSON 对照里已登记的退出码偏差：显式 `--sector-size` 是不可覆盖的
-/// 权威扇区；旧基线忽略镜像的显式扇区而按 512 继续，现行实现按显式几何拒绝。
+/// 权威扇区；基线忽略镜像的显式扇区而按 512 继续，候选按显式几何拒绝。
 const LAYOUT_JSON_DRIFTS: &[(&[&str], i32, i32)] = &[(
     &[
         "layout",
@@ -1040,9 +1039,8 @@ fn both_binaries_agree_on_every_scenario() {
                 );
             }
             None if scenario.name == "check on a directory" => {
-                // 旧基线在不同宿主文件系统上打开目录得到不同错误（tmpfs 按无表拒绝 3，
-                // ext4/9p 报 EISDIR 4）；现行实现固定按环境失败关闭为 4。这里钉住候选，
-                // 基线只接受这两种实际观测到的结果，不登记为固定漂移。
+                // 基线打开目录的退出码随宿主文件系统为 3 或 4；候选固定按环境失败
+                // 关闭为 4。这里钉住候选，基线的 3 或 4 都接受，不登记为固定漂移。
                 assert_eq!(
                     actual, 4,
                     "check on a directory 的候选退出码必须稳定为环境失败 4"

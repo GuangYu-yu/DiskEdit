@@ -254,7 +254,7 @@ fn bare_grow_requested(resize: &ResizeRequest) -> bool {
     resize.size.as_ref() == Some(&crate::app::observe::SizeSpec::Grow) || resize.grow_to_end
 }
 
-/// 内核仍暴露与当前表不同的长度，是“表可能已在上一轮变化”的独立证据。
+/// 内核仍暴露与当前表不同的长度，是“表可能已在先前阶段变化”的独立证据。
 /// 读取失败或没有内核事实不能用来证明发生过表后变化。
 fn kernel_geometry_differs_from_table(snapshot: &ResizeSnapshot) -> bool {
     let Some(partition) = snapshot.selected.as_ref() else {

@@ -42,6 +42,10 @@ impl MountControl for LinuxPlatform {
         mount_facts(path)
     }
 
+    fn device_mount_point(&self, device: &Path) -> PlatformResult<Option<std::path::PathBuf>> {
+        device_mount_point(Path::new("/proc/self/mounts"), device)
+    }
+
     fn verify_online_mount_device(
         &self,
         facts: &MountFacts,
@@ -416,6 +420,59 @@ fn mount_facts(path: &Path) -> PlatformResult<MountFacts> {
         disk: Path::new("/dev").join(disk_name),
         partition: number,
     })
+}
+
+/// 从挂载表反查设备唯一的挂载点。
+///
+/// 挂载源的规范路径或设备身份（块设备比较 `rdev`，其他文件比较 `dev+ino`）
+/// 与目标一致才算命中；同一设备出现在多个不同挂载点按歧义失败，不任取一个。
+fn device_mount_point(
+    mounts_path: &Path,
+    device: &Path,
+) -> PlatformResult<Option<std::path::PathBuf>> {
+    let metadata = std::fs::metadata(device).map_err(|error| PlatformError::io(device, error))?;
+    let wanted = std::fs::canonicalize(device).ok();
+    let mounts = read_mounts(mounts_path).map_err(|error| PlatformError::io(mounts_path, error))?;
+    let mut points: Vec<std::path::PathBuf> = Vec::new();
+    for (raw_source, mount_point) in mounts {
+        let source_text = unescape_mount(&raw_source);
+        let source = Path::new(&source_text);
+        if !source.is_absolute() {
+            continue;
+        }
+        let canonical_match = wanted.as_ref().is_some_and(|wanted| {
+            std::fs::canonicalize(source).is_ok_and(|other| other == *wanted)
+        });
+        let same = if canonical_match {
+            true
+        } else {
+            let source_metadata =
+                std::fs::metadata(source).map_err(|error| PlatformError::io(source, error))?;
+            if metadata.file_type().is_block_device()
+                && source_metadata.file_type().is_block_device()
+            {
+                metadata.rdev() == source_metadata.rdev()
+            } else {
+                metadata.dev() == source_metadata.dev() && metadata.ino() == source_metadata.ino()
+            }
+        };
+        if same && !points.contains(&mount_point) {
+            points.push(mount_point);
+        }
+    }
+    match points.len() {
+        0 => Ok(None),
+        1 => Ok(points.pop()),
+        _ => Err(PlatformError::parse(format!(
+            "{} is mounted at more than one mount point: {}",
+            device.display(),
+            points
+                .iter()
+                .map(|point| point.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
 }
 
 /// 在线挂载的最小设备绑定：mountinfo 的设备号必须等于来源节点当前的 `st_rdev`，
@@ -993,6 +1050,35 @@ fn resize_partition_live(
 mod tests {
     use super::*;
     use crate::platform::linux::testutil::temporary_root;
+
+    #[test]
+    fn device_mount_point_is_unique_and_ambiguous_mounts_fail() {
+        let root = temporary_root("device-mount-point");
+        let mounts = root.join("mounts");
+        std::fs::write(
+            &mounts,
+            "/dev/null /mnt/data ext4 rw 0 0\n/dev/null /mnt/other ext4 rw 0 0\n",
+        )
+        .expect("写挂载表");
+        let error = device_mount_point(&mounts, Path::new("/dev/null"))
+            .expect_err("同一设备多个挂载点必须按歧义失败");
+        assert!(
+            error.to_string().contains("more than one mount point"),
+            "{error}"
+        );
+
+        std::fs::write(&mounts, "/dev/null /mnt/data ext4 rw 0 0\n").expect("写挂载表");
+        assert_eq!(
+            device_mount_point(&mounts, Path::new("/dev/null")).expect("可反查"),
+            Some(PathBuf::from("/mnt/data"))
+        );
+
+        std::fs::write(&mounts, "proc /proc proc rw 0 0\n").expect("写挂载表");
+        assert_eq!(
+            device_mount_point(&mounts, Path::new("/dev/null")).expect("未挂载为 None"),
+            None
+        );
+    }
 
     #[test]
     fn another_namespace_mount_is_not_hidden_by_a_here_mount() {

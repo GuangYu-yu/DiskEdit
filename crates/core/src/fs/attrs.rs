@@ -184,9 +184,8 @@ pub fn label_problem(kind: ContentKind, label: &str) -> Option<String> {
                 format!("exfat label exceeds the 11 UTF-16 unit field (got {units} units)")
             })
         }
-        // f2fs volume_name 字段为 512 字节；f2fs-tools 1.16.0 的 mkfs.f2fs 实测接受
-        // 512 字节并按字节长度拒绝 513 字节（带多字节字符的标签也按字节计数）。手册页
-        // 未写上限，故以安装工具的实测边界为准，提前拒绝而非让工具在擦除后失败。
+        // f2fs volume_name 字段为 512 字节，标签按字节计数（多字节字符也一样）；
+        // 超过 512 字节时提前拒绝，避免工具在擦除目标之后才失败。
         ContentKind::Filesystem(FsKind::F2fs) if label.len() > 512 => Some(format!(
             "f2fs label exceeds the 512-byte volume_name field (got {} bytes)",
             label.len()

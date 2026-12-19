@@ -4,7 +4,7 @@
 
 use crate::app::execute::ExecError;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use diskedit_core::fs::{
     ContentKind, FsKind, ProbeTarget, Program, SizeParse, SizeReadback, catalog, path_operand,
@@ -13,11 +13,11 @@ use diskedit_core::fs::{
 use crate::app::observe::content::{
     ext_geometry, leading_field, ntfs_cluster_size, ntfs_current_size, xfs_geometry,
 };
-use crate::platform::{Platform, ToolOutcome, ToolRun, ToolRunner};
+use crate::platform::{MountControl, ToolOutcome, ToolRun, ToolRunner};
 
 /// 尺寸核对的方向：扩容要求到得了目标，收缩要求不超过目标。
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SizeDirection {
+pub(in crate::app::execute) enum SizeDirection {
     Grow,
     Shrink,
 }
@@ -27,8 +27,8 @@ pub(super) enum SizeDirection {
 /// 探针、旗标、解析策略与读取对象都来自 [`catalog::Profile::size_readback`]；
 /// 本模块不按族名判断。没有只读探针的族返回 [`ExecError::Unsupported`]，绝不凭
 /// 工具退出码当作成功。
-pub(super) fn verify_size(
-    platform: &dyn Platform,
+pub(in crate::app::execute) fn verify_size<P: ToolRunner + ?Sized>(
+    platform: &P,
     kind: FsKind,
     device: &Path,
     mounted: Option<&Path>,
@@ -46,12 +46,39 @@ pub(super) fn verify_size(
     }
 }
 
+/// 按档案登记的读取对象为尺寸回读准备挂载点：按设备读取的族不需要挂载点，
+/// 按挂载点读取的族必须从平台反查到唯一挂载点，未挂载或无法反查即失败。
+pub(in crate::app::execute) fn size_probe_mount<P: ToolRunner + MountControl + ?Sized>(
+    platform: &P,
+    kind: FsKind,
+    device: &Path,
+) -> Result<Option<PathBuf>, ExecError> {
+    let readback = catalog::profile(ContentKind::Filesystem(kind)).size_readback;
+    let Some((_, _, _, target)) = readback.probe() else {
+        return Err(ExecError::Unsupported(format!(
+            "no read-back size probe is available for {}",
+            kind.as_str()
+        )));
+    };
+    match target {
+        ProbeTarget::Device => Ok(None),
+        ProbeTarget::MountPoint => match platform.device_mount_point(device) {
+            Ok(Some(point)) => Ok(Some(point)),
+            Ok(None) => Err(ExecError::Postcondition(format!(
+                "{} is not mounted; its size probe reads a mount point and cannot verify the resize",
+                device.display()
+            ))),
+            Err(error) => Err(ExecError::from(error)),
+        },
+    }
+}
+
 /// 用族档案登记的只读探针读回当前文件系统几何 `(blocks, block_size)`。
 ///
 /// 语法解析来自纯核的 [`diskedit_core::fs::geometry::probe_geometry`]，与来宾
 /// 报表共用同一份解析，供宿主独立核对载体回报。
-pub(super) fn read_size_geometry(
-    platform: &dyn Platform,
+pub(super) fn read_size_geometry<P: ToolRunner + ?Sized>(
+    platform: &P,
     kind: FsKind,
     device: &Path,
     mounted: Option<&Path>,
@@ -65,8 +92,8 @@ pub(super) fn read_size_geometry(
     })
 }
 
-fn run_size_probe(
-    platform: &dyn Platform,
+fn run_size_probe<P: ToolRunner + ?Sized>(
+    platform: &P,
     kind: FsKind,
     device: &Path,
     mounted: Option<&Path>,

@@ -7,18 +7,22 @@
 
 /// 应用层允许的跨模块依赖：`(调用方, 可直接引用的兄弟模块)`。
 ///
-/// 这是层间方向的唯一清单；文档、结构守卫与新增模块都以它为准。`lvm` 与
-/// `recovery` 是共享领域模块，不属于 observe/decide/execute 的任何一层。
-/// 它不属于公开 API，只供 `tests/layer_direction.rs` 与结构守卫读取。
+/// 这是层间方向的唯一清单；文档、结构守卫与新增模块都以它为准。`lvm`、
+/// `recovery` 与 `readback` 是共享领域模块，不属于 observe/decide/execute
+/// 的任何一层。它不属于公开 API，只供 `tests/layer_direction.rs` 与结构守卫读取。
 #[doc(hidden)]
 pub const ALLOWED_APP_EDGES: &[(&str, &[&str])] = &[
     ("cli", &["report", "execute", "decide", "observe"]),
     ("report", &["execute", "decide"]),
-    ("execute", &["decide", "observe", "lvm", "recovery"]),
+    (
+        "execute",
+        &["decide", "observe", "lvm", "recovery", "readback"],
+    ),
     ("decide", &["observe", "lvm", "recovery"]),
     ("observe", &["lvm"]),
-    ("lvm", &[]),
+    ("lvm", &["readback"]),
     ("recovery", &[]),
+    ("readback", &[]),
 ];
 
 use std::ffi::OsString;
@@ -28,6 +32,7 @@ pub mod decide;
 pub mod execute;
 pub mod lvm;
 pub mod observe;
+pub mod readback;
 pub mod recovery;
 pub mod report;
 

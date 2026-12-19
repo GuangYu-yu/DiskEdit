@@ -385,8 +385,8 @@ mod tests {
         assert!(text.contains("run undo"), "{text}");
         assert!(!text.contains("rerun the original command"), "{text}");
 
-        // 占用与未知占用优先于记录状态：有记录但目标正在使用时，先说清读只读
-        // 命令仍可用，不能引导用户重跑一个会被占用闸拒绝的命令。
+        // 占用与未知占用优先于记录状态：有记录但目标正在使用时，先说明只读
+        // 命令仍可用，不展示会被占用闸拒绝的续跑指引。
         let mounted = Occupancy::Mounted {
             evidence: "mounted at /mnt".to_owned(),
         };

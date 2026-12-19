@@ -72,6 +72,26 @@ pub(super) fn pv_chain_step_with_old_bytes(
     let lv = if resize.grow_lv {
         match &facts.selection {
             Some(Ok(selection)) => {
+                // lvextend -r 的写后回读只能在尺寸探针存在且可用时成立；缺失或没有
+                // 探针的族在表写之前拒绝，避免留下"表已扩、文件系统无法核对"的半成品。
+                let readback =
+                    catalog::profile(ContentKind::Filesystem(selection.content)).size_readback;
+                let Some((program, _, _, _)) = readback.probe() else {
+                    return Err(Refusal::ContentUnsupported {
+                        what: format!("--grow-lv on {}", selection.path),
+                        why: format!(
+                            "{} filesystems expose no read-back size probe, so lvextend -r cannot be verified",
+                            selection.content.as_str()
+                        ),
+                    });
+                };
+                if !snapshot
+                    .tools
+                    .iter()
+                    .any(|(known, available)| *known == program && *available)
+                {
+                    return Err(Refusal::ToolMissing { program });
+                }
                 // LV 级增量在判定期算清：不足一个 extent、LV 尺寸为零或目标溢出都不能
                 // 等到表写之后才发现，否则会留下"表已扩、LV 未扩"的半成品。
                 if selection.size == 0 {

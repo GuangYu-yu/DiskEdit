@@ -298,7 +298,7 @@ fn every_step_kind_covers_the_enum_bidirectionally() {
 
 /// 计划是否要求声明区间必须与 `Access::writes_target_bytes` 完全一致。
 ///
-/// 期望值取自 `Access`；写目标种类实测 `Plan::write` 的精确拒绝，只读与外部
+/// 期望值取自 `Access`；写目标种类按 `Plan::write` 的精确拒绝结果断言，只读与外部
 /// 状态种类走各自的合法构造口。plan.rs 若再长出第二份变体清单，两者会在这里分叉。
 #[test]
 fn plan_region_requirement_follows_access_writes_target_bytes() {

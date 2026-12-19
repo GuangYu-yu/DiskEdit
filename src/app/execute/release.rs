@@ -532,6 +532,13 @@ mod tests {
             self.inner.mount_facts(path)
         }
 
+        fn device_mount_point(
+            &self,
+            device: &Path,
+        ) -> crate::platform::PlatformResult<Option<std::path::PathBuf>> {
+            self.inner.device_mount_point(device)
+        }
+
         fn verify_online_mount_device(
             &self,
             facts: &crate::platform::MountFacts,

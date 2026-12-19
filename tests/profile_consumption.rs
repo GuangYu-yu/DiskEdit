@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fs::catalog;
-use diskedit_core::fs::{ContentKind, MountNeed, Program, Support, Verb};
+use diskedit_core::fs::{ContentKind, MountNeed, Program, ProgramKind, Support, Verb};
 
 mod support;
 /// 待删的非动词列；移除后从此清单删除，闸随之收紧。
@@ -180,6 +180,7 @@ fn lvm_grow_cell() -> Vec<Program> {
     for program in [
         catalog::LVM_LV_REPORT.program,
         catalog::LVM_LV_EXTEND.program,
+        Program::from_kind(ProgramKind::Blkid),
     ] {
         if !programs.contains(&program) {
             programs.push(program);
@@ -190,6 +191,12 @@ fn lvm_grow_cell() -> Vec<Program> {
 
 /// 该代表步骤在对应档案单元之外真正需要的程序。
 fn allowed_extra(kind: ContentKind, verb: Verb, program: Program) -> bool {
+    if verb == Verb::Mkfs {
+        return catalog::profile(kind)
+            .type_readback
+            .verified()
+            .is_some_and(|(probe, _)| probe == program);
+    }
     if kind.filesystem().is_none() || !matches!(verb, Verb::Grow | Verb::Shrink) {
         return false;
     }

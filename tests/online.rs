@@ -403,6 +403,10 @@ impl diskedit::platform::MountControl for Fake {
         })
     }
 
+    fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
+        Ok(Some(PathBuf::from("/mnt")))
+    }
+
     fn verify_online_mount_device(
         &self,
         _facts: &MountFacts,
@@ -3361,6 +3365,10 @@ impl diskedit::platform::MountControl for LivePlatform {
             disk: PathBuf::from("/dev/sda"),
             partition: 1,
         })
+    }
+
+    fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
+        Ok(Some(PathBuf::from("/mnt")))
     }
 
     fn verify_online_mount_device(

@@ -157,7 +157,7 @@ fn execute(
     );
     let resumed_preimage = session.has_resumed_table_preimage();
     // 数据步与表步都会写目标字节：搬第一块之前过同一道写前重验闸。
-    // 已有表原像时，当前表可能是上一轮的完整后像，旧 stamp/几何已不适用。
+    // 已有表原像时，当前表可能已被写后像替换，计划时刻的 stamp/几何不再适用。
     let initial_pass = check!(
         super::preflight::table_before_preimage_gate(
             platform,

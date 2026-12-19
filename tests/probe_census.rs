@@ -115,6 +115,24 @@ const SITES: &[Site] = &[
         form: Form::TupleCollected,
         anchor: ".map(|program| (program, platform.tool_available(program)))",
     },
+    Site {
+        path: "src/app/observe/resize.rs",
+        probe: Probe::ToolAvailable,
+        form: Form::TupleCollected,
+        anchor: "tools.push((program, platform.tool_available(program)))",
+    },
+    Site {
+        path: "src/app/readback.rs",
+        probe: Probe::ToolAvailable,
+        form: Form::NegatedErr,
+        anchor: "!platform.tool_available(program)",
+    },
+    Site {
+        path: "src/app/execute/filesystem/mod.rs",
+        probe: Probe::ToolAvailable,
+        form: Form::NegatedErr,
+        anchor: "!platform.tool_available(probe_program)",
+    },
     // filesystem_ready —— 只作 capability_refusal 入参
     Site {
         path: "src/app/execute/filesystem/mod.rs",

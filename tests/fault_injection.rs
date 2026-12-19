@@ -627,6 +627,15 @@ impl diskedit::platform::MountControl for Memory {
         }
     }
 
+    fn device_mount_point(
+        &self,
+        _device: &Path,
+    ) -> diskedit::platform::PlatformResult<Option<std::path::PathBuf>> {
+        Err(diskedit::platform::PlatformError::not_supported(
+            "this host does not resolve a device's mount point",
+        ))
+    }
+
     fn verify_online_mount_device(
         &self,
         _facts: &diskedit::platform::MountFacts,
@@ -3053,9 +3062,10 @@ fn mkfs_syncs_erasure_before_the_tool_and_the_device_before_completion() {
     let current = Observation::known(IDENTITY, Source::new("test"));
     let plan = confirm(plan, true, &current).expect("计划可确认");
     let mut memory = Memory::new(bytes, Faults::default());
+    memory.tools_available = true;
     memory.tool_reply = Some(ToolRun {
         outcome: diskedit::platform::ToolOutcome::Succeeded,
-        stdout: String::new(),
+        stdout: "ext4\n".to_owned(),
         stderr: String::new(),
     });
 
@@ -3081,6 +3091,51 @@ fn mkfs_syncs_erasure_before_the_tool_and_the_device_before_completion() {
         .position(|event| *event == "progress-record")
         .expect("应写完成帧");
     assert!(last_barrier < completion, "{events:?}");
+}
+
+#[test]
+fn mkfs_reports_failure_when_the_read_back_content_type_does_not_match() {
+    let bytes = initial_bytes();
+    let region = Region::sized(0, TOTAL).expect("mkfs 区间");
+    let step = Step::new(
+        StepKind::MakeFilesystem {
+            partition: 0,
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+        vec![region],
+    );
+    let plan = Plan::write(
+        vec![step],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(stamp_of(&bytes)),
+    )
+    .expect("mkfs 计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    let plan = confirm(plan, true, &current).expect("计划可确认");
+    let mut memory = Memory::new(bytes, Faults::default());
+    memory.tools_available = true;
+    memory.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Succeeded,
+        stdout: "xfs\n".to_owned(),
+        stderr: String::new(),
+    });
+
+    let outcome = filesystem::run(&memory, Path::new("memory"), &plan);
+
+    assert!(!outcome.succeeded());
+    assert!(
+        outcome.reason().is_some_and(|reason| {
+            reason.contains("identifies as \"xfs\"") && reason.contains("expected \"ext4\"")
+        }),
+        "{:?}",
+        outcome.reason()
+    );
+    assert_eq!(
+        memory.counts.tool_runs.load(Ordering::SeqCst),
+        2,
+        "建卷工具之后必须再运行一次内容类型回读探针"
+    );
 }
 
 #[test]
@@ -3880,7 +3935,7 @@ fn check_interruption_and_inconclusive_exit_are_unavailable_refusals() {
         diskedit::platform::ToolOutcome::Indeterminate(
             diskedit::platform::IndeterminateReason::TimedOut,
         ),
-        diskedit::platform::ToolOutcome::Failed(1),
+        diskedit::platform::ToolOutcome::Failed(8),
     ] {
         let mut memory = Memory::new(image.clone(), Faults::default());
         memory.tools_available = true;
@@ -4117,7 +4172,7 @@ fn mkfs_on_a_4kn_mbr_image_uses_the_requested_sector_size() {
     memory.loop_ready = true;
     memory.tool_reply = Some(ToolRun {
         outcome: diskedit::platform::ToolOutcome::Succeeded,
-        stdout: String::new(),
+        stdout: "ext4\n".to_owned(),
         stderr: String::new(),
     });
     let code = dispatch(
