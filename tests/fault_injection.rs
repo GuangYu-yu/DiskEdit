@@ -370,6 +370,19 @@ impl diskedit::platform::RecordStore for Memory {
         })
     }
 
+    fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        {
+            let files = self.files.lock().unwrap();
+            if files.contains_key(path) {
+                return Err(PlatformError::io(
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::AlreadyExists, "record exists"),
+                ));
+            }
+        }
+        self.write_record(path, bytes)
+    }
+
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         let call = self.counts.state_writes.fetch_add(1, Ordering::SeqCst) + 1;
         let error_after_side_effect = self.faults.fail_state_write_after_side_effect == Some(call);
@@ -1471,6 +1484,35 @@ fn a_self_overlap_larger_than_the_chunk_resumes_byte_exact() {
         *resumed.target.lock().unwrap(),
         *clean_memory.target.lock().unwrap(),
         "续跑结果必须与未中断运行逐字节相同"
+    );
+}
+
+#[test]
+fn a_resumed_table_rejects_bytes_changed_outside_the_recorded_segments() {
+    let (interrupted, memory) = run_resume(Faults {
+        fail_write: Some(3),
+        ..Faults::default()
+    });
+    assert_partial(&interrupted, "表写中断");
+    let resumed = resumed_memory(&memory);
+    {
+        let mut target = resumed.target.lock().unwrap();
+        target[100] ^= 0xFF;
+    }
+    let plan = resume_plan(resume_stamp(&resume_bytes()));
+    let outcome = relocate::run(&resumed, Path::new("memory"), &plan);
+    assert!(
+        !outcome.succeeded(),
+        "续跑必须拒绝写段之外被改动的表区字节：{:?}",
+        outcome.reason()
+    );
+    assert!(
+        outcome
+            .reason()
+            .unwrap_or_default()
+            .contains("outside the recorded preimages"),
+        "拒绝原因应指明记录原像之外的改动：{:?}",
+        outcome.reason()
     );
 }
 

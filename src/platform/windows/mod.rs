@@ -7,6 +7,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
@@ -52,6 +53,10 @@ impl crate::platform::RecordStore for WindowsPlatform {
 
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         record::write(path, bytes)
+    }
+
+    fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        record::create(path, bytes)
     }
 
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
@@ -109,19 +114,12 @@ impl crate::platform::ToolRunner for WindowsPlatform {
 
 impl crate::platform::TargetIo for WindowsPlatform {
     fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
+        let file = open_target_file(path, true)?;
         WindowsHandle::open(path.to_path_buf(), file)
     }
 
     fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| PlatformError::io(path, error))?;
+        let file = open_target_file(path, false)?;
         WindowsHandle::open(path.to_path_buf(), file)
     }
 
@@ -166,6 +164,27 @@ impl crate::platform::TargetIo for WindowsPlatform {
     fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
         DeviceMatch::Unknown("this host cannot compare device identities".to_owned())
     }
+}
+
+/// 打开目标文件；末段是符号链接、目录联接或其他重解析点时拒绝，不跟随链接。
+fn open_target_file(path: &Path, writable: bool) -> PlatformResult<File> {
+    record::reject_reparse_point(path, "target operations do not follow it")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(record::OPEN_REPARSE_POINT_ITSELF)
+        .open(path)
+        .map_err(|error| PlatformError::io(path, error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| PlatformError::io(path, error))?;
+    if record::is_reparse_point(&metadata) {
+        return Err(record::reparse_point_error(
+            path,
+            "target operations do not follow it",
+        ));
+    }
+    Ok(file)
 }
 
 impl crate::platform::OccupancyProbe for WindowsPlatform {
@@ -341,10 +360,8 @@ impl crate::platform::HostEnvironment for WindowsPlatform {
         }
     }
 
-    fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-        Err(PlatformError::not_supported(
-            "this host has no directory-tree removal backend",
-        ))
+    fn remove_directory_tree(&self, path: &Path) -> PlatformResult<()> {
+        remove_tree(path)
     }
 
     fn temporary_directory(&self, tag: &str) -> PlatformResult<PathBuf> {
@@ -385,6 +402,58 @@ fn file_fingerprint(volume_serial: u64, file_index: u64, len: u64) -> Fingerprin
     hasher.update(file_index.to_le_bytes());
     hasher.update(len.to_le_bytes());
     Fingerprint::strong(hasher.finalize().into())
+}
+
+/// 递归删除目录树：只删除普通文件与真实目录，遇到符号链接、目录联接或其他
+/// 重解析点即返回错误，不进入链接目标；根不存在视为成功。
+fn remove_tree(path: &Path) -> PlatformResult<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(PlatformError::io(path, error)),
+    };
+    if record::is_reparse_point(&metadata) {
+        return Err(record::reparse_point_error(
+            path,
+            "directory-tree removal does not follow it",
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(PlatformError::io(
+            path,
+            io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+        ));
+    }
+    let entries = std::fs::read_dir(path).map_err(|error| PlatformError::io(path, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| PlatformError::io(path, error))?;
+        let child = entry.path();
+        let metadata = match std::fs::symlink_metadata(&child) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(PlatformError::io(&child, error)),
+        };
+        if record::is_reparse_point(&metadata) {
+            return Err(record::reparse_point_error(
+                &child,
+                "directory-tree removal does not follow it",
+            ));
+        }
+        if metadata.is_dir() {
+            remove_tree(&child)?;
+        } else {
+            match std::fs::remove_file(&child) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(PlatformError::io(&child, error)),
+            }
+        }
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(PlatformError::io(path, error)),
+    }
 }
 
 /// 已打开的 Windows 目标：一个按偏移读写的普通文件。
@@ -505,7 +574,7 @@ impl TargetHandle for WindowsHandle {
 
 #[cfg(test)]
 mod tests {
-    use crate::platform::{RecordStore, TargetIo};
+    use crate::platform::{HostEnvironment, RecordStore, TargetIo};
 
     use super::*;
     use crate::platform::RecordEntry;
@@ -607,6 +676,56 @@ mod tests {
             WindowsPlatform.read_record(&directory).expect("目录可探测"),
             RecordEntry::NotARecoveryFile
         );
+    }
+
+    #[test]
+    fn an_oversized_record_file_is_refused() {
+        let path = temporary_file("oversized");
+        let limit = u64::from(diskedit_core::record::MAX_PAYLOAD_BYTES)
+            + diskedit_core::record::HEADER_LEN as u64;
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("记录可打开");
+        file.set_len(limit + 1).expect("记录可扩展到超限长度");
+        drop(file);
+        let error = match WindowsPlatform.read_record(&path) {
+            Ok(_) => panic!("超限记录必须拒绝"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            Some(std::io::ErrorKind::InvalidData),
+            "{error}"
+        );
+        assert!(error.to_string().contains("limit"), "{error}");
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn a_directory_tree_is_removed_and_a_regular_file_is_refused() {
+        let root = WindowsPlatform
+            .temporary_directory("tree")
+            .expect("临时目录可建立");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).expect("子目录可建立");
+        std::fs::write(nested.join("payload.bin"), b"payload").expect("子文件可写");
+        std::fs::write(root.join("top.bin"), b"top").expect("根文件可写");
+        WindowsPlatform
+            .remove_directory_tree(&root)
+            .expect("目录树可删除");
+        assert!(!root.exists(), "删除后根不应存在");
+        WindowsPlatform
+            .remove_directory_tree(&root)
+            .expect("不存在的目录树视为成功");
+
+        let file = temporary_file("tree-file");
+        let error = WindowsPlatform
+            .remove_directory_tree(&file)
+            .expect_err("普通文件不是目录树");
+        assert!(error.to_string().contains("not a directory"), "{error}");
+        assert!(file.is_file(), "拒绝时不得删除文件");
+        drop(std::fs::remove_file(&file));
     }
 
     #[test]

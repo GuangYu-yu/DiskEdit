@@ -16,6 +16,7 @@
 use std::path::Path;
 
 use diskedit_core::fingerprint::{Fingerprint, Strength};
+use diskedit_core::record::Preimage;
 
 use super::ExecError;
 use crate::app::decide::ConfirmedPlan;
@@ -195,6 +196,8 @@ fn gate_for_step_inner(
     phase: Phase,
 ) -> Result<GatePass, ExecError> {
     let table = (phase == Phase::TableAndData).then_some(PlanTableCheck {
+        resumed_preimage: false,
+        preimages: &[],
         baseline: None,
         data_regions: &[],
     });
@@ -213,19 +216,60 @@ fn gate_for_step_inner(
 
 /// 表前闸的快照复核选项。
 pub(super) struct TablePreimageCheck<'a> {
-    /// 记录中已有原像：旧 stamp/几何可能已被上一轮写后像取代。
+    /// 记录中已有原像：用记录里的原像字节还原计划时刻的表区再核对计划摘要。
     pub resumed_preimage: bool,
+    /// 记录中接手的表原像；`resumed_preimage` 为真时用于还原写前字节。
+    pub preimages: &'a [Preimage],
     /// 首次完整复核时保存的掩码基线；`None` 表示直接核对计划完整 stamp。
     pub baseline: Option<[u8; 32]>,
     /// 本计划数据阶段会改写的目标区间；表段本身始终不被掩码。
     pub data_regions: &'a [diskedit_core::region::Region],
 }
 
+/// 用记录里的写前字节替换摘要窗口中被原像覆盖的部分，其余字节保持当前盘面。
+fn reconstruct_stamp_bytes(
+    expected: &diskedit_core::table::TableSnapshot,
+    current: &[Vec<u8>],
+    preimages: &[Preimage],
+) -> Vec<Vec<u8>> {
+    let mut restored = current.to_vec();
+    for (window, bytes) in expected.regions().iter().zip(restored.iter_mut()) {
+        for preimage in preimages {
+            let Ok(region) = diskedit_core::region::Region::sized(preimage.offset, preimage.len)
+            else {
+                continue;
+            };
+            if window.end() <= region.start() || region.end() <= window.start() {
+                continue;
+            }
+            let start = window.start().max(region.start());
+            let end = window.end().min(region.end());
+            let Ok(from) = usize::try_from(start - window.start()) else {
+                continue;
+            };
+            let Ok(to) = usize::try_from(end - window.start()) else {
+                continue;
+            };
+            let Some(source) = usize::try_from(start - region.start()).ok() else {
+                continue;
+            };
+            let Some(source_end) = source.checked_add(to - from) else {
+                continue;
+            };
+            if to > bytes.len() || source_end > preimage.data.len() {
+                continue;
+            }
+            bytes[from..to].copy_from_slice(&preimage.data[source..source_end]);
+        }
+    }
+    restored
+}
+
 /// 读表区当前字节作为原像之前的表阶段闸。
 ///
 /// 新事务核对计划旧 stamp 与几何。接手已有表原像时，当前表可能是完整后像或撕裂
-/// 形态，旧 stamp/几何不再成立；具体字节由记录原像与 [`super::transaction`] 的
-/// 续跑核对授权，这里仍复核身份与占用。
+/// 形态；闸把记录原像里的写前字节替换回当前表区，再与计划时刻的完整摘要比对，
+/// 使写段之外的字节（如保护 MBR、未写表扇区）仍受同一份计划摘要约束。
 pub(super) fn table_before_preimage_gate(
     platform: &dyn Platform,
     target: &Path,
@@ -234,7 +278,9 @@ pub(super) fn table_before_preimage_gate(
     _sector_size: Option<u64>,
     check: TablePreimageCheck<'_>,
 ) -> Result<GatePass, ExecError> {
-    let table = (!check.resumed_preimage).then_some(PlanTableCheck {
+    let table = Some(PlanTableCheck {
+        resumed_preimage: check.resumed_preimage,
+        preimages: check.preimages,
         baseline: check.baseline,
         data_regions: check.data_regions,
     });
@@ -253,9 +299,8 @@ pub(super) fn table_before_preimage_gate(
 
 /// 原像登记后、真正写第一笔表字节前再次核对身份、占用与表快照。
 ///
-/// 新事务传入完整复核（`resumed_preimage = false`），把登记窗口内发生的外部改动
-/// 挡在写盘之前；已有续跑原像时旧 stamp/几何不再成立，由调用方紧接着按记录
-/// 原像/后像再次核对当前表字节。
+/// 登记窗口内的外部改动同样挡在写盘之前；已有续跑原像时仍按记录原像还原写前
+/// 表区后与计划摘要比对。
 pub(super) fn table_before_write_gate(
     platform: &dyn Platform,
     target: &Path,
@@ -263,11 +308,11 @@ pub(super) fn table_before_write_gate(
     handle: &dyn TargetHandle,
     check: Option<TablePreimageCheck<'_>>,
 ) -> Result<GatePass, ExecError> {
-    let table = check.and_then(|check| {
-        (!check.resumed_preimage).then_some(PlanTableCheck {
-            baseline: check.baseline,
-            data_regions: check.data_regions,
-        })
+    let table = check.map(|check| PlanTableCheck {
+        resumed_preimage: check.resumed_preimage,
+        preimages: check.preimages,
+        baseline: check.baseline,
+        data_regions: check.data_regions,
     });
     gate_inner(
         platform,
@@ -290,6 +335,8 @@ struct GateSubject<'a> {
 
 /// 表/数据阶段需要执行的计划表复核。
 struct PlanTableCheck<'a> {
+    resumed_preimage: bool,
+    preimages: &'a [Preimage],
     baseline: Option<[u8; 32]>,
     data_regions: &'a [diskedit_core::region::Region],
 }
@@ -321,29 +368,70 @@ fn gate_inner(
             let expected = expected_stamp(context.stamp())?;
             let holes = stamp_holes(plan, check.data_regions);
             let current = read_stamp_bytes(handle, expected.regions())?;
-            let (full, masked) = stamp_digests(expected.regions(), &current, &holes);
-            match check.baseline {
-                Some(baseline) if masked != baseline => {
-                    return Err(ExecError::IdentityChanged(
-                        "the partition table changed during data relocation".to_owned(),
-                    ));
+            if check.resumed_preimage {
+                let restored = reconstruct_stamp_bytes(expected, &current, check.preimages);
+                let (full, masked) = stamp_digests(expected.regions(), &restored, &holes);
+                let holes_overlap_stamp = holes.iter().any(|hole| {
+                    expected
+                        .regions()
+                        .iter()
+                        .any(|window| hole.start() < window.end() && window.start() < hole.end())
+                });
+                if !holes_overlap_stamp {
+                    if full != expected.digest() {
+                        return Err(ExecError::IdentityChanged(
+                            "the target table bytes outside the recorded preimages changed after \
+                             the plan was made"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    match check.baseline {
+                        Some(baseline) if masked != baseline => {
+                            return Err(ExecError::IdentityChanged(
+                                "the partition table changed during data relocation".to_owned(),
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            return Err(ExecError::IdentityChanged(
+                                "the resumed table cannot be verified while data writes overlap \
+                                 its stamp windows; run undo, replay, or release first"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
                 }
-                None if full != expected.digest() => {
-                    return Err(ExecError::IdentityChanged(
-                        "the target bytes changed after the plan was made".to_owned(),
-                    ));
+                table_stamp_baseline = Some(masked);
+            } else {
+                let (full, masked) = stamp_digests(expected.regions(), &current, &holes);
+                match check.baseline {
+                    Some(baseline) if masked != baseline => {
+                        return Err(ExecError::IdentityChanged(
+                            "the partition table changed during data relocation".to_owned(),
+                        ));
+                    }
+                    None if full != expected.digest() => {
+                        return Err(ExecError::IdentityChanged(
+                            "the target bytes changed after the plan was made".to_owned(),
+                        ));
+                    }
+                    None => {
+                        table_preimage = Some(TablePreimage {
+                            regions: expected.regions().to_vec(),
+                            bytes: current,
+                        });
+                    }
+                    Some(_) => {}
                 }
-                None => {
-                    table_preimage = Some(TablePreimage {
-                        regions: expected.regions().to_vec(),
-                        bytes: current,
-                    });
-                }
-                Some(_) => {}
+                table_stamp_baseline = Some(masked);
             }
-            table_stamp_baseline = Some(masked);
         }
-        verify_geometry(context.geometry(), handle)?;
+        // 续跑时重建后的完整摘要已证明写前表区等于计划时刻字节，几何随之成立；
+        // 当前盘面可能是撕裂形态，不再按计划几何读实际表。
+        if !check.resumed_preimage {
+            verify_geometry(context.geometry(), handle)?;
+        }
         if matches!(
             context.geometry(),
             GeometryExpectation::TableAlreadySatisfied(..)

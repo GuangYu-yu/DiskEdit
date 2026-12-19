@@ -147,8 +147,13 @@ pub(super) fn shrink(
             Err((error, spawned)) => return Err((error, touched || spawned)),
         }
     }
-    verify_size(platform, kind, device, None, bytes, SizeDirection::Shrink)
-        .map_err(|error| (error, true))
+    // 与扩容共用同一判据：档案登记了只读探针才回读核对，没有探针的族以工具
+    // 退出码为结果。
+    if profile.size_readback.is_probe() {
+        verify_size(platform, kind, device, None, bytes, SizeDirection::Shrink)
+            .map_err(|error| (error, true))?;
+    }
+    Ok(())
 }
 
 /// 临时挂载后运行外部工具，再卸载；扩容与收缩共用。
@@ -213,6 +218,7 @@ pub(super) fn run_while_mounted(
     // 挂载期间的核对必须在卸载之前做；失败的核对算"工具已写过"。
     if failure.is_none()
         && let Some((kind, bytes, direction)) = verify
+        && profile_for(kind).size_readback.is_probe()
         && let Err(error) = verify_size(
             platform,
             kind,

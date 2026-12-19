@@ -90,9 +90,6 @@ impl TargetIo for LinuxPlatform {
     }
 
     fn compare_devices(&self, target: &Path, reported: &Path) -> DeviceMatch {
-        if target == reported {
-            return DeviceMatch::Same;
-        }
         let left = match std::fs::metadata(target) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -507,5 +504,31 @@ mod tests {
         assert_eq!(handle.read_at(0, &mut buffer).expect("可读回"), 1);
         assert_eq!(buffer, [0x01]);
         std::fs::remove_dir_all(&directory).expect("清理临时根");
+    }
+
+    #[test]
+    fn a_vanished_path_is_not_reported_as_the_same_device() {
+        let root = temporary_root("compare-devices");
+        let missing = root.join("missing.img");
+        assert!(
+            matches!(
+                LinuxPlatform.compare_devices(&missing, &missing),
+                DeviceMatch::Unknown(_)
+            ),
+            "同一路径取不到元数据时不得判为同一设备"
+        );
+        let first = root.join("first.img");
+        let second = root.join("second.img");
+        std::fs::write(&first, b"a").expect("镜像可写");
+        std::fs::write(&second, b"b").expect("镜像可写");
+        assert_eq!(
+            LinuxPlatform.compare_devices(&first, &first),
+            DeviceMatch::Same
+        );
+        assert_eq!(
+            LinuxPlatform.compare_devices(&first, &second),
+            DeviceMatch::Different
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

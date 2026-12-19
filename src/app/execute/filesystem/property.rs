@@ -20,6 +20,7 @@ use crate::platform::{Platform, ToolOutcome, ToolRunner};
 /// 卷标写后用同族读回命令读出目标上的实际标签并与请求值比对；UUID 同样读回比对
 /// （显式值相等，生成值与写前不同）。回读程序、旗标与解析策略全部来自档案；
 /// 回读失败、输出解析不出或比对不一致，都按事后条件不成立交回，不宣布成功。
+#[cfg(test)]
 pub(super) fn set_property(
     platform: &dyn Platform,
     device: &Path,
@@ -28,21 +29,47 @@ pub(super) fn set_property(
     content: ContentKind,
     before: Option<&str>,
 ) -> Result<(), (ExecError, bool)> {
-    // 读回出口是第一道闸：没有它就无法证明目标上的值变了，任何属性都不进入
-    // 写流程。检查先于写命令的存在性，"不可确认"的语义不依赖工具表如何登记。
+    let invocation = prepare_property(property, value, content, device)?;
+    execute_property(
+        platform, device, property, value, content, before, invocation,
+    )
+}
+
+/// 属性写的写前准备：读回出口与完整命令行都在这里确定，失败时尚未动过目标字节。
+///
+/// 读回出口是第一道闸：没有它就无法证明目标上的值变了，任何属性都不进入
+/// 写流程。检查先于写命令的存在性，"不可确认"的语义不依赖工具表如何登记。
+pub(super) fn prepare_property(
+    property: ContentProperty,
+    value: &PropertyValue,
+    content: ContentKind,
+    device: &Path,
+) -> Result<(Program, Vec<String>), (ExecError, bool)> {
     if !readback_available(property, content, device) {
         return Err((no_readback_error(property, content), false));
     }
     let invocation = attr_invocation(property, value, content, device)
         .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
-    let (program, args) = invocation.ok_or_else(|| {
+    invocation.ok_or_else(|| {
         (
             ExecError::InvalidPlan(
                 "this content kind and request form have no attribute tool".to_owned(),
             ),
             false,
         )
-    })?;
+    })
+}
+
+/// 执行已准备好的属性写命令，并按档案登记的回读出口核对结果。
+pub(super) fn execute_property(
+    platform: &dyn Platform,
+    device: &Path,
+    property: ContentProperty,
+    value: &PropertyValue,
+    content: ContentKind,
+    before: Option<&str>,
+    (program, args): (Program, Vec<String>),
+) -> Result<(), (ExecError, bool)> {
     run_checked(platform, program, &args).map(|_| ())?;
     if property == ContentProperty::Label {
         verify_label(platform, device, content, value)?;

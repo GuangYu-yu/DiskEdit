@@ -751,6 +751,10 @@ mod tests {
                 unsupported()
             }
 
+            fn create_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
+                unsupported()
+            }
+
             fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
                 unsupported()
             }

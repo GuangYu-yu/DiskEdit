@@ -120,6 +120,17 @@ macro_rules! unsupported_platform {
                 )))
             }
 
+            fn create_record(
+                &self,
+                _path: &std::path::Path,
+                _bytes: &[u8],
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no record-creation backend in this build"
+                )))
+            }
+
             fn remove_record(
                 &self,
                 _path: &std::path::Path,
@@ -1115,6 +1126,11 @@ pub trait RecordStore: PlatformRole {
     /// 以完整内容替换记录位置：同目录临时名落盘并同步后原子改名，半成品不会以
     /// 正式名出现。
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
+
+    /// 新建记录位置：目标已存在时以 `AlreadyExists` 失败，不改写已有内容。
+    ///
+    /// 归档这类"不能覆盖"的写入走这里，把存在性检查与创建合并成一次原子操作。
+    fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()>;
 
     /// 删除记录位置；不存在视为成功。目录项是否随之落盘由后端决定：POSIX 后端
     /// 同步父目录，Windows 只保证返回时文件已不可见。

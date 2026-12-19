@@ -16,8 +16,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use diskedit_core::record::{HEADER_LEN, MAX_PAYLOAD_BYTES};
+
 use super::LinuxPlatform;
 use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore, StateLock};
+
+/// 记录文件允许的最大字节数：头加上载荷上限。解码端拒绝载荷超过
+/// [`MAX_PAYLOAD_BYTES`] 的记录，读取端在分配内存前用同一上界拦截。
+const MAX_RECORD_BYTES: usize = HEADER_LEN + MAX_PAYLOAD_BYTES as usize;
 
 /// 读取记录位置；符号链接、目录、设备、FIFO 按"不是恢复记录"回答。
 pub fn read(path: &Path) -> PlatformResult<RecordEntry> {
@@ -50,6 +56,11 @@ impl RecordError {
 /// 以覆盖方式写记录位置；同目录临时名落盘后原子改名。
 pub fn write(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
     write_at(path, bytes).map_err(|error| error.into_platform(path))
+}
+
+/// 新建记录位置；目标已存在时失败且不改写已有内容。
+pub fn create(path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+    create_at(path, bytes).map_err(|error| error.into_platform(path))
 }
 
 /// 删除记录位置；不存在视为成功。
@@ -113,6 +124,10 @@ impl RecordStore for LinuxPlatform {
 
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         write(path, bytes)
+    }
+
+    fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        create(path, bytes)
     }
 
     fn remove_record(&self, path: &Path) -> PlatformResult<()> {
@@ -214,14 +229,31 @@ fn entry(path: &Path) -> io::Result<RecordEntry> {
     if raw < 0 {
         return classify(io::Error::last_os_error(), Entry::Last);
     }
-    let mut file = unsafe { File::from_raw_fd(raw) };
+    let file = unsafe { File::from_raw_fd(raw) };
     let metadata = file.metadata()?;
     if !metadata.file_type().is_file() {
         return Ok(RecordEntry::NotARecoveryFile);
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let expected_len =
+        usize::try_from(metadata.len()).map_err(|_| record_too_large(metadata.len()))?;
+    if expected_len > MAX_RECORD_BYTES {
+        return Err(record_too_large(metadata.len()));
+    }
+    // 读取量有界：即便文件在 fstat 之后继续增长，也不会把超过上限的字节读进内存。
+    let mut bytes = Vec::with_capacity(expected_len);
+    let mut bounded = file.take(MAX_RECORD_BYTES as u64 + 1);
+    bounded.read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(record_too_large(bytes.len() as u64));
+    }
     Ok(RecordEntry::Contents(bytes))
+}
+
+fn record_too_large(len: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("the record file is {len} bytes, exceeding the {MAX_RECORD_BYTES}-byte limit"),
+    )
 }
 
 fn write_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
@@ -237,6 +269,30 @@ fn write_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
     if result.is_err() {
         drop(unlink_in(&directory, &temporary));
     }
+    result?;
+    sync(&directory).map_err(RecordError::StateUncertain)
+}
+
+fn create_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
+    let (directory, name) = open_parent(path)?;
+    // O_CREAT|O_EXCL 把"不存在才创建"交给内核；已存在（含符号链接）直接失败。
+    let raw = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if raw < 0 {
+        return Err(RecordError::Io(io::Error::last_os_error()));
+    }
+    let mut file = unsafe { File::from_raw_fd(raw) };
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(RecordError::Io);
+    drop(file);
     result?;
     sync(&directory).map_err(RecordError::StateUncertain)
 }
@@ -348,9 +404,10 @@ pub(super) fn sync_parent(path: &Path) -> io::Result<()> {
     sync(&directory)
 }
 
-/// 逐级打开目录：锚点之后每一级都带 `O_NOFOLLOW|O_DIRECTORY`。
+/// 逐级打开目录：锚点之后每一级都只接受普通名字并带 `O_NOFOLLOW|O_DIRECTORY`。
 fn open_directory(path: &Path) -> io::Result<OwnedFd> {
-    let anchor = if path.is_absolute() { "/" } else { "." };
+    let absolute = path.is_absolute();
+    let anchor = if absolute { "/" } else { "." };
     let raw = unsafe {
         libc::open(
             CString::new(anchor)?.as_ptr(),
@@ -361,11 +418,20 @@ fn open_directory(path: &Path) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     let mut directory = unsafe { OwnedFd::from_raw_fd(raw) };
-    for component in path.components() {
+    let mut components = path.components();
+    if absolute {
+        let Some(Component::RootDir) = components.next() else {
+            return Err(not_plain_name());
+        };
+    }
+    for component in components {
         let name = match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Prefix(prefix) => c_name(prefix.as_os_str())?,
-            Component::ParentDir | Component::Normal(_) => c_name(component.as_os_str())?,
+            // `.` 停在当前锚定的目录里，不改变位置；目录记录里不把它当作要打开的名字。
+            Component::CurDir => continue,
+            Component::Normal(name) => c_name(name)?,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(not_plain_name());
+            }
         };
         let raw = unsafe {
             libc::openat(
@@ -380,6 +446,14 @@ fn open_directory(path: &Path) -> io::Result<OwnedFd> {
         directory = unsafe { OwnedFd::from_raw_fd(raw) };
     }
     Ok(directory)
+}
+
+/// 记录路径只允许普通名字、当前目录 `.` 与开头的根；其余组件一律拒绝。
+fn not_plain_name() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a record path contains a component that is not a plain name",
+    )
 }
 
 /// 出错的是哪一级：只有最后一级缺失才算"没有记录"。
@@ -405,7 +479,7 @@ fn classify(error: io::Error, level: Entry) -> io::Result<RecordEntry> {
     }
 }
 
-fn c_name(name: &OsStr) -> io::Result<CString> {
+pub(super) fn c_name(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -432,6 +506,43 @@ mod tests {
         };
         assert!(error.to_string().contains("symbolic links"), "{error}");
         assert!(!target.exists(), "不得跟随链接创建或打开链接目标");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn record_paths_refuse_parent_directory_components() {
+        let root = temporary_root("record-parent-dir");
+        let directory = root.join("images").join("key");
+        std::fs::create_dir_all(&directory).expect("记录目录可建立");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("外部目录可建立");
+        let escaped = directory
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("record");
+        LinuxPlatform
+            .write_record(&escaped, b"record")
+            .expect_err("含 `..` 的记录路径必须拒绝");
+        assert!(
+            !outside.join("record").exists(),
+            "记录操作不得逃出锚定的记录目录"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_oversized_record_file_is_refused_before_reading() {
+        let root = temporary_root("record-size-limit");
+        let path = root.join("record");
+        let file = std::fs::File::create(&path).expect("记录文件可建立");
+        file.set_len(MAX_RECORD_BYTES as u64 + 1)
+            .expect("稀疏长度可设置");
+        drop(file);
+        let error = LinuxPlatform
+            .read_record(&path)
+            .expect_err("超过记录上限的文件必须拒绝");
+        assert_eq!(error.kind(), Some(io::ErrorKind::InvalidData), "{error}");
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

@@ -5,11 +5,10 @@
 
 use std::fmt;
 
-use crate::region::{Region, RegionSet};
 use crate::table::create::PmbrSize;
 use crate::table::gpt::entries::occupies_range;
-use crate::table::gpt::parse::{GptArrayLayout, GptState, HeaderIssue, entry_array_span};
-use crate::table::{GptHeader, Guid, PRIMARY_HEADER_LBA, PartitionEntry, TableError};
+use crate::table::gpt::parse::{GptState, HeaderIssue, entry_array_span};
+use crate::table::{GptHeader, Guid, PartitionEntry};
 
 /// 一个已有分区的类型 GUID 被改写。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,48 +16,6 @@ pub struct TypeGuidChange {
     pub unique_partition_guid: Guid,
     pub from: Guid,
     pub to: Guid,
-}
-
-/// GPT 元数据占用的 LBA 区间：保护性 MBR、主头、主项数组、备份项数组、备份头。
-///
-/// 结果为半开区间集合，单位是 LBA。主项数组同时覆盖头声明的读取位置与规范
-/// 写回位置（两者在 canonical 布局下重合）；备份写回数组位于容器末端、备份头
-/// 之前，其起点为 `last_lba - span`。容器容不下时返回错误而不是截断。
-pub fn metadata_regions(
-    header: &GptHeader,
-    last_lba: u64,
-    sector_size: u64,
-) -> Result<RegionSet, TableError> {
-    // 与编辑/读取路径同一来源：数组位置与跨度由头字段加当前几何算出。
-    let layout = GptArrayLayout::for_table(header, last_lba, sector_size)?;
-    let observed_primary_end =
-        header
-            .partition_entry_lba
-            .checked_add(layout.span)
-            .ok_or(TableError::InvalidGeometry(
-                "primary entry array range overflow",
-            ))?;
-    let primary_end =
-        layout
-            .primary_array_lba
-            .checked_add(layout.span)
-            .ok_or(TableError::InvalidGeometry(
-                "primary entry array range overflow",
-            ))?;
-    let backup_header_end = last_lba
-        .checked_add(1)
-        .ok_or(TableError::InvalidGeometry("backup header range overflow"))?;
-
-    let mut set = RegionSet::new();
-    set.insert(lba_region(0, 1)?);
-    set.insert(lba_region(PRIMARY_HEADER_LBA, 1)?);
-    set.insert(
-        Region::new(header.partition_entry_lba, observed_primary_end).map_err(region_error)?,
-    );
-    set.insert(Region::new(layout.primary_array_lba, primary_end).map_err(region_error)?);
-    set.insert(Region::new(layout.backup_array_lba, last_lba).map_err(region_error)?);
-    set.insert(Region::new(last_lba, backup_header_end).map_err(region_error)?);
-    Ok(set)
 }
 
 /// 校验两张表之间，仍然存在的分区没有改写类型 GUID。
@@ -295,26 +252,11 @@ pub fn repair_action(
     })
 }
 
-fn lba_region(start: u64, len: u64) -> Result<Region, TableError> {
-    Region::sized(start, len).map_err(region_error)
-}
-
-fn region_error(error: crate::region::RegionError) -> TableError {
-    match error {
-        crate::region::RegionError::Inverted { .. } => {
-            TableError::InvalidGeometry("region start exceeds end")
-        }
-        crate::region::RegionError::Overflow { .. } => {
-            TableError::InvalidGeometry("region length overflows the address space")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::table::gpt::entries::PartitionName;
-    use crate::table::{ENTRY_MIN_BYTES, MAX_ENTRIES};
+    use crate::table::{ENTRY_MIN_BYTES, MAX_ENTRIES, PRIMARY_HEADER_LBA};
 
     fn header() -> GptHeader {
         GptHeader {
@@ -346,45 +288,6 @@ mod tests {
             name: PartitionName::EMPTY,
             tail: Vec::new(),
         }
-    }
-
-    #[test]
-    fn metadata_regions_cover_mbr_headers_and_both_arrays() {
-        let set = metadata_regions(&header(), 1000, 512).expect("几何应可计算");
-        // 主项数组 128 × 128 B = 16384 B = 32 LBA，位于 [2, 34)。
-        // 备份项数组位于 [1000 - 32, 1000) = [968, 1000)，备份头为 [1000, 1001)。
-        let regions: Vec<(u64, u64)> = set.iter().map(|r| (r.start(), r.end())).collect();
-        assert_eq!(regions, vec![(0, 34), (968, 1001)]);
-        assert!(set.contains_offset(0));
-        assert!(set.contains_offset(1));
-        assert!(set.contains_offset(33));
-        assert!(set.contains_offset(968));
-        assert!(set.contains_offset(1000));
-        assert!(!set.contains_offset(34));
-        assert!(!set.contains_offset(967));
-    }
-
-    #[test]
-    fn metadata_regions_cover_observed_and_canonical_primary_array_positions() {
-        let mut moved = header();
-        moved.partition_entry_lba = 4;
-        let set = metadata_regions(&moved, 1000, 512).expect("几何应可计算");
-        assert!(set.contains_offset(2), "canonical 写回数组仍须覆盖");
-        assert!(set.contains_offset(4), "头声明的读取数组也须覆盖");
-    }
-
-    #[test]
-    fn metadata_regions_scale_with_sector_size() {
-        // 4096 字节扇区时同一数组只占 4 LBA：主 [2, 6)，备份 [996, 1000)。
-        let set = metadata_regions(&header(), 1000, 4096).expect("几何应可计算");
-        let regions: Vec<(u64, u64)> = set.iter().map(|r| (r.start(), r.end())).collect();
-        assert_eq!(regions, vec![(0, 6), (996, 1001)]);
-    }
-
-    #[test]
-    fn metadata_regions_reject_container_too_small_for_backup_array() {
-        let error = metadata_regions(&header(), 10, 512).expect_err("容器放不下备份项数组");
-        assert!(matches!(error, TableError::InvalidGeometry(_)));
     }
 
     #[test]

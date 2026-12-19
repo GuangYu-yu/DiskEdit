@@ -150,6 +150,9 @@ impl Frame {
     /// 可回滚原像帧必须覆盖非空区间并携带等长字节；不可逆或非原像帧允许零长度空
     /// 区间，但任何非零区间仍必须携带等长原始字节。同帧区间不得互相重叠。
     pub fn verify_regions(&self) -> Result<(), FrameError> {
+        if self.is_restorable_preimage() && self.regions.is_empty() {
+            return Err(FrameError::ZeroLengthPreimage);
+        }
         let mut spans: Vec<Region> = Vec::with_capacity(self.regions.len());
         for region in &self.regions {
             if self.is_restorable_preimage() && region.len == 0 {
@@ -213,6 +216,15 @@ impl Frame {
             return Err(FrameError::ReservedFlags(flags));
         }
         let region_count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        // 每段至少含固定前缀、写后长度字段，帧尾还必须有意图长度与 CRC；
+        // 在按声明数量分配之前先确认输入装得下这么多段，避免小输入放大成大分配。
+        let minimum = region_count
+            .checked_mul(PREIMAGE_HEADER_BYTES + POSTIMAGE_LEN_BYTES)
+            .and_then(|bytes| bytes.checked_add(FRAME_PREFIX_BYTES + 2 + FRAME_CRC_BYTES))
+            .ok_or(FrameError::Incomplete)?;
+        if bytes.len() < minimum {
+            return Err(FrameError::Incomplete);
+        }
         let mut regions = Vec::with_capacity(region_count);
         let mut cursor = FRAME_PREFIX_BYTES;
         for _ in 0..region_count {
@@ -381,8 +393,19 @@ pub fn trailing_is_single_truncated_frame(trailing: &[u8]) -> bool {
         return false;
     }
     // 残尾内任意后缀若构成完整合法帧，说明有完整帧藏在截断帧之后。
-    if (1..trailing.len()).any(|offset| Frame::parse(&trailing[offset..]).is_ok()) {
-        return false;
+    // 只尝试长度够一帧、且类型字节与标记位合法的起点，避免逐字节做无谓解析。
+    const MINIMUM_FRAME_BYTES: usize = FRAME_PREFIX_BYTES + 2 + FRAME_CRC_BYTES;
+    if trailing.len() >= MINIMUM_FRAME_BYTES {
+        for offset in 1..=trailing.len() - MINIMUM_FRAME_BYTES {
+            if FrameKind::from_byte(trailing[offset + 4]).is_none()
+                || trailing[offset + 5] & !FLAG_MASK != 0
+            {
+                continue;
+            }
+            if Frame::parse(&trailing[offset..]).is_ok() {
+                return false;
+            }
+        }
     }
     if trailing.len() < FRAME_PREFIX_BYTES {
         return true;
@@ -581,6 +604,34 @@ mod tests {
             original.encode_into(&mut Vec::new()).is_ok(),
             "非可回滚帧允许零长度空区间"
         );
+    }
+
+    #[test]
+    fn an_empty_restorable_preimage_frame_is_rejected() {
+        let mut original = frame(0, FrameKind::Preimage, false);
+        original.regions.clear();
+        assert_eq!(
+            original.encode_into(&mut Vec::new()),
+            Err(FrameError::ZeroLengthPreimage)
+        );
+        original.kind = FrameKind::Progress;
+        assert!(
+            original.encode_into(&mut Vec::new()).is_ok(),
+            "非可回滚帧允许不带区间"
+        );
+    }
+
+    #[test]
+    fn a_region_count_larger_than_the_input_is_incomplete_before_allocating() {
+        let mut bytes = Vec::new();
+        frame(0, FrameKind::Preimage, false)
+            .encode_into(&mut bytes)
+            .expect("编码应成立");
+        bytes[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(Frame::parse(&bytes), Err(FrameError::Incomplete));
+
+        let trailing = [0u8; 24];
+        assert!(!trailing_is_single_truncated_frame(&trailing));
     }
 
     #[test]

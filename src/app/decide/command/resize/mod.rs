@@ -81,18 +81,18 @@ fn finish(
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    if resize.dry_run {
-        return crate::app::decide::report_value::decision(
-            Report::Resize(preview),
-            vec![Step::new(StepKind::Inspect, Vec::new())],
-        );
-    }
     if let Some(program) = super::super::plan::step::missing_step_program_with_carrier(
         plan.steps(),
         &snapshot.tools,
         &snapshot.carrier,
     ) {
         return Decision::Refuse(Refusal::ToolMissing { program });
+    }
+    if resize.dry_run {
+        return crate::app::decide::report_value::decision(
+            Report::Resize(preview),
+            vec![Step::new(StepKind::Inspect, Vec::new())],
+        );
     }
     Decision::Execute { plan, note }
 }

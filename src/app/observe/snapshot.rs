@@ -1257,6 +1257,14 @@ mod tests {
                 unreachable!("read-only capture does not write records")
             }
 
+            fn create_record(
+                &self,
+                _path: &Path,
+                _bytes: &[u8],
+            ) -> crate::platform::PlatformResult<()> {
+                unreachable!("read-only capture does not create records")
+            }
+
             fn remove_record(&self, _path: &Path) -> crate::platform::PlatformResult<()> {
                 unreachable!("read-only capture does not remove records")
             }

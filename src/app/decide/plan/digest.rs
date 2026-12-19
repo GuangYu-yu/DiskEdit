@@ -410,7 +410,8 @@ mod tests {
         assert_eq!(same, request_digest(Some(identity), &steps));
         let changed = vec![Step::new(StepKind::ScanRecords, Vec::new())];
         assert_ne!(same, request_digest(Some(identity), &changed));
-        let declared = Fingerprint::from_persisted(identity.bytes(), 0b10);
+        let declared =
+            Fingerprint::from_persisted(identity.bytes(), 0b10).expect("声明来源位已定义");
         assert_ne!(same, request_digest(Some(declared), &steps));
     }
 
@@ -442,7 +443,8 @@ mod tests {
     #[test]
     fn the_plan_digest_binds_the_identity_source() {
         let identity = Fingerprint::strong([0x21; 32]);
-        let declared = Fingerprint::from_persisted(identity.bytes(), 0b10);
+        let declared =
+            Fingerprint::from_persisted(identity.bytes(), 0b10).expect("声明来源位已定义");
         let steps = vec![Step::new(StepKind::Inspect, Vec::new())];
         assert_ne!(
             plan_digest(Some(identity), &steps),

@@ -233,7 +233,7 @@ impl<'a> Session<'a> {
             let table_registered = decoded
                 .frames
                 .iter()
-                .any(|frame| frame.kind == FrameKind::Preimage);
+                .any(|frame| frame.is_restorable_preimage());
             // 长度代次以盘上记录为准。残尾不进入内存帧序列，下一次完整记录写入
             // 会以编码后的字节替换整个文件。
             let resumed_preimages = decoded
@@ -358,6 +358,11 @@ impl<'a> Session<'a> {
         !self.resumed_preimages.is_empty()
     }
 
+    /// 接手记录里的表原像，供表前闸还原计划时刻的表区字节。
+    pub(crate) fn resumed_preimages(&self) -> &[Preimage] {
+        &self.resumed_preimages
+    }
+
     /// 本次是否接手了盘上既有记录。
     ///
     /// 判据只看"记录是否存在"，不看帧种类：`prepare` 在写前闸之前就落下意图帧，
@@ -398,6 +403,14 @@ impl<'a> Session<'a> {
     ) -> Result<(), (ExecError, bool)> {
         if self.table_registered {
             return Ok(());
+        }
+        if segments.is_empty() {
+            return Err((
+                ExecError::InvalidPlan(
+                    "a table preimage registration needs at least one table segment".to_owned(),
+                ),
+                false,
+            ));
         }
         let frame = Frame {
             seq: 0,

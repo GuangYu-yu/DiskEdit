@@ -93,6 +93,7 @@ pub(super) fn execute_plan(
         Some(segment_size),
         super::preflight::TablePreimageCheck {
             resumed_preimage,
+            preimages: session.resumed_preimages(),
             baseline: None,
             data_regions: &[],
         },
@@ -128,6 +129,7 @@ pub(super) fn execute_plan(
         handle.as_ref(),
         Some(super::preflight::TablePreimageCheck {
             resumed_preimage,
+            preimages: session.resumed_preimages(),
             baseline: None,
             data_regions: &[],
         }),
@@ -232,6 +234,7 @@ fn execute_via_carrier(
         Some(segment_size),
         super::preflight::TablePreimageCheck {
             resumed_preimage,
+            preimages: session.resumed_preimages(),
             baseline: None,
             data_regions: &[],
         },
@@ -261,6 +264,7 @@ fn execute_via_carrier(
         handle.as_ref(),
         Some(super::preflight::TablePreimageCheck {
             resumed_preimage,
+            preimages: session.resumed_preimages(),
             baseline: None,
             data_regions: &[],
         }),

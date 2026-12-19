@@ -47,6 +47,8 @@ pub enum RecordError {
     PayloadTooLarge(u32),
     /// 载荷前缀自身的 CRC 不符。
     BodyCrcMismatch,
+    /// 指纹来源标记含有未定义位。
+    ReservedFingerprintFlags(u8),
     /// 头部声明的载荷前缀没有完整落盘。
     IncompletePrefix,
     /// 最后一个完整帧之后还有不足一帧的残片。
@@ -98,6 +100,10 @@ impl std::fmt::Display for RecordError {
                 write!(f, "record payload length {len} exceeds the limit")
             }
             Self::BodyCrcMismatch => f.write_str("record body CRC does not match"),
+            Self::ReservedFingerprintFlags(flags) => write!(
+                f,
+                "record fingerprint flags {flags:#04x} carry undefined bits"
+            ),
             Self::IncompletePrefix => {
                 f.write_str("record is shorter than its declared payload prefix")
             }
@@ -292,8 +298,10 @@ pub fn decode_body(payload: &[u8]) -> Result<RecordBody, RecordError> {
     fingerprint.copy_from_slice(&payload[..32]);
     let mut plan_digest = [0u8; 32];
     plan_digest.copy_from_slice(&payload[41..73]);
+    let target = Fingerprint::from_persisted(fingerprint, payload[32])
+        .ok_or(RecordError::ReservedFingerprintFlags(payload[32]))?;
     Ok(RecordBody {
-        target: Fingerprint::from_persisted(fingerprint, payload[32]),
+        target,
         length_generation: u64::from_le_bytes([
             payload[33],
             payload[34],

@@ -482,6 +482,11 @@ impl<'a> RecordSession<'a> {
             .is_some_and(|preimages| !preimages.is_empty())
     }
 
+    /// 接手记录里的表原像，供表前闸还原计划时刻的表区字节。
+    pub(crate) fn resumed_preimages(&self) -> &[Preimage] {
+        self.resumed_preimages.as_deref().unwrap_or(&[])
+    }
+
     /// 校验调用方传入的是同一确认计划的当前请求摘要。
     fn check_request_digest(&self, plan_digest: [u8; 32]) -> Result<(), ExecError> {
         if let Some(expected) = self.request_digest

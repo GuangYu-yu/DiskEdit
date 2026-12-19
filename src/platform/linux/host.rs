@@ -1,12 +1,16 @@
 //! Linux 宿主环境端口：目录生命周期与载体入口。
 //!
-//! 目录操作直接落在 `std::fs` 上；载体入口只是一次委托——按 `DISKEDIT_VM_BUNDLE`
-//! 装配出来的载体在 `carrier` 子模块里，本文件不碰 QEMU、串口与会话。
+//! 目录操作落在宿主文件系统上，目录链逐级锚定且不跟随符号链接；载体入口只是一次
+//! 委托——按 `DISKEDIT_VM_BUNDLE` 装配出来的载体在 `carrier` 子模块里，本文件
+//! 不碰 QEMU、串口与会话。
 
+use std::ffi::{CString, OsStr};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 
+use super::record::c_name;
 use super::{LinuxPlatform, hex};
 use crate::platform::{Carrier, HostEnvironment, PlatformError, PlatformResult, ToolRunner};
 
@@ -16,37 +20,11 @@ impl HostEnvironment for LinuxPlatform {
     }
 
     fn create_directory_all(&self, path: &Path) -> PlatformResult<()> {
-        // 记录目录链 `<state_root>/images/<键>`：逐级按 0700 建出，只有属主能读——记录里
-        // 存着写前的分区表。`state_root` 之上的中间层只建不核；`create_dir_all`
-        // 会让 `state_root`/`images` 带上 umask 的 0755，故逐级 `DirBuilder::mode(0700)`。
-        let images = path
-            .parent()
-            .ok_or_else(|| PlatformError::parse("the record directory has no parent"))?;
-        let root = images
-            .parent()
-            .ok_or_else(|| PlatformError::parse("the record directory has no grandparent"))?;
-        let mut created = Vec::new();
-        if let Some(parent) = root.parent() {
-            let mut missing = Vec::new();
-            let mut current = parent;
-            while !current.exists() {
-                missing.push(current.to_path_buf());
-                let Some(next) = current.parent() else { break };
-                current = next;
-            }
-            std::fs::create_dir_all(parent).map_err(|error| PlatformError::io(parent, error))?;
-            missing.reverse();
-            created.extend(missing);
-        }
-        for directory in [root, images, path] {
-            match std::fs::DirBuilder::new().mode(0o700).create(directory) {
-                Ok(()) => created.push(directory.to_path_buf()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(PlatformError::io(directory, error)),
-            }
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| PlatformError::io(directory, error))?;
-        }
+        // 记录目录链 `<state_root>/images/<键>` 里存着写前的分区表。逐级从已打开的
+        // 父目录出发，每一级都用 `O_NOFOLLOW|O_DIRECTORY` 打开或建立，符号链接与
+        // 非目录一律失败；本次新建的目录只在自己的目录描述符上设 0700，上级已存在
+        // 的目录不动权限，只有末级目标目录本身无论新旧都收紧到 0700。
+        let created = create_directory_chain(path)?;
         for directory in created {
             super::record::sync_parent(&directory)
                 .map_err(|error| PlatformError::io(&directory, error))?;
@@ -74,42 +52,211 @@ impl HostEnvironment for LinuxPlatform {
         let suffix = self.entropy(8)?;
         let name = format!("diskedit.{tag}.{}", hex(&suffix));
         let path = std::env::temp_dir().join(name);
-        // 建立时即带 0700：后置条件在 `create` 这一次系统调用里成立。
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&path)
-            .map_err(|error| PlatformError::io(&path, error))?;
+        create_exclusive_private_directory(&path)?;
         Ok(path)
     }
 }
 
+/// 逐级建立目录链，返回本次新建的目录路径。
+///
+/// 每一级都从已打开的父目录出发，缺失的目录按 0700 建立；任何一级是符号链接或
+/// 非目录都失败。新建目录只在它自己的描述符上设 0700；上级已存在的目录不 chmod，
+/// 只有末级目标目录本身无论新旧都收紧到 0700。
+fn create_directory_chain(path: &Path) -> PlatformResult<Vec<PathBuf>> {
+    let absolute = path.is_absolute();
+    let mut traversed = if absolute {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    let mut directory = open_anchor(absolute)?;
+    let mut created = Vec::new();
+    let components: Vec<Component<'_>> = path.components().collect();
+    let final_index = components
+        .iter()
+        .rposition(|component| !matches!(component, Component::CurDir));
+    for (index, component) in components.into_iter().enumerate() {
+        match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Prefix(_) => {
+                return Err(PlatformError::parse(format!(
+                    "{} has a path component that is not supported on this host",
+                    path.display()
+                )));
+            }
+            Component::ParentDir => {
+                let mut component_path = traversed.clone();
+                if !component_path.pop() && !absolute {
+                    component_path.push(component.as_os_str());
+                }
+                let (child, _) = open_or_create_child(
+                    &directory,
+                    component.as_os_str(),
+                    false,
+                    false,
+                    &component_path,
+                )?;
+                directory = child;
+                traversed = component_path;
+            }
+            Component::Normal(name) => {
+                let component_path = traversed.join(name);
+                let tighten = final_index == Some(index);
+                let (child, made) =
+                    open_or_create_child(&directory, name, true, tighten, &component_path)?;
+                directory = child;
+                if made {
+                    created.push(component_path.clone());
+                }
+                traversed = component_path;
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// 打开绝对路径的 `/` 或相对路径的当前目录作为锚点。
+fn open_anchor(absolute: bool) -> PlatformResult<OwnedFd> {
+    let anchor = if absolute { "/" } else { "." };
+    let name = CString::new(anchor).expect("锚点不含 NUL");
+    let raw = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(PlatformError::io(
+            Path::new(anchor),
+            io::Error::last_os_error(),
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// 在已锚定的父目录下打开一级目录；`create` 为真时以 0700 建立缺失目录。
+///
+/// 返回目录描述符与"是否本次建立"。已存在的一级必须是非链接目录；新建目录只在
+/// 重开得到的描述符上 `fchmod` 到 0700，不按路径改权限。`tighten` 为真时，已存在
+/// 的目标目录也在自己的描述符上收紧到 0700。
+fn open_or_create_child(
+    parent: &OwnedFd,
+    name: &OsStr,
+    create: bool,
+    tighten: bool,
+    path: &Path,
+) -> PlatformResult<(OwnedFd, bool)> {
+    let name = c_name(name).map_err(|error| PlatformError::io(path, error))?;
+    loop {
+        let raw = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw >= 0 {
+            let child = unsafe { OwnedFd::from_raw_fd(raw) };
+            if tighten && unsafe { libc::fchmod(child.as_raw_fd(), 0o700) } != 0 {
+                return Err(PlatformError::io(path, io::Error::last_os_error()));
+            }
+            return Ok((child, false));
+        }
+        let error = io::Error::last_os_error();
+        if !create || error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(PlatformError::io(path, error));
+        }
+        let made = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+        if made == 0 {
+            let raw = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(PlatformError::io(path, io::Error::last_os_error()));
+            }
+            let child = unsafe { OwnedFd::from_raw_fd(raw) };
+            if unsafe { libc::fchmod(child.as_raw_fd(), 0o700) } != 0 {
+                return Err(PlatformError::io(path, io::Error::last_os_error()));
+            }
+            return Ok((child, true));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(PlatformError::io(path, error));
+        }
+        // 并发建立：回到 openat 按现有目录处理；若对方放的是链接则被 O_NOFOLLOW 拒绝。
+    }
+}
+
+/// 独占建立仅属主可访问的临时目录；已存在路径直接失败，不复用也不改动。
+fn create_exclusive_private_directory(path: &Path) -> PlatformResult<()> {
+    // 非递归 `create` 只建最后一级，名字已存在时返回 AlreadyExists。
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| PlatformError::io(path, error))?;
+    if let Err(error) = verify_private_directory(path) {
+        drop(std::fs::remove_dir(path));
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// 以不跟随链接的方式打开目录，确认它是当前用户所有的 0700 目录。
+fn verify_private_directory(path: &Path) -> PlatformResult<()> {
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+        .map_err(|error| PlatformError::io(path, error))?;
+    let metadata = directory
+        .metadata()
+        .map_err(|error| PlatformError::io(path, error))?;
+    // SAFETY: geteuid 不读取或写入调用方内存。
+    let expected_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != expected_uid
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(PlatformError::parse(format!(
+            "{} is not a 0700 directory owned by this user",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::platform::RecordStore;
+    use crate::platform::linux::testutil::temporary_root;
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("目录元数据")
+            .permissions()
+            .mode()
+            & 0o777
+    }
 
     #[test]
     fn state_files_are_private_and_written_atomically() {
         let platform = LinuxPlatform;
-        let base =
-            std::env::temp_dir().join(format!("diskedit-state-private-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&base));
-        std::fs::create_dir_all(&base).expect("临时根可建立");
+        let base = temporary_root("state-private");
+        let existing_mode = mode_of(&base);
         let directory = base.join("images").join("abcdef");
         platform
             .create_directory_all(&directory)
             .expect("记录目录可建立");
-        let mode_of = |path: &Path| {
-            std::fs::metadata(path)
-                .expect("目录元数据")
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        // 整条链都只对属主开放：状态根、`images`、键目录。`create_dir_all` 会把前两级
-        // 建成 umask 的 0755，故这里逐级核对，缺一级就是别的账户能遍历记录。
-        assert_eq!(mode_of(&base), 0o700, "状态根只对属主开放");
+        // 新建的 `images` 与键目录只对属主开放；已存在的状态根保持原权限不动。
+        assert_eq!(mode_of(&base), existing_mode, "已存在的状态根不改权限");
         assert_eq!(
             mode_of(&base.join("images")),
             0o700,
@@ -137,17 +284,83 @@ mod tests {
     }
 
     #[test]
+    fn directory_creation_refuses_symlinks_and_non_directories() {
+        let root = temporary_root("directory-chain-links");
+        let target = root.join("target");
+        std::fs::create_dir(&target).expect("目标目录可建立");
+        let link = root.join("state");
+        std::os::unix::fs::symlink(&target, &link).expect("符号链接可建立");
+        let error = LinuxPlatform
+            .create_directory_all(&link.join("images").join("key"))
+            .expect_err("中间一级是符号链接必须拒绝");
+        assert!(error.to_string().contains("state"), "{error}");
+        assert!(!target.join("images").exists(), "不得穿过链接建立目录");
+
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"file").expect("占位文件可写");
+        let error = LinuxPlatform
+            .create_directory_all(&blocker.join("images").join("key"))
+            .expect_err("中间一级不是目录必须拒绝");
+        assert!(error.to_string().contains("blocker"), "{error}");
+        assert!(blocker.is_file(), "占位文件保持不变");
+
+        let final_link = root.join("images").join("key");
+        std::fs::create_dir_all(final_link.parent().expect("父目录")).expect("images 可建立");
+        std::os::unix::fs::symlink(&target, &final_link).expect("末级符号链接可建立");
+        assert!(
+            LinuxPlatform.create_directory_all(&final_link).is_err(),
+            "末级符号链接必须拒绝"
+        );
+        assert!(!target.join("key").exists(), "不得把链接目标当目录");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_existing_record_directory_is_tightened_without_touching_existing_parents() {
+        let root = temporary_root("existing-record-directory");
+        let state = root.join("state");
+        let images = state.join("images");
+        let key = images.join("key");
+        std::fs::create_dir_all(&key).expect("预存目录链可建立");
+        for directory in [&state, &images, &key] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
+                .expect("权限可设置");
+        }
+        LinuxPlatform
+            .create_directory_all(&key)
+            .expect("记录目录可收紧");
+        assert_eq!(mode_of(&key), 0o700, "目标记录目录只归属主");
+        assert_eq!(mode_of(&images), 0o755, "已存在的上级目录不改权限");
+        assert_eq!(mode_of(&state), 0o755, "已存在的状态根不改权限");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
     fn temporary_directory_is_owner_only() {
         let platform = LinuxPlatform;
         let path = platform
             .temporary_directory("owner-only")
             .expect("临时目录可建立");
-        let mode = std::fs::metadata(&path)
-            .expect("目录可读")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700, "临时目录只对属主开放");
+        assert_eq!(mode_of(&path), 0o700, "临时目录只对属主开放");
         std::fs::remove_dir_all(&path).expect("清理临时目录");
+    }
+
+    #[test]
+    fn exclusive_private_directory_refuses_existing_and_loose_directories() {
+        let root = temporary_root("exclusive-private-directory");
+        let fresh = root.join("fresh");
+        create_exclusive_private_directory(&fresh).expect("新目录可建立");
+        assert_eq!(mode_of(&fresh), 0o700);
+        let error = create_exclusive_private_directory(&fresh).expect_err("同名已存在时不得复用");
+        assert_eq!(error.kind(), Some(io::ErrorKind::AlreadyExists), "{error}");
+
+        let loose = root.join("loose");
+        std::fs::create_dir(&loose).expect("预存目录可建立");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755))
+            .expect("权限可设置");
+        let error = verify_private_directory(&loose).expect_err("宽松权限必须拒绝");
+        assert!(error.to_string().contains("0700"), "{error}");
+        assert_eq!(mode_of(&loose), 0o755, "被拒绝的目录不改动权限");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

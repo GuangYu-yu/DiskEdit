@@ -253,7 +253,8 @@ fn scan_root_to(
             }
             Ok(crate::platform::RecordEntry::Absent) => {
                 let why = "record disappeared while scanning".to_owned();
-                eprintln!("error: {}: {why}", file.display());
+                writeln!(error_output, "error: {}: {why}", file.display())
+                    .expect("扫描错误应可写入标准错误");
                 records.push(ScannedRecord::Unreadable {
                     path: file.clone(),
                     why,
@@ -261,13 +262,23 @@ fn scan_root_to(
                 read_failed = true;
             }
             Ok(crate::platform::RecordEntry::NotARecoveryFile) => {
-                eprintln!("error: {} is not a recovery file", file.display());
+                writeln!(
+                    error_output,
+                    "error: {} is not a recovery file",
+                    file.display()
+                )
+                .expect("扫描错误应可写入标准错误");
                 records.push(ScannedRecord::NotRecoveryFile { path: file.clone() });
                 read_failed = true;
             }
             Err(error) => {
                 let why = format!("cannot read record: {error}");
-                eprintln!("error: cannot read {}: {error}", file.display());
+                writeln!(
+                    error_output,
+                    "error: cannot read {}: {error}",
+                    file.display()
+                )
+                .expect("扫描错误应可写入标准错误");
                 records.push(ScannedRecord::Unreadable {
                     path: file.clone(),
                     why,
@@ -718,6 +729,14 @@ mod exit_mapping_tests {
             _bytes: &[u8],
         ) -> crate::platform::PlatformResult<()> {
             unreachable!("扫描测试不写记录")
+        }
+
+        fn create_record(
+            &self,
+            _path: &std::path::Path,
+            _bytes: &[u8],
+        ) -> crate::platform::PlatformResult<()> {
+            unreachable!("扫描测试不建记录")
         }
 
         fn remove_record(&self, _path: &std::path::Path) -> crate::platform::PlatformResult<()> {

@@ -166,6 +166,19 @@ impl diskedit::platform::RecordStore for Memory {
         })
     }
 
+    fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+        {
+            let files = self.files.lock().unwrap();
+            if files.contains_key(path) {
+                return Err(PlatformError::io(
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::AlreadyExists, "record exists"),
+                ));
+            }
+        }
+        self.write_record(path, bytes)
+    }
+
     fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
         self.files
             .lock()

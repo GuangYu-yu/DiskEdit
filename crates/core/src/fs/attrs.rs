@@ -124,6 +124,14 @@ pub fn label_problem(kind: ContentKind, label: &str) -> Option<String> {
              cannot be round-tripped exactly through tool output"
         ));
     }
+    // `none` 与 `<none>` 是同族回读工具表示"没有卷标"的保留写法，回读时归一为空串；
+    // 写入这两个字面量永远无法与回读结果逐字相符，因此在写入前拒绝。
+    if label.eq_ignore_ascii_case("none") || label == "<none>" {
+        return Some(format!(
+            "label {label:?} is the reserved no-label spelling printed by filesystem tools; \
+             it cannot be confirmed by reading the label back — choose another label"
+        ));
+    }
     match kind {
         // ext 超级块卷标字段 s_volume_name[16] 按字节存放，不要求结尾 NUL：填满 16 字节
         // 是合法值，超出即拒绝，不把判决留给工具的参数错误。
@@ -339,6 +347,24 @@ mod tests {
         }
         // 空串仍走既有容量规则，不被前导判断误伤。
         assert!(label_problem(ContentKind::Filesystem(FsKind::Ext), "").is_none());
+    }
+
+    #[test]
+    fn reserved_no_label_spellings_are_refused() {
+        for label in ["none", "NONE", "None", "<none>"] {
+            for kind in [
+                ContentKind::Filesystem(FsKind::Ext),
+                ContentKind::Filesystem(FsKind::Xfs),
+                ContentKind::Filesystem(FsKind::Btrfs),
+                ContentKind::Swap,
+            ] {
+                assert!(
+                    label_problem(kind, label).is_some(),
+                    "{kind:?} must refuse the reserved label {label:?}"
+                );
+            }
+        }
+        assert!(label_problem(ContentKind::Filesystem(FsKind::Ext), "nonempty").is_none());
     }
 
     #[test]

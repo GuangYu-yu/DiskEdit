@@ -153,6 +153,9 @@ pub fn validate_batch(
     disk_len: DiskLength,
     alignment: Option<u64>,
 ) -> Result<(), WriteError> {
+    if writes.is_empty() {
+        return Err(WriteError::EmptyBatch);
+    }
     if let Some(alignment) = alignment
         && (alignment == 0 || !alignment.is_power_of_two())
     {
@@ -216,6 +219,18 @@ mod tests {
         assert_eq!(
             WriteRequest::new(17, Vec::new()),
             Err(WriteError::Empty { offset: 17 })
+        );
+    }
+
+    #[test]
+    fn an_empty_write_batch_is_refused() {
+        assert_eq!(
+            validate_batch(&[], DiskLength::Known(8192), None),
+            Err(WriteError::EmptyBatch)
+        );
+        assert_eq!(
+            validate_batch(&[], DiskLength::Unknown, Some(512)),
+            Err(WriteError::EmptyBatch)
         );
     }
 

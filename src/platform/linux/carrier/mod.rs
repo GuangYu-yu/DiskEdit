@@ -87,18 +87,10 @@ impl Carrier for VmCarrier {
             request.planned_identity,
             request.known_len,
         )
-        .map_err(|error| match error {
-            PlatformError::NotSupported(_) => error,
-            other @ (PlatformError::Io { .. }
-            | PlatformError::RecordStateUncertain { .. }
-            | PlatformError::Parse(_)
-            | PlatformError::NotApplicable(_)
-            | PlatformError::CarrierNotStarted(_)) => {
-                PlatformError::carrier_not_started(other.to_string())
-            }
-        })?;
+        .map_err(before_guest_start)?;
         let mut guest =
-            session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())?;
+            session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())
+                .map_err(before_guest_start)?;
         let report = guest.online_grow(request)?;
         Ok(report)
     }
@@ -109,10 +101,27 @@ impl Carrier for VmCarrier {
             request.disk(),
             request.planned_identity(),
             request.known_len(),
-        )?;
+        )
+        .map_err(before_guest_start)?;
         let mut guest =
-            session::Session::open(&self.bundle, &disk, request.sector_size(), carrier_token())?;
+            session::Session::open(&self.bundle, &disk, request.sector_size(), carrier_token())
+                .map_err(before_guest_start)?;
         guest.write_disk(request)
+    }
+}
+
+/// 来宾接受任何请求之前的失败：保留不支持，其余按载体未启动报告，避免上层把
+/// 启动前失败当成本次执行已写过目标。
+fn before_guest_start(error: PlatformError) -> PlatformError {
+    match error {
+        PlatformError::NotSupported(_) => error,
+        other @ (PlatformError::Io { .. }
+        | PlatformError::RecordStateUncertain { .. }
+        | PlatformError::Parse(_)
+        | PlatformError::NotApplicable(_)
+        | PlatformError::CarrierNotStarted(_)) => {
+            PlatformError::carrier_not_started(other.to_string())
+        }
     }
 }
 
@@ -169,5 +178,22 @@ mod tests {
         assert!(acquire_carrier_slot(other).is_ok(), "不同目标仍可各自占位");
         drop(first);
         acquire_carrier_slot(identity).expect("释放后同一目标可再次占位");
+    }
+
+    #[test]
+    fn pre_start_failures_become_carrier_not_started_but_unsupported_stays() {
+        let failed = before_guest_start(PlatformError::io(
+            std::path::Path::new("target"),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ));
+        assert!(
+            matches!(failed, PlatformError::CarrierNotStarted(_)),
+            "{failed:?}"
+        );
+        let unsupported = before_guest_start(PlatformError::not_supported("no descriptor"));
+        assert!(
+            matches!(unsupported, PlatformError::NotSupported(_)),
+            "{unsupported:?}"
+        );
     }
 }

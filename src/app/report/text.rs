@@ -262,15 +262,6 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
             "this member cannot be written alone; read-only commands remain available"
         }
         (
-            RecordVerdict::Present {
-                resumable: true, ..
-            },
-            _,
-        ) => {
-            "record present and resumable; rerun the original command to continue from the last complete frame"
-        }
-        (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
-        (
             _,
             Occupancy::Used { .. }
             | Occupancy::Mounted { .. }
@@ -279,6 +270,15 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
         (_, Occupancy::Unknown { .. }) => {
             "occupancy cannot be decided; treat the target as occupied"
         }
+        (
+            RecordVerdict::Present {
+                resumable: true, ..
+            },
+            _,
+        ) => {
+            "record present and resumable; rerun the original command to continue from the last complete frame"
+        }
+        (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
         (RecordVerdict::Absent, Occupancy::Idle) => "no record and no usage; target is idle",
     }
 }
@@ -384,5 +384,20 @@ mod tests {
         let text = verdict(&manual, &Occupancy::Idle);
         assert!(text.contains("run undo"), "{text}");
         assert!(!text.contains("rerun the original command"), "{text}");
+
+        // 占用与未知占用优先于记录状态：有记录但目标正在使用时，先说清读只读
+        // 命令仍可用，不能引导用户重跑一个会被占用闸拒绝的命令。
+        let mounted = Occupancy::Mounted {
+            evidence: "mounted at /mnt".to_owned(),
+        };
+        let busy = verdict(&resumable, &mounted);
+        assert!(busy.contains("target is in use"), "{busy}");
+        assert!(!busy.contains("rerun the original command"), "{busy}");
+        let unknown = Occupancy::Unknown {
+            why: "holders unreadable".to_owned(),
+        };
+        let blocked = verdict(&resumable, &unknown);
+        assert!(blocked.contains("cannot be decided"), "{blocked}");
+        assert!(!blocked.contains("rerun the original command"), "{blocked}");
     }
 }

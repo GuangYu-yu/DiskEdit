@@ -69,18 +69,21 @@ impl Fingerprint {
 
     /// 由记录里持久化的字节与来源标记重建指纹。
     ///
-    /// 未定义的标记位被忽略；载荷前缀自带 CRC，来源标记被改写会先在 CRC 处暴露。
-    pub const fn from_persisted(bytes: [u8; 32], flags: u8) -> Self {
+    /// 标记字节只能包含已定义的来源位；出现未定义位时拒绝，不按当前语义猜测。
+    pub const fn from_persisted(bytes: [u8; 32], flags: u8) -> Option<Self> {
+        if flags & !(FLAG_UNUSABLE | FLAG_DECLARED) != 0 {
+            return None;
+        }
         let strength = if flags & FLAG_UNUSABLE == 0 {
             Strength::Strong
         } else {
             Strength::Unusable
         };
-        Self {
+        Some(Self {
             strength,
             bytes,
             declared: flags & FLAG_DECLARED != 0,
-        }
+        })
     }
 
     /// 记录载荷里使用的来源标记。
@@ -207,7 +210,8 @@ mod tests {
             Fingerprint::declared("export-a"),
         ] {
             let decoded =
-                Fingerprint::from_persisted(fingerprint.bytes(), fingerprint.source_flags());
+                Fingerprint::from_persisted(fingerprint.bytes(), fingerprint.source_flags())
+                    .expect("已定义的来源标记应可还原");
             assert_eq!(decoded.bytes(), fingerprint.bytes());
             assert_eq!(decoded.strength(), fingerprint.strength());
             assert_eq!(decoded.is_declared(), fingerprint.is_declared());
@@ -215,10 +219,20 @@ mod tests {
     }
 
     #[test]
+    fn undefined_persisted_flags_are_refused() {
+        for flags in [0x80, 0x04, 0xff] {
+            assert!(
+                Fingerprint::from_persisted([0x11; 32], flags).is_none(),
+                "flags {flags:#04x} carry undefined bits"
+            );
+        }
+    }
+
+    #[test]
     fn the_identity_source_is_part_of_the_comparison() {
         let named = Fingerprint::declared("export-a");
         // 同一串字节，但来源不是用户声明：不能与声明身份互相认定。
-        let device = Fingerprint::from_persisted(named.bytes(), 0);
+        let device = Fingerprint::from_persisted(named.bytes(), 0).expect("无标记位");
         assert!(!device.is_declared());
         assert!(!named.matches(device));
         assert!(named.matches(Fingerprint::declared("export-a")));
@@ -282,7 +296,7 @@ mod tests {
     fn declared_rejects_an_attested_fact() {
         let planned = Fingerprint::declared("export-a");
         // 观测中途开始自证设备事实：来源不同，按目标已变拒绝。
-        let observed = Fingerprint::from_persisted(planned.bytes(), 0);
+        let observed = Fingerprint::from_persisted(planned.bytes(), 0).expect("无标记位");
         assert!(!planned.accepts(Some(observed)));
     }
 }

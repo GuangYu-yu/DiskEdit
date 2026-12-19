@@ -167,6 +167,7 @@ fn execute(
             Some(sector_size),
             super::preflight::TablePreimageCheck {
                 resumed_preimage,
+                preimages: session.resumed_preimages(),
                 baseline: None,
                 data_regions: std::slice::from_ref(&data_target),
             },
@@ -319,6 +320,7 @@ fn execute(
             Some(sector_size),
             super::preflight::TablePreimageCheck {
                 resumed_preimage,
+                preimages: session.resumed_preimages(),
                 baseline: initial_pass.table_stamp_baseline(),
                 data_regions: std::slice::from_ref(&data_target),
             },
@@ -355,6 +357,7 @@ fn execute(
             handle.as_ref(),
             Some(super::preflight::TablePreimageCheck {
                 resumed_preimage,
+                preimages: session.resumed_preimages(),
                 baseline: initial_pass.table_stamp_baseline(),
                 data_regions: std::slice::from_ref(&data_target),
             }),

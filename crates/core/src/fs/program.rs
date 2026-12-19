@@ -60,7 +60,7 @@ impl std::fmt::Display for LvmArgumentError {
             ),
             Self::InvalidDevice(value) => write!(
                 f,
-                "LVM report field device argument is not an absolute device path: {value:?} — refusing to pass it to the tool"
+                "LVM report field device argument is not an absolute or dev/-prefixed device path: {value:?} — refusing to pass it to the tool"
             ),
         }
     }
@@ -280,16 +280,31 @@ impl Program {
 }
 
 fn valid_identifier(value: &str) -> bool {
-    !value.trim().is_empty()
-        && !value.trim_start().starts_with('-')
-        && !value.chars().any(char::is_control)
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.chars().any(|character| {
+            character.is_control() || character.is_whitespace() || character == '/'
+        })
 }
 
 fn valid_device(value: &str) -> bool {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return false;
+    }
     let path = std::path::Path::new(value);
-    valid_identifier(value)
-        && path.file_name().is_some()
-        && (path.is_absolute() || value.starts_with("dev/"))
+    if !path.is_absolute() && !value.starts_with('/') && !value.starts_with("dev/") {
+        return false;
+    }
+    let trimmed = value.strip_prefix('/').unwrap_or(value);
+    path.file_name().is_some()
+        && !trimmed.is_empty()
+        && trimmed
+            .split(['/', '\\'])
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 impl ProgramKind {
@@ -463,6 +478,26 @@ mod tests {
         assert_eq!(
             Program::Lvs.validate_lvm_arguments(&["--".to_owned()]),
             Err(LvmArgumentError::MissingTarget)
+        );
+        for bad in [
+            "dev/../etc/passwd",
+            "/dev/../etc/passwd",
+            "/dev/sda 3",
+            "dev/sda3/",
+            "relative/image",
+            "/dev//sda3",
+        ] {
+            assert!(
+                Program::Pvresize
+                    .validate_lvm_arguments(&["--".to_owned(), bad.to_owned()])
+                    .is_err(),
+                "{bad:?} must be refused as a device path"
+            );
+        }
+        assert!(
+            Program::Pvresize
+                .validate_lvm_arguments(&["--".to_owned(), "dev/vg0/root".to_owned()])
+                .is_ok()
         );
         assert_eq!(
             Program::Mkswap.validate_lvm_arguments(&valid),

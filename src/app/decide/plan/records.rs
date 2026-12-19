@@ -393,6 +393,7 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
         | RecordError::PostimageLengthMismatch
         | RecordError::PreimageTooLarge
         | RecordError::ZeroLengthPreimage
+        | RecordError::ReservedFingerprintFlags(_)
         | RecordError::RegionOverlap
         | RecordError::OverlappingPreimages
         | RecordError::RegionGeometry { .. } => {
@@ -455,6 +456,7 @@ fn entry(path: &Path, bytes: &[u8], foreign: Option<String>) -> RecordEntry {
                     | RecordError::PostimageLengthMismatch
                     | RecordError::PreimageTooLarge
                     | RecordError::ZeroLengthPreimage
+                    | RecordError::ReservedFingerprintFlags(_)
                     | RecordError::RegionOverlap
                     | RecordError::OverlappingPreimages
                     | RecordError::RegionGeometry { .. } => RecordEntryState::Damaged,

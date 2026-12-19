@@ -139,11 +139,22 @@ fn abandon(
     let mut number = 1u64;
     let archived = loop {
         let candidate = directory.join(format!("{ABANDONED_PREFIX}{number}.abandoned"));
-        if crate::app::observe::records::read_bytes(platform, &candidate)
-            .map_err(|error| AbandonError::BeforeArchive(ExecError::from(error)))?
-            .is_none()
-        {
-            break candidate;
+        match platform.create_record(&candidate, bytes) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == Some(std::io::ErrorKind::AlreadyExists) => {}
+            Err(error) => {
+                let error = ExecError::from(error);
+                if matches!(
+                    &error,
+                    ExecError::Platform(PlatformError::RecordStateUncertain { .. })
+                ) {
+                    return Err(AbandonError::ArchiveUncertain {
+                        archived: candidate,
+                        error,
+                    });
+                }
+                return Err(AbandonError::BeforeArchive(error));
+            }
         }
         number += 1;
         if number == u64::MAX {
@@ -152,20 +163,6 @@ fn abandon(
             )));
         }
     };
-    platform.write_record(&archived, bytes).map_err(|error| {
-        let error = ExecError::from(error);
-        if matches!(
-            error,
-            ExecError::Platform(PlatformError::RecordStateUncertain { .. })
-        ) {
-            AbandonError::ArchiveUncertain {
-                archived: archived.clone(),
-                error,
-            }
-        } else {
-            AbandonError::BeforeArchive(error)
-        }
-    })?;
     remove_record_if_matches(platform, file, bytes).map_err(|error| {
         AbandonError::AfterArchive {
             archived: archived.clone(),
@@ -361,6 +358,18 @@ mod tests {
 
         fn write_record(&self, path: &Path, bytes: &[u8]) -> crate::platform::PlatformResult<()> {
             self.inner.write_record(path, bytes)?;
+            if path == self.archived {
+                self.inner
+                    .files
+                    .lock()
+                    .unwrap()
+                    .insert(self.record.clone(), self.replacement.clone());
+            }
+            Ok(())
+        }
+
+        fn create_record(&self, path: &Path, bytes: &[u8]) -> crate::platform::PlatformResult<()> {
+            self.inner.create_record(path, bytes)?;
             if path == self.archived {
                 self.inner
                     .files

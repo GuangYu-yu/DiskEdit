@@ -229,9 +229,7 @@ impl GptContent {
     fn push_protective(&mut self, mut bytes: Vec<u8>) {
         let region = self.layout.protective();
         let len = usize::try_from(region.len()).expect("扇区区间自洽");
-        if bytes.len() < len {
-            bytes.resize(len, 0);
-        }
+        bytes.resize(len, 0);
         self.segments.push(Segment { region, bytes });
     }
 }
@@ -612,7 +610,8 @@ pub fn regions_blank(regions: &[(Region, Vec<u8>)]) -> bool {
 pub fn signature_sites(total_bytes: u64, sector_size: u64) -> Vec<u64> {
     let mut sites = Vec::new();
     for size in candidate_sizes(sector_size) {
-        if total_bytes < size {
+        // 主 GPT 头在 LBA 1、备份头在倒数扇区；两个站点都必须完整落在目标内。
+        if total_bytes / size < 2 {
             continue;
         }
         let first = size;
@@ -844,6 +843,39 @@ mod tests {
         assert!(sites.contains(&512));
         assert!(sites.contains(&((1 << 20) - 512)));
         assert!(sites.contains(&4096));
+    }
+
+    #[test]
+    fn signature_sites_fit_entirely_inside_small_targets() {
+        assert!(signature_sites(512, 512).is_empty());
+        assert_eq!(signature_sites(1024, 512), vec![512]);
+        assert!(signature_sites(2048, 1024).contains(&1024));
+        for total in [512u64, 1024, 2048, 4096, 8192, 65536, 1 << 20] {
+            let sites = signature_sites(total, 512);
+            for &offset in &sites {
+                assert!(
+                    offset > 0 && offset + 8 <= total,
+                    "site {offset} must stay readable inside {total}"
+                );
+            }
+            for size in candidate_sizes(512) {
+                if total / size >= 2 {
+                    assert!(sites.contains(&size), "{total}/{size} 应包含前端站点");
+                    let last = (total / size - 1) * size;
+                    assert!(sites.contains(&last), "{total}/{size} 应包含末端站点");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_protective_segment_matches_its_region_length() {
+        let content = gpt_content(TOTAL, SS, Guid([7; 16]))
+            .expect("应可构造")
+            .replacing_existing_mbr(&vec![0u8; 4096], TOTAL / SS);
+        let segment = content.segments.last().expect("保护 MBR 段存在");
+        assert_eq!(segment.region.len(), SS);
+        assert_eq!(segment.bytes.len() as u64, segment.region.len());
     }
 
     #[test]

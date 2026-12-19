@@ -167,10 +167,7 @@ fn execute_pv_online(
     };
     let (disk, partition, start_bytes, bytes) = (disk.clone(), *partition, *start_bytes, *bytes);
     // 表阶段：提交记录，但不整盘重读（PV 被占用，整盘 `BLKRRPART` 只会 `EBUSY`）。
-    if let Some(note) = super::table::execute_plan(platform, &disk, plan, false, None)? {
-        *table_committed = true;
-        return Ok(Some(note));
-    }
+    super::table::execute_plan(platform, &disk, plan, false, None)?;
     *table_committed = true;
     if let Err(error) =
         platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())

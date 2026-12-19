@@ -10,7 +10,7 @@ use diskedit_core::evidence::Evidence;
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, profile};
 use diskedit_core::record::{
-    Disposition, Frame, FrameKind, RecordBody, RecoveryExpectation, encode, recover,
+    Disposition, Frame, FrameKind, Preimage, RecordBody, RecoveryExpectation, encode, recover, seal,
 };
 
 mod support;
@@ -234,7 +234,13 @@ fn every_record_prefix_has_one_deterministic_recovery_plan() {
             completed: false,
             irreversible: false,
             intent: b"step".to_vec(),
-            regions: Vec::new(),
+            regions: vec![Preimage {
+                offset: 0,
+                len: 1,
+                digest: seal::content_digest16(&[0xAA]),
+                data: vec![0xAA],
+                after: vec![0xBB],
+            }],
         },
         Frame {
             seq: 1,

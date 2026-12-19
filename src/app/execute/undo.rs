@@ -78,10 +78,11 @@ fn execute(
     };
     let identity = plan.identity();
     // 锁内记录已确认仍待处理；只读打开失败发生在接手之后，继承待处理风险。
-    let total_bytes = platform
+    let handle = platform
         .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), true))?
-        .len();
+        .map_err(|error| (ExecError::from(error), true))?;
+    super::preflight::verify_identity(plan, handle.as_ref()).map_err(|error| (error, true))?;
+    let total_bytes = handle.len();
     rollback(
         platform,
         target,
@@ -603,6 +604,7 @@ fn restore(
     let mut channel = super::WriteChannel::for_recovery(handle.as_mut(), &pass, bound, &declared)
         .map_err(|error| (error, inherited_risk))?;
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut tears = TearLog::default();
     let mut wrote = inherited_risk;
     for item in preimages.iter().rev() {
         let offset = item.region.start();
@@ -618,16 +620,30 @@ fn restore(
             patches.push((offset, wanted.to_vec()));
             continue;
         }
-        // 写入前在这里按同一判据重新核对，使用读取到的当前字节。
-        if RecordedWrite::of(&now, &item.after, &item.data).is_none() {
-            return Err((
-                ExecError::Record(format!(
-                    "target bytes at [{}..{}) changed while restoring — refusing to overwrite the foreign edit (B24)",
-                    item.region.start(),
-                    item.region.end()
-                )),
-                wrote,
-            ));
+        // 写入前在这里按同一判据重新核对，使用读取到的当前字节；跨条目仍最多一个撕裂切点。
+        match RecordedWrite::of(&now, &item.after, &item.data) {
+            None => {
+                return Err((
+                    ExecError::Record(format!(
+                        "target bytes at [{}..{}) changed while restoring — refusing to overwrite the foreign edit (B24)",
+                        item.region.start(),
+                        item.region.end()
+                    )),
+                    wrote,
+                ));
+            }
+            Some(RecordedWrite::Torn { cut, .. }) => {
+                if let Err(first) = tears.record(offset + cut as u64) {
+                    return Err((
+                        ExecError::Record(format!(
+                            "an interrupted write shows up at offset {first} and again at offset {} — one write stops in one place, so two separate break points mean the disk changed outside this tool; refusing to restore (B24)",
+                            offset + cut as u64
+                        )),
+                        wrote,
+                    ));
+                }
+            }
+            Some(RecordedWrite::After | RecordedWrite::Original) => {}
         }
         channel.write(item.region, wanted).map_err(|error| {
             let uncertain = error.may_have_written();

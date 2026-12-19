@@ -35,11 +35,10 @@ pub fn bytes(len: usize) -> PlatformResult<Vec<u8>> {
         )
     };
     if status != STATUS_SUCCESS {
-        let error = io::Error::from_raw_os_error(status);
         return Err(PlatformError::io_with_kind(
             Path::new("BCryptGenRandom"),
-            error.kind(),
-            error,
+            io::ErrorKind::Other,
+            format!("BCryptGenRandom returned NTSTATUS 0x{:08X}", status as u32),
         ));
     }
     Ok(buffer)

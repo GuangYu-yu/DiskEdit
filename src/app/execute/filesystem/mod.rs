@@ -40,7 +40,8 @@ mod testing;
 
 use online::execute_online;
 use property::{
-    no_readback_error, read_uuid, readback_available, set_property, uuid_read_invocation,
+    execute_property, prepare_property, read_uuid, readback_available, uuid_read_invocation,
+    verify_label,
 };
 use resize::{grow, run_checked, shrink};
 use swap::rebuild as rebuild_swap;
@@ -186,15 +187,23 @@ pub(super) fn execute_plan(
         | FsAction::Set { .. } => None,
     };
 
-    // 属性写入必须先有读回出口：缺了就在落不可逆记录之前拒绝，既不调用写工具，
-    // 也不留下一条需要恢复的记录。`set_property` 内部还有同一判据作为调用边界。
-    if let FsAction::Set {
-        property, content, ..
-    } = &action
-        && !readback_available(*property, *content, device.device())
-    {
-        return Err(fail(no_readback_error(*property, *content)));
-    }
+    // 属性写入的读回出口与完整命令行必须在落不可逆记录之前确定：缺读回出口或
+    // 命令不成立都在这里拒绝，既不调用写工具，也不留下一条需要恢复的记录。
+    let set_invocation = match &action {
+        FsAction::Set {
+            property,
+            value,
+            content,
+            ..
+        } => Some(
+            prepare_property(*property, value, *content, device.device())
+                .map_err(|(error, _)| fail(error))?,
+        ),
+        FsAction::Make { .. }
+        | FsAction::Grow { .. }
+        | FsAction::Shrink { .. }
+        | FsAction::RebuildSwap { .. } => None,
+    };
 
     let make_invocation = match &action {
         FsAction::Make {
@@ -236,7 +245,9 @@ pub(super) fn execute_plan(
     }
 
     match &action {
-        FsAction::Make { .. } => {
+        FsAction::Make {
+            filesystem, label, ..
+        } => {
             let ((program, args), ranges) = make_invocation.ok_or_else(|| {
                 written(ExecError::InvalidPlan(
                     "the mkfs action has no invocation".to_owned(),
@@ -269,6 +280,23 @@ pub(super) fn execute_plan(
             run_checked(platform, program, &args)
                 .map(|_| ())
                 .map_err(|(error, _)| written(error))?;
+            // 请求带卷标且该内容有已验证的回读出口时，工具退 0 之后还要从目标读回
+            // 卷标逐字比对，才算建卷成功；没有回读出口的族（如 F2fs）维持退出码判据。
+            if let Some(label) = label
+                && readback_available(
+                    ContentProperty::Label,
+                    filesystem.content(),
+                    device.device(),
+                )
+            {
+                verify_label(
+                    platform,
+                    device.device(),
+                    filesystem.content(),
+                    &PropertyValue::Text(label.clone()),
+                )
+                .map_err(|(error, _)| written(error))?;
+            }
         }
         // 工具没启动只说明本次没动目标字节；不可逆意图帧已经落盘，续跑记录说明上一次
         // 运行也可能已经动过它，两种情形都不能再报"目标字节未改变"。
@@ -294,13 +322,19 @@ pub(super) fn execute_plan(
             content,
             ..
         } => {
-            set_property(
+            let invocation = set_invocation.ok_or_else(|| {
+                written(ExecError::InvalidPlan(
+                    "the property action has no prepared invocation".to_owned(),
+                ))
+            })?;
+            execute_property(
                 platform,
                 device.device(),
                 *property,
                 value,
                 *content,
                 before.as_deref(),
+                invocation,
             )
             .map_err(|(error, _)| written(error))?;
         }

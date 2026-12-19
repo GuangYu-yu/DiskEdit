@@ -752,8 +752,8 @@ pub(super) fn block_sector_size(file: &File) -> Option<u64> {
 }
 
 /// 用真实的 `BLKRRPART` 探测，而不是 `euid`/`CapEff` 之类的代理：重读分区表是
-/// 幂等操作，能执行就说明本宿主具备块层能力。`EPERM`/`EACCES` 是能力缺失；
-/// `EBUSY` 等其它错误说明能力在、只是设备正被占用，不能据此判为不支持。
+/// 幂等操作，能执行就说明本宿主具备块层能力。只有成功或 `EBUSY`（能力在、只是
+/// 设备正被占用）算可写；`EPERM`/`EACCES` 与其余错误都无法证明能力存在，按不可写处理。
 pub(super) fn block_view_writable(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
         return false;
@@ -764,10 +764,7 @@ pub(super) fn block_view_writable(path: &Path) -> bool {
     if unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) } == 0 {
         return true;
     }
-    !matches!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::EPERM) | Some(libc::EACCES)
-    )
+    io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY)
 }
 
 /// 已遍历的 holders；`complete=false` 表示到达深度上限，列表不能用于证明无占用。
@@ -1676,6 +1673,22 @@ mod tests {
             "映射事实齐全时应给出身份"
         );
 
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn an_ioctl_error_other_than_busy_is_not_a_writable_block_view() {
+        let root = temporary_root("block-view-writable");
+        let file = root.join("ordinary.img");
+        std::fs::write(&file, b"x").expect("普通文件可写");
+        assert!(
+            !block_view_writable(&file),
+            "普通文件上的 ioctl 失败不得当作具备块层能力"
+        );
+        assert!(
+            !block_view_writable(&root.join("missing.img")),
+            "打不开的路径不可写"
+        );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }
