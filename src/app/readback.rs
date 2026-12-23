@@ -73,9 +73,14 @@ pub fn run<P: ToolRunner + ?Sized>(
             name: name.to_owned(),
         });
     }
-    let outcome = platform
-        .run(program, args, TOOL_DEADLINE)
-        .map_err(|error| ReadbackError::Failed(format!("could not start {name}: {error}")))?;
+    let outcome = match platform.run(program, args, TOOL_DEADLINE) {
+        crate::platform::Launched::Started(outcome) => outcome,
+        crate::platform::Launched::Unstarted(error) => {
+            return Err(ReadbackError::Failed(format!(
+                "could not start {name}: {error}"
+            )));
+        }
+    };
     if !outcome.succeeded() {
         return Err(ReadbackError::Failed(format!(
             "{name} {}: {}",

@@ -155,12 +155,12 @@ fn unsupported_platform_stubs_fail_closed_instead_of_defaulting_to_success() {
     assert!(
         platform
             .verify_online_mount_device(
-                &diskedit::platform::MountFacts::Mounted {
-                    mount_point: PathBuf::from("/mnt"),
-                    device: PathBuf::from("/dev/sda1"),
-                    disk: PathBuf::from("/dev/sda"),
-                    partition: 1,
-                },
+                &diskedit::platform::MountedFacts::new(
+                    PathBuf::from("/mnt"),
+                    PathBuf::from("/dev/sda1"),
+                    PathBuf::from("/dev/sda"),
+                    1,
+                ),
                 Some(1)
             )
             .is_err()
@@ -180,7 +180,10 @@ fn unsupported_platform_stubs_fail_closed_instead_of_defaulting_to_success() {
     );
     assert!(platform.kernel_partition(Path::new("x"), 1).is_err());
     assert!(platform.kernel_partitions(Path::new("x")).is_err());
-    assert!(platform.bind_loop(Path::new("x"), 0, 0).is_err());
+    assert!(matches!(
+        platform.bind_loop(Path::new("x"), 0, 0),
+        diskedit::platform::Launched::Unstarted(_)
+    ));
     assert!(
         platform
             .verify_loop_binding(
@@ -203,15 +206,14 @@ fn unsupported_platform_stubs_fail_closed_instead_of_defaulting_to_success() {
             diskedit_core::fs::ProgramKind::E2fsck
         ))
     );
-    assert!(
-        platform
-            .run(
-                diskedit_core::fs::Program::from_kind(diskedit_core::fs::ProgramKind::E2fsck),
-                &[],
-                std::time::Duration::from_secs(1)
-            )
-            .is_err()
-    );
+    assert!(matches!(
+        platform.run(
+            diskedit_core::fs::Program::from_kind(diskedit_core::fs::ProgramKind::E2fsck),
+            &[],
+            std::time::Duration::from_secs(1)
+        ),
+        diskedit::platform::Launched::Unstarted(_)
+    ));
     assert!(platform.entropy(1).is_err());
     assert!(platform.open_target(Path::new("x")).is_err());
     assert!(platform.open_target_read_only(Path::new("x")).is_err());

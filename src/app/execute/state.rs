@@ -1,51 +1,105 @@
-//! 执行状态机：写前、已登记、已提交与待恢复。
+//! 执行状态机：一次执行的唯一可变阶段与报告终态视图。
 //!
-//! 状态只能由 [`StateMachine`] 的方法推进；字段不公开，因此调用方无法直接构造
-//! 一个"看起来已提交"的状态。终态决定报告层给出的退出码。
+//! 阶段只由内部状态机的全函数方法推进（无 `debug_assert`、无吞错的 `Result`）；
+//! 字段不公开，调用方无法拼出一个"看起来已提交"的状态。报告终态与退出码由消费式
+//! 终结方法产出的 `Outcome` 决定。
 
-/// 一次执行所处的状态。
+/// 一次执行报告结果所处的终态或归档状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionState {
-    /// 尚未写目标字节，也没有登记原像。
+    /// 未写目标字节且没有留下可证明落盘的本次记录（或新建记录已证明撤回）。
     Unwritten,
-    /// 原像已落盘，可以写目标字节。
+    /// 记录或原像已落盘，尚未发目标写。
     Armed,
-    /// 目标写入完成、记录已提交、内核视图已同步。
+    /// 目标写入完成、记录已提交、内核视图已同步（或恢复动作已按记录结算）。
     Committed,
-    /// 目标写入完成、记录已提交，但内核视图未同步。
+    /// 分区表写入已提交（提交终态或阶段交接已落盘），但内核视图未同步。
     CommittedUnsynced,
-    /// 目标写入已回滚。
+    /// 目标写入已按记录原像回滚。
     RolledBack,
-    /// 写入已开始而未完成，需要恢复。
+    /// 事务未收尾且盘上留有本次落盘或接手的记录，或目标写已发出/不确定，需要恢复。
     NeedsRecovery,
 }
 
 impl ExecutionState {
-    /// 是否已经写过目标字节。
-    pub const fn touched_target(self) -> bool {
-        matches!(
-            self,
-            Self::Armed | Self::CommittedUnsynced | Self::NeedsRecovery
-        )
-    }
-
     /// 是否需要一个确定的恢复动作。
     pub const fn needs_recovery(self) -> bool {
         matches!(self, Self::Armed | Self::NeedsRecovery)
     }
 }
 
-/// 非法状态推进。
+/// 未终结执行的唯一内部阶段；`table_committed` 记录在阶段值内，不另存平行字段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TransitionError {
-    pub from: ExecutionState,
-    pub wanted: &'static str,
+enum Stage {
+    BeforeWrite,
+    RecordDurable { table_committed: bool },
+    WriteIssued { table_committed: bool },
+    WriteUncertain { table_committed: bool },
 }
 
-/// 状态机；初始状态恒为 [`ExecutionState::Unwritten`]。
+impl Stage {
+    fn table_committed(self) -> bool {
+        match self {
+            Self::BeforeWrite => false,
+            Self::RecordDurable { table_committed }
+            | Self::WriteIssued { table_committed }
+            | Self::WriteUncertain { table_committed } => table_committed,
+        }
+    }
+
+    fn with_table_committed(self, committed: bool) -> Self {
+        match self {
+            Self::BeforeWrite if committed => Self::RecordDurable {
+                table_committed: true,
+            },
+            Self::BeforeWrite => Self::BeforeWrite,
+            Self::RecordDurable { .. } => Self::RecordDurable {
+                table_committed: committed,
+            },
+            Self::WriteIssued { .. } => Self::WriteIssued {
+                table_committed: committed,
+            },
+            Self::WriteUncertain { .. } => Self::WriteUncertain {
+                table_committed: committed,
+            },
+        }
+    }
+}
+
+/// 目标写入与记录副作用可能已经达到的阶段；顺序即级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Exposure {
+    /// 没有可证明落盘的本次记录，也未发出目标写。
+    BeforeWrite,
+    /// 盘上已有本次落盘或接手的未终结记录，但尚未发出目标写入。
+    RecordDurable,
+    /// 目标写入或外部工具/来宾已发出（含归档动作）。
+    WriteIssued,
+    /// 写入或外部动作调用结果不确定，无法证明副作用未发生。
+    WriteUncertain,
+}
+
+impl Exposure {
+    fn stage(self, table_committed: bool) -> Stage {
+        match self {
+            Self::BeforeWrite if table_committed => Stage::RecordDurable {
+                table_committed: true,
+            },
+            Self::BeforeWrite => Stage::BeforeWrite,
+            Self::RecordDurable => Stage::RecordDurable { table_committed },
+            Self::WriteIssued => Stage::WriteIssued { table_committed },
+            Self::WriteUncertain => Stage::WriteUncertain { table_committed },
+        }
+    }
+}
+
+/// 一次执行的唯一可变状态现场；字段私有，所有迁移都是全函数。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateMachine {
-    state: ExecutionState,
+pub(crate) struct StateMachine {
+    stage: Stage,
+    /// 本尝试第一个记录会话在 prepare 时是否接手了盘上既有记录；只认首个会话，
+    /// 供需要区分"本进程新交接记录"与"开局续跑记录"的后续阶段读取。
+    first_session_adopted: Option<bool>,
 }
 
 impl Default for StateMachine {
@@ -55,83 +109,65 @@ impl Default for StateMachine {
 }
 
 impl StateMachine {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            state: ExecutionState::Unwritten,
+            stage: Stage::BeforeWrite,
+            first_session_adopted: None,
         }
     }
 
-    pub const fn state(&self) -> ExecutionState {
-        self.state
-    }
-
-    /// 原像落盘后进入已登记。
-    ///
-    /// 登记的是"这次执行已经开始写"，而不是单个步骤；同一份计划里的后续写步骤
-    /// 落各自原像时仍是已登记，不重复推进。已提交或待恢复之后不能再登记。
-    pub fn arm(&mut self) -> Result<(), TransitionError> {
-        match self.state {
-            ExecutionState::Unwritten => {
-                self.state = ExecutionState::Armed;
-                Ok(())
-            }
-            ExecutionState::Armed => Ok(()),
-            other @ (ExecutionState::Committed
-            | ExecutionState::CommittedUnsynced
-            | ExecutionState::RolledBack
-            | ExecutionState::NeedsRecovery) => Err(TransitionError {
-                from: other,
-                wanted: "arm",
-            }),
+    /// 派生的只读暴露视图；不单独存储。
+    pub(crate) fn exposure(&self) -> Exposure {
+        match self.stage {
+            Stage::BeforeWrite => Exposure::BeforeWrite,
+            Stage::RecordDurable { .. } => Exposure::RecordDurable,
+            Stage::WriteIssued { .. } => Exposure::WriteIssued,
+            Stage::WriteUncertain { .. } => Exposure::WriteUncertain,
         }
     }
 
-    /// 记录终态已落盘且内核视图已同步。
-    pub fn commit(&mut self) -> Result<(), TransitionError> {
-        self.transition(ExecutionState::Armed, ExecutionState::Committed, "commit")
+    pub(crate) fn table_committed(&self) -> bool {
+        self.stage.table_committed()
     }
 
-    /// 记录终态已落盘但内核视图未同步。
-    pub fn commit_unsynced(&mut self) -> Result<(), TransitionError> {
-        self.transition(
-            ExecutionState::Armed,
-            ExecutionState::CommittedUnsynced,
-            "commit-unsynced",
-        )
+    /// 登记并返回首个记录会话是否接手既有记录；后续会话的调用返回同一首会话事实。
+    pub(crate) fn note_first_session(&mut self, adopted: bool) -> bool {
+        *self.first_session_adopted.get_or_insert(adopted)
     }
 
-    /// 目标写入失败且未回滚。
-    pub fn needs_recovery(&mut self) -> Result<(), TransitionError> {
-        self.transition(
-            ExecutionState::Armed,
-            ExecutionState::NeedsRecovery,
-            "needs-recovery",
-        )
-    }
-
-    /// 回滚完成。
-    pub fn roll_back(&mut self) -> Result<(), TransitionError> {
-        self.transition(
-            ExecutionState::Armed,
-            ExecutionState::RolledBack,
-            "roll-back",
-        )
-    }
-
-    fn transition(
-        &mut self,
-        from: ExecutionState,
-        to: ExecutionState,
-        wanted: &'static str,
-    ) -> Result<(), TransitionError> {
-        if self.state != from {
-            return Err(TransitionError {
-                from: self.state,
-                wanted,
-            });
+    /// 记录可能或已经落盘：只把低于 `RecordDurable` 的暴露抬到 `RecordDurable`，
+    /// 已发出的目标写或写不确定绝不降级。
+    pub(crate) fn mark_record_durable(&mut self) {
+        if self.exposure() < Exposure::RecordDurable {
+            self.stage = Exposure::RecordDurable.stage(self.stage.table_committed());
         }
-        self.state = to;
-        Ok(())
+    }
+
+    /// 目标写入或外部动作已发出：单调抬升到 `WriteIssued`（`WriteUncertain` 保持更高）。
+    pub(crate) fn mark_write_issued(&mut self) {
+        if self.exposure() < Exposure::WriteIssued {
+            self.stage = Exposure::WriteIssued.stage(self.stage.table_committed());
+        }
+    }
+
+    pub(crate) fn mark_write_uncertain(&mut self) {
+        self.stage = Exposure::WriteUncertain.stage(self.stage.table_committed());
+    }
+
+    pub(crate) fn mark_table_committed(&mut self) {
+        self.stage = self.stage.with_table_committed(true);
+    }
+
+    /// 受控撤回：只在"仅本会话新建记录落盘、未发目标写、表未提交"阶段回到写前；
+    /// 其余阶段一律保持不变，因此已写后不可能退回未写。
+    pub(crate) fn withdraw_record(&mut self) {
+        if self.stage
+            == (Stage::RecordDurable {
+                table_committed: false,
+            })
+        {
+            self.stage = Stage::BeforeWrite;
+        }
     }
 }
 
@@ -140,98 +176,101 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arming_is_idempotent_within_one_execution() {
+    fn exposure_advances_monotonically_and_never_downgrades() {
         let mut machine = StateMachine::new();
-        assert_eq!(machine.state(), ExecutionState::Unwritten);
-        machine.arm().expect("首次登记应成立");
-        assert_eq!(machine.state(), ExecutionState::Armed);
-        // 同一份计划里的第二个写步骤会再次登记原像；已登记不重复推进。
-        machine.arm().expect("后续步骤登记应成立");
-        assert_eq!(machine.state(), ExecutionState::Armed);
-        machine.commit().expect("多步之后仍能提交");
-        assert_eq!(machine.state(), ExecutionState::Committed);
+        assert_eq!(machine.exposure(), Exposure::BeforeWrite);
+        machine.mark_record_durable();
+        assert_eq!(machine.exposure(), Exposure::RecordDurable);
+        machine.mark_write_issued();
+        assert_eq!(machine.exposure(), Exposure::WriteIssued);
+        machine.mark_record_durable();
         assert_eq!(
-            machine.arm(),
-            Err(TransitionError {
-                from: ExecutionState::Committed,
-                wanted: "arm"
-            })
+            machine.exposure(),
+            Exposure::WriteIssued,
+            "写发出后记录落盘不得把暴露降回仅记录"
+        );
+        machine.mark_write_issued();
+        assert_eq!(machine.exposure(), Exposure::WriteIssued, "幂等写发出");
+        machine.mark_write_uncertain();
+        assert_eq!(machine.exposure(), Exposure::WriteUncertain);
+        machine.mark_write_issued();
+        machine.mark_record_durable();
+        assert_eq!(
+            machine.exposure(),
+            Exposure::WriteUncertain,
+            "写不确定后低级别标记不得降级"
         );
     }
 
     #[test]
-    fn commit_and_unsynced_are_terminal() {
-        let mut committed = StateMachine::new();
-        committed.arm().expect("登记应成立");
-        committed.commit().expect("提交应成立");
-        assert_eq!(committed.state(), ExecutionState::Committed);
-        assert!(!committed.state().needs_recovery());
-
-        let mut unsynced = StateMachine::new();
-        unsynced.arm().expect("登记应成立");
-        unsynced.commit_unsynced().expect("未同步提交应成立");
-        assert_eq!(unsynced.state(), ExecutionState::CommittedUnsynced);
-        assert!(unsynced.state().touched_target());
-    }
-
-    #[test]
-    fn arm_is_required_before_any_later_state() {
+    fn withdraw_record_only_rewinds_record_durable_without_table_commit() {
         let mut machine = StateMachine::new();
-        assert!(machine.commit().is_err());
-        assert!(machine.needs_recovery().is_err());
-        assert!(machine.roll_back().is_err());
-        assert_eq!(machine.state(), ExecutionState::Unwritten);
+        machine.withdraw_record();
+        assert_eq!(machine.exposure(), Exposure::BeforeWrite);
+
+        machine.mark_record_durable();
+        machine.withdraw_record();
+        assert_eq!(
+            machine.exposure(),
+            Exposure::BeforeWrite,
+            "仅记录落盘可撤回"
+        );
+
+        for setup in [
+            |m: &mut StateMachine| {
+                m.mark_record_durable();
+                m.mark_table_committed();
+            },
+            |m: &mut StateMachine| m.mark_write_issued(),
+            |m: &mut StateMachine| m.mark_write_uncertain(),
+        ] {
+            let mut m = StateMachine::new();
+            m.mark_record_durable();
+            setup(&mut m);
+            let before = m.exposure();
+            m.withdraw_record();
+            assert_eq!(m.exposure(), before, "已表提交或已发写后不得撤回为未写");
+        }
     }
 
     #[test]
-    fn every_state_derives_its_recovery_answer_from_one_table() {
-        // 报告与恢复都只问状态：这两个结论对每个状态只有一个答案，不是各处自行判断。
-        for (state, recovery, touched) in [
-            (ExecutionState::Unwritten, false, false),
-            (ExecutionState::Armed, true, true),
-            (ExecutionState::Committed, false, false),
-            (ExecutionState::CommittedUnsynced, false, true),
-            (ExecutionState::RolledBack, false, false),
-            (ExecutionState::NeedsRecovery, true, true),
+    fn table_committed_fact_travels_inside_the_single_stage() {
+        let mut machine = StateMachine::new();
+        assert!(!machine.table_committed());
+        machine.mark_table_committed();
+        assert!(machine.table_committed());
+        machine.mark_write_uncertain();
+        assert!(machine.table_committed());
+        assert_eq!(machine.exposure(), Exposure::WriteUncertain);
+    }
+
+    #[test]
+    fn first_session_adoption_is_fixed_once_and_returned_to_later_sessions() {
+        let mut machine = StateMachine::new();
+        assert!(machine.note_first_session(true));
+        assert!(
+            machine.note_first_session(false),
+            "后续阶段必须仍读到首会话的接手结论"
+        );
+        let mut fresh_first = StateMachine::new();
+        assert!(!fresh_first.note_first_session(false));
+        assert!(
+            !fresh_first.note_first_session(true),
+            "首会话新建记录时后续接手交接记录不算开局续跑"
+        );
+    }
+
+    #[test]
+    fn execution_state_needs_recovery_table_is_explicit() {
+        for (state, recovery) in [
+            (ExecutionState::Unwritten, false),
+            (ExecutionState::Armed, true),
+            (ExecutionState::Committed, false),
+            (ExecutionState::CommittedUnsynced, false),
+            (ExecutionState::RolledBack, false),
+            (ExecutionState::NeedsRecovery, true),
         ] {
             assert_eq!(state.needs_recovery(), recovery, "needs_recovery {state:?}");
-            assert_eq!(state.touched_target(), touched, "touched_target {state:?}");
-        }
-    }
-
-    #[test]
-    fn the_only_way_out_of_unwritten_is_arming() {
-        for attempt in 0..3 {
-            let mut machine = StateMachine::new();
-            let refused = match attempt {
-                0 => machine.commit().is_err(),
-                1 => machine.commit_unsynced().is_err(),
-                _ => machine.roll_back().is_err(),
-            };
-            assert!(refused, "未登记原像前不得离开未写态");
-            assert_eq!(machine.state(), ExecutionState::Unwritten);
-        }
-        // 已登记之后，四条推进各自成立，且都不回到未写态。
-        for (index, next) in [
-            ExecutionState::Committed,
-            ExecutionState::CommittedUnsynced,
-            ExecutionState::NeedsRecovery,
-            ExecutionState::RolledBack,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut machine = StateMachine::new();
-            machine.arm().expect("登记应成立");
-            match index {
-                0 => machine.commit(),
-                1 => machine.commit_unsynced(),
-                2 => machine.needs_recovery(),
-                _ => machine.roll_back(),
-            }
-            .expect("登记后的推进应成立");
-            assert_eq!(machine.state(), next);
-            assert_ne!(machine.state(), ExecutionState::Unwritten);
         }
     }
 }

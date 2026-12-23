@@ -4,6 +4,7 @@
 //! 声明区间内。具体步骤的执行器分布在各子模块，这里只固定所有写路径共用的
 //! 约束。
 
+mod attempt;
 pub mod diagnose;
 pub mod digest;
 pub mod filesystem;
@@ -20,7 +21,7 @@ pub mod transaction;
 pub mod undo;
 pub mod write;
 
-pub use state::{ExecutionState, StateMachine, TransitionError};
+pub use state::ExecutionState;
 pub use token::Recorded;
 
 /// 记录恢复动作的显式结果；CLI 文案与退出码按此枚举穷举映射。
@@ -41,10 +42,59 @@ pub enum RecoveryResult {
     /// 动作未完成，需要按记录恢复。
     NeedsRecovery,
 }
-pub(crate) use write::TargetDurable;
+/// 已完成的恢复结算四态：只有能产出成功恢复结果的动作才能进入本类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettledRecovery {
+    RolledBack,
+    Replayed,
+    Released { discard_replay: bool },
+    AlreadyCommitted,
+}
+
+impl SettledRecovery {
+    fn into_recovery_result(self) -> RecoveryResult {
+        match self {
+            Self::RolledBack => RecoveryResult::RolledBack,
+            Self::Replayed => RecoveryResult::Replayed,
+            Self::Released { discard_replay } => RecoveryResult::Released { discard_replay },
+            Self::AlreadyCommitted => RecoveryResult::AlreadyCommitted,
+        }
+    }
+}
+
+/// 消费式终结的唯一输入：每个变体只对应一种自洽的 `(state, failure, recovery)` 组合，
+/// 从类型上排除"状态是 Committed 却带失败"或"失败态带成功 recovery"的拼装。
+#[derive(Debug)]
+pub(crate) enum AttemptTerminal {
+    Completed,
+    CommittedUnsynced {
+        reason: String,
+    },
+    Unwritten {
+        failure: FailureKind,
+        reason: String,
+    },
+    UnwrittenRefusal {
+        reason: String,
+        recovery: RecoveryResult,
+    },
+    NeedsRecovery {
+        failure: FailureKind,
+        reason: String,
+        with_recovery_state: bool,
+    },
+    RecoveryAbsent {
+        reason: String,
+    },
+    Settled(SettledRecovery),
+}
+
 pub use write::WriteChannel;
+pub(crate) use write::{TargetDurable, WriteGrant};
 
 use std::path::Path;
+
+pub(crate) use attempt::ExecutionAttempt;
 
 use crate::app::decide::{ConfirmedPlan, ExecutionShape, StepKind};
 use crate::app::observe::RecoverMode;
@@ -52,7 +102,7 @@ use crate::platform::{Platform, PlatformError};
 
 /// 执行一份已确认的计划：直接分派判定层在计划构造时选定的唯一形态。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    let mut outcome = match plan.shape() {
+    match plan.shape() {
         ExecutionShape::Recovery(RecoverMode::Release { .. }) => {
             release::run(platform, target, plan)
         }
@@ -69,18 +119,10 @@ pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outc
         ExecutionShape::LvmShrink | ExecutionShape::LvmGrow => lvm::run(platform, target, plan),
         ExecutionShape::Relocation => relocate::run(platform, target, plan),
         ExecutionShape::Table => table::run(platform, target, plan),
-        ExecutionShape::ReadOnly => failure(
-            ExecError::InvalidPlan(
-                "a read-only plan cannot be dispatched to a write executor".to_owned(),
-            ),
-            false,
-        ),
-    };
-    if plan.resumed_scene() && outcome.state() == ExecutionState::Unwritten {
-        // 只改变“是否可能已写”的终态；原始失败类别与原因仍用于诊断。
-        outcome.state = ExecutionState::NeedsRecovery;
+        ExecutionShape::ReadOnly => ExecutionAttempt::begin(plan).fail(ExecError::InvalidPlan(
+            "a read-only plan cannot be dispatched to a write executor".to_owned(),
+        )),
     }
-    outcome
 }
 
 /// 执行器从确认计划中取唯一一类步骤前的计数检查。
@@ -91,13 +133,9 @@ pub(crate) fn single_step_index(
     plan: &ConfirmedPlan,
     what: &str,
     matches: impl Fn(&StepKind) -> bool,
-) -> Result<usize, (ExecError, bool)> {
-    at_most_one_step(plan, what, matches)?.ok_or_else(|| {
-        (
-            ExecError::InvalidPlan(format!("the plan has no {what} step")),
-            false,
-        )
-    })
+) -> Result<usize, ExecError> {
+    at_most_one_step(plan, what, matches)?
+        .ok_or_else(|| ExecError::InvalidPlan(format!("the plan has no {what} step")))
 }
 
 /// 同一执行器类别至多一步；没有该类步骤时返回 `None`。
@@ -105,7 +143,7 @@ pub(crate) fn at_most_one_step(
     plan: &ConfirmedPlan,
     what: &str,
     matches: impl Fn(&StepKind) -> bool,
-) -> Result<Option<usize>, (ExecError, bool)> {
+) -> Result<Option<usize>, ExecError> {
     let mut found = plan
         .steps()
         .iter()
@@ -115,12 +153,9 @@ pub(crate) fn at_most_one_step(
         return Ok(None);
     };
     if found.next().is_some() {
-        return Err((
-            ExecError::InvalidPlan(format!(
-                "the plan carries more than one {what} step; only the first would be executed, so none was run"
-            )),
-            false,
-        ));
+        return Err(ExecError::InvalidPlan(format!(
+            "the plan carries more than one {what} step; only the first would be executed, so none was run"
+        )));
     }
     Ok(Some(index))
 }
@@ -221,28 +256,6 @@ pub enum ExecError {
     Injected(String),
 }
 
-impl ExecError {
-    pub fn may_have_written(&self) -> bool {
-        match self {
-            Self::WriteUncertain(_) => true,
-            Self::WithContext { primary, .. } => primary.may_have_written(),
-            Self::Platform(_)
-            | Self::Record(_)
-            | Self::RecordChanged(_)
-            | Self::RecordConcurrent(_)
-            | Self::KernelUnsynced(_)
-            | Self::IdentityChanged(_)
-            | Self::Unsupported(_)
-            | Self::Occupied(_)
-            | Self::UsageUnknown(_)
-            | Self::InvalidPlan(_)
-            | Self::Io(_)
-            | Self::Postcondition(_)
-            | Self::Injected(_) => false,
-        }
-    }
-}
-
 impl From<PlatformError> for ExecError {
     fn from(error: PlatformError) -> Self {
         Self::Platform(error)
@@ -286,67 +299,10 @@ pub enum FailureKind {
     Internal,
 }
 
-/// 把执行错误归档为可报告的终态。
-///
-/// 碰过目标字节、或错误本身无法确认写是否已经发出，都按待恢复报告；其余按
-/// [`classify`] 的类别报告未写。所有步骤执行器共用这一份归档，避免同一底层错误
-/// 在不同命令下给出不同结论。
-pub(super) fn failure(error: ExecError, touched: bool) -> Outcome {
-    failure_with_committed_table(error, touched, false)
-}
-
-/// 仅在本次执行的表阶段真实提交成功后置位。记录摘要、续跑授权和
-/// `TableAlreadySatisfied` 都不能证明此前曾提交过含 WriteTable 的操作。
-pub(super) fn failure_with_committed_table(
-    error: ExecError,
-    touched: bool,
-    table_committed: bool,
-) -> Outcome {
-    let kind = classify(&error);
-    if matches!(error, ExecError::KernelUnsynced(_)) {
-        let message = error.to_string();
-        if table_committed {
-            return Outcome::committed_unsynced(format!(
-                "the partition table was committed by this execution; {message}"
-            ));
-        }
-        if touched {
-            // continued=true 的接手记录或任何已写不确定性都只允许按现有记录
-            // 恢复；不能猜测此前是否有表提交，更不能声称已证明。
-            return Outcome::needs_recovery(format!(
-                "{message}; follow the existing recovery record"
-            ));
-        }
-        return Outcome::unwritten(kind, message);
-    }
-    if touched || kind == FailureKind::NeedsRecovery {
-        return Outcome::needs_recovery(error.to_string());
-    }
-    Outcome::unwritten(kind, error.to_string())
-}
-
-fn classify(error: &ExecError) -> FailureKind {
-    match error {
-        ExecError::Unsupported(_) => FailureKind::Unsupported,
-        ExecError::Record(_)
-        | ExecError::RecordChanged(_)
-        | ExecError::KernelUnsynced(_)
-        | ExecError::IdentityChanged(_)
-        | ExecError::InvalidPlan(_)
-        | ExecError::Occupied(_)
-        | ExecError::UsageUnknown(_) => FailureKind::Refused,
-        ExecError::Platform(PlatformError::RecordStateUncertain { .. })
-        | ExecError::RecordConcurrent(_) => FailureKind::NeedsRecovery,
-        ExecError::Platform(_) | ExecError::Io(_) => FailureKind::FailedBeforeWrite,
-        ExecError::WriteUncertain(_) => FailureKind::NeedsRecovery,
-        ExecError::WithContext { primary, .. } => classify(primary),
-        ExecError::Postcondition(_) | ExecError::Injected(_) => FailureKind::Internal,
-    }
-}
-
 /// 一次执行的结果。
 ///
-/// 字段私有且只能经状态机方法产出，调用方无法拼出一个"看起来已提交"的结果。
+/// 字段私有且无公开构造器；生产结果只能由执行尝试消费式终结按内部唯一终态组合
+/// 映射产出，任何代码都无法拼出"状态已提交却带失败"的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     state: ExecutionState,
@@ -356,107 +312,64 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn new(state: ExecutionState, failure: Option<FailureKind>, reason: Option<String>) -> Self {
-        Self {
-            state,
-            failure,
-            reason,
-            recovery: None,
+    fn from_terminal(terminal: AttemptTerminal) -> Self {
+        match terminal {
+            AttemptTerminal::Completed => Self {
+                state: ExecutionState::Committed,
+                failure: None,
+                reason: None,
+                recovery: None,
+            },
+            AttemptTerminal::CommittedUnsynced { reason } => Self {
+                state: ExecutionState::CommittedUnsynced,
+                failure: Some(FailureKind::NeedsRecovery),
+                reason: Some(reason),
+                recovery: None,
+            },
+            AttemptTerminal::Unwritten { failure, reason } => Self {
+                state: ExecutionState::Unwritten,
+                failure: Some(failure),
+                reason: Some(reason),
+                recovery: None,
+            },
+            AttemptTerminal::UnwrittenRefusal { reason, recovery } => Self {
+                state: ExecutionState::Unwritten,
+                failure: Some(FailureKind::Refused),
+                reason: Some(reason),
+                recovery: Some(recovery),
+            },
+            AttemptTerminal::NeedsRecovery {
+                failure,
+                reason,
+                with_recovery_state,
+            } => Self {
+                state: ExecutionState::NeedsRecovery,
+                failure: Some(failure),
+                reason: Some(reason),
+                recovery: if with_recovery_state {
+                    Some(RecoveryResult::NeedsRecovery)
+                } else {
+                    None
+                },
+            },
+            AttemptTerminal::RecoveryAbsent { reason } => Self {
+                state: ExecutionState::Unwritten,
+                failure: Some(FailureKind::Refused),
+                reason: Some(reason),
+                recovery: Some(RecoveryResult::Absent),
+            },
+            AttemptTerminal::Settled(settled) => Self {
+                state: match settled {
+                    SettledRecovery::RolledBack => ExecutionState::RolledBack,
+                    SettledRecovery::Replayed
+                    | SettledRecovery::Released { .. }
+                    | SettledRecovery::AlreadyCommitted => ExecutionState::Committed,
+                },
+                failure: None,
+                reason: None,
+                recovery: Some(settled.into_recovery_result()),
+            },
         }
-    }
-
-    fn with_recovery(mut self, result: RecoveryResult) -> Self {
-        self.recovery = Some(result);
-        self
-    }
-
-    /// 退出码映射的测试可以构造状态组合；生产入口只能使用下方的具名构造器。
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        state: ExecutionState,
-        failure: Option<FailureKind>,
-        reason: Option<String>,
-    ) -> Self {
-        Self::new(state, failure, reason)
-    }
-
-    /// 完成且无保留。
-    pub fn completed() -> Self {
-        Self::new(ExecutionState::Committed, None, None)
-    }
-
-    /// 未写目标字节的失败。
-    pub fn unwritten(failure: FailureKind, reason: impl Into<String>) -> Self {
-        Self::new(
-            ExecutionState::Unwritten,
-            Some(failure),
-            Some(reason.into()),
-        )
-    }
-
-    /// 已写目标字节而事务未收尾。
-    pub fn needs_recovery(reason: impl Into<String>) -> Self {
-        Self::new(
-            ExecutionState::NeedsRecovery,
-            Some(FailureKind::NeedsRecovery),
-            Some(reason.into()),
-        )
-    }
-
-    /// 写入完成但内核视图未同步。
-    pub fn committed_unsynced(reason: impl Into<String>) -> Self {
-        Self::new(
-            ExecutionState::CommittedUnsynced,
-            Some(FailureKind::NeedsRecovery),
-            Some(reason.into()),
-        )
-    }
-
-    /// 目标写入已按记录原像回滚。
-    pub fn rolled_back() -> Self {
-        Self::new(ExecutionState::RolledBack, None, None).with_recovery(RecoveryResult::RolledBack)
-    }
-
-    /// 记录里的表区写后字节已向前补齐并清理记录。
-    pub fn replayed() -> Self {
-        Self::new(ExecutionState::Committed, None, None).with_recovery(RecoveryResult::Replayed)
-    }
-
-    /// 记录已归档，目标字节未改。
-    pub fn released(discard_replay: bool) -> Self {
-        Self::new(ExecutionState::Committed, None, None)
-            .with_recovery(RecoveryResult::Released { discard_replay })
-    }
-
-    /// 记录对应的操作早已提交，本次只删除了记录。
-    pub fn already_committed() -> Self {
-        Self::new(ExecutionState::Committed, None, None)
-            .with_recovery(RecoveryResult::AlreadyCommitted)
-    }
-
-    /// 确认之后记录已消失，动作未执行。
-    pub fn recovery_absent(reason: impl Into<String>) -> Self {
-        Self::new(
-            ExecutionState::Unwritten,
-            Some(FailureKind::Refused),
-            Some(reason.into()),
-        )
-        .with_recovery(RecoveryResult::Absent)
-    }
-
-    /// 记录与确认时不同，动作未执行。
-    pub fn recovery_changed(reason: impl Into<String>) -> Self {
-        Self::new(
-            ExecutionState::Unwritten,
-            Some(FailureKind::Refused),
-            Some(reason.into()),
-        )
-        .with_recovery(RecoveryResult::Changed)
-    }
-
-    /// 恢复动作失败且可能留有未完成的盘面或记录。
-    pub fn recovery_needs_recovery(reason: impl Into<String>) -> Self {
-        Self::needs_recovery(reason).with_recovery(RecoveryResult::NeedsRecovery)
     }
 
     pub fn recovery(&self) -> Option<RecoveryResult> {
@@ -487,7 +400,8 @@ mod tests {
 
     #[test]
     fn unwritten_outcomes_carry_their_failure() {
-        let outcome = Outcome::unwritten(FailureKind::Refused, "no");
+        let plan = ConfirmedPlan::for_test(ExecutionShape::ReadOnly, Vec::new());
+        let outcome = ExecutionAttempt::begin(&plan).fail(ExecError::Record("no".to_owned()));
         assert_eq!(outcome.state(), ExecutionState::Unwritten);
         assert_eq!(outcome.failure(), Some(FailureKind::Refused));
         assert_eq!(outcome.reason(), Some("no"));
@@ -496,15 +410,25 @@ mod tests {
 
     #[test]
     fn recovery_outcomes_are_not_success() {
-        let outcome = Outcome::needs_recovery("interrupted");
+        let mut attempt = ExecutionAttempt::for_test();
+        attempt.note_write_issued();
+        let outcome = attempt.fail(ExecError::Record("interrupted".to_owned()));
         assert_eq!(outcome.state(), ExecutionState::NeedsRecovery);
         assert!(!outcome.succeeded());
+        assert_eq!(
+            crate::app::report::exit::exit_of(&outcome),
+            crate::app::report::exit::PARTIAL
+        );
     }
 
     #[test]
-    fn completed_is_the_only_success() {
-        assert!(Outcome::completed().succeeded());
-        assert!(!Outcome::committed_unsynced("unsynced").succeeded());
+    fn completed_is_the_only_non_recovery_success() {
+        let done = ExecutionAttempt::for_test().completed(None);
+        assert!(done.succeeded());
+        assert_eq!(done.failure(), None);
+        let unsynced = ExecutionAttempt::for_test().completed(Some("unsynced".to_owned()));
+        assert!(!unsynced.succeeded());
+        assert_eq!(unsynced.failure(), Some(FailureKind::NeedsRecovery));
     }
 
     #[test]

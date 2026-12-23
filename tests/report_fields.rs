@@ -32,7 +32,70 @@ fn sample() -> LayoutReport {
             content: ContentKind::Unknown,
             name: "root".to_owned(),
         }],
+        coexisting_issues: vec![
+            diskedit::app::observe::table::CoexistingTableIssue::DamagedGpt {
+                sector_size: 512,
+                why: "coexisting GPT header CRC mismatch".to_owned(),
+            },
+        ],
     }
+}
+
+#[test]
+fn layout_omits_coexisting_issues_when_none_exist() {
+    let mut report = sample();
+    report.coexisting_issues = Vec::new();
+    let document: serde_json::Value =
+        serde_json::from_str(&json::layout(&report)).expect("layout JSON 可解析");
+    assert!(document.get("coexisting_issues").is_none(), "{document}");
+    assert!(
+        !text::layout(&report).contains("coexisting_issues:"),
+        "无并存问题时文本也不输出该字段：{}",
+        text::layout(&report)
+    );
+}
+
+#[test]
+fn layout_renders_coexisting_issues_in_json_and_text() {
+    use diskedit::app::observe::table::CoexistingTableIssue;
+
+    let mut report = sample();
+    report.label = LayoutLabel::Mbr;
+    report.coexisting_issues = vec![
+        CoexistingTableIssue::DamagedGpt {
+            sector_size: 512,
+            why: "GPT: header CRC mismatch".to_owned(),
+        },
+        CoexistingTableIssue::UnreadableGpt {
+            sector_size: 512,
+            why: "injected sector read failure".to_owned(),
+        },
+    ];
+    let document: serde_json::Value =
+        serde_json::from_str(&json::layout(&report)).expect("layout JSON 可解析");
+    assert_eq!(
+        document["coexisting_issues"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(document["coexisting_issues"][0]["kind"], "damaged_gpt");
+    assert_eq!(document["coexisting_issues"][0]["sector_size"], 512);
+    assert_eq!(
+        document["coexisting_issues"][1]["detail"],
+        "injected sector read failure"
+    );
+    let rendered = text::layout(&report);
+    assert!(
+        rendered.matches("coexisting_issues:").count() == 2,
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("damaged_gpt (sector_size=512)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("unreadable_gpt (sector_size=512)"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -62,7 +125,7 @@ fn layout_json_and_text_cover_every_defined_field() {
 
 #[test]
 fn recovery_result_text_and_exit_code_cover_every_state() {
-    use diskedit::app::execute::{ExecutionState, FailureKind, Outcome, RecoveryResult};
+    use diskedit::app::execute::RecoveryResult;
     use diskedit::app::report::exit::{PARTIAL, REFUSED, SUCCESS, exit_of_recovery};
     use diskedit::app::report::text::recovery_result;
 
@@ -99,9 +162,6 @@ fn recovery_result_text_and_exit_code_cover_every_state() {
     }
     let replay = recovery_result(RecoveryResult::Replayed, None);
     assert!(!replay.contains("rolled back"), "{replay}");
-    let absent = Outcome::recovery_absent("not executed: gone");
-    assert_eq!(absent.state(), ExecutionState::Unwritten);
-    assert_eq!(absent.failure(), Some(FailureKind::Refused));
 }
 
 #[test]

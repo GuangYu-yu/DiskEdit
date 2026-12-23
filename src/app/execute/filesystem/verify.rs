@@ -13,7 +13,7 @@ use diskedit_core::fs::{
 use crate::app::observe::content::{
     ext_geometry, leading_field, ntfs_cluster_size, ntfs_current_size, xfs_geometry,
 };
-use crate::platform::{MountControl, ToolOutcome, ToolRun, ToolRunner};
+use crate::platform::{Launched, MountControl, ToolOutcome, ToolRun, ToolRunner};
 
 /// 尺寸核对的方向：扩容要求到得了目标，收缩要求不超过目标。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,9 +129,10 @@ pub(super) fn probe<P: ToolRunner + ?Sized>(
     program: Program,
     args: &[String],
 ) -> Result<ToolRun, ExecError> {
-    let run = platform
-        .run(program, args, crate::platform::TOOL_DEADLINE)
-        .map_err(ExecError::from)?;
+    let run = match platform.run(program, args, crate::platform::TOOL_DEADLINE) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(ExecError::from(error)),
+    };
     if run.succeeded() {
         return Ok(run);
     }
@@ -165,13 +166,10 @@ pub(super) fn exit_is_clean(program: Program, code: i32) -> bool {
     program.exit_is_clean(code)
 }
 
-pub(super) fn run_outcome(
-    program: Program,
-    result: crate::platform::PlatformResult<ToolRun>,
-) -> ToolDisposition {
+pub(super) fn run_outcome(program: Program, result: Launched<ToolRun>) -> ToolDisposition {
     match result {
-        Err(error) => ToolDisposition::NotStarted(error),
-        Ok(run) => match run.outcome {
+        Launched::Unstarted(error) => ToolDisposition::NotStarted(error),
+        Launched::Started(run) => match run.outcome {
             ToolOutcome::Succeeded => ToolDisposition::Done(run),
             ToolOutcome::Failed(code) if exit_is_clean(program, code) => ToolDisposition::Done(run),
             ToolOutcome::Failed(_) => ToolDisposition::Failed(run),
@@ -517,7 +515,10 @@ mod tests {
             stderr: String::new(),
         };
         assert!(matches!(
-            run_outcome(Program::from_kind(ProgramKind::Resize2fs), Ok(done.clone())),
+            run_outcome(
+                Program::from_kind(ProgramKind::Resize2fs),
+                Launched::Started(done.clone())
+            ),
             ToolDisposition::Done(_)
         ));
 
@@ -526,7 +527,10 @@ mod tests {
             ..done.clone()
         };
         assert!(matches!(
-            run_outcome(Program::from_kind(ProgramKind::Resize2fs), Ok(failed)),
+            run_outcome(
+                Program::from_kind(ProgramKind::Resize2fs),
+                Launched::Started(failed)
+            ),
             ToolDisposition::Failed(_)
         ));
 
@@ -535,14 +539,17 @@ mod tests {
             ..done
         };
         assert!(matches!(
-            run_outcome(Program::from_kind(ProgramKind::Resize2fs), Ok(signalled)),
+            run_outcome(
+                Program::from_kind(ProgramKind::Resize2fs),
+                Launched::Started(signalled)
+            ),
             ToolDisposition::Indeterminate(_)
         ));
 
         assert!(matches!(
             run_outcome(
                 Program::from_kind(ProgramKind::Resize2fs),
-                Err(PlatformError::not_supported("no tool"))
+                Launched::Unstarted(PlatformError::not_supported("no tool"))
             ),
             ToolDisposition::NotStarted(_)
         ));
@@ -557,7 +564,10 @@ mod tests {
             stderr: String::new(),
         };
         assert!(matches!(
-            run_outcome(Program::from_kind(ProgramKind::E2fsck), Ok(repaired)),
+            run_outcome(
+                Program::from_kind(ProgramKind::E2fsck),
+                Launched::Started(repaired)
+            ),
             ToolDisposition::Done(_)
         ));
         // 4 表示存在未修复的错误：不得当作修复成功。
@@ -567,7 +577,10 @@ mod tests {
             stderr: String::new(),
         };
         assert!(matches!(
-            run_outcome(Program::from_kind(ProgramKind::E2fsck), Ok(uncorrected)),
+            run_outcome(
+                Program::from_kind(ProgramKind::E2fsck),
+                Launched::Started(uncorrected)
+            ),
             ToolDisposition::Failed(_)
         ));
         assert!(exit_is_clean(Program::from_kind(ProgramKind::E2fsck), 2));

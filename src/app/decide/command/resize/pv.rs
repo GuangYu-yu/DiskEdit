@@ -8,7 +8,7 @@ use crate::app::decide::admission::usage::held_by_device_mapper;
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::{Probe, ResizeRequest, SizeSpec};
 
-use super::super::super::plan::step::{Step, StepKind, lba_bytes, span_bytes};
+use super::super::super::plan::step::{LvGrowTarget, Step, StepKind, lba_bytes, span_bytes};
 use super::super::super::report_value::ResizePreview;
 use super::super::super::{Decision, PartitionUsageFacts, Refusal};
 
@@ -69,7 +69,7 @@ pub(super) fn pv_chain_step_with_old_bytes(
             vec![region],
         )));
     }
-    let lv = if resize.grow_lv {
+    let lv_target: Option<LvGrowTarget> = if resize.grow_lv {
         match &facts.selection {
             Some(Ok(selection)) => {
                 // lvextend -r 的写后回读只能在尺寸探针存在且可用时成立；缺失或没有
@@ -105,7 +105,14 @@ pub(super) fn pv_chain_step_with_old_bytes(
                     .ok_or_else(|| Refusal::TableEdit {
                         why: "the new size is smaller than the current size".to_owned(),
                     })?;
-                let extents = delta / selection.extent_bytes;
+                let extents = delta.checked_div(selection.extent_bytes).ok_or_else(|| {
+                    Refusal::TableEdit {
+                        why: format!(
+                            "LV {} reports a zero extent size; cannot convert growth into extents",
+                            selection.path
+                        ),
+                    }
+                })?;
                 if extents == 0 {
                     return Err(Refusal::TableEdit {
                         why: format!(
@@ -120,13 +127,24 @@ pub(super) fn pv_chain_step_with_old_bytes(
                         why: "the requested LV growth overflows the address space".to_owned(),
                     }
                 })?;
-                selection
-                    .size
-                    .checked_add(grown)
-                    .ok_or_else(|| Refusal::TableEdit {
-                        why: "the LV target size overflows the address space".to_owned(),
-                    })?;
-                Some(selection.path.clone())
+                // 目标 LV 尺寸在判定期唯一算出并写进步骤；执行层与重跑都消费它，
+                // 不在动完 PV 之后从当前 LV 尺寸反推。
+                let target =
+                    selection
+                        .size
+                        .checked_add(grown)
+                        .ok_or_else(|| Refusal::TableEdit {
+                            why: "the LV target size overflows the address space".to_owned(),
+                        })?;
+                if target == 0 {
+                    return Err(Refusal::TableEdit {
+                        why: format!("LV {} target size must be positive", selection.path),
+                    });
+                }
+                Some(LvGrowTarget {
+                    path: selection.path.clone(),
+                    target_bytes: target,
+                })
             }
             Some(Err(error)) => return Err(lvm_refusal(error)),
             None => {
@@ -146,8 +164,7 @@ pub(super) fn pv_chain_step_with_old_bytes(
             start_bytes,
             old_bytes,
             new_bytes: geometry.new_bytes,
-            grow_lv: resize.grow_lv,
-            lv,
+            lv_target,
         },
         vec![region],
     )))

@@ -426,7 +426,7 @@ const SCENARIOS: &[Scenario] = &[
 /// 基线二进制只作行为 oracle：命令面与其存在改名与形态合并，因此对照前必须经
 /// 这一层适配，而不是把 argv 原样交给基线。翻译只覆盖一一对应的改名与形态合并；
 /// `None` 表示没有等价物，该条不参与对照。
-fn legacy(argv: &[String]) -> Option<Vec<String>> {
+fn baseline_argv(argv: &[String]) -> Option<Vec<String>> {
     // 全局旗标改名：--alias → --identity。
     let mut tokens: Vec<String> = argv
         .iter()
@@ -468,7 +468,7 @@ fn legacy(argv: &[String]) -> Option<Vec<String>> {
             }
             Some(reference)
         }
-        // undo 是旧 recover 的默认回放；replay 对应 --replay-table-only；release 对应 --release。
+        // 基线 recover 默认回放对应 undo；--replay-table-only 对应 replay；--release 对应 release。
         "undo" => {
             tokens[0] = "recover".to_owned();
             Some(tokens)
@@ -488,7 +488,7 @@ fn legacy(argv: &[String]) -> Option<Vec<String>> {
             tokens.insert(0, "resizefs".to_owned());
             Some(tokens)
         }
-        // 旧 new 要求目标紧跟命令；本实现接受选项在目标前。对照时规范化为旧顺序。
+        // 基线 new 要求目标紧跟命令；本实现接受选项在目标前，对照时规范化为基线顺序。
         "new" if tokens.len() > 1 && !tokens.last().unwrap().starts_with("--") => {
             let target = tokens.pop().unwrap();
             tokens.insert(1, target);
@@ -507,7 +507,7 @@ fn legacy(argv: &[String]) -> Option<Vec<String>> {
     }
 }
 
-/// 把 `flag` 插到位置 `after` 之后（旧 recover 的形态旗标紧跟目标）。
+/// 把 `flag` 插到位置 `after` 之后（基线 recover 的形态旗标紧跟目标）。
 fn reinsert_flag(mut tokens: Vec<String>, flag: &str, after: usize) -> Vec<String> {
     let at = (after + 1).min(tokens.len());
     tokens.insert(at, flag.to_owned());
@@ -515,10 +515,10 @@ fn reinsert_flag(mut tokens: Vec<String>, flag: &str, after: usize) -> Vec<Strin
 }
 
 /// 适配层自身的行为：改名、形态合并、无等价物必须逐条钉住，
-/// 否则新旧对照会因为翻译错误而假绿。
+/// 否则候选与基线的对照会因为翻译错误而假绿。
 #[test]
-fn legacy_adapter_maps_the_renamed_surface() {
-    let map = |argv: &[&str]| legacy(&owned(argv));
+fn baseline_adapter_maps_the_command_surface() {
+    let map = |argv: &[&str]| baseline_argv(&owned(argv));
     assert_eq!(
         map(&["layout", "img", "--json"]),
         Some(owned(&["info", "img"]))
@@ -759,7 +759,7 @@ fn baseline_binary() -> Option<std::path::PathBuf> {
     }
 }
 
-// 对照前先经 `legacy` 适配（改名/形态合并），无等价物的条目跳过。
+// 对照前先经 `baseline_argv` 适配（改名/形态合并），无等价物的条目跳过。
 #[test]
 fn both_binaries_agree_on_layout_json_fields() {
     let Some(baseline) = baseline_binary() else {
@@ -798,7 +798,7 @@ fn both_binaries_agree_on_layout_json_fields() {
     ];
     for argv in cases {
         // add --dry-run 是仅本实现提供的预览通道；没有 oracle 就不假装对照。
-        let Some(reference) = legacy(&owned(argv)) else {
+        let Some(reference) = baseline_argv(&owned(argv)) else {
             continue;
         };
         let base = capture_owned(&baseline, &reference);
@@ -877,7 +877,7 @@ fn both_binaries_agree_on_write_scenarios() {
         };
         let expected = code_owned(
             &baseline,
-            &legacy(&argv(&for_baseline)).expect("写场景都有旧等价物"),
+            &baseline_argv(&argv(&for_baseline)).expect("写场景都有基线等价物"),
         );
         let actual = code_owned(&candidate, &argv(&for_candidate));
         assert_eq!(actual, expected, "{name} 的退出码不一致");
@@ -979,7 +979,7 @@ fn both_binaries_agree_on_table_edits() {
         };
         let expected = code_owned(
             &baseline,
-            &legacy(&argv(&for_baseline)).expect("表编辑都有旧等价物"),
+            &baseline_argv(&argv(&for_baseline)).expect("表编辑都有基线等价物"),
         );
         let actual = code_owned(&candidate, &argv(&for_candidate));
         assert_eq!(actual, expected, "{name} 的退出码不一致");
@@ -1017,8 +1017,8 @@ fn both_binaries_agree_on_every_scenario() {
     let mut compared = 0;
 
     for scenario in SCENARIOS {
-        let Some(reference) = legacy(&owned(scenario.argv)) else {
-            // 新面没有旧等价物（如 add --dry-run），由候选侧用例覆盖。
+        let Some(reference) = baseline_argv(&owned(scenario.argv)) else {
+            // 当前命令面没有基线等价物的条目（如 add --dry-run）由候选侧用例覆盖。
             continue;
         };
         compared += 1;

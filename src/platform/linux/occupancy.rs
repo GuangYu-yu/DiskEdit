@@ -14,8 +14,8 @@ use super::blkdev::{
     kernel_partition_number, rdev_sysfs_node,
 };
 use super::procfs::{
-    MountEntry, NamespaceMounts, is_path_source, other_mountinfo, own_mountinfo, read_mounts,
-    read_swap_sources, unescape_mount,
+    MountEntry, NamespaceMounts, initial_pid_namespace_error, is_path_source, other_mountinfo,
+    own_mountinfo, read_mounts, read_swap_sources, unescape_mount,
 };
 use super::{LinuxPlatform, hex};
 use crate::platform::{
@@ -28,6 +28,9 @@ impl OccupancyProbe for LinuxPlatform {
         let object = TargetObject::from_metadata(&metadata);
         let source = OccupancySource::Path(path);
         if object.block_device {
+            if let Some(why) = initial_pid_namespace_error() {
+                return Ok(Occupancy::Unknown { why });
+            }
             block_occupancy_from_source(
                 std::path::Path::new(SYSFS),
                 std::path::Path::new(PROC_MOUNTS),
@@ -54,6 +57,9 @@ impl OccupancyProbe for LinuxPlatform {
         let object = TargetObject::from_metadata(&metadata);
         let source = OccupancySource::Path(path);
         if object.block_device {
+            if let Some(why) = initial_pid_namespace_error() {
+                return Ok(Occupancy::Unknown { why });
+            }
             return block_occupancy_from_source(
                 std::path::Path::new(SYSFS),
                 std::path::Path::new(PROC_MOUNTS),
@@ -87,6 +93,9 @@ impl OccupancyProbe for LinuxPlatform {
         }
         let allow_dm = matches!(request, OccupancyRequest::Lvm);
         if object.block_device {
+            if let Some(why) = initial_pid_namespace_error() {
+                return Ok(Occupancy::Unknown { why });
+            }
             block_occupancy_from_source(
                 std::path::Path::new(SYSFS),
                 std::path::Path::new(PROC_MOUNTS),
@@ -131,6 +140,9 @@ impl OccupancyProbe for LinuxPlatform {
                 "{} is not a block device; its partition occupancy cannot be probed",
                 disk.display()
             )));
+        }
+        if let Some(why) = initial_pid_namespace_error() {
+            return Ok(Occupancy::Unknown { why });
         }
         let directory = rdev_sysfs_node(std::path::Path::new(SYSFS), metadata.rdev())
             .map_err(|error| PlatformError::io(disk, error))?;

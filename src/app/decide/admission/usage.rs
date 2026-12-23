@@ -114,6 +114,68 @@ pub(crate) fn held_by_device_mapper(occupancy: &Occupancy) -> bool {
     matches!(occupancy, Occupancy::UsedByDeviceMapper { .. })
 }
 
+/// `records show` 的现场占用结论：整目标占用与每个分区的使用事实用同一准入判据合成。
+///
+/// 任一来源为 `Unknown` 时优先给出 `Unknown`；无未知但有任一占用时给出该占用
+/// （多设备 btrfs 成员保留专属变体）；只有整目标与全部已枚举分区都明确空闲才是
+/// `Idle`，绝不把“分区 1 挂载”或“占用未知”报成 `Idle`。
+pub(crate) fn site_occupancy(
+    whole: &Occupancy,
+    partitions: &Probe<Vec<PartitionUsageFacts>>,
+) -> Occupancy {
+    let mut found: Option<UsageBlock> = admit_whole_occupancy("the target", whole);
+    match partitions {
+        Probe::Unknown { why } => {
+            if !matches!(found, Some(UsageBlock::Unknown(_))) {
+                found = Some(UsageBlock::Unknown(format!(
+                    "the target's partition usage is incomplete: {why}"
+                )));
+            }
+        }
+        Probe::Known(facts) => {
+            for usage in facts {
+                let Some(block) = admit_partition_usage(usage) else {
+                    continue;
+                };
+                if matches!(block, UsageBlock::Unknown(_)) {
+                    found = Some(block);
+                    break;
+                }
+                if found.is_none() {
+                    found = Some(block);
+                }
+            }
+        }
+    }
+    match found {
+        None => Occupancy::Idle,
+        Some(block) => usage_block_occupancy(block),
+    }
+}
+
+fn usage_block_occupancy(block: UsageBlock) -> Occupancy {
+    match block {
+        UsageBlock::Occupied(evidence) => Occupancy::Used { evidence },
+        UsageBlock::MultiDeviceMember { evidence, .. } => {
+            Occupancy::MultiDeviceBtrfsMember { evidence }
+        }
+        UsageBlock::Unknown(why) => Occupancy::Unknown { why },
+        UsageBlock::MountElsewhere {
+            number,
+            mount_point,
+            ..
+        } => Occupancy::Used {
+            evidence: format!(
+                "partition #{number} is mounted at {} in another mount namespace",
+                mount_point.display()
+            ),
+        },
+        UsageBlock::MountAmbiguous => Occupancy::Used {
+            evidence: "the partition has more than one mount record in this namespace".to_owned(),
+        },
+    }
+}
+
 /// 整目标占用与分区级使用合在一起的准入。
 ///
 /// 整目标先判；整目标空闲时再看涉及的分区。任一项不是明确空闲都拒绝。
@@ -405,6 +467,44 @@ mod tests {
             admit_partition_usage(&unknown),
             Some(UsageBlock::Unknown(_))
         ));
+    }
+
+    #[test]
+    fn site_occupancy_never_reports_idle_for_used_or_unknown_partitions() {
+        assert_eq!(
+            site_occupancy(&Occupancy::Idle, &Probe::Known(Vec::new())),
+            Occupancy::Idle
+        );
+        let mounted = PartitionUsageFacts::Device {
+            number: 1,
+            mount: Probe::Known(PartitionMount::Here {
+                mount_point: PathBuf::from("/mnt/data"),
+            }),
+            swap_active: Probe::Known(false),
+            occupancy: Probe::Known(Occupancy::Idle),
+        };
+        let used = site_occupancy(&Occupancy::Idle, &Probe::Known(vec![mounted]));
+        assert!(
+            matches!(used, Occupancy::Used { ref evidence } if evidence.contains("mounted")),
+            "分区挂载必须合成 Used：{used:?}"
+        );
+
+        let unknown_partition = PartitionUsageFacts::Device {
+            number: 2,
+            mount: Probe::unknown("mountinfo unreadable"),
+            swap_active: Probe::Known(false),
+            occupancy: Probe::Known(Occupancy::Idle),
+        };
+        let unknown = site_occupancy(&Occupancy::Idle, &Probe::Known(vec![unknown_partition]));
+        assert!(
+            matches!(unknown, Occupancy::Unknown { .. }),
+            "分区事实 Unknown 必须合成 Unknown：{unknown:?}"
+        );
+        let unknown_set = site_occupancy(
+            &Occupancy::Idle,
+            &Probe::unknown("kernel partitions unenumerable"),
+        );
+        assert!(matches!(unknown_set, Occupancy::Unknown { .. }));
     }
 
     #[test]

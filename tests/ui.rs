@@ -59,12 +59,17 @@ const CASES: &[Case] = &[
     Case {
         file: "missing_fact_is_not_defaulted",
         code: "E0308",
-        subject: &["u64", "Observation"],
+        subject: &["Occupancy", "Probe"],
     },
     Case {
         file: "outcome_cannot_be_forged",
         code: "E0451",
         subject: &["Outcome"],
+    },
+    Case {
+        file: "outcome_has_no_public_terminal_constructor",
+        code: "E0599",
+        subject: &["Outcome", "completed"],
     },
     Case {
         file: "recorded_cannot_be_cloned",

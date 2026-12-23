@@ -342,29 +342,6 @@ pub fn new_mbr_lba0(lba0: &[u8], sector_size: u64) -> Vec<u8> {
     out
 }
 
-/// 保护 MBR 的 `SizeInLBA` 不是本容器规范值时的两种情形。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmbrIssue {
-    /// 值小于规范值：容器扩容后的旧值。
-    Stale,
-    /// 值等于按 512 字节逻辑扇区算出的规范值。
-    Compat512,
-}
-
-/// 保护 MBR 的规格结论。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmbrSize {
-    Normal,
-    NeedsRepair {
-        cause: PmbrIssue,
-    },
-    /// 值比两个合法取值都大：可能是更大盘的截断副本，拒绝自动修复。
-    Inconsistent,
-    /// LBA0 的额外槽位不是纯保护/空白布局（混合 MBR 或外来非保护记录），
-    /// 自动规范化会清掉它们，因此拒绝重写。
-    NonProtective,
-}
-
 /// 新 GPT 建表时 LBA0 已有内容的布局分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lba0Layout {
@@ -413,7 +390,10 @@ pub fn lba0_layout(lba0: &[u8]) -> Lba0Layout {
 ///
 /// 第一条记录可以是 0xEE 保护记录；其余槽位必须整条为零。任何其它非零槽位都
 /// 按混合 MBR 或外来保护布局保留，不能被“SizeInLBA 不合规”顺手清空。
-fn pmbr_layout_is_normalizable(lba0: &[u8]) -> bool {
+pub fn pmbr_layout_is_normalizable(lba0: &[u8]) -> bool {
+    if lba0.len() < MBR_SECTOR_BYTES {
+        return false;
+    }
     let slots = &lba0[MBR_ENTRY_BASE..MBR_ENTRY_END];
     for (index, slot) in slots.as_chunks::<16>().0.iter().enumerate() {
         if slot.iter().all(|&byte| byte == 0) {
@@ -427,40 +407,13 @@ fn pmbr_layout_is_normalizable(lba0: &[u8]) -> bool {
     true
 }
 
-/// 判定保护 MBR 的 SizeInLBA；只读 LBA0 前 512 字节。
-///
-/// 缓冲不足 512 字节或逻辑块为零时无法判读，按 `Inconsistent`（拒绝自动修复）返回，
-/// 而不是折叠成 `Normal`：没有可信的 SizeInLBA 就不能声称保护 MBR 已合规。
-pub fn pmbr_size_state(lba0: &[u8], total_bytes: u64, table_sector_size: u64) -> PmbrSize {
-    if lba0.len() < MBR_SECTOR_BYTES || table_sector_size == 0 {
-        return PmbrSize::Inconsistent;
-    }
-    let size = read_u32(lba0, MBR_ENTRY_BASE + 12);
-    let expected = size_in_lba(total_bytes / table_sector_size);
-    let compat = size_in_lba(total_bytes / 512);
-    if size == expected {
-        PmbrSize::Normal
-    } else if !pmbr_layout_is_normalizable(lba0) {
-        PmbrSize::NonProtective
-    } else if size == compat {
-        PmbrSize::NeedsRepair {
-            cause: PmbrIssue::Compat512,
-        }
-    } else if size < expected {
-        PmbrSize::NeedsRepair {
-            cause: PmbrIssue::Stale,
-        }
-    } else {
-        PmbrSize::Inconsistent
-    }
-}
-
-/// 保护 MBR 已合规时返回 `None`，否则返回至少一整扇区（512 字节）的新内容。
+/// 保护 MBR 已合规且布局可规范化（或本就无需动槽位）时返回 `None`，否则返回至少
+/// 一整扇区（512 字节）的新内容。
 ///
 /// 合规判据覆盖重写会改动的每个字段：签名、LBA0 尾部、槽位 2–4、槽位 1 的
-/// BootIndicator、两个 CHS、类型、起点与 SizeInLBA。缓冲不足 512 字节或容器
-/// 总扇区数为零时无法判读为已合规，按需要重写处理：与 [`pmbr_size_state`] 对
-/// 同一输入判 `Inconsistent` 的口径一致，不能折叠成“已合规、无需写”。
+/// BootIndicator、两个 CHS、类型、起点与 SizeInLBA。混合或外来槽位布局始终返回
+/// `None` 以保留原槽位；缓冲不足 512 字节或总块数为零时不判为已合规。PMBR 的
+/// 自动修复/拒绝决策统一由 `policy::gpt::PmbrPlan` 消费本函数与布局谓词给出。
 pub fn protective_mbr_content(lba0: &[u8], total_lba: u64) -> Option<Vec<u8>> {
     if lba0.len() >= MBR_SECTOR_BYTES && !pmbr_layout_is_normalizable(lba0) {
         return None;
@@ -687,37 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn pmbr_size_state_distinguishes_stale_compat_and_inconsistent() {
-        let mut lba0 = vec![0u8; 4096];
-        lba0[446 + 4] = TYPE_PROTECTIVE;
-        // 4Kn 容器：规范值是 total/4096 - 1。
-        lba0[446 + 12..446 + 16].copy_from_slice(&1023u32.to_le_bytes());
-        assert_eq!(
-            pmbr_size_state(&lba0, 4 * 1024 * 1024, 4096),
-            PmbrSize::Normal
-        );
-        lba0[446 + 12..446 + 16].copy_from_slice(&32u32.to_le_bytes());
-        assert_eq!(
-            pmbr_size_state(&lba0, 4 * 1024 * 1024, 4096),
-            PmbrSize::NeedsRepair {
-                cause: PmbrIssue::Stale
-            }
-        );
-        lba0[446 + 12..446 + 16].copy_from_slice(&(4u32 * 1024 * 1024 / 512 - 1).to_le_bytes());
-        assert_eq!(
-            pmbr_size_state(&lba0, 4 * 1024 * 1024, 4096),
-            PmbrSize::NeedsRepair {
-                cause: PmbrIssue::Compat512
-            }
-        );
-        lba0[446 + 12..446 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
-            pmbr_size_state(&lba0, 4 * 1024 * 1024, 4096),
-            PmbrSize::Inconsistent
-        );
-    }
-
-    #[test]
     fn hybrid_mbr_is_not_normalized_or_wiped() {
         let mut lba0 = vec![0u8; MBR_SECTOR_BYTES];
         lba0[MBR_ENTRY_BASE + 4] = TYPE_PROTECTIVE;
@@ -728,28 +650,11 @@ mod tests {
         lba0[hybrid + 8..hybrid + 12].copy_from_slice(&16u32.to_le_bytes());
         lba0[hybrid + 12..hybrid + 16].copy_from_slice(&8u32.to_le_bytes());
         lba0[MBR_SIGNATURE_AT..MBR_SIGNATURE_AT + 2].copy_from_slice(&[0x55, 0xAA]);
-        assert_eq!(
-            pmbr_size_state(&lba0, 64 * 512, 512),
-            PmbrSize::NonProtective,
-            "混合 MBR 的旧 SizeInLBA 不得触发自动规范化"
-        );
+        assert!(!pmbr_layout_is_normalizable(&lba0));
         assert_eq!(
             protective_mbr_content(&lba0, 64),
             None,
             "混合 MBR 规范化必须保持槽位不变而不是清空四条槽"
-        );
-    }
-
-    #[test]
-    fn pmbr_unreadable_inputs_are_not_folded_to_normal() {
-        // 短缓冲与零扇区都无法判读 SizeInLBA：按不可自动修复拒绝，而不是静默 Normal。
-        assert_eq!(
-            pmbr_size_state(&[0u8; 511], 4096, 512),
-            PmbrSize::Inconsistent
-        );
-        assert_eq!(
-            pmbr_size_state(&[0u8; 512], 4096, 0),
-            PmbrSize::Inconsistent
         );
     }
 

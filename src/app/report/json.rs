@@ -54,6 +54,24 @@ pub fn layout(report: &LayoutReport) -> String {
         LayoutField::Partitions.name().to_owned(),
         Value::Array(partitions),
     );
+    // 无并存问题时省略 `coexisting_issues`，而不是输出空数组。
+    if !report.coexisting_issues.is_empty() {
+        let coexisting_issues: Vec<Value> = report
+            .coexisting_issues
+            .iter()
+            .map(|issue| {
+                json!({
+                    "kind": issue.kind(),
+                    "sector_size": issue.sector_size(),
+                    "detail": issue.why(),
+                })
+            })
+            .collect();
+        document.insert(
+            LayoutField::CoexistingIssues.name().to_owned(),
+            Value::Array(coexisting_issues),
+        );
+    }
     // 无分区时省略 `last_part`，而不是输出 `null`。
     if let Some(last) = report.last_part {
         document.insert(LayoutField::LastPart.name().to_owned(), json!(last));

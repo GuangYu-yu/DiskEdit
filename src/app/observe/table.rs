@@ -4,13 +4,17 @@
 //! 计，MBR 条目以容器的大小计。这里把两者的换算各留在产生它的那一层。
 
 use diskedit_core::fs::ContentKind;
+use diskedit_core::policy::gpt::{GptReadiness, PmbrPlan};
 use diskedit_core::region::{Region, RegionSet};
 use diskedit_core::table::create::MBR_SECTOR_BYTES;
 use diskedit_core::table::gpt::entries::PartitionEntry;
 use diskedit_core::table::gpt::header::GptHeader;
-use diskedit_core::table::gpt::parse::{GptArrayLayout, GptEvidence, HeaderIssue, classify};
+use diskedit_core::table::gpt::parse::{
+    GptArrayLayout, GptCopy, GptEvidence, HeaderIssue, classify,
+};
 use diskedit_core::table::mbr::extended::{ExtendedChain, ExtendedLogical, walk_extended};
 use diskedit_core::table::mbr::primary::{self as mbr_primary, MbrEntry};
+use diskedit_core::table::stamp::table_stamp;
 use diskedit_core::table::{Guid, MAX_ENTRIES, PRIMARY_HEADER_LBA, TableError};
 
 use crate::platform::{PlatformError, PlatformResult, TargetHandle, probe};
@@ -20,6 +24,9 @@ use super::geometry::GeometryContext;
 
 /// MBR 引导记录的字段与签名位于前 512 字节；分区 LBA 按容器的逻辑扇区换算。
 const MBR_FORMAT_BYTES: u64 = MBR_SECTOR_BYTES as u64;
+/// 纯保护 MBR 在场但没有任何可读 GPT 签名时的表损坏说明。
+const PROTECTIVE_WITHOUT_GPT_WHY: &str =
+    "protective MBR is present but neither GPT copy has a readable signature";
 
 /// 一个分区在目标上的视图。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,8 +54,9 @@ pub struct GptView {
     pub reserved_damaged: bool,
     /// 主备副本与条目形状的附加问题。
     pub issues: Vec<HeaderIssue>,
-    /// 选中副本是否需要修复（主备缺失、分歧或陈旧字段）；只读布局仍可展示。
-    pub needs_repair: bool,
+    /// 由本次 classify 的 `GptCopy` 与同一 `PmbrPlan` 派生的唯一表写就绪结论；
+    /// 布局、写准入、no-op 与位置/PMBR 维护写路径直接读取这一结论，无需各自重扫问题列表。
+    pub readiness: GptReadiness,
     /// 主保护 MBR、两份头及两份头实际描述的完整条目数组。
     pub stamp_regions: Vec<Region>,
     /// 两份头各自声明的条目数组；供后续编辑按当前副本重新采集。
@@ -85,18 +93,11 @@ impl UnadoptedEntries {
 }
 
 impl GptView {
-    /// 不能通过当前写格式准入的几何问题；其余 state 由既有修复流程处理。
-    pub fn write_blocker(&self) -> Option<HeaderIssue> {
-        self.issues
-            .iter()
-            .copied()
-            .find(|issue| matches!(issue, HeaderIssue::EntrySizeNotMultiple { .. }))
-    }
-
-    /// 未采纳副本带有当前视图未覆盖/无法认证的条目时拒绝写表。
+    /// 未采纳副本带有当前视图未覆盖或无法认证的 LBA 占用区间时的隐藏条目阻断。
     ///
-    /// 仅元数据差异但 LBA 闭区间已被当前视图覆盖时 `unadopted_entries` 为假，仍由
-    /// 修复流程合并；这里是“写回会丢弃未采纳分区”的硬边界。
+    /// 供 `new` 的隐藏分区保护与 `admit_table_write` 的占用 Unknown 判定使用；仅元数据
+    /// 或唯一 GUID 差异不产生隐藏区间（`unadopted_entries` 为假），但 `CopiesDiverge`
+    /// 本身由 `readiness` 阻断普通表写。
     pub fn divergence_blocker(&self) -> Option<String> {
         self.unadopted_entries.then(|| {
             "the GPT copies disagree or an unadopted copy defines partition extents missing \
@@ -132,19 +133,22 @@ pub enum TableView {
 }
 
 impl TableView {
-    /// 写命令必须拒绝的几何问题；`Damaged` 由调用方的前置分支单独处理。
+    /// 表结构、条目步长、主备分歧与隐藏条目的统一表写阻断文案；`Damaged` 由调用方
+    /// 的前置分支处理。保护 MBR 自身的修复拒绝由 `repair::adopt` 在表写路径消费，
+    /// 不在这里阻断不写表的内容操作。
     pub fn write_blocker(&self) -> Option<String> {
         match self {
-            Self::Gpt(view) => view.divergence_blocker().or_else(|| {
-                view.write_blocker()
-                    .map(|issue| format!("GPT geometry cannot be written: {issue:?}"))
-            }),
+            Self::Gpt(view) => view
+                .readiness
+                .table_write_blocker()
+                .map(|error| error.to_string())
+                .or_else(|| view.divergence_blocker()),
             Self::Mbr(view) => view.damage.clone(),
             Self::None | Self::Damaged { .. } => None,
         }
     }
 
-    /// 未采纳副本带有当前视图漏掉的已定义分区区间时的统一写前拒绝原因。
+    /// 未采纳副本带有当前视图漏掉的已定义分区区间或无法认证条目时的阻断原因。
     pub fn divergence_blocker(&self) -> Option<String> {
         match self {
             Self::Gpt(view) => view.divergence_blocker(),
@@ -218,17 +222,95 @@ impl TableView {
 }
 
 /// 一次 GPT 读取的结论。
+struct GptHit {
+    view: GptView,
+    facts: GptObserved,
+}
+
 enum GptRead {
-    Hit(GptView),
+    Hit(Box<GptHit>),
     Absent,
     Damaged(String),
 }
 
-/// 一次表观察的结果：表视图与据此更新后的唯一几何上下文。
+/// 主表视图之外同时观察到的另一表族损伤或读故障。
+///
+/// 主视图仍是唯一权威分区列表；并存问题单独成项并标明各自的 `sector_size`，
+/// 不把候选扇区探测中的另一几何解释折叠进主视图的 `damage`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoexistingTableIssue {
+    /// GPT 签名/结构在场，但两份副本都不可用。
+    DamagedGpt { sector_size: u64, why: String },
+    /// GPT 候选位置读取失败，不能确认其存在与否。
+    UnreadableGpt { sector_size: u64, why: String },
+    /// 主视图所在几何下另有 MBR 结构损伤。
+    DamagedMbr { sector_size: u64, why: String },
+    /// 主视图所在几何下 MBR 读取失败。
+    UnreadableMbr { sector_size: u64, why: String },
+}
+
+impl CoexistingTableIssue {
+    /// JSON 中的稳定类别名。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::DamagedGpt { .. } => "damaged_gpt",
+            Self::UnreadableGpt { .. } => "unreadable_gpt",
+            Self::DamagedMbr { .. } => "damaged_mbr",
+            Self::UnreadableMbr { .. } => "unreadable_mbr",
+        }
+    }
+
+    pub fn sector_size(&self) -> u64 {
+        match self {
+            Self::DamagedGpt { sector_size, .. }
+            | Self::UnreadableGpt { sector_size, .. }
+            | Self::DamagedMbr { sector_size, .. }
+            | Self::UnreadableMbr { sector_size, .. } => *sector_size,
+        }
+    }
+
+    pub fn why(&self) -> &str {
+        match self {
+            Self::DamagedGpt { why, .. }
+            | Self::UnreadableGpt { why, .. }
+            | Self::DamagedMbr { why, .. }
+            | Self::UnreadableMbr { why, .. } => why,
+        }
+    }
+}
+
+impl std::fmt::Display for CoexistingTableIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (sector_size={}): {}",
+            self.kind(),
+            self.sector_size(),
+            self.why()
+        )
+    }
+}
+
+/// 单次读盘 GPT 命中派生的可编辑事实与写前摘要。
+///
+/// `header`/`entries`/`readiness` 来自同一次 `classify`；`stamp` 在 `GptView::stamp_regions`
+/// 上对同一批缓存字节按 `table_stamp` 算法计算，与执行端 preflight 重读公式一致。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GptObserved {
+    pub header: GptHeader,
+    pub entries: Vec<PartitionEntry>,
+    pub readiness: GptReadiness,
+    pub stamp: [u8; 32],
+}
+
+/// 一次表观察的结果：表视图、据此更新后的唯一几何上下文与并存表问题。
 #[derive(Clone, Debug)]
 pub struct ObservedTable {
     pub view: TableView,
     pub geometry: GeometryContext,
+    pub coexisting_issues: Vec<CoexistingTableIssue>,
+    /// `view` 为 [`TableView::Gpt`] 时必有值，且与 `view` 同出一批读盘字节。
+    pub gpt: Option<GptObserved>,
 }
 
 /// 表观察失败：宿主读失败或候选扇区下几何无法唯一确定。
@@ -275,7 +357,11 @@ struct CandidateRead {
 
 /// 按几何上下文的候选集合观察目标的表。
 ///
-/// 平台报告或显式请求的权威候选一旦识别出 GPT 或可用 MBR 就直接采用。其余情况
+/// 并存表问题只写入结构化 `coexisting_issues`；[`TableView::Damaged`] 的 `why` 只包含
+/// 主视图损坏原因，供 stderr 与拒绝文案直接呈现。
+///
+/// 平台报告或显式请求的权威候选一旦识别出 GPT 或可用 MBR 就采用为主视图，但同一
+/// 候选下另一表族的损伤与读故障不会随之丢弃，而是进入 `coexisting_issues`。其余情况
 /// GPT 枚举候选并要求唯一命中；MBR 签名不随候选扇区大小改变，镜像没有权威扇区时
 /// 按默认扇区解释。多个 GPT 候选命中，或 GPT 与另一候选的可用 MBR 互相矛盾时返回
 /// [`ObserveError::AmbiguousSector`]，不按首个候选静默解释。
@@ -288,6 +374,8 @@ pub fn observe(
         return Ok(ObservedTable {
             view: TableView::None,
             geometry: geometry.clone(),
+            coexisting_issues: Vec::new(),
+            gpt: None,
         });
     }
     let authoritative = geometry.authoritative_sector();
@@ -296,16 +384,20 @@ pub fn observe(
         let gpt = read_gpt(handle, sector_size);
         let mbr = read_mbr(handle, sector_size);
         if authoritative == Some(sector_size) {
-            if let Ok(GptRead::Hit(view)) = &gpt {
+            if let Ok(GptRead::Hit(hit)) = &gpt {
                 return Ok(ObservedTable {
-                    view: TableView::Gpt(view.clone()),
+                    view: TableView::Gpt(hit.view.clone()),
                     geometry: geometry.clone().observed(Some(sector_size), true),
+                    coexisting_issues: mbr_issues(&mbr, sector_size),
+                    gpt: Some(hit.facts.clone()),
                 });
             }
             if let Ok(MbrRead::View(view)) = &mbr {
                 return Ok(ObservedTable {
                     view: TableView::Mbr(view.clone()),
                     geometry: geometry.clone().observed(Some(sector_size), true),
+                    coexisting_issues: gpt_issues(&gpt, sector_size),
+                    gpt: None,
                 });
             }
         }
@@ -316,15 +408,21 @@ pub fn observe(
         });
     }
 
-    let mut gpt_hits: Vec<(u64, GptView)> = Vec::new();
+    let mut gpt_hits: Vec<(u64, GptView, GptObserved)> = Vec::new();
     let mut gpt_damaged: Vec<(u64, String)> = Vec::new();
     let mut gpt_failures: Vec<(u64, PlatformError)> = Vec::new();
+    let mut all_gpt_issues: Vec<CoexistingTableIssue> = Vec::new();
     let mut mbr_views: Vec<(u64, MbrView)> = Vec::new();
     let mut mbr_damaged: Vec<(u64, String)> = Vec::new();
-    let mut authoritative_mbr_error: Option<PlatformError> = None;
+    let mut mbr_protective: Vec<(u64, String)> = Vec::new();
+    let mut mbr_failures: Vec<(u64, PlatformError)> = Vec::new();
     for read in reads {
+        all_gpt_issues.extend(gpt_issues(&read.gpt, read.sector_size));
         match read.gpt {
-            Ok(GptRead::Hit(view)) => gpt_hits.push((read.sector_size, view)),
+            Ok(GptRead::Hit(hit)) => {
+                let GptHit { view, facts } = *hit;
+                gpt_hits.push((read.sector_size, view, facts));
+            }
             Ok(GptRead::Absent) => {}
             Ok(GptRead::Damaged(why)) => gpt_damaged.push((read.sector_size, why)),
             Err(error) => gpt_failures.push((read.sector_size, error)),
@@ -332,20 +430,20 @@ pub fn observe(
         match read.mbr {
             Ok(MbrRead::View(view)) => mbr_views.push((read.sector_size, view)),
             Ok(MbrRead::Absent) => {}
-            Ok(MbrRead::Damaged(why)) => mbr_damaged.push((read.sector_size, why)),
-            Err(error) if authoritative == Some(read.sector_size) => {
-                authoritative_mbr_error = Some(error);
+            Ok(MbrRead::Protective) => {
+                mbr_protective.push((read.sector_size, PROTECTIVE_WITHOUT_GPT_WHY.to_owned()))
             }
-            Err(_) => {}
+            Ok(MbrRead::Damaged(why)) => mbr_damaged.push((read.sector_size, why)),
+            Err(error) => mbr_failures.push((read.sector_size, error)),
         }
     }
 
     if gpt_hits.len() > 1 {
         return Err(ObserveError::AmbiguousSector {
-            candidates: gpt_hits.iter().map(|(sector, _)| *sector).collect(),
+            candidates: gpt_hits.iter().map(|(sector, _, _)| *sector).collect(),
         });
     }
-    if let Some((sector, view)) = gpt_hits.pop() {
+    if let Some((sector, view, facts)) = gpt_hits.pop() {
         if let Some((other, _)) = mbr_views.iter().find(|(candidate, mbr)| {
             *candidate != sector && mbr.damage.is_none() && !mbr.partitions.is_empty()
         }) {
@@ -353,9 +451,14 @@ pub fn observe(
                 candidates: vec![sector, *other],
             });
         }
+        // MBR LBA0 的字节解释随候选扇区尺寸缩放：只把 GPT 所在同一扇区尺寸下的真实
+        // MBR 损伤/读失败列为并存问题，纯保护 MBR 是 GPT 的正常占位，不算并存问题。
+        let coexisting_issues = mbr_issues_at_sector(&mbr_damaged, &mbr_failures, sector);
         return Ok(ObservedTable {
             view: TableView::Gpt(view),
             geometry: geometry.clone().observed(Some(sector), true),
+            coexisting_issues,
+            gpt: Some(facts),
         });
     }
 
@@ -372,9 +475,14 @@ pub fn observe(
             .expect("至少有一个 MBR 视图");
         let (sector, view) = chosen.clone();
         let empty = view.damage.is_none() && view.partitions.is_empty();
+        // MBR 已选定主视图，自身 LBA0 在该几何下已成功读取；非选中候选尺寸下的 MBR
+        // damage/failure 是另一几何解释的副产物，不当作并存故障。GPT 各候选位置在
+        // 不同字节偏移（LBA1 = sector_size）读取，其签名损坏与读失败都是独立事实。
         return Ok(ObservedTable {
             view: TableView::Mbr(view),
             geometry: geometry.clone().observed(Some(sector), !empty),
+            coexisting_issues: all_gpt_issues,
+            gpt: None,
         });
     }
 
@@ -383,60 +491,167 @@ pub fn observe(
             candidates: gpt_damaged.iter().map(|(sector, _)| *sector).collect(),
         });
     }
-    if let Some((sector, why)) = mbr_damaged
+    let mut mbr_table_damage = mbr_damaged;
+    mbr_table_damage.extend(mbr_protective);
+    if let Some((sector, why)) = mbr_table_damage
         .iter()
         .find(|(sector, _)| *sector == geometry.sector_size())
-        .or_else(|| mbr_damaged.first())
+        .or_else(|| mbr_table_damage.first())
         .cloned()
     {
+        let coexisting_issues: Vec<CoexistingTableIssue> = all_gpt_issues
+            .into_iter()
+            .chain(unreadable_mbr_issues(&mbr_failures))
+            .collect();
         return Ok(ObservedTable {
             view: TableView::Damaged {
                 sector_size: sector,
                 why,
             },
             geometry: geometry.clone().observed(Some(sector), false),
+            coexisting_issues,
+            gpt: None,
         });
     }
     if let Some((sector, why)) = gpt_damaged.pop() {
+        let coexisting_issues: Vec<CoexistingTableIssue> = gpt_failures
+            .iter()
+            .map(|(size, error)| CoexistingTableIssue::UnreadableGpt {
+                sector_size: *size,
+                why: error.to_string(),
+            })
+            .chain(unreadable_mbr_issues(&mbr_failures))
+            .collect();
         return Ok(ObservedTable {
             view: TableView::Damaged {
                 sector_size: sector,
                 why,
             },
             geometry: geometry.clone().observed(Some(sector), true),
+            coexisting_issues,
+            gpt: None,
         });
     }
-    if let Some(error) = authoritative_mbr_error {
-        return Err(ObserveError::Platform(error));
-    }
-    if !gpt_failures.is_empty() {
+    if !gpt_failures.is_empty() || !mbr_failures.is_empty() {
         return Err(ObserveError::Platform(candidates_unreadable(
             handle,
             &gpt_failures,
+            &mbr_failures,
         )));
     }
     Ok(ObservedTable {
         view: TableView::None,
         geometry: geometry.clone().observed(None, false),
+        coexisting_issues: Vec::new(),
+        gpt: None,
     })
 }
 
-/// 全部候选都读取失败时的错误：逐个列出试过的候选与其失败原因。
+fn gpt_issues(gpt: &Result<GptRead, PlatformError>, sector_size: u64) -> Vec<CoexistingTableIssue> {
+    match gpt {
+        Ok(GptRead::Damaged(why)) => vec![CoexistingTableIssue::DamagedGpt {
+            sector_size,
+            why: why.clone(),
+        }],
+        Err(error) => vec![CoexistingTableIssue::UnreadableGpt {
+            sector_size,
+            why: error.to_string(),
+        }],
+        Ok(GptRead::Hit(..) | GptRead::Absent) => Vec::new(),
+    }
+}
+
+fn mbr_issues(mbr: &Result<MbrRead, PlatformError>, sector_size: u64) -> Vec<CoexistingTableIssue> {
+    match mbr {
+        Ok(MbrRead::Damaged(why)) => vec![CoexistingTableIssue::DamagedMbr {
+            sector_size,
+            why: why.clone(),
+        }],
+        Err(error) => vec![CoexistingTableIssue::UnreadableMbr {
+            sector_size,
+            why: error.to_string(),
+        }],
+        Ok(MbrRead::View(_) | MbrRead::Absent | MbrRead::Protective) => Vec::new(),
+    }
+}
+
+fn mbr_issues_at_sector(
+    damaged: &[(u64, String)],
+    failures: &[(u64, PlatformError)],
+    sector_size: u64,
+) -> Vec<CoexistingTableIssue> {
+    let damaged_at = damaged
+        .iter()
+        .filter(move |(size, _)| *size == sector_size)
+        .map(|(_, why)| CoexistingTableIssue::DamagedMbr {
+            sector_size,
+            why: why.clone(),
+        });
+    let unreadable_at = failures
+        .iter()
+        .filter(move |(size, _)| *size == sector_size)
+        .map(|(_, error)| CoexistingTableIssue::UnreadableMbr {
+            sector_size,
+            why: error.to_string(),
+        });
+    damaged_at.chain(unreadable_at).collect()
+}
+
+fn unreadable_mbr_issues(failures: &[(u64, PlatformError)]) -> Vec<CoexistingTableIssue> {
+    failures
+        .iter()
+        .map(|(size, error)| CoexistingTableIssue::UnreadableMbr {
+            sector_size: *size,
+            why: error.to_string(),
+        })
+        .collect()
+}
+
+/// 无可用视图时把读失败上抛为平台错误：逐个列出试过的候选与其失败原因。
+///
+/// 只有一侧失败时保留该侧原有的"无候选可读"措辞；主备两侧都有读失败时同时列出，
+/// 不能只报一侧而把另一侧的读故障藏成"没有表"。调用方保证至少一侧非空。
 fn candidates_unreadable(
     handle: &dyn TargetHandle,
-    failures: &[(u64, PlatformError)],
+    gpt_failures: &[(u64, PlatformError)],
+    mbr_failures: &[(u64, PlatformError)],
 ) -> PlatformError {
-    let tried = failures
-        .iter()
-        .map(|(sector_size, error)| format!("{sector_size}-byte sectors: {error}"))
-        .collect::<Vec<_>>()
-        .join("; ");
+    debug_assert!(!gpt_failures.is_empty() || !mbr_failures.is_empty());
+    let plain = |failures: &[(u64, PlatformError)]| {
+        failures
+            .iter()
+            .map(|(sector_size, error)| format!("{sector_size}-byte sectors: {error}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let message = if gpt_failures.is_empty() {
+        format!(
+            "no MBR candidate could be read, tried {}",
+            plain(mbr_failures)
+        )
+    } else if mbr_failures.is_empty() {
+        format!(
+            "no GPT candidate could be read, tried {}",
+            plain(gpt_failures)
+        )
+    } else {
+        let mut tried: Vec<String> = gpt_failures
+            .iter()
+            .map(|(sector_size, error)| format!("{sector_size}-byte sectors (GPT): {error}"))
+            .collect();
+        tried.extend(
+            mbr_failures
+                .iter()
+                .map(|(sector_size, error)| format!("{sector_size}-byte sectors (MBR): {error}")),
+        );
+        format!(
+            "no partition table candidate could be read, tried {}",
+            tried.join("; ")
+        )
+    };
     PlatformError::io(
         handle.path(),
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("no GPT candidate could be read, tried {tried}"),
-        ),
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message),
     )
 }
 
@@ -444,15 +659,6 @@ fn candidates_unreadable(
 fn sector_offset(lba: u64, sector_size: u64) -> PlatformResult<u64> {
     lba.checked_mul(sector_size)
         .ok_or_else(|| PlatformError::parse("sector offset overflow"))
-}
-
-fn read_sector(handle: &dyn TargetHandle, lba: u64, sector_size: u64) -> PlatformResult<Vec<u8>> {
-    let offset = sector_offset(lba, sector_size)?;
-    let len = usize::try_from(sector_size)
-        .map_err(|_| PlatformError::parse("sector size does not fit this platform"))?;
-    let mut buffer = vec![0u8; len];
-    read_exact(handle, offset, &mut buffer)?;
-    Ok(buffer)
 }
 
 fn read_exact(handle: &dyn TargetHandle, offset: u64, buffer: &mut [u8]) -> PlatformResult<()> {
@@ -473,24 +679,160 @@ fn read_exact(handle: &dyn TargetHandle, offset: u64, buffer: &mut [u8]) -> Plat
     Ok(())
 }
 
-/// 读一份 GPT；签名在场但不可用时给出原因。
+/// 单次 GPT 观察的读盘字节缓存：每段字节只从句柄读入一次，classify 输入、未采纳
+/// 条目核对与 `table_stamp` 切片全部从同一组缓存片段切出。
+struct ReadCache {
+    covered: RegionSet,
+    pieces: Vec<(Region, Vec<u8>)>,
+}
+
+impl ReadCache {
+    fn new() -> Self {
+        Self {
+            covered: RegionSet::new(),
+            pieces: Vec::new(),
+        }
+    }
+
+    /// 确保 `region` 已完整入缓存；只向句柄补读尚未覆盖的不相交缺口。
+    fn ensure(&mut self, handle: &dyn TargetHandle, region: Region) -> PlatformResult<()> {
+        if self.covered.covers(region) {
+            return Ok(());
+        }
+        let missing = RegionSet::from_regions([region]).difference(&self.covered);
+        for gap in missing.iter() {
+            let len = usize::try_from(gap.len())
+                .map_err(|_| PlatformError::parse("GPT region length does not fit usize"))?;
+            let mut bytes = vec![0u8; len];
+            read_exact(handle, gap.start(), &mut bytes)?;
+            self.covered.insert(gap);
+            self.pieces.push((gap, bytes));
+        }
+        self.pieces.sort_by_key(|(piece, _)| piece.start());
+        Ok(())
+    }
+
+    /// 从缓存片段按字节拼接出 `region` 的内容；片段之间无空洞。
+    fn slice(&self, region: Region) -> PlatformResult<Vec<u8>> {
+        if !self.covered.covers(region) {
+            return Err(PlatformError::parse(
+                "GPT region was not read into the observation cache",
+            ));
+        }
+        let capacity = usize::try_from(region.len())
+            .map_err(|_| PlatformError::parse("GPT region length does not fit usize"))?;
+        let mut out = Vec::with_capacity(capacity);
+        let mut cursor = region.start();
+        for (piece, bytes) in &self.pieces {
+            if piece.end() <= cursor {
+                continue;
+            }
+            if piece.start() >= region.end() {
+                break;
+            }
+            let start = cursor.max(piece.start());
+            let end = piece.end().min(region.end());
+            if start >= end {
+                continue;
+            }
+            let from = usize::try_from(start - piece.start())
+                .map_err(|_| PlatformError::parse("GPT cache slice offset overflow"))?;
+            let count = usize::try_from(end - start)
+                .map_err(|_| PlatformError::parse("GPT cache slice length overflow"))?;
+            let to = from
+                .checked_add(count)
+                .ok_or_else(|| PlatformError::parse("GPT cache slice end overflow"))?;
+            let part = bytes.get(from..to).ok_or_else(|| {
+                PlatformError::parse("GPT cache piece length does not match its region")
+            })?;
+            out.extend_from_slice(part);
+            cursor = end;
+            if cursor >= region.end() {
+                break;
+            }
+        }
+        if out.len() != capacity {
+            return Err(PlatformError::parse("GPT cached slice is incomplete"));
+        }
+        Ok(out)
+    }
+
+    fn read_sector(
+        &mut self,
+        handle: &dyn TargetHandle,
+        lba: u64,
+        sector_size: u64,
+    ) -> PlatformResult<Vec<u8>> {
+        let region = sector_region(lba, sector_size)?;
+        self.ensure(handle, region)?;
+        self.slice(region)
+    }
+
+    /// 读取头声明的完整数组；几何或介质边界不可信时给空数组交给 classify 判副本损坏。
+    fn read_declared_array(
+        &mut self,
+        handle: &dyn TargetHandle,
+        header: Option<&GptHeader>,
+        sector_size: u64,
+    ) -> PlatformResult<Vec<u8>> {
+        let Some(region) = declared_array_region(header, sector_size, handle.len()) else {
+            return Ok(Vec::new());
+        };
+        self.ensure(handle, region)?;
+        self.slice(region)
+    }
+}
+
+/// 可安全发起读取的声明数组字节区间；与 classify 判损坏的条件一致：越界或形状
+/// 非法时不发起读取，由 classify 将该副本判为损坏。
+fn declared_array_region(
+    header: Option<&GptHeader>,
+    sector_size: u64,
+    total_bytes: u64,
+) -> Option<Region> {
+    let header = header?;
+    if header.number_of_partition_entries == 0
+        || header.number_of_partition_entries > MAX_ENTRIES
+        || header.size_of_partition_entry < 128
+    {
+        return None;
+    }
+    let array_bytes = u64::from(header.number_of_partition_entries)
+        .checked_mul(u64::from(header.size_of_partition_entry))?;
+    let array_offset = sector_offset(header.partition_entry_lba, sector_size).ok()?;
+    if array_offset
+        .checked_add(array_bytes)
+        .is_none_or(|end| end > total_bytes)
+    {
+        return None;
+    }
+    Region::sized(array_offset, array_bytes).ok()
+}
+
+/// 单次读盘观察一份 GPT：一次读齐 LBA0、主备头与声明数组并补齐摘要所需的规范
+/// 数组缺口后，只跑一次 `classify`，从同一批缓存字节派生 `GptView`、readiness 与摘要。
+/// 签名在场但不可用时给出原因。
 fn read_gpt(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<GptRead> {
+    if sector_size == 0 {
+        return Err(PlatformError::parse("GPT sector size must not be zero"));
+    }
     let last_lba = handle.len() / sector_size;
     if last_lba < 2 {
         return Ok(GptRead::Absent);
     }
     let last_lba = last_lba - 1;
-    let header_bytes = read_sector(handle, PRIMARY_HEADER_LBA, sector_size)?;
+    let mut cache = ReadCache::new();
+    let lba0_region = Region::sized(0, sector_size.max(MBR_FORMAT_BYTES))
+        .map_err(|_| PlatformError::parse("protective MBR region is invalid"))?;
+    cache.ensure(handle, lba0_region)?;
+    let lba0 = cache.slice(lba0_region)?;
+    let header_bytes = cache.read_sector(handle, PRIMARY_HEADER_LBA, sector_size)?;
     let primary_header = GptHeader::parse(&header_bytes).ok();
-    // 每份副本的数组只由它自己的头决定。主头或主数组不可信时交出空数组，让
-    // classify 判主副本损坏；不能在这里提前结束，否则完整备份永远没有机会被读取。
-    let primary_array = read_declared_array(handle, primary_header.as_ref(), sector_size)?;
-    let backup_header_offset = sector_offset(last_lba, sector_size)?;
-    let sector_len = usize::try_from(sector_size)
-        .map_err(|_| PlatformError::parse("sector size does not fit this platform"))?;
-    let backup_header = read_backup(handle, backup_header_offset, sector_len)?;
+    let primary_array = cache.read_declared_array(handle, primary_header.as_ref(), sector_size)?;
+    let backup_header = cache.read_sector(handle, last_lba, sector_size)?;
     let backup_header_parsed = GptHeader::parse(&backup_header).ok();
-    let backup_array = read_declared_array(handle, backup_header_parsed.as_ref(), sector_size)?;
+    let backup_array =
+        cache.read_declared_array(handle, backup_header_parsed.as_ref(), sector_size)?;
     match classify(
         &header_bytes,
         &primary_array,
@@ -533,30 +875,57 @@ fn read_gpt(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<GptRe
                 }
                 partitions.push(gpt_partition(handle, sector_size, index, entry)?);
             }
-            Ok(GptRead::Hit(GptView {
+            let unadopted = unadopted_entries(
+                &copy.entries,
+                primary_header.as_ref(),
+                &primary_array,
+                backup_header_parsed.as_ref(),
+                &backup_array,
+            )
+            .may_hide_entries();
+            let pmbr = PmbrPlan::derive(&lba0, handle.len(), sector_size);
+            let readiness = GptReadiness::derive(&copy, &pmbr, last_lba, sector_size);
+            for region in &stamp_regions {
+                cache.ensure(handle, *region)?;
+            }
+            let mut stamp_parts = Vec::with_capacity(stamp_regions.len());
+            for region in &stamp_regions {
+                stamp_parts.push(cache.slice(*region)?);
+            }
+            let part_refs: Vec<&[u8]> = stamp_parts.iter().map(Vec::as_slice).collect();
+            let stamp = table_stamp(&part_refs);
+            let reserved_damaged = reserved_damage(&header_bytes, copy.header.header_size);
+            let disk_guid = guid_text(copy.header.disk_guid);
+            let last_usable_lba = copy.header.last_usable_lba;
+            let GptCopy {
+                header,
+                entries,
+                issues,
+            } = copy;
+            let facts = GptObserved {
+                header,
+                entries,
+                readiness: readiness.clone(),
+                stamp,
+            };
+            let view = GptView {
                 sector_size,
-                disk_guid: guid_text(copy.header.disk_guid),
-                last_usable_lba: copy.header.last_usable_lba,
+                disk_guid,
+                last_usable_lba,
                 partitions,
-                reserved_damaged: reserved_damage(&header_bytes, copy.header.header_size),
-                needs_repair: copy.state != diskedit_core::table::gpt::parse::GptState::Valid,
-                issues: copy.issues,
+                reserved_damaged,
+                issues,
+                readiness,
                 stamp_regions,
                 entry_arrays,
-                unadopted_entries: unadopted_entries(
-                    &copy.entries,
-                    primary_header.as_ref(),
-                    &primary_array,
-                    GptHeader::parse(&backup_header).ok().as_ref(),
-                    &backup_array,
-                )
-                .may_hide_entries(),
-            }))
+                unadopted_entries: unadopted,
+            };
+            Ok(GptRead::Hit(Box::new(GptHit { view, facts })))
         }
     }
 }
 
-/// 覆盖修复时实际会写的规范主/备数组，以及保护 MBR 与两份整扇区头。
+/// 覆盖表写维护实际会写的规范主/备数组，以及保护 MBR 与两份整扇区头。
 ///
 /// `canonical` 来自 classify 选中的可用副本：编辑写段按它的条目形状和当前容器
 /// 重新推导主数组 LBA2 与紧贴末扇区的备份数组，不能采信另一份损坏头声明的位置。
@@ -571,7 +940,7 @@ fn gpt_stamp_regions(
     backup: &[u8],
 ) -> PlatformResult<(Vec<Region>, [Option<Region>; 2])> {
     let layout = GptArrayLayout::for_table(canonical, last_lba, sector_size)
-        .map_err(|_| PlatformError::parse("GPT repair layout is invalid"))?;
+        .map_err(|_| PlatformError::parse("GPT write-back layout is invalid"))?;
     let primary_array = lba_span_region(
         layout.primary_array_lba,
         layout.span,
@@ -615,8 +984,9 @@ fn gpt_stamp_regions(
 /// 汇总两份可解析头对未采纳条目的结论。
 ///
 /// 头本身不可解析（例如头 CRC 损坏或签名缺失）时没有可定位、可认证的声明数组，
-/// 不据此制造 Unknown；这正是主副本损坏后仍可用完整备份修复的情形。头可解析而
-/// 声明数组不能完整认证时则必须 Unknown，不能把“没读到”当成“没有额外项”。
+/// 不据此制造隐藏条目 Unknown；主副本不可读仍由 `readiness` 阻断普通表写，只读观察
+/// 仍回退到可用备份。头可解析而声明数组不能完整认证时则必须 Unknown，不能把
+/// “没读到”当成“没有额外项”。
 fn unadopted_entries(
     adopted: &[PartitionEntry],
     primary: Option<&GptHeader>,
@@ -669,10 +1039,9 @@ fn copy_unadopted_entries(
     else {
         return Unknown;
     };
-    // Extra 只表示“当前采纳视图遗漏了条目声明的 LBA 占用区间”，不是主备条目逐字节
-    // 相等。名称、属性、类型 GUID、唯一 GUID 乃至尾部元数据分歧仍由 classify
-    // 的 CopiesDiverge/needs_repair 保留修复语义；只要其 LBA 闭区间已被当前
-    // 采纳条目覆盖，就不能据此把占用全集降为 Unknown。
+    // Extra 只表示“当前采纳视图遗漏了条目声明的 LBA 占用区间”，不比较元数据。名称、
+    // 属性、类型 GUID、唯一 GUID 或尾部元数据分歧不制造额外占用，但 `CopiesDiverge`
+    // 本身由 `readiness` 阻断普通表写。
     let adopted_ranges: Vec<(u64, u64)> = adopted
         .iter()
         .filter_map(diskedit_core::table::gpt::entries::occupies_range)
@@ -804,64 +1173,14 @@ fn read_bytes(handle: &dyn TargetHandle, offset: u64, len: usize) -> PlatformRes
     Ok(buffer)
 }
 
-/// 按一份已解析头读取它声明的完整数组。
-///
-/// 计数、步长、乘法或区间任何一项不可信都只让该副本得到空数组；分类器会把它
-/// 判为损坏。这里不能按越界 LBA/长度发起读取，也不能拖垮另一份副本。
-pub(super) fn read_declared_array(
-    handle: &dyn TargetHandle,
-    header: Option<&GptHeader>,
-    sector_size: u64,
-) -> PlatformResult<Vec<u8>> {
-    let Some(header) = header else {
-        return Ok(Vec::new());
-    };
-    if header.number_of_partition_entries == 0
-        || header.number_of_partition_entries > MAX_ENTRIES
-        || header.size_of_partition_entry < 128
-    {
-        return Ok(Vec::new());
-    }
-    let array_bytes = u64::from(header.number_of_partition_entries)
-        .checked_mul(u64::from(header.size_of_partition_entry));
-    let Some(array_bytes) = array_bytes else {
-        return Ok(Vec::new());
-    };
-    let array_len = usize::try_from(array_bytes)
-        .map_err(|_| PlatformError::parse("GPT entry array does not fit this platform"))?;
-    let Ok(array_offset) = sector_offset(header.partition_entry_lba, sector_size) else {
-        return Ok(Vec::new());
-    };
-    if array_offset
-        .checked_add(array_bytes)
-        .is_none_or(|end| end > handle.len())
-    {
-        return Ok(Vec::new());
-    }
-    read_bytes(handle, array_offset, array_len)
-}
-
-/// 读取 GPT 备份区；越出介质即表与介质不一致，按读失败拒绝而不是当成缺失。
-///
-/// 备份位置来自盘面头部：越界时返回错误，调用方不会把"读不到备份"误判成
-/// "这张表没有备份"，也不会拿主副本继续改写一个自相矛盾的目标。
-fn read_backup(handle: &dyn TargetHandle, offset: u64, len: usize) -> PlatformResult<Vec<u8>> {
-    if offset.saturating_add(len as u64) > handle.len() {
-        return Err(PlatformError::parse(format!(
-            "backup GPT at bytes {offset}..{} lies beyond the {}-byte target",
-            offset.saturating_add(len as u64),
-            handle.len()
-        )));
-    }
-    read_bytes(handle, offset, len)
-}
-
-/// MBR 读出的三种结局：无表、可用视图、表自认的分区越出介质。
+/// MBR 读出的三种结局：无表、纯保护占位、可用视图、表自认的分区越出介质。
 enum MbrRead {
     /// 没有 MBR 签名，或目标装不下一个扇区。
     Absent,
     /// 可用视图。
     View(MbrView),
+    /// 纯保护 MBR 且无几何损伤：只有 GPT 不可读时才是"保护 MBR 无 GPT"损坏。
+    Protective,
     /// 有签名，但某个条目声称的字节范围越出目标：表与介质不一致，不是读故障。
     Damaged(String),
 }
@@ -889,10 +1208,7 @@ fn read_mbr(handle: &dyn TargetHandle, sector_size: u64) -> PlatformResult<MbrRe
         // 正常保护性 MBR 只是 GPT 的占位；其自身几何损坏仍需显式报告。
         return match primary_damage {
             Some(why) => Ok(MbrRead::Damaged(why)),
-            None => Ok(MbrRead::Damaged(
-                "protective MBR is present but neither GPT copy has a readable signature"
-                    .to_owned(),
-            )),
+            None => Ok(MbrRead::Protective),
         };
     }
     // 混合 0xEE 保护记录与其他条目的 MBR 无法作为正常分区表使用：保护记录不是
@@ -1397,7 +1713,9 @@ mod tests {
         use crate::platform::{Occupancy, TargetIo};
 
         let bytes = mbr_image(&[(0x83, 34, 100), (0xEE, 2048, 1024)], 8192).bytes;
-        let platform = FakePlatform::with_target(bytes).with_content_occupancy(Occupancy::Idle);
+        let platform = FakePlatform::with_target(bytes)
+            .with_occupancy(Occupancy::Idle)
+            .with_content_occupancy(Occupancy::Idle);
         let handle = platform
             .open_target_read_only(std::path::Path::new("memory"))
             .expect("内存目标可打开");
@@ -1639,20 +1957,21 @@ mod tests {
         image[at + 16..at + 20].copy_from_slice(&crc.to_le_bytes());
     }
 
-    fn assert_default_repair_arrays_are_stamped(image: Vec<u8>, bad_primary: bool) {
+    fn assert_canonical_writeback_arrays_are_stamped(image: Vec<u8>, bad_primary: bool) {
         let (_, layout) = gpt_image_with_default_layout();
         let handle = Recording {
             bytes: image,
             reads: std::cell::RefCell::new(Vec::new()),
         };
-        let GptRead::Hit(view) = read_gpt(&handle, 512).expect("GPT 应可读取") else {
+        let GptRead::Hit(hit) = read_gpt(&handle, 512).expect("GPT 应可读取") else {
             panic!("一份副本可用时应得到 GPT 视图");
         };
+        let view = &hit.view;
         let covered = RegionSet::from_regions(view.stamp_regions.clone());
         for region in layout.regions() {
             assert!(
                 covered.covers(region),
-                "修复写段 {region:?} 未被摘要完整覆盖：{:?}",
+                "表写写回段 {region:?} 未被摘要完整覆盖：{:?}",
                 view.stamp_regions
             );
         }
@@ -1668,14 +1987,14 @@ mod tests {
     fn stamp_regions_use_canonical_backup_array_when_backup_header_location_is_bad() {
         let (mut image, layout) = gpt_image_with_default_layout();
         rewrite_declared_entry_lba(&mut image, layout.backup_header().start(), 400);
-        assert_default_repair_arrays_are_stamped(image, false);
+        assert_canonical_writeback_arrays_are_stamped(image, false);
     }
 
     #[test]
     fn stamp_regions_use_canonical_primary_array_when_primary_header_location_is_bad() {
         let (mut image, _) = gpt_image_with_default_layout();
         rewrite_declared_entry_lba(&mut image, 512, 400);
-        assert_default_repair_arrays_are_stamped(image, true);
+        assert_canonical_writeback_arrays_are_stamped(image, true);
     }
 
     #[test]
@@ -1696,10 +2015,11 @@ mod tests {
             bytes: image,
             reads: std::cell::RefCell::new(Vec::new()),
         };
-        let GptRead::Hit(view) = read_gpt(&handle, 512).expect("非 canonical 主数组应可读")
+        let GptRead::Hit(hit) = read_gpt(&handle, 512).expect("非 canonical 主数组应可读")
         else {
             panic!("应得到 GPT 视图");
         };
+        let view = &hit.view;
         let observed = Region::sized(observed_start, array_len).expect("观测数组区间");
         assert_eq!(view.entry_arrays[0], Some(observed));
         assert!(!view.unadopted_entries);
@@ -1737,7 +2057,7 @@ mod tests {
         assert!(
             view.issues
                 .contains(&diskedit_core::table::gpt::HeaderIssue::PrimaryUnreadable),
-            "备份修复视图必须保留主副本不可读事实：{:?}",
+            "备份回退视图必须保留主副本不可读事实：{:?}",
             view.issues
         );
         assert!(view.partitions.is_empty());
@@ -2035,9 +2355,10 @@ mod tests {
                 bytes: image,
                 reads: std::cell::RefCell::new(Vec::new()),
             };
-            let GptRead::Hit(view) = read_gpt(&handle, 512).expect("读取不应失败") else {
+            let GptRead::Hit(hit) = read_gpt(&handle, 512).expect("读取不应失败") else {
                 panic!("{case}: 主副本局部损坏不得阻断完整备份");
             };
+            let view = &hit.view;
             assert!(
                 view.issues.contains(&HeaderIssue::PrimaryUnreadable),
                 "{case}: {view:?}"
@@ -2047,15 +2368,16 @@ mod tests {
                 case != "header-crc",
                 "{case}: 只有头本身不可解析才不单独制造 Unknown；可解析头的超限/不可读数组不能被当成无额外项"
             );
-            let primary_array_offset = layout.primary_array().start();
+            // classify 未采信不可信主数组（issues 已证明回退备份），摘要区间内的
+            // 观测数组读取只用于 stamp 且全部落在介质范围内；不可信越界偏移绝不读。
+            assert!(view.issues.contains(&HeaderIssue::PrimaryUnreadable));
             assert!(
-                !handle
-                    .reads
-                    .borrow()
-                    .iter()
-                    .any(|(offset, len)| *offset == primary_array_offset
-                        && *len == (MAX_ENTRIES as usize * 128)),
-                "{case}: 不可信主数组不得按其几何读取：{:?}",
+                handle.reads.borrow().iter().all(|&(offset, len)| {
+                    offset
+                        .checked_add(len as u64)
+                        .is_some_and(|end| end <= handle.bytes.len() as u64)
+                }),
+                "{case}: 不得按不可信越界偏移发起读取：{:?}",
                 handle.reads.borrow()
             );
         }
@@ -2076,6 +2398,37 @@ mod tests {
         assert!(
             matches!(observed, TableView::Damaged { .. }),
             "保护 MBR 下双副本损坏必须是 Damaged：{observed:?}"
+        );
+    }
+
+    #[test]
+    fn damaged_table_keeps_coexisting_issues_only_in_structured_list() {
+        let (mut image, layout) = gpt_image_with_default_layout();
+        image[layout.primary_header().start() as usize + 16] ^= 0xFF;
+        image[layout.backup_header().start() as usize + 16] ^= 0xFF;
+        image[1024..1032].copy_from_slice(b"EFI PART");
+        let handle = SelectiveFailure {
+            bytes: image,
+            fail_start: 1024,
+            fail_end: 1536,
+        };
+        let geometry = geometry_for(&handle, None);
+        assert!(
+            geometry.candidates().contains(&1024),
+            "{:?}",
+            geometry.candidates()
+        );
+        let observed = observe(&handle, &geometry).expect("观察返回损坏视图");
+        let TableView::Damaged { why, .. } = &observed.view else {
+            panic!("保护 MBR 下双 GPT 头损坏应为 Damaged：{:?}", observed.view);
+        };
+        assert!(
+            !observed.coexisting_issues.is_empty(),
+            "结构化并存问题列表必须携带并存 GPT 损坏"
+        );
+        assert!(
+            !why.contains("coexisting issue"),
+            "why 只写主损坏原因，并存问题只在 coexisting_issues：{why}"
         );
     }
 
@@ -2172,5 +2525,263 @@ mod tests {
             panic!("应得到空 MBR 视图");
         };
         assert!(view.partitions.is_empty());
+    }
+
+    struct SelectiveFailure {
+        bytes: Vec<u8>,
+        fail_start: u64,
+        fail_end: u64,
+    }
+
+    impl TargetHandle for SelectiveFailure {
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("<selective failure>")
+        }
+
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn kind(&self) -> crate::platform::TargetKind {
+            crate::platform::TargetKind::File
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            None
+        }
+
+        fn sector_size(&self) -> Option<u64> {
+            None
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+            let end = offset.saturating_add(buf.len() as u64);
+            if offset < self.fail_end && end > self.fail_start {
+                return Err(PlatformError::io(
+                    std::path::Path::new("<selective failure>"),
+                    std::io::Error::other("injected read fault"),
+                ));
+            }
+            let start = (offset as usize).min(self.bytes.len());
+            let stop = end.min(self.bytes.len() as u64) as usize;
+            let count = stop.saturating_sub(start).min(buf.len());
+            buf[..count].copy_from_slice(&self.bytes[start..start + count]);
+            Ok(count)
+        }
+
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+            Err(PlatformError::not_supported("read-only"))
+        }
+
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    fn non_protective_mbr_with_two_damaged_gpt_headers() -> (Vec<u8>, u64) {
+        let (mut image, layout) = gpt_image_with_default_layout();
+        let primary = layout.primary_header().start() as usize;
+        let backup = layout.backup_header().start() as usize;
+        image[primary + 16] ^= 0xFF;
+        image[backup + 16] ^= 0xFF;
+        let entry = MBR_ENTRY_BASE;
+        image[entry] = 0;
+        image[entry + 4] = 0x83;
+        image[entry + 8..entry + 12].copy_from_slice(&34u32.to_le_bytes());
+        image[entry + 12..entry + 16].copy_from_slice(&100u32.to_le_bytes());
+        image[510] = 0x55;
+        image[511] = 0xAA;
+        (image, layout.primary_header().start())
+    }
+
+    #[test]
+    fn non_protective_mbr_with_damaged_gpt_keeps_partitions_and_reports_coexisting_issue() {
+        use crate::app::decide::{Decision, Report};
+        use crate::app::observe::{Command, Request, TargetSpec, capture};
+        use crate::platform::testing::FakePlatform;
+
+        let (image, _) = non_protective_mbr_with_two_damaged_gpt_headers();
+
+        // 显式权威扇区路径（早返回分支）：不得丢弃 gpt_damaged。
+        let handle = Recording {
+            bytes: image.clone(),
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+        let observed = observe(&handle, &geometry_for(&handle, Some(512))).expect("MBR 视图应可读");
+        assert!(
+            matches!(&observed.view, TableView::Mbr(view) if view.partitions.len() == 1 && view.partitions[0].number == 1),
+            "主视图应保留 MBR 分区：{:?}",
+            observed.view
+        );
+        assert!(
+            matches!(
+                observed.coexisting_issues.as_slice(),
+                [CoexistingTableIssue::DamagedGpt {
+                    sector_size: 512,
+                    ..
+                }]
+            ),
+            "应报告并存 damaged_gpt：{:?}",
+            observed.coexisting_issues
+        );
+
+        // 镜像默认多候选扇区路径：同样保留并存 GPT 问题。
+        let fanout = observe(&handle, &geometry_for(&handle, None)).expect("默认候选下 MBR 应可读");
+        assert!(matches!(&fanout.view, TableView::Mbr(view) if view.partitions.len() == 1));
+        assert!(
+            fanout.coexisting_issues.iter().any(|issue| matches!(
+                issue,
+                CoexistingTableIssue::DamagedGpt {
+                    sector_size: 512,
+                    ..
+                }
+            )),
+            "多候选路径不得丢弃 damaged_gpt：{:?}",
+            fanout.coexisting_issues
+        );
+
+        // 经 capture + layout 判定 + 文本/JSON 渲染端到端可见；layout 不因占用未知而失败。
+        let platform =
+            FakePlatform::with_target(image).with_occupancy(crate::platform::Occupancy::Unknown {
+                why: "occupancy deliberately not consulted by layout".to_owned(),
+            });
+        for sector in [Some(512), None] {
+            let request = Request::new(
+                TargetSpec::new("memory", None),
+                Command::Layout { json: false },
+            )
+            .with_sector_size(sector);
+            let snapshot = capture(&platform, &request).expect("layout 快照不应被占用探测阻断");
+            let Decision::Report { report, .. } =
+                crate::app::decide::command::layout::decide(&snapshot, &request)
+            else {
+                panic!("MBR 主视图不应因并存 GPT 损坏而整体拒绝 layout");
+            };
+            let Report::Layout(report) = report else {
+                panic!("应为 layout 报告");
+            };
+            assert_eq!(report.partitions.len(), 1, "MBR 分区必须保留在报告中");
+            assert_eq!(
+                report.label,
+                crate::app::decide::report_value::LayoutLabel::Mbr
+            );
+            let json = crate::app::report::json::layout(&report);
+            let parsed: serde_json::Value = serde_json::from_str(&json).expect("JSON 可解析");
+            assert_eq!(parsed["label"], "mbr");
+            assert_eq!(
+                parsed["coexisting_issues"][0]["kind"], "damaged_gpt",
+                "JSON 必须显式报告并存 GPT 损坏：{json}"
+            );
+            let text = crate::app::report::text::layout(&report);
+            assert!(text.contains("coexisting_issues:"), "{text}");
+            assert!(text.contains("damaged_gpt"), "{text}");
+            assert!(text.contains("partition 1:"), "{text}");
+        }
+    }
+
+    #[test]
+    fn gpt_sector_read_failure_coexists_with_mbr_view_and_is_reported() {
+        let (image, primary_header) = non_protective_mbr_with_two_damaged_gpt_headers();
+        let handle = SelectiveFailure {
+            bytes: image,
+            fail_start: primary_header,
+            fail_end: primary_header + 512,
+        };
+        for preferred in [Some(512), None] {
+            let observed = observe(&handle, &geometry_for(&handle, preferred))
+                .expect("GPT 读失败但有 MBR 视图时不应整体失败");
+            assert!(
+                matches!(&observed.view, TableView::Mbr(view) if view.partitions.len() == 1),
+                "GPT 读 Err 时 MBR 分区仍须保留：{:?}",
+                observed.view
+            );
+            assert!(
+                observed.coexisting_issues.iter().any(|issue| {
+                    matches!(
+                        issue,
+                        CoexistingTableIssue::UnreadableGpt { sector_size: 512, why }
+                            if why.contains("injected read fault")
+                    )
+                }),
+                "GPT 读 Err 必须出现在并存问题中：{:?}",
+                observed.coexisting_issues
+            );
+        }
+    }
+
+    #[test]
+    fn mbr_sector_read_failure_coexists_with_gpt_hit_without_being_dropped() {
+        // 介质字节数不是候选扇区整数倍时 read_mbr 拒绝非整扇区几何而返回 Err，
+        // GPT 按完整逻辑块读头/数组/LBA0 不受影响：GPT 早返回不得丢掉 mbr_failures。
+        let (mut image, _) = gpt_image_with_default_layout();
+        image.resize(image.len() + 256, 0);
+        image[510] = 0x55;
+        image[511] = 0xAA;
+        let handle = Recording {
+            bytes: image,
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+        let observed = observe(&handle, &geometry_for(&handle, Some(512)))
+            .expect("GPT 可用且 MBR 读失败时应保留 GPT 主视图");
+        assert!(matches!(observed.view, TableView::Gpt(_)));
+        assert!(
+            observed.coexisting_issues.iter().any(|issue| matches!(
+                issue,
+                CoexistingTableIssue::UnreadableMbr {
+                    sector_size: 512,
+                    ..
+                }
+            )),
+            "同一几何下的 MBR 读失败不得被 GPT 早返回丢弃：{:?}",
+            observed.coexisting_issues
+        );
+    }
+
+    #[test]
+    fn protective_mbr_with_readable_gpt_is_not_a_coexisting_issue() {
+        let (image, _) = gpt_image_with_default_layout();
+        let handle = Recording {
+            bytes: image,
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+        for preferred in [Some(512), None] {
+            let observed = observe(&handle, &geometry_for(&handle, preferred)).expect("GPT 可读");
+            assert!(matches!(observed.view, TableView::Gpt(_)));
+            assert!(
+                observed.coexisting_issues.is_empty(),
+                "纯保护 MBR 是正常 GPT 占位，不得误报并存问题：{:?}",
+                observed.coexisting_issues
+            );
+        }
+
+        let mut bare_protective = vec![0u8; 8192 * 512];
+        bare_protective[entry_offset(0) + 4] = 0xEE;
+        bare_protective[entry_offset(0) + 8..entry_offset(0) + 12]
+            .copy_from_slice(&1u32.to_le_bytes());
+        bare_protective[entry_offset(0) + 12..entry_offset(0) + 16]
+            .copy_from_slice(&100u32.to_le_bytes());
+        bare_protective[510] = 0x55;
+        bare_protective[511] = 0xAA;
+        let handle = Recording {
+            bytes: bare_protective,
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(
+            matches!(
+                observe(&handle, &geometry_for(&handle, Some(512)))
+                    .expect("保护 MBR 观察成功")
+                    .view,
+                TableView::Damaged { ref why, .. } if why == PROTECTIVE_WITHOUT_GPT_WHY
+            ),
+            "无 GPT 的纯保护 MBR 仍按既有保护 MBR 损坏报告"
+        );
+    }
+
+    fn entry_offset(index: usize) -> usize {
+        MBR_ENTRY_BASE + index * MBR_ENTRY_BYTES
     }
 }

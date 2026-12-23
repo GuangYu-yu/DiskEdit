@@ -13,8 +13,9 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::Program;
 
 use crate::platform::{
-    DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, RecordEntry,
-    StateLock, TargetHandle, TargetIo, TargetKind, ToolRun,
+    DeviceMatch, IndeterminateReason, Launched, LoopBindOutcome, LoopBinding, Occupancy, Platform,
+    PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle, TargetIo, TargetKind,
+    ToolRun,
 };
 
 /// 测试目标默认身份；各模块用同一常量比较计划绑定。
@@ -24,6 +25,11 @@ pub(crate) const SECTOR: usize = 512;
 
 /// 外部工具调用后可对测试目标施加的副作用。
 pub type ToolEffect = Box<dyn Fn(Program, &[String]) + Send>;
+/// 按程序与参数返回预设工具结局的钩子；返回 `None` 时回退到 `replies` 队列。
+pub type ToolHook = Arc<dyn Fn(Program, &[String]) -> Option<ToolRun> + Send + Sync>;
+
+type CarrierReplies =
+    Arc<Mutex<VecDeque<Launched<crate::platform::PlatformResult<crate::platform::OnlineReport>>>>>;
 
 /// 六角色宿主替身。
 pub(crate) struct FakePlatform {
@@ -47,13 +53,21 @@ pub(crate) struct FakePlatform {
     pub state_bytes: AtomicUsize,
     /// 外部工具按顺序回答的结果。
     pub replies: Mutex<VecDeque<ToolRun>>,
+    /// 显式注入的 spawn 前工具启动失败（不消耗 `replies`）。
+    pub tool_spawn_errors: Mutex<VecDeque<PlatformError>>,
+    /// `bind_loop` 按顺序回答的结局；耗尽时返回 `Unstarted(NotSupported)`。
+    pub loop_replies: Mutex<VecDeque<Launched<LoopBindOutcome>>>,
+    /// `verify_loop_binding` 是否放行已绑定的 loop。
+    pub loop_verify_ok: bool,
     /// 外部工具调用记录。
     pub calls: Mutex<Vec<(Program, Vec<String>)>>,
     /// 模拟外部工具对目标的写入副作用；参数为程序身份与调用参数。
     pub tool_effect: Mutex<Option<ToolEffect>>,
+    /// 按程序与参数给出预设工具结局的钩子；返回 `None` 时回到 `replies` 队列。
+    pub run_hook: Option<ToolHook>,
     /// 外部工具是否可用。
     pub tools_available: bool,
-    /// 整目标占用结论；`None` 表示空闲。
+    /// 整目标占用结论；`None` 表示未配置探测结果，端口返回 `not_supported` 错误而不是报空闲。
     pub occupancy: Mutex<Option<Occupancy>>,
     /// 绑定到已打开句柄的占用结论；`None` 表示与路径探测共用结论。
     pub attached_occupancy: Mutex<Option<Occupancy>>,
@@ -100,6 +114,12 @@ pub(crate) struct FakePlatform {
     pub device_match: DeviceMatch,
     /// 设备反查到的唯一挂载点；`None` 表示未挂载。
     pub device_mount_point: Option<PathBuf>,
+    /// 挂载点反查回报的挂载事实；`None` 表示本宿主不解析挂载点。
+    pub mount_facts_reply: Option<crate::platform::MountFacts>,
+    /// 内核分区几何；`None` 时 `kernel_partition` 显式报不支持。
+    pub kernel_geometry: Option<(u64, u64)>,
+    /// 载体回答队列；`Some` 表示配置载体，`None` 表示无载体。
+    pub carrier_replies: Option<CarrierReplies>,
 }
 
 impl Default for FakePlatform {
@@ -115,8 +135,12 @@ impl Default for FakePlatform {
             fail_next_open_read_only: AtomicBool::new(false),
             state_bytes: AtomicUsize::new(0),
             replies: Mutex::new(VecDeque::new()),
+            tool_spawn_errors: Mutex::new(VecDeque::new()),
+            loop_replies: Mutex::new(VecDeque::new()),
+            loop_verify_ok: false,
             calls: Mutex::new(Vec::new()),
             tool_effect: Mutex::new(None),
+            run_hook: None,
             tools_available: true,
             occupancy: Mutex::new(None),
             attached_occupancy: Mutex::new(None),
@@ -144,6 +168,9 @@ impl Default for FakePlatform {
                 "this host cannot compare device identities".to_owned(),
             ),
             device_mount_point: None,
+            mount_facts_reply: None,
+            kernel_geometry: None,
+            carrier_replies: None,
         }
     }
 }
@@ -181,6 +208,12 @@ impl FakePlatform {
             temp: Some(temp),
             ..Self::with_replies(replies)
         }
+    }
+
+    /// 显式配置目标占用结论；未配置时占用端口返回 `NotSupported`，不默认空闲。
+    pub(crate) fn with_occupancy(self, occupancy: Occupancy) -> Self {
+        *self.occupancy.lock().unwrap() = Some(occupancy);
+        self
     }
 
     /// 显式配置镜像分区内容探测的已知结论；未调用时端口返回 `NotSupported`。
@@ -331,19 +364,34 @@ impl crate::platform::ToolRunner for FakePlatform {
         program: Program,
         args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
+    ) -> Launched<ToolRun> {
         self.calls.lock().unwrap().push((program, args.to_vec()));
-        let reply = self
-            .replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| PlatformError::parse("unexpected probe"))?;
+        if let Some(error) = self.tool_spawn_errors.lock().unwrap().pop_front() {
+            return Launched::Unstarted(error);
+        }
+        if let Some(hook) = &self.run_hook
+            && let Some(reply) = hook(program, args)
+        {
+            return Launched::Started(reply);
+        }
+        let reply = self.replies.lock().unwrap().pop_front();
+        let Some(reply) = reply else {
+            // 脚本耗尽说明测试未按真实调用序列准备回答，不能冒充"工具未启动"而撤回记录；
+            // 按已启动但结局不明保守失败，强制待恢复归档。
+            let why = "the test platform exhausted its scripted tool replies".to_owned();
+            return Launched::Started(ToolRun {
+                outcome: crate::platform::ToolOutcome::Indeterminate(
+                    IndeterminateReason::WaitFailed(why.clone()),
+                ),
+                stdout: String::new(),
+                stderr: why,
+            });
+        };
         let effect = self.tool_effect.lock().unwrap().take();
         if let Some(effect) = effect {
             effect(program, args);
         }
-        Ok(reply)
+        Launched::Started(reply)
     }
 
     fn tool_available(&self, _program: Program) -> bool {
@@ -435,12 +483,9 @@ impl TargetIo for FakePlatform {
 
 impl crate::platform::OccupancyProbe for FakePlatform {
     fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-        Ok(self
-            .occupancy
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(Occupancy::Idle))
+        self.occupancy.lock().unwrap().clone().ok_or_else(|| {
+            PlatformError::not_supported("this test has not configured a target occupancy probe")
+        })
     }
 
     fn occupancy_for_lvm(&self, path: &Path) -> PlatformResult<Occupancy> {
@@ -500,9 +545,12 @@ impl crate::platform::MountControl for FakePlatform {
     }
 
     fn mount_facts(&self, _path: &Path) -> PlatformResult<crate::platform::MountFacts> {
-        Err(PlatformError::not_supported(
-            "this host does not resolve mount points",
-        ))
+        match &self.mount_facts_reply {
+            Some(facts) => Ok(facts.clone()),
+            None => Err(PlatformError::not_supported(
+                "this host does not resolve mount points",
+            )),
+        }
     }
 
     fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
@@ -511,7 +559,7 @@ impl crate::platform::MountControl for FakePlatform {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &crate::platform::MountFacts,
+        _facts: &crate::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> PlatformResult<()> {
         Err(PlatformError::not_supported(
@@ -553,9 +601,12 @@ impl crate::platform::MountControl for FakePlatform {
         _disk: &Path,
         _partition: u32,
     ) -> PlatformResult<Option<(u64, u64)>> {
-        Err(PlatformError::not_supported(
-            "the shared fake has no kernel partition-geometry backend",
-        ))
+        match self.kernel_geometry {
+            Some(geometry) => Ok(Some(geometry)),
+            None => Err(PlatformError::not_supported(
+                "the shared fake has no kernel partition-geometry backend",
+            )),
+        }
     }
 
     fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
@@ -564,8 +615,11 @@ impl crate::platform::MountControl for FakePlatform {
         ))
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
+    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> Launched<LoopBindOutcome> {
+        match self.loop_replies.lock().unwrap().pop_front() {
+            Some(reply) => reply,
+            None => Launched::Unstarted(PlatformError::not_supported("no loop")),
+        }
     }
 
     fn verify_loop_binding(
@@ -576,9 +630,13 @@ impl crate::platform::MountControl for FakePlatform {
         _offset: u64,
         _len: u64,
     ) -> PlatformResult<()> {
-        Err(PlatformError::not_supported(
-            "the shared fake cannot verify loop backing identity",
-        ))
+        if self.loop_verify_ok {
+            Ok(())
+        } else {
+            Err(PlatformError::not_supported(
+                "the shared fake cannot verify loop backing identity",
+            ))
+        }
     }
 
     fn open_verified_partition(
@@ -613,9 +671,32 @@ impl crate::platform::MountControl for FakePlatform {
     }
 }
 
+struct QueueCarrier {
+    replies: CarrierReplies,
+}
+
+impl crate::platform::Carrier for QueueCarrier {
+    fn online_grow(
+        &self,
+        _request: &crate::platform::OnlineRequest,
+    ) -> Launched<crate::platform::PlatformResult<crate::platform::OnlineReport>> {
+        match self.replies.lock().unwrap().pop_front() {
+            Some(reply) => reply,
+            None => Launched::Started(Err(PlatformError::not_applicable(
+                "the fake carrier script ran out of replies",
+            ))),
+        }
+    }
+}
+
 impl crate::platform::HostEnvironment for FakePlatform {
     fn carrier(&self) -> PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
-        Ok(None)
+        match &self.carrier_replies {
+            Some(replies) => Ok(Some(Box::new(QueueCarrier {
+                replies: Arc::clone(replies),
+            }))),
+            None => Ok(None),
+        }
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
@@ -742,6 +823,22 @@ impl TargetHandle for FakeTarget {
 mod tests {
     use super::*;
     use crate::platform::OccupancyProbe;
+
+    #[test]
+    fn target_occupancy_must_be_configured_instead_of_defaulting_to_idle() {
+        let platform = FakePlatform::default();
+        assert!(
+            platform.occupancy(Path::new("target")).is_err(),
+            "未配置目标占用时不得默认空闲"
+        );
+        let platform = platform.with_occupancy(Occupancy::Idle);
+        assert_eq!(
+            platform
+                .occupancy(Path::new("target"))
+                .expect("显式配置的结论"),
+            Occupancy::Idle
+        );
+    }
 
     #[test]
     fn content_occupancy_must_be_configured_instead_of_defaulting_to_idle() {

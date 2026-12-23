@@ -56,9 +56,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         entries,
         sector_size,
         total_bytes,
-        state,
-        pmbr,
-        lba0,
+        readiness,
     }) = &snapshot.facts
     else {
         return Decision::Refuse(Refusal::GptRequired {
@@ -71,7 +69,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         sector_size: *sector_size,
         total_bytes: *total_bytes,
     };
-    let repaired = match repair::adopt(&mut table, *state, *pmbr, lba0) {
+    let repaired = match repair::adopt(&mut table, readiness) {
         Ok(repaired) => repaired,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -93,10 +91,8 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         Ok(start) => start,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let repair_needed = repaired.protective_mbr.is_some()
-        || *state != diskedit_core::table::gpt::parse::GptState::Valid
-        || table.header != *header;
-    if new_start == old_start && !repair_needed {
+    let maintenance_needed = !readiness.is_clean();
+    if new_start == old_start && !maintenance_needed {
         if let Some(decision) = noop_blocked_by_record(snapshot) {
             return decision;
         }
@@ -180,7 +176,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
     let plan = Plan::write(steps, identity, context);
     let note = if new_start == old_start {
         format!(
-            "repaired the GPT table while partition #{number} already starts at LBA {new_start} (verify with: diskedit layout {})",
+            "maintained the GPT backup position or protective MBR while partition #{number} already starts at LBA {new_start} (verify with: diskedit layout {})",
             snapshot.target.display
         )
     } else {
@@ -214,9 +210,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         entries,
         sector_size,
         total_bytes,
-        state,
-        pmbr,
-        lba0,
+        readiness,
     }) = &snapshot.facts
     else {
         return Decision::Refuse(Refusal::GptRequired {
@@ -229,7 +223,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         sector_size: *sector_size,
         total_bytes: *total_bytes,
     };
-    let repaired = match repair::adopt(&mut table, *state, *pmbr, lba0) {
+    let repaired = match repair::adopt(&mut table, readiness) {
         Ok(repaired) => repaired,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -631,9 +625,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
             entries,
             sector_size,
             total_bytes,
-            state,
-            pmbr,
-            lba0,
+            readiness,
         } => {
             let sectors = match sectors_ceil(add.size, *sector_size) {
                 Some(sectors) => sectors,
@@ -654,7 +646,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 sector_size: *sector_size,
                 total_bytes: *total_bytes,
             };
-            let repaired = match repair::adopt(&mut table, *state, *pmbr, lba0) {
+            let repaired = match repair::adopt(&mut table, readiness) {
                 Ok(repaired) => repaired,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
@@ -851,9 +843,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
             entries,
             sector_size,
             total_bytes,
-            state,
-            pmbr,
-            lba0,
+            readiness,
         } => {
             let mut table = GptTable {
                 header: header.clone(),
@@ -861,7 +851,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 sector_size: *sector_size,
                 total_bytes: *total_bytes,
             };
-            let repaired = match repair::adopt(&mut table, *state, *pmbr, lba0) {
+            let repaired = match repair::adopt(&mut table, readiness) {
                 Ok(repaired) => repaired,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
@@ -984,10 +974,17 @@ pub fn set(snapshot: &EditSnapshot, request: &Request) -> Decision {
             entries,
             sector_size,
             total_bytes,
-            state,
-            pmbr,
-            lba0,
+            readiness,
         } => {
+            if matches!(set.key, SetKey::Label | SetKey::Uuid) {
+                // 内容属性只写分区内容，不写 LBA0 或 GPT 元数据：不调用会产出表维护段的
+                // adopt；表结构/分歧/隐藏条目与占用阻断已由 precheck 统一判定，PmbrPlan
+                // 修复拒绝只约束写表路径，不约束内容属性写。
+                let Some(number) = resolve_number(snapshot, set.partition) else {
+                    return refuse_edit("there is no partition to point `:last` at");
+                };
+                return content_property(snapshot, number, set);
+            }
             let original = GptTable {
                 header: header.clone(),
                 entries: entries.clone(),
@@ -995,7 +992,7 @@ pub fn set(snapshot: &EditSnapshot, request: &Request) -> Decision {
                 total_bytes: *total_bytes,
             };
             let mut table = original.clone();
-            let repaired = match repair::adopt(&mut table, *state, *pmbr, lba0) {
+            let repaired = match repair::adopt(&mut table, readiness) {
                 Ok(repaired) => repaired,
                 Err(refusal) => return Decision::Refuse(refusal),
             };
@@ -1125,10 +1122,7 @@ fn set_gpt(
         && original.header == table.header
         && original.entries == entries
         && arrays_are_canonical
-        && matches!(
-            &snapshot.view,
-            TableView::Gpt(view) if !view.needs_repair && !view.reserved_damaged
-        )
+        && matches!(&snapshot.view, TableView::Gpt(view) if view.readiness.is_clean() && !view.reserved_damaged)
     {
         if let Some(decision) = noop_blocked_by_record(snapshot) {
             return decision;
@@ -1928,11 +1922,11 @@ mod tests {
 
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::fs::ContentKind;
+    use diskedit_core::policy::gpt::GptReadiness;
     use diskedit_core::table::Guid;
-    use diskedit_core::table::create::PmbrSize;
     use diskedit_core::table::gpt::entries::{PartitionEntry, PartitionName};
     use diskedit_core::table::gpt::header::GptHeader;
-    use diskedit_core::table::gpt::parse::GptState;
+    use diskedit_core::table::gpt::parse::GptEvidence;
     use diskedit_core::table::mbr::primary::{MBR_ENTRY_BASE, MBR_SIGNATURE_OFFSET};
 
     use crate::app::decide::{Decision, StepKind};
@@ -2028,7 +2022,33 @@ mod tests {
         )
     }
 
-    fn gpt_esp_snapshot(state: GptState, last_usable_lba: u64) -> EditSnapshot {
+    fn gpt_esp_snapshot_from_real_bytes(
+        last_usable_lba: u64,
+        backup_lba: u64,
+        pmbr_stale: bool,
+    ) -> EditSnapshot {
+        gpt_snapshot_with_pmbr_size(last_usable_lba, backup_lba, pmbr_stale, None)
+    }
+
+    fn gpt_snapshot_with_pmbr_size(
+        last_usable_lba: u64,
+        backup_lba: u64,
+        pmbr_stale: bool,
+        pmbr_size: Option<u32>,
+    ) -> EditSnapshot {
+        let total_bytes: u64 = 4096 * 512;
+        let sector_size: u64 = 512;
+        let content =
+            diskedit_core::table::create::gpt_content(total_bytes, sector_size, Guid([0x55; 16]))
+                .expect("GPT content");
+        let layout = content.layout;
+        let mut bytes = vec![0u8; total_bytes as usize];
+        for segment in &content.segments {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let base_header = GptHeader::parse(&bytes[512..1024]).expect("primary header");
         let entry = PartitionEntry {
             partition_type_guid: Guid([0x0C; 16]),
             unique_partition_guid: Guid([0x01; 16]),
@@ -2040,45 +2060,257 @@ mod tests {
         };
         let mut entries = vec![PartitionEntry::EMPTY; 128];
         entries[0] = entry;
-        let header = GptHeader {
-            revision: 0x0001_0000,
-            primary_lba: 1,
-            backup_lba: 4095,
-            first_usable_lba: 34,
-            last_usable_lba,
-            disk_guid: Guid::ZERO,
-            partition_entry_lba: 2,
-            number_of_partition_entries: 128,
-            size_of_partition_entry: 128,
-            header_size: 92,
-            entry_array_crc32: 0,
+        let table = diskedit_core::table::edit::GptTable {
+            header: base_header,
+            entries: entries.clone(),
+            sector_size,
+            total_bytes,
         };
-        let primary = Region::sized(2 * 512, 32 * 512).expect("主数组区间");
-        let backup = Region::sized((4095 - 32) * 512, 32 * 512).expect("备数组区间");
-        let repair = state != GptState::Valid;
+        let segments = table.segments(&entries).expect("table segments");
+        for segment in &segments {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        if backup_lba != 4095 {
+            bytes[512 + 32..512 + 40].copy_from_slice(&backup_lba.to_le_bytes());
+        }
+        if last_usable_lba != 4062 {
+            bytes[512 + 48..512 + 56].copy_from_slice(&last_usable_lba.to_le_bytes());
+        }
+        if backup_lba != 4095 || last_usable_lba != 4062 {
+            bytes[512 + 16..512 + 20].fill(0);
+            let crc = diskedit_core::table::crc32(&bytes[512..512 + 92]);
+            bytes[512 + 16..512 + 20].copy_from_slice(&crc.to_le_bytes());
+        }
+        let mut lba0 = diskedit_core::table::create::protective_mbr_image(&[0u8; 512], 4096);
+        if let Some(size) = pmbr_size {
+            lba0[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&size.to_le_bytes());
+        } else if pmbr_stale {
+            lba0[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&32u32.to_le_bytes());
+        }
+        bytes[..512].copy_from_slice(&lba0);
+
+        let primary_array_start = layout.primary_array().start() as usize;
+        let backup_array_start = layout.backup_array().start() as usize;
+        let primary_array = &bytes[primary_array_start..primary_array_start + 128 * 128];
+        let backup_array = &bytes[backup_array_start..backup_array_start + 128 * 128];
+        let primary_header_bytes = &bytes[512..1024];
+        let backup_header_bytes = &bytes[4095 * 512..4096 * 512];
+        let GptEvidence::Usable(copy) = diskedit_core::table::gpt::parse::classify(
+            primary_header_bytes,
+            primary_array,
+            backup_header_bytes,
+            backup_array,
+            4095,
+            sector_size,
+        ) else {
+            panic!("fixture GPT must classify usable");
+        };
+        let pmbr_plan =
+            diskedit_core::policy::gpt::PmbrPlan::derive(&lba0, total_bytes, sector_size);
+        let readiness = GptReadiness::derive(&copy, &pmbr_plan, 4095, sector_size);
+        let primary_region = segments.get(2).map(|segment| segment.region);
+        let backup_region = segments.first().map(|segment| segment.region);
+        let view_partitions = copy
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.partition_type_guid.is_zero())
+            .map(|(index, entry)| {
+                let mut part = noop_partition(
+                    u32::try_from(index + 1).expect("entry index fits u32"),
+                    entry.starting_lba,
+                    entry.ending_lba,
+                );
+                part.type_text = entry.partition_type_guid.to_text();
+                part
+            })
+            .collect();
         noop_snapshot(
             TableView::Gpt(GptView {
-                sector_size: 512,
-                disk_guid: String::new(),
-                last_usable_lba,
-                partitions: vec![noop_partition(1, 2048, 3071)],
+                sector_size,
+                disk_guid: copy.header.disk_guid.to_text(),
+                last_usable_lba: copy.header.last_usable_lba,
+                partitions: view_partitions,
                 reserved_damaged: false,
-                needs_repair: repair,
-                issues: Vec::new(),
+                issues: copy.issues.clone(),
+                readiness: readiness.clone(),
                 stamp_regions: Vec::new(),
-                entry_arrays: [Some(primary), Some(backup)],
+                entry_arrays: [primary_region, backup_region],
                 unadopted_entries: false,
             }),
             TableFacts::Gpt {
-                header,
-                entries,
-                sector_size: 512,
-                total_bytes: 4096 * 512,
-                state,
-                pmbr: PmbrSize::Normal,
-                lba0: vec![0; 512],
+                header: copy.header,
+                entries: copy.entries,
+                sector_size,
+                total_bytes,
+                readiness,
             },
         )
+    }
+
+    fn gpt_esp_snapshot_clean() -> EditSnapshot {
+        gpt_esp_snapshot_from_real_bytes(4062, 4095, false)
+    }
+
+    #[test]
+    fn pmbr_inconsistent_blocks_table_writes_but_allows_content_only_commands() {
+        use crate::app::observe::filesystem::FilesystemSnapshot;
+        use crate::app::observe::{AddRequest, Alignment, ResizeRequest, SizeSpec, TargetSpec};
+        use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
+
+        let edit_snap = gpt_snapshot_with_pmbr_size(4062, 4095, false, Some(5000));
+        assert!(
+            matches!(
+                edit_snap.facts,
+                Some(TableFacts::Gpt { ref readiness, .. })
+                    if readiness.refusal_error().is_some()
+            ),
+            "夹具的 PmbrPlan 必须是 Refuse"
+        );
+        assert_eq!(
+            edit_snap.view.write_blocker(),
+            None,
+            "PMBR 修复拒绝不是内容写命令的几何阻断：{:?}",
+            edit_snap.view.write_blocker()
+        );
+
+        let selected_view = edit_snap.view.partitions()[0].clone();
+        let selected = crate::app::observe::filesystem::PartitionFacts {
+            number: selected_view.number,
+            base_bytes: selected_view.base_bytes,
+            bytes: selected_view.bytes,
+            content: ContentKind::Filesystem(FsKind::Ext),
+        };
+        let mkfs_kind = StepKind::MakeFilesystem {
+            partition: 1,
+            filesystem: MkfsKind::Ext4,
+            label: None,
+        };
+        let grow_kind = StepKind::GrowFilesystem {
+            partition: 1,
+            filesystem: FsKind::Ext,
+            bytes: selected.bytes,
+        };
+        let mut tools = Vec::new();
+        for program in mkfs_kind
+            .required_programs()
+            .into_iter()
+            .chain(grow_kind.required_programs())
+        {
+            if !tools.iter().any(|(known, _)| *known == program) {
+                tools.push((program, true));
+            }
+        }
+        let fs_snapshot = FilesystemSnapshot {
+            target: edit_snap.target.clone(),
+            view: edit_snap.view.clone(),
+            record: RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            occupancy: Occupancy::Idle,
+            prior: PriorState::Absent,
+            is_partition_node: false,
+            selector: Some(PartitionSelector::Number(1)),
+            selected: Some(selected),
+            tools,
+            partition_usage: None,
+            mount: None,
+            stamp: [0; 32],
+            carrier: crate::app::observe::CarrierStatus::Absent,
+        };
+        let mkfs_request = Request::new(
+            TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
+            Command::Mkfs {
+                partition: Some(PartitionSelector::Number(1)),
+                filesystem: MkfsKind::Ext4,
+                label: None,
+            },
+        );
+        let mkfs_decision = crate::app::decide::command::mkfs::decide(&fs_snapshot, &mkfs_request);
+        assert!(
+            matches!(mkfs_decision, Decision::Execute { .. }),
+            "PMBR Refuse 不得阻断不写表的 mkfs：{mkfs_decision:?}"
+        );
+
+        let fs_only_request = Request::new(
+            TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
+            Command::Resize(ResizeRequest {
+                partition: Some(PartitionSelector::Number(1)),
+                size: Some(SizeSpec::Grow),
+                end: None,
+                grow_to_end: false,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs: false,
+                fs_only: true,
+                dry_run: false,
+            }),
+        );
+        let fs_only_decision =
+            crate::app::decide::command::resize::decide_filesystem(&fs_snapshot, &fs_only_request);
+        assert!(
+            matches!(fs_only_decision, Decision::Execute { .. }),
+            "PMBR Refuse 不得阻断不写表的 resize --fs-only：{fs_only_decision:?}"
+        );
+
+        let add_request = Request::new(
+            TargetSpec::new("disk.img", None),
+            Command::Add(AddRequest {
+                size: 32 * 512,
+                start: None,
+                align: Alignment::None,
+                part_number: None,
+                name: None,
+                type_guid: Some(TypeSelector::Mbr(0x83)),
+                dry_run: false,
+            }),
+        );
+        let delete_request = Request::new(
+            TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
+            Command::Delete {
+                partition: PartitionSelector::Number(1),
+            },
+        );
+        let move_request = Request::new(
+            TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
+            Command::Move(crate::app::observe::MoveRequest {
+                partition: PartitionSelector::Number(1),
+                start: StartSpec::Lba(1024),
+                align: Alignment::None,
+                chunk: None,
+            }),
+        );
+        for decision in [
+            super::add(&edit_snap, &add_request),
+            super::set(&edit_snap, &gpt_flag_request()),
+            super::delete(&edit_snap, &delete_request),
+            super::move_partition(&edit_snap, &move_request),
+        ] {
+            let Decision::Refuse(refusal @ Refusal::TableDamaged { .. }) = decision else {
+                panic!("写表 add/set 必须因 PmbrPlan::Refuse 拒绝：{decision:?}");
+            };
+            assert_eq!(
+                crate::app::report::exit::exit_of_refusal(&refusal),
+                crate::app::report::exit::REFUSED,
+                "{refusal:?}"
+            );
+            let Refusal::TableDamaged { why } = &refusal else {
+                unreachable!("already matched Refusal::TableDamaged above");
+            };
+            assert!(
+                why.to_ascii_lowercase().contains("protective mbr"),
+                "拒绝理由必须说明保护 MBR 原因：{why}"
+            );
+        }
     }
 
     fn execute_table_segments(
@@ -2101,7 +2333,7 @@ mod tests {
 
     #[test]
     fn a_property_write_without_the_write_or_readback_program_is_refused() {
-        let mut snapshot = gpt_esp_snapshot(GptState::Valid, 4062);
+        let mut snapshot = gpt_esp_snapshot_clean();
         if let TableView::Gpt(view) = &mut snapshot.view {
             view.partitions[0].content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext);
         }
@@ -2129,7 +2361,7 @@ mod tests {
 
     #[test]
     fn gpt_esp_without_type_is_noop_but_a_pending_record_still_blocks_it() {
-        let mut snapshot = gpt_esp_snapshot(GptState::Valid, 4062);
+        let mut snapshot = gpt_esp_snapshot_clean();
         let request = gpt_flag_request();
         let decision = super::set(&snapshot, &request);
         let Decision::Unchanged { note } = &decision else {
@@ -2147,13 +2379,15 @@ mod tests {
 
     #[test]
     fn gpt_esp_noop_does_not_swallow_protective_mbr_repair() {
-        let mut snapshot = gpt_esp_snapshot(GptState::Valid, 4062);
-        let Some(TableFacts::Gpt { pmbr, .. }) = &mut snapshot.facts else {
+        let snapshot = gpt_esp_snapshot_from_real_bytes(4062, 4095, true);
+        let Some(TableFacts::Gpt { readiness, .. }) = &snapshot.facts else {
             unreachable!();
         };
-        *pmbr = PmbrSize::NeedsRepair {
-            cause: diskedit_core::table::create::PmbrIssue::Stale,
-        };
+        assert!(readiness.refusal_error().is_none());
+        assert!(
+            !readiness.is_clean(),
+            "PMBR SizeInLBA 陈旧必须使 readiness 非 Clean"
+        );
 
         let segments = execute_table_segments(super::set(&snapshot, &gpt_flag_request()));
         assert!(
@@ -2163,68 +2397,38 @@ mod tests {
     }
 
     #[test]
-    fn gpt_esp_noop_does_not_swallow_last_usable_repair() {
-        let state = GptState::NeedsRepair {
-            cause: diskedit_core::table::gpt::parse::HeaderIssue::BackupLbaStale {
-                expected: 4095,
-                actual: 2047,
-            },
-        };
-        let segments = execute_table_segments(super::set(
-            &gpt_esp_snapshot(state, 4000),
-            &gpt_flag_request(),
-        ));
-        assert_eq!(segments.len(), 4, "主备头与主备数组都应写入");
+    fn gpt_esp_noop_does_not_swallow_backup_position_maintenance() {
+        let snapshot = gpt_esp_snapshot_from_real_bytes(4062, 2047, false);
+        let segments = execute_table_segments(super::set(&snapshot, &gpt_flag_request()));
+        assert_eq!(segments.len(), 4, "主备头与主备数组都应写入：{segments:?}");
+        let primary_header = segments
+            .iter()
+            .find(|segment| segment.region.start() == 512)
+            .expect("主头段");
+        let written_last_usable = u64::from_le_bytes(
+            primary_header.bytes[48..56]
+                .try_into()
+                .expect("LastUsableLBA 字段在界内"),
+        );
+        assert_eq!(
+            written_last_usable, 4062,
+            "备份指针陈旧维护必须把可用区上界重算为容器末端减跨度减一"
+        );
+
+        // 主头 LastUsable 与备份不一致时同时出现 BackupLbaStale 与 CopiesDiverge：分歧优先拒绝。
+        let diverging = gpt_esp_snapshot_from_real_bytes(4000, 2047, false);
+        assert!(
+            matches!(
+                super::set(&diverging, &gpt_flag_request()),
+                Decision::Refuse(Refusal::TableDamaged { .. })
+            ),
+            "BackupLbaStale 不得掩盖伴随的 CopiesDiverge"
+        );
     }
 
     #[test]
     fn move_to_the_current_start_with_a_pending_record_is_a_conflict() {
-        let entry = PartitionEntry {
-            partition_type_guid: Guid([0x0C; 16]),
-            unique_partition_guid: Guid([0x01; 16]),
-            starting_lba: 2048,
-            ending_lba: 3071,
-            attributes: 0,
-            name: PartitionName::EMPTY,
-            tail: Vec::new(),
-        };
-        let header = GptHeader {
-            revision: 0x0001_0000,
-            primary_lba: 1,
-            backup_lba: 4095,
-            first_usable_lba: 34,
-            last_usable_lba: 4062,
-            disk_guid: Guid::ZERO,
-            partition_entry_lba: 2,
-            number_of_partition_entries: 128,
-            size_of_partition_entry: 128,
-            header_size: 92,
-            entry_array_crc32: 0,
-        };
-        let partitions = vec![noop_partition(1, 2048, 3071)];
-        let mut snapshot = noop_snapshot(
-            TableView::Gpt(GptView {
-                sector_size: 512,
-                disk_guid: String::new(),
-                last_usable_lba: 4062,
-                partitions,
-                reserved_damaged: false,
-                needs_repair: false,
-                issues: Vec::new(),
-                stamp_regions: Vec::new(),
-                entry_arrays: [None; 2],
-                unadopted_entries: false,
-            }),
-            TableFacts::Gpt {
-                header,
-                entries: vec![entry],
-                sector_size: 512,
-                total_bytes: 4096 * 512,
-                state: GptState::Valid,
-                pmbr: PmbrSize::Normal,
-                lba0: vec![0; 512],
-            },
-        );
+        let mut snapshot = gpt_esp_snapshot_clean();
         let request = Request::new(
             TargetSpec::new("disk.img", None),
             Command::Move(crate::app::observe::MoveRequest {
@@ -2421,6 +2625,574 @@ mod tests {
         lba0
     }
 
+    fn real_ext_gpt_bytes() -> Vec<u8> {
+        let total_bytes: u64 = 16 << 20;
+        let sector_size: u64 = 512;
+        let content =
+            diskedit_core::table::create::gpt_content(total_bytes, sector_size, Guid([0x77; 16]))
+                .expect("GPT content");
+        let last_lba = content.layout.last_lba;
+        let mut bytes = vec![0u8; total_bytes as usize];
+        for segment in content.segments {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let header = GptHeader::parse(&bytes[512..1024]).expect("header");
+        let mut entries = vec![PartitionEntry::EMPTY; 128];
+        entries[0] = PartitionEntry {
+            partition_type_guid: Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap(),
+            unique_partition_guid: Guid([0x42; 16]),
+            starting_lba: 2048,
+            ending_lba: 4095,
+            attributes: 0,
+            name: PartitionName::from_str_lossy("root"),
+            tail: Vec::new(),
+        };
+        let table = diskedit_core::table::edit::GptTable {
+            header,
+            entries: entries.clone(),
+            sector_size,
+            total_bytes,
+        };
+        for segment in table.segments(&entries).expect("segments") {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let pmbr = diskedit_core::table::create::protective_mbr_image(&[0u8; 512], last_lba + 1);
+        bytes[..512].copy_from_slice(&pmbr);
+
+        let mut ext = [0u8; 64];
+        ext[0..4].copy_from_slice(&16u32.to_le_bytes());
+        ext[4..8].copy_from_slice(&256u32.to_le_bytes());
+        ext[32..36].copy_from_slice(&8192u32.to_le_bytes());
+        ext[40..44].copy_from_slice(&16u32.to_le_bytes());
+        ext[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        let sb = 2048 * 512 + 1024;
+        bytes[sb..sb + ext.len()].copy_from_slice(&ext);
+        bytes
+    }
+
+    fn repair_fixture_header_crc(bytes: &mut [u8], at: usize) {
+        let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap()) as usize;
+        bytes[at + 16..at + 20].fill(0);
+        let crc = diskedit_core::table::crc32(&bytes[at..at + size]);
+        bytes[at + 16..at + 20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn edit_request(path: &str, selector: PartitionSelector, command: Command) -> Request {
+        Request::new(TargetSpec::new(path, Some(selector)), command)
+            .with_sector_size(Some(512))
+            .with_confirmation(true)
+    }
+
+    fn assert_refused_table_damaged(decision: Decision, label: &str) {
+        let Decision::Refuse(refusal @ Refusal::TableDamaged { .. }) = decision else {
+            panic!("{label}: expected TableDamaged refusal, got {decision:?}");
+        };
+        assert_eq!(
+            crate::app::report::exit::exit_of_refusal(&refusal),
+            crate::app::report::exit::REFUSED,
+            "{label}: {refusal:?}"
+        );
+        let Refusal::TableDamaged { why } = &refusal else {
+            unreachable!()
+        };
+        assert!(
+            why.contains("does not automatically repair or adopt"),
+            "{label}: unexpected reason: {why}"
+        );
+        assert!(
+            !why.contains("PrimaryUnreadable")
+                && !why.contains("BackupUnreadable")
+                && !why.contains("CopiesDiverge"),
+            "{label}: user-visible reason leaks internal identifiers: {why}"
+        );
+    }
+
+    #[test]
+    fn damaged_copies_and_divergence_refuse_table_writes_with_exit_3_and_unchanged_bytes() {
+        use crate::platform::testing::FakePlatform;
+
+        let base = real_ext_gpt_bytes();
+        let last_lba = base.len() / 512 - 1;
+        let backup_header = last_lba * 512;
+        let backup_array = backup_header - 32 * 512;
+
+        let mut primary_crc = base.clone();
+        primary_crc[512 + 16] ^= 0xFF;
+
+        let mut backup_crc = base.clone();
+        backup_crc[backup_header + 16] ^= 0xFF;
+
+        let mut metadata_diverge = base.clone();
+        metadata_diverge[1024 + 56] = b'Z';
+        let crc = diskedit_core::table::crc32(&metadata_diverge[1024..1024 + 16_384]);
+        metadata_diverge[512 + 88..512 + 92].copy_from_slice(&crc.to_le_bytes());
+        repair_fixture_header_crc(&mut metadata_diverge, 512);
+
+        let mut covered_lba_diverge = base.clone();
+        covered_lba_diverge[backup_array + 40..backup_array + 48]
+            .copy_from_slice(&4094u64.to_le_bytes());
+        let crc =
+            diskedit_core::table::crc32(&covered_lba_diverge[backup_array..backup_array + 16_384]);
+        covered_lba_diverge[backup_header + 88..backup_header + 92]
+            .copy_from_slice(&crc.to_le_bytes());
+        repair_fixture_header_crc(&mut covered_lba_diverge, backup_header);
+
+        let sel1 = PartitionSelector::Number(1);
+        for (name, bytes) in [
+            ("primary CRC", primary_crc),
+            ("backup CRC", backup_crc),
+            ("metadata divergence", metadata_diverge),
+            ("covered LBA divergence", covered_lba_diverge),
+        ] {
+            let platform = FakePlatform::with_target(bytes.clone())
+                .with_occupancy(crate::platform::Occupancy::Idle)
+                .with_content_occupancy(crate::platform::Occupancy::Idle);
+
+            let add_for = |dry_run: bool| {
+                Request::new(
+                    TargetSpec::new("memory", None),
+                    Command::Add(crate::app::observe::AddRequest {
+                        size: 32 * 512,
+                        start: Some(StartSpec::Lba(8192)),
+                        align: Alignment::None,
+                        part_number: None,
+                        name: None,
+                        type_guid: Some(TypeSelector::Guid(
+                            Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap(),
+                        )),
+                        dry_run,
+                    }),
+                )
+                .with_sector_size(Some(512))
+                .with_confirmation(true)
+            };
+            let add_req = add_for(false);
+            let snap = crate::app::observe::capture_edit(&platform, &add_req).expect("capture add");
+            assert_refused_table_damaged(super::add(&snap, &add_req), &format!("{name} add"));
+
+            let add_req = add_for(true);
+            let snap = crate::app::observe::capture_edit(&platform, &add_req).expect("capture dry");
+            assert_refused_table_damaged(
+                super::add(&snap, &add_req),
+                &format!("{name} add --dry-run"),
+            );
+
+            let delete_req = edit_request("memory", sel1, Command::Delete { partition: sel1 });
+            let snap =
+                crate::app::observe::capture_edit(&platform, &delete_req).expect("capture del");
+            assert_refused_table_damaged(
+                super::delete(&snap, &delete_req),
+                &format!("{name} delete"),
+            );
+
+            let move_req = edit_request(
+                "memory",
+                sel1,
+                Command::Move(crate::app::observe::MoveRequest {
+                    partition: sel1,
+                    start: StartSpec::Lba(8192),
+                    align: Alignment::None,
+                    chunk: None,
+                }),
+            );
+            let snap = crate::app::observe::capture_edit(&platform, &move_req).expect("capture mv");
+            assert_refused_table_damaged(
+                super::move_partition(&snap, &move_req),
+                &format!("{name} move"),
+            );
+
+            for (key, value, state) in [
+                (SetKey::Name, "renamed".to_owned(), String::new()),
+                (SetKey::Flag, "boot".to_owned(), "on".to_owned()),
+                (SetKey::Label, "NEWLABEL".to_owned(), String::new()),
+                (
+                    SetKey::Uuid,
+                    "4d4f4e4b-0000-4000-8000-000000000000".to_owned(),
+                    String::new(),
+                ),
+            ] {
+                let set_req = edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key,
+                        value,
+                        state,
+                        random: false,
+                        type_guid: None,
+                    }),
+                );
+                let snap =
+                    crate::app::observe::capture_edit(&platform, &set_req).expect("capture set");
+                assert_refused_table_damaged(
+                    super::set(&snap, &set_req),
+                    &format!("{name} set {key:?}"),
+                );
+            }
+
+            assert_eq!(
+                platform.target_bytes(),
+                bytes,
+                "{name}: all refusals must leave target bytes byte-for-byte unchanged"
+            );
+        }
+    }
+
+    fn repair_regression_gpt_bytes() -> Vec<u8> {
+        use diskedit_core::table::Guid;
+        use diskedit_core::table::create::{gpt_content, protective_mbr_image};
+        use diskedit_core::table::edit::{GptTable, new_entry};
+
+        let total_bytes: u64 = 16 << 20;
+        let sector: u64 = 512;
+        let content = gpt_content(total_bytes, sector, Guid([0x31; 16])).expect("GPT content");
+        let layout = content.layout;
+        let mut bytes = vec![0u8; total_bytes as usize];
+        for segment in content.segments {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let header = diskedit_core::table::GptHeader::parse(&bytes[512..1024]).expect("header");
+        let mut entries = vec![PartitionEntry::EMPTY; 128];
+        entries[0] = new_entry(2048, 4095, Guid([0x83; 16]), Guid([0x11; 16]), "one");
+        let table = GptTable {
+            header,
+            entries: entries.clone(),
+            sector_size: sector,
+            total_bytes,
+        };
+        for segment in table.segments(&entries).expect("segments") {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            bytes[start..end].copy_from_slice(&segment.bytes);
+        }
+        let pmbr = protective_mbr_image(&[0u8; 512], layout.last_lba + 1);
+        bytes[..512].copy_from_slice(&pmbr);
+        bytes
+    }
+
+    fn fix_regression_header_crc(bytes: &mut [u8], header_at: usize) {
+        let size =
+            u32::from_le_bytes(bytes[header_at + 12..header_at + 16].try_into().unwrap()) as usize;
+        bytes[header_at + 16..header_at + 20].fill(0);
+        let crc = diskedit_core::table::crc32(&bytes[header_at..header_at + size]);
+        bytes[header_at + 16..header_at + 20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn damaged_copies_are_refused_for_edits_but_authenticated_undo_replay_still_work() {
+        use crate::app::decide::admission::{replay, undo};
+        use crate::app::decide::command::{edit, layout};
+        use crate::app::decide::{Decision, Refusal};
+        use crate::app::observe::records::RecordState;
+        use crate::app::observe::{
+            AddRequest, Alignment, Command, PartitionSelector, Probe, RecoverSnapshot, Request,
+            SetKey, SetRequest, TargetSpec, TypeSelector, capture, capture_edit,
+        };
+        use crate::platform::Occupancy;
+        use crate::platform::testing::FakePlatform;
+        use diskedit_core::fingerprint::Fingerprint;
+        use diskedit_core::record::{
+            Frame, FrameKind, Preimage, RecordBody, encode, length_generation,
+            seal::content_digest16,
+        };
+        use diskedit_core::table::Guid;
+
+        let clean = repair_regression_gpt_bytes();
+        let last_lba = clean.len() / 512 - 1;
+        let backup_header = last_lba * 512;
+        let original_primary_sector = clean[512..1024].to_vec();
+        let mut half_written_header = original_primary_sector.clone();
+        half_written_header[16] ^= 0xFF;
+
+        let mut primary_crc = clean.clone();
+        primary_crc[512 + 16] ^= 0xFF;
+
+        let mut backup_crc = clean.clone();
+        backup_crc[backup_header + 16] ^= 0xFF;
+
+        let mut diverge = clean.clone();
+        diverge[1024 + 56] = b'Q';
+        let array_crc = diskedit_core::table::crc32(&diverge[1024..1024 + 16_384]);
+        diverge[512 + 88..512 + 92].copy_from_slice(&array_crc.to_le_bytes());
+        fix_regression_header_crc(&mut diverge, 512);
+
+        let sel1 = PartitionSelector::Number(1);
+        for (name, bytes) in [
+            ("primary header CRC", primary_crc),
+            ("backup header CRC", backup_crc),
+            ("copies diverge", diverge),
+        ] {
+            let platform = FakePlatform::with_target(bytes.clone())
+                .with_occupancy(Occupancy::Idle)
+                .with_content_occupancy(Occupancy::Idle);
+            let add_req = Request::new(
+                TargetSpec::new("memory", None),
+                Command::Add(AddRequest {
+                    size: 32 * 512,
+                    start: None,
+                    align: Alignment::Default,
+                    part_number: None,
+                    name: None,
+                    type_guid: Some(TypeSelector::Guid(
+                        Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").expect("type guid"),
+                    )),
+                    dry_run: true,
+                }),
+            )
+            .with_sector_size(Some(512))
+            .with_confirmation(true);
+            let snap = capture_edit(&platform, &add_req).expect("capture add");
+            assert!(
+                matches!(
+                    edit::add(&snap, &add_req),
+                    Decision::Refuse(Refusal::TableDamaged { .. })
+                ),
+                "{name}: add must refuse TableDamaged"
+            );
+
+            let set_req = Request::new(
+                TargetSpec::new("memory", Some(sel1)),
+                Command::Set(SetRequest {
+                    partition: sel1,
+                    key: SetKey::Name,
+                    value: "renamed".to_owned(),
+                    state: String::new(),
+                    random: false,
+                    type_guid: None,
+                }),
+            )
+            .with_sector_size(Some(512))
+            .with_confirmation(true);
+            let snap = capture_edit(&platform, &set_req).expect("capture set");
+            assert!(
+                matches!(
+                    edit::set(&snap, &set_req),
+                    Decision::Refuse(Refusal::TableDamaged { .. })
+                ),
+                "{name}: set name must refuse TableDamaged"
+            );
+
+            let layout_req = Request::new(
+                TargetSpec::new("memory", None),
+                Command::Layout { json: true },
+            )
+            .with_sector_size(Some(512));
+            let layout_snap = capture(&platform, &layout_req).expect("capture layout");
+            assert!(
+                matches!(
+                    layout::decide(&layout_snap, &layout_req),
+                    Decision::Report { .. }
+                ),
+                "{name}: read-only layout still reports readable GPT evidence"
+            );
+
+            let preimage = Frame {
+                seq: 1,
+                kind: FrameKind::Preimage,
+                completed: true,
+                irreversible: false,
+                intent: Vec::new(),
+                regions: vec![Preimage {
+                    offset: 512,
+                    len: original_primary_sector.len() as u64,
+                    digest: content_digest16(&original_primary_sector),
+                    data: original_primary_sector.clone(),
+                    after: half_written_header.clone(),
+                }],
+            };
+            let intent = Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: b"write-table".to_vec(),
+                regions: Vec::new(),
+            };
+            let identity = Fingerprint::strong([0x42; 32]);
+            let record_bytes = encode(
+                &RecordBody {
+                    target: identity,
+                    length_generation: length_generation(bytes.len() as u64),
+                    plan_digest: [0x19; 32],
+                },
+                &[intent, preimage],
+            )
+            .expect("record encodes");
+
+            let recover_snapshot = |occupancy: Occupancy,
+                                    parts: crate::app::observe::Probe<
+                Vec<crate::app::observe::PartitionUsageFacts>,
+            >| RecoverSnapshot {
+                target: crate::app::observe::TargetFacts {
+                    display: "memory".to_owned(),
+                    path: "memory".into(),
+                    bytes: bytes.len() as u64,
+                    kind: crate::platform::TargetKind::File,
+                    geometry: crate::app::observe::GeometryContext::fixed(
+                        512,
+                        crate::app::observe::SectorSource::ExplicitRequest,
+                    )
+                    .expect("512 sector"),
+                    identity: Some(identity),
+                    is_partition_node: Some(false),
+                },
+                record: RecordState {
+                    directory: Some("state/images/x".into()),
+                    directory_exists: true,
+                    file: Some("state/images/x/record".into()),
+                    bytes: Some(record_bytes.clone()),
+                    unavailable: None,
+                },
+                occupancy,
+                partition_usage: parts,
+                is_partition_node: false,
+            };
+            let undo_req = Request::new(TargetSpec::new("memory", None), Command::Undo)
+                .with_confirmation(true);
+            let replay_req = Request::new(TargetSpec::new("memory", None), Command::Replay)
+                .with_confirmation(true);
+
+            let idle = recover_snapshot(Occupancy::Idle, Probe::Known(Vec::new()));
+            let undo_decision = undo::decide(&idle, &undo_req);
+            assert!(
+                matches!(undo_decision, Decision::Execute { .. }),
+                "{name}: undo with authenticated record preimage must still execute: {undo_decision:?}"
+            );
+            let replay_decision = replay::decide(&idle, &replay_req);
+            assert!(
+                matches!(replay_decision, Decision::Execute { .. }),
+                "{name}: replay with authenticated record must still execute: {replay_decision:?}"
+            );
+
+            let unknown_usage = recover_snapshot(
+                Occupancy::Idle,
+                Probe::Unknown {
+                    why: "partition usage not readable".to_owned(),
+                },
+            );
+            assert!(
+                matches!(
+                    undo::decide(&unknown_usage, &undo_req),
+                    Decision::Refuse(Refusal::OccupancyUnknown { .. })
+                ),
+                "{name}: undo keeps the Unknown occupancy fail-closed gate"
+            );
+            assert!(matches!(
+                replay::decide(&unknown_usage, &replay_req),
+                Decision::Refuse(Refusal::OccupancyUnknown { .. })
+            ));
+            assert_eq!(
+                platform.target_bytes(),
+                bytes,
+                "{name}: decisions never write bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn pmbr_refuse_and_maintenance_are_decoupled_from_content_label_and_uuid() {
+        use crate::platform::testing::FakePlatform;
+
+        let base = real_ext_gpt_bytes();
+        let sel1 = PartitionSelector::Number(1);
+
+        for (case, pmbr_inconsistent) in [("PmbrRefuse", true), ("PmbrWrite", false)] {
+            let mut bytes = base.clone();
+            if pmbr_inconsistent {
+                bytes[446 + 12..446 + 16].copy_from_slice(&50_000u32.to_le_bytes());
+            } else {
+                bytes[510] = 0x00;
+            }
+            let platform = FakePlatform::with_target(bytes.clone())
+                .with_occupancy(crate::platform::Occupancy::Idle)
+                .with_content_occupancy(crate::platform::Occupancy::Idle);
+            for (key, value) in [
+                (SetKey::Label, "DATA".to_owned()),
+                (
+                    SetKey::Uuid,
+                    "4d4f4e4b-0000-4000-8000-000000000000".to_owned(),
+                ),
+            ] {
+                let req = edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key,
+                        value,
+                        state: String::new(),
+                        random: false,
+                        type_guid: None,
+                    }),
+                );
+                let snap = crate::app::observe::capture_edit(&platform, &req).expect("capture set");
+                let Some(TableFacts::Gpt { readiness, .. }) = &snap.facts else {
+                    panic!("{case}: expected GPT facts");
+                };
+                if pmbr_inconsistent {
+                    assert!(readiness.refusal_error().is_some());
+                    assert_eq!(
+                        snap.view.write_blocker(),
+                        None,
+                        "{case}: PmbrPlan::Refuse must not become a content write blocker"
+                    );
+                }
+                let Decision::Execute { plan, .. } = super::set(&snap, &req) else {
+                    panic!("{case} {key:?}: set label/uuid must execute without table repair");
+                };
+                assert_eq!(plan.steps().len(), 1, "{case} {key:?}");
+                assert!(
+                    matches!(plan.steps()[0].kind, StepKind::SetProperty { .. }),
+                    "{case} {key:?}: expected SetProperty step only: {:?}",
+                    plan.steps()
+                );
+            }
+
+            let flag_req = edit_request(
+                "memory",
+                sel1,
+                Command::Set(SetRequest {
+                    partition: sel1,
+                    key: SetKey::Flag,
+                    value: "boot".to_owned(),
+                    state: "off".to_owned(),
+                    random: false,
+                    type_guid: None,
+                }),
+            );
+            let snap =
+                crate::app::observe::capture_edit(&platform, &flag_req).expect("capture flag");
+            if pmbr_inconsistent {
+                let decision = super::set(&snap, &flag_req);
+                let Decision::Refuse(refusal @ Refusal::TableDamaged { .. }) = decision else {
+                    panic!("{case}: set flag must refuse on PmbrPlan::Refuse: {decision:?}");
+                };
+                assert_eq!(
+                    crate::app::report::exit::exit_of_refusal(&refusal),
+                    crate::app::report::exit::REFUSED
+                );
+            } else {
+                let segments = execute_table_segments(super::set(&snap, &flag_req));
+                assert!(
+                    segments.iter().any(|segment| segment.region.start() == 0),
+                    "{case}: real table write still merges pending PMBR maintenance: {segments:?}"
+                );
+            }
+            assert_eq!(
+                platform.target_bytes(),
+                bytes,
+                "{case}: decisions write nothing"
+            );
+        }
+    }
+
     #[test]
     fn mbr_hidden_already_set_with_a_pending_record_is_a_conflict() {
         let mut lba0 = vec![0u8; 512];
@@ -2501,5 +3273,451 @@ mod tests {
                     && entry.unique_partition_guid == next),
             "返回值不得与任何已定义条目重号"
         );
+    }
+
+    #[test]
+    fn set_gpt_label_and_uuid_fall_back_to_content_property_without_panic() {
+        use crate::platform::testing::FakePlatform;
+
+        let base = real_ext_gpt_bytes();
+        let sel1 = PartitionSelector::Number(1);
+        for (key, value) in [
+            (SetKey::Label, "DATA".to_owned()),
+            (
+                SetKey::Uuid,
+                "4d4f4e4b-0000-4000-8000-000000000000".to_owned(),
+            ),
+        ] {
+            let req = edit_request(
+                "memory",
+                sel1,
+                Command::Set(SetRequest {
+                    partition: sel1,
+                    key,
+                    value,
+                    state: String::new(),
+                    random: false,
+                    type_guid: None,
+                }),
+            );
+            let platform = FakePlatform::with_target(base.clone())
+                .with_occupancy(Occupancy::Idle)
+                .with_content_occupancy(Occupancy::Idle);
+            let snap = crate::app::observe::capture_edit(&platform, &req).expect("capture set");
+            let Some(TableFacts::Gpt {
+                header,
+                entries,
+                sector_size,
+                total_bytes,
+                ..
+            }) = &snap.facts
+            else {
+                panic!("expected GPT facts");
+            };
+            let table = diskedit_core::table::edit::GptTable {
+                header: header.clone(),
+                entries: entries.clone(),
+                sector_size: *sector_size,
+                total_bytes: *total_bytes,
+            };
+            let identity = snap.target.identity.expect("fake target identity");
+            let Command::Set(set) = req.command() else {
+                unreachable!();
+            };
+            let decision = super::set_gpt(&snap, set, identity, table.clone(), table, None);
+            assert!(
+                matches!(decision, Decision::Execute { .. }),
+                "{key:?}: direct set_gpt must fall back to content_property: {decision:?}"
+            );
+        }
+    }
+
+    fn pmbr_refuse_base_images() -> Vec<(&'static str, Vec<u8>)> {
+        use diskedit_core::policy::gpt::{PmbrError, PmbrPlan};
+
+        let base = real_ext_gpt_bytes();
+        let total_bytes = base.len() as u64;
+
+        let mut inconsistent = base.clone();
+        inconsistent[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16]
+            .copy_from_slice(&50_000u32.to_le_bytes());
+
+        let mut hybrid = base.clone();
+        hybrid[MBR_ENTRY_BASE + 16 + 4] = 0x83;
+        hybrid[MBR_ENTRY_BASE + 16 + 8..MBR_ENTRY_BASE + 16 + 12]
+            .copy_from_slice(&10_000u32.to_le_bytes());
+        hybrid[MBR_ENTRY_BASE + 16 + 12..MBR_ENTRY_BASE + 16 + 16]
+            .copy_from_slice(&100u32.to_le_bytes());
+        hybrid[MBR_ENTRY_BASE + 12..MBR_ENTRY_BASE + 16].copy_from_slice(&30u32.to_le_bytes());
+
+        let cases = [
+            (
+                "PmbrInconsistent",
+                inconsistent,
+                PmbrPlan::Refuse(PmbrError::Inconsistent),
+            ),
+            (
+                "PmbrNotNormalizable",
+                hybrid,
+                PmbrPlan::Refuse(PmbrError::NotNormalizable),
+            ),
+        ];
+        cases
+            .into_iter()
+            .map(|(name, bytes, expected)| {
+                assert_eq!(
+                    PmbrPlan::derive(&bytes[..512], total_bytes, 512),
+                    expected,
+                    "{name} must derive the expected PmbrPlan::Refuse"
+                );
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    fn with_odd_entry_stride(base: &[u8]) -> Vec<u8> {
+        let mut bytes = base.to_vec();
+        let last_lba = bytes.len() as u64 / 512 - 1;
+        let entry_size = 130u32;
+        let count = 128u32;
+        let array_len = count as usize * entry_size as usize;
+        let mut array = vec![0u8; array_len];
+        array[..128].copy_from_slice(&bytes[1024..1024 + 128]);
+        let array_crc = diskedit_core::table::crc32(&array);
+
+        for (header_at, array_lba) in [(512u64, 2u64), (last_lba * 512, last_lba - 33)] {
+            let at = header_at as usize;
+            bytes[at + 40..at + 48].copy_from_slice(&35u64.to_le_bytes());
+            bytes[at + 48..at + 56].copy_from_slice(&(last_lba - 34).to_le_bytes());
+            bytes[at + 72..at + 80].copy_from_slice(&array_lba.to_le_bytes());
+            bytes[at + 84..at + 88].copy_from_slice(&entry_size.to_le_bytes());
+            bytes[at + 88..at + 92].copy_from_slice(&array_crc.to_le_bytes());
+            repair_fixture_header_crc(&mut bytes, at);
+        }
+        let primary_start = (2 * 512) as usize;
+        bytes[primary_start..primary_start + array_len].copy_from_slice(&array);
+        let backup_start = ((last_lba - 33) * 512) as usize;
+        bytes[backup_start..backup_start + array_len].copy_from_slice(&array);
+        bytes
+    }
+
+    fn four_content_only_decisions(
+        platform: &crate::platform::testing::FakePlatform,
+        bytes_label: &str,
+    ) -> Vec<(&'static str, Decision)> {
+        use crate::app::observe::{FilesystemSnapshot, PartitionFacts, ResizeRequest, SizeSpec};
+        use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
+
+        let sel1 = PartitionSelector::Number(1);
+        let label_req = edit_request(
+            "memory",
+            sel1,
+            Command::Set(SetRequest {
+                partition: sel1,
+                key: SetKey::Label,
+                value: "DATA".to_owned(),
+                state: String::new(),
+                random: false,
+                type_guid: None,
+            }),
+        );
+        let uuid_req = edit_request(
+            "memory",
+            sel1,
+            Command::Set(SetRequest {
+                partition: sel1,
+                key: SetKey::Uuid,
+                value: "4d4f4e4b-0000-4000-8000-000000000000".to_owned(),
+                state: String::new(),
+                random: false,
+                type_guid: None,
+            }),
+        );
+        let label_snap = crate::app::observe::capture_edit(platform, &label_req)
+            .unwrap_or_else(|error| panic!("{bytes_label} capture label: {error:?}"));
+        let uuid_snap = crate::app::observe::capture_edit(platform, &uuid_req)
+            .unwrap_or_else(|error| panic!("{bytes_label} capture uuid: {error:?}"));
+        let part = label_snap.view.find(1).expect("partition 1 in view");
+        assert_eq!(
+            part.content,
+            ContentKind::Filesystem(FsKind::Ext),
+            "{bytes_label}: fixture must probe an ext filesystem"
+        );
+
+        let mkfs_kind = StepKind::MakeFilesystem {
+            partition: 1,
+            filesystem: MkfsKind::Ext4,
+            label: None,
+        };
+        let grow_kind = StepKind::GrowFilesystem {
+            partition: 1,
+            filesystem: FsKind::Ext,
+            bytes: part.bytes,
+        };
+        let mut tools = Vec::new();
+        for program in mkfs_kind
+            .required_programs()
+            .into_iter()
+            .chain(grow_kind.required_programs())
+        {
+            if !tools.iter().any(|(known, _)| *known == program) {
+                tools.push((program, true));
+            }
+        }
+        let fs_snapshot = FilesystemSnapshot {
+            target: label_snap.target.clone(),
+            view: label_snap.view.clone(),
+            record: label_snap.record.clone(),
+            occupancy: label_snap.occupancy.clone(),
+            prior: label_snap.prior.clone(),
+            is_partition_node: label_snap.is_partition_node,
+            selector: Some(sel1),
+            selected: Some(PartitionFacts {
+                number: part.number,
+                base_bytes: part.base_bytes,
+                bytes: part.bytes,
+                content: part.content,
+            }),
+            tools,
+            partition_usage: label_snap.partition_usage.clone(),
+            mount: None,
+            stamp: label_snap.stamp,
+            carrier: crate::app::observe::CarrierStatus::Absent,
+        };
+
+        let mkfs_req = edit_request(
+            "memory",
+            sel1,
+            Command::Mkfs {
+                partition: Some(sel1),
+                filesystem: MkfsKind::Ext4,
+                label: None,
+            },
+        );
+        let fs_only_req = edit_request(
+            "memory",
+            sel1,
+            Command::Resize(ResizeRequest {
+                partition: Some(sel1),
+                size: Some(SizeSpec::Grow),
+                end: None,
+                grow_to_end: false,
+                align: None,
+                allow_move: false,
+                chunk: None,
+                grow_lv: false,
+                lv: None,
+                no_fs: false,
+                fs_only: true,
+                dry_run: false,
+            }),
+        );
+
+        vec![
+            ("set label", super::set(&label_snap, &label_req)),
+            ("set uuid", super::set(&uuid_snap, &uuid_req)),
+            (
+                "mkfs",
+                crate::app::decide::command::mkfs::decide(&fs_snapshot, &mkfs_req),
+            ),
+            (
+                "resize --fs-only",
+                crate::app::decide::command::resize::decide_filesystem(&fs_snapshot, &fs_only_req),
+            ),
+        ]
+    }
+
+    #[test]
+    fn pmbr_refuse_never_masks_structural_damage_for_content_only_commands() {
+        use crate::platform::testing::FakePlatform;
+        use diskedit_core::table::gpt::HeaderIssue;
+
+        let sel1 = PartitionSelector::Number(1);
+        for (pmbr_name, base) in pmbr_refuse_base_images() {
+            // 正面对照：纯 PmbrPlan::Refuse 单独存在时，不写表内容操作仍 Execute。
+            let clean_platform = FakePlatform::with_target(base.clone())
+                .with_occupancy(Occupancy::Idle)
+                .with_content_occupancy(Occupancy::Idle);
+            let clean_edit = crate::app::observe::capture_edit(
+                &clean_platform,
+                &edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key: SetKey::Label,
+                        value: "DATA".to_owned(),
+                        state: String::new(),
+                        random: false,
+                        type_guid: None,
+                    }),
+                ),
+            )
+            .expect("capture clean PmbrRefuse");
+            assert_eq!(clean_edit.view.write_blocker(), None, "{pmbr_name}");
+            let TableView::Gpt(gpt_view) = &clean_edit.view else {
+                panic!("{pmbr_name}: expected GPT view");
+            };
+            assert_eq!(gpt_view.readiness.table_write_blocker(), None);
+            assert!(gpt_view.readiness.refusal_error().is_some());
+            for (command, decision) in four_content_only_decisions(&clean_platform, pmbr_name) {
+                assert!(
+                    matches!(decision, Decision::Execute { .. }),
+                    "pure {pmbr_name} must not block {command}: {decision:?}"
+                );
+            }
+
+            // 元数据分歧（LBA 区间相同，unadopted_entries=false）。
+            let mut diverge = base.clone();
+            diverge[1024 + 56] = b'Z';
+            let array_crc = diskedit_core::table::crc32(&diverge[1024..1024 + 16_384]);
+            diverge[512 + 88..512 + 92].copy_from_slice(&array_crc.to_le_bytes());
+            repair_fixture_header_crc(&mut diverge, 512);
+
+            // 主头 CRC 损坏、回退备份副本，主头不可解析不单独制造未采纳数组 Unknown。
+            let mut primary_unreadable = base.clone();
+            primary_unreadable[512 + 16] ^= 0xFF;
+
+            let odd_stride = with_odd_entry_stride(&base);
+
+            for (case_name, bytes, expected_issue) in [
+                ("CopiesDiverge", diverge, HeaderIssue::CopiesDiverge),
+                (
+                    "PrimaryUnreadable",
+                    primary_unreadable,
+                    HeaderIssue::PrimaryUnreadable,
+                ),
+                (
+                    "EntrySizeNotMultiple",
+                    odd_stride,
+                    HeaderIssue::EntrySizeNotMultiple { size: 130 },
+                ),
+            ] {
+                let label = format!("{pmbr_name}+{case_name}");
+                let platform = FakePlatform::with_target(bytes.clone())
+                    .with_occupancy(Occupancy::Idle)
+                    .with_content_occupancy(Occupancy::Idle);
+                let label_req = edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key: SetKey::Label,
+                        value: "DATA".to_owned(),
+                        state: String::new(),
+                        random: false,
+                        type_guid: None,
+                    }),
+                );
+                let edit_snap = crate::app::observe::capture_edit(&platform, &label_req)
+                    .unwrap_or_else(|error| panic!("{label} capture edit: {error:?}"));
+                let TableView::Gpt(gpt_view) = &edit_snap.view else {
+                    panic!("{label}: expected GPT view");
+                };
+                assert!(
+                    gpt_view.issues.contains(&expected_issue),
+                    "{label}: issues {:?}",
+                    gpt_view.issues
+                );
+                assert!(
+                    !gpt_view.unadopted_entries,
+                    "{label}: unadopted_entries must be false"
+                );
+                assert!(
+                    edit_snap.view.write_blocker().is_some(),
+                    "{label}: write_blocker must be Some despite {pmbr_name}"
+                );
+                if matches!(expected_issue, HeaderIssue::EntrySizeNotMultiple { .. }) {
+                    assert_eq!(gpt_view.issues, vec![expected_issue]);
+                    assert!(
+                        matches!(
+                            edit_snap.table_partitions,
+                            crate::app::observe::Probe::Unknown { .. }
+                        ),
+                        "{label}: 130-byte stride must keep table_partitions Unknown: {:?}",
+                        edit_snap.table_partitions
+                    );
+                }
+
+                for (command, decision) in four_content_only_decisions(&platform, &label) {
+                    let Decision::Refuse(refusal) = &decision else {
+                        panic!("{label}: {command} must refuse TableDamaged, got {decision:?}");
+                    };
+                    let Refusal::TableDamaged { why } = refusal else {
+                        panic!("{label}: {command} must refuse TableDamaged, got {refusal:?}");
+                    };
+                    assert_eq!(
+                        crate::app::report::exit::exit_of_refusal(refusal),
+                        crate::app::report::exit::REFUSED,
+                        "{label} {command}"
+                    );
+                    assert!(
+                        !why.to_ascii_lowercase().contains("protective mbr"),
+                        "{label}: {command} must report the structural reason, not PMBR refusal: {why}"
+                    );
+                }
+
+                let add_req = Request::new(
+                    TargetSpec::new("memory", None),
+                    Command::Add(crate::app::observe::AddRequest {
+                        size: 32 * 512,
+                        start: None,
+                        align: crate::app::observe::Alignment::None,
+                        part_number: None,
+                        name: None,
+                        type_guid: Some(TypeSelector::Guid(Guid([0x83; 16]))),
+                        dry_run: false,
+                    }),
+                )
+                .with_sector_size(Some(512))
+                .with_confirmation(true);
+                let add_snap =
+                    crate::app::observe::capture_edit(&platform, &add_req).expect("capture add");
+                let name_req = edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key: SetKey::Name,
+                        value: "newname".to_owned(),
+                        state: String::new(),
+                        random: false,
+                        type_guid: None,
+                    }),
+                );
+                let name_snap = crate::app::observe::capture_edit(&platform, &name_req)
+                    .expect("capture set name");
+                let flag_req = edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key: SetKey::Flag,
+                        value: "boot".to_owned(),
+                        state: "on".to_owned(),
+                        random: false,
+                        type_guid: None,
+                    }),
+                );
+                let flag_snap = crate::app::observe::capture_edit(&platform, &flag_req)
+                    .expect("capture set flag");
+
+                for (table_command, decision) in [
+                    ("add", super::add(&add_snap, &add_req)),
+                    ("set name", super::set(&name_snap, &name_req)),
+                    ("set flag", super::set(&flag_snap, &flag_req)),
+                ] {
+                    assert!(
+                        matches!(decision, Decision::Refuse(Refusal::TableDamaged { .. })),
+                        "{label}: table write {table_command} must refuse TableDamaged: {decision:?}"
+                    );
+                }
+                assert_eq!(
+                    platform.target_bytes(),
+                    bytes,
+                    "{label}: refused commands leave every target byte unchanged"
+                );
+            }
+        }
     }
 }

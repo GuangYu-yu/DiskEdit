@@ -41,8 +41,8 @@ pub fn list(snapshot: &RecordSnapshot, root: Option<PathBuf>) -> Decision {
                     }
                 },
             };
-            let foreign = match decode_for_display(bytes) {
-                Ok((prefix, _)) => match require_owned(&prefix.body, snapshot.target.identity) {
+            let foreign = match diskedit_core::record::decode(bytes) {
+                Ok(decoded) => match require_owned(&decoded.body, snapshot.target.identity) {
                     Ok(()) => None,
                     Err(Refusal::RecordForeign { why }) => Some(why),
                     Err(error) => return Decision::Refuse(error),
@@ -113,11 +113,11 @@ pub fn verify(snapshot: &RecordSnapshot, token: &str) -> Decision {
             token: token.to_owned(),
         });
     }
-    let (prefix, _) = match decode_for_display(bytes) {
+    let decoded = match diskedit_core::record::decode(bytes) {
         Ok(decoded) => decoded,
         Err(error) => return Decision::Refuse(decode_refusal(bytes, &error)),
     };
-    if let Err(refusal) = require_owned(&prefix.body, snapshot.target.identity) {
+    if let Err(refusal) = require_owned(&decoded.body, snapshot.target.identity) {
         return Decision::Refuse(refusal);
     }
     let Some(path) = record_path(snapshot) else {
@@ -212,8 +212,12 @@ fn record_path(snapshot: &RecordSnapshot) -> Option<PathBuf> {
     })
 }
 
-/// 呈现 `records show` 的现场：记录状态与占用来源。
+/// 呈现 `records show` 的现场：记录状态与聚合占用来源。
 pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
+    let occupancy = super::super::admission::usage::site_occupancy(
+        &snapshot.occupancy,
+        &snapshot.partition_usage,
+    );
     let Some(directory) = &snapshot.record.directory else {
         // 目标给不出记录目录的键：没有可检查的记录位置，读侧如实报告而不是拒绝。
         let report = RecordSiteReport {
@@ -225,7 +229,7 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
                     .clone()
                     .unwrap_or_else(|| "the target exposes no stable identity".to_owned()),
             },
-            occupancy: snapshot.occupancy.clone(),
+            occupancy: occupancy.clone(),
         };
         return report::decision(
             Report::Show(report),
@@ -239,17 +243,16 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
     }
     let record = match (&snapshot.record.bytes, &snapshot.record.unavailable) {
         (Some(bytes), _) => {
-            let (prefix, resumable) = match decode_for_display(bytes) {
+            let decoded = match diskedit_core::record::decode(bytes) {
                 Ok(decoded) => decoded,
                 Err(error) => return Decision::Refuse(decode_refusal(bytes, &error)),
             };
-            if let Err(refusal) = require_owned(&prefix.body, snapshot.target.identity) {
+            if let Err(refusal) = require_owned(&decoded.body, snapshot.target.identity) {
                 return Decision::Refuse(refusal);
             }
             RecordVerdict::Present {
                 bytes: bytes.len() as u64,
-                decoded: decode_summary(&prefix.body, resumable),
-                resumable,
+                decoded: decode_summary(&decoded.body),
             }
         }
         (None, Some(why)) => {
@@ -268,7 +271,7 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
     let report = RecordSiteReport {
         evidence: snapshot.record.file.clone(),
         record,
-        occupancy: snapshot.occupancy.clone(),
+        occupancy,
     };
     report::decision(
         Report::Show(report),
@@ -305,39 +308,12 @@ fn require_owned(
     }
 }
 
-fn decode_summary(body: &diskedit_core::record::RecordBody, resumable: bool) -> String {
-    let digest = format!("request digest {}", hex(&body.plan_digest));
-    if resumable {
-        format!(
-            "{digest}; the appended tail is torn, and this record resumes from its last \
-             complete frame"
-        )
-    } else {
-        digest
-    }
+fn decode_summary(body: &diskedit_core::record::RecordBody) -> String {
+    format!("request digest {}", hex(&body.plan_digest))
 }
 
-/// 展示层的解码：完整记录、可续跑的残尾，或损坏。
-///
-/// 残尾能否续跑不由展示层另立判据：恢复器（`record::recover`）与判定层
-/// （`observe::new::prior_from_decoded`）都用 `record::torn_tail_is_resumable`
-/// 判同一件事，这里沿用同一判据，避免同一份残尾在两个层里得出相反结论。
-fn decode_for_display(
-    bytes: &[u8],
-) -> Result<(diskedit_core::record::DecodedPrefix, bool), diskedit_core::record::RecordError> {
-    use diskedit_core::record::{RecordError, decode_prefix, torn_tail_is_resumable};
-    let decoded = decode_prefix(bytes)?;
-    if decoded.trailing == 0 {
-        return Ok((decoded, false));
-    }
-    if torn_tail_is_resumable(&decoded.frames) && decoded.tail_is_single_truncated_frame {
-        return Ok((decoded, true));
-    }
-    Err(RecordError::IncompleteTail)
-}
-
-/// `verify`/`show` 与列表使用同一分类：完整非 DREC magic 是外来格式，只有
-/// DREC 记录的结构损坏才是 `RecordDamaged`。
+/// `verify`/`show` 与列表使用同一分类：完整非当前 magic 是外来格式，只有
+/// 当前格式标识记录的结构损坏才是 `RecordDamaged`。
 fn decode_refusal(bytes: &[u8], error: &diskedit_core::record::RecordError) -> Refusal {
     let why = damage(error);
     if has_foreign_magic(bytes) {
@@ -347,13 +323,13 @@ fn decode_refusal(bytes: &[u8], error: &diskedit_core::record::RecordError) -> R
     }
 }
 
-/// 生成解码失败的具体人工处理说明；非 DREC 的外来格式由调用方另归 `RecordForeign`。
+/// 生成解码失败的具体人工处理说明；非当前格式的外来记录由调用方另归 `RecordForeign`。
 fn damage(error: &diskedit_core::record::RecordError) -> String {
     use diskedit_core::record::RecordError;
     match error {
         RecordError::ForeignFormat { .. } => {
-            "format: the record magic is not recognized as DREC, so the record is foreign and \
-             was not decoded — keep it for manual inspection, or use `diskedit release` to \
+            "format: the record magic is not the current record format, so the record is foreign \
+             and was not decoded — keep it for manual inspection, or use `diskedit release` to \
              archive it as `record.<N>.abandoned`; no write may adopt or overwrite it"
                 .to_owned()
         }
@@ -362,15 +338,14 @@ fn damage(error: &diskedit_core::record::RecordError) -> String {
              inspection"
                 .to_owned()
         }
-        RecordError::IncompletePrefix => {
-            "structure: the record is shorter than its declared payload prefix — keep the file \
-             for manual inspection"
+        RecordError::PayloadLengthMismatch { .. } => {
+            "structure: the record's byte length does not match its declared payload length — keep \
+             the file for manual inspection"
+                .to_owned()
         }
-        .to_owned(),
-        RecordError::IncompleteTail => {
-            "structure: the record has trailing bytes that are not covered by the payload CRC, and \
-             this record cannot resume from its last complete frame — keep the file for manual \
-             inspection"
+        RecordError::IncompleteFrame => {
+            "structure: the record's payload ends with an incomplete frame — keep the file for \
+             manual inspection"
                 .to_owned()
         }
         RecordError::HeaderCrcMismatch
@@ -418,9 +393,9 @@ pub fn record_id(bytes: &[u8]) -> String {
 }
 
 fn entry(path: &Path, bytes: &[u8], foreign: Option<String>) -> RecordEntry {
-    let (state, decoded) = match decode_for_display(bytes) {
-        Ok((prefix, resumable)) => {
-            let summary = decode_summary(&prefix.body, resumable);
+    let (state, decoded) = match diskedit_core::record::decode(bytes) {
+        Ok(decoded) => {
+            let summary = decode_summary(&decoded.body);
             match foreign {
                 Some(why) => (RecordEntryState::Foreign, format!("{summary}; {why}")),
                 None => (RecordEntryState::Valid, summary),
@@ -440,8 +415,8 @@ fn entry(path: &Path, bytes: &[u8], foreign: Option<String>) -> RecordEntry {
                     | RecordError::HeaderCrcMismatch
                     | RecordError::PayloadCrcMismatch
                     | RecordError::BodyCrcMismatch
-                    | RecordError::IncompletePrefix
-                    | RecordError::IncompleteTail
+                    | RecordError::PayloadLengthMismatch { .. }
+                    | RecordError::IncompleteFrame
                     | RecordError::FrameCrcMismatch { .. }
                     | RecordError::RegionDigestMismatch
                     | RecordError::PayloadTooLarge(_)
@@ -505,11 +480,11 @@ mod tests {
 
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::record::{
-        Disposition, Frame, FrameKind, RecordBody, RecordError, RecoveryExpectation,
-        RelocationSpec, encode, encode_frame, length_generation, recover,
+        Disposition, Frame, FrameKind, RecordBody, RecoveryExpectation, RelocationSpec, encode,
+        encode_frame, length_generation, recover,
     };
 
-    use super::{RecordEntryState, ScannedRecord, decode_for_display, record_id, scan_with};
+    use super::{RecordEntryState, ScannedRecord, record_id, scan_with};
     use crate::app::decide::{Decision, Report};
     use crate::app::observe::records::has_foreign_magic;
     use crate::app::report::{json, text};
@@ -568,8 +543,7 @@ mod tests {
         }
     }
 
-    /// 一份记录前缀；残尾由调用方追加。
-    fn prefix(frames: &[Frame]) -> Vec<u8> {
+    fn complete_record(frames: &[Frame]) -> Vec<u8> {
         let body = RecordBody {
             target: TARGET,
             length_generation: length_generation(TOTAL_BYTES),
@@ -578,57 +552,34 @@ mod tests {
         encode(&body, frames).expect("编码应成立")
     }
 
-    /// 旧追加格式中写到一半的帧：与长度字段损坏在字节上不可区分。
-    fn torn_tail() -> Vec<u8> {
-        let mut bytes = encode_frame(&progress(9)).expect("编码应成立");
-        bytes.truncate(bytes.len() - 1);
-        bytes
-    }
-
     fn recover_of(bytes: &[u8]) -> Disposition {
         recover(bytes, RecoveryExpectation::new(TARGET, TOTAL_BYTES))
     }
 
     #[test]
-    fn a_resumable_relocation_tail_is_rerun_not_manual() {
-        // `records show` 的展示分支：可续跑搬移残尾提示"重跑原命令"，恢复层同样
-        // 从最后一个完整帧续跑。
-        let mut bytes = prefix(&[relocation_intent(), progress(1)]);
-        bytes.extend_from_slice(&torn_tail());
-        let (decoded, resumable) = decode_for_display(&bytes).expect("可续跑残尾应可展示");
-        assert!(resumable, "可续跑搬移残尾必须提示重跑");
-        assert_eq!(decoded.frames.len(), 2, "只看到最后一个完整帧");
-        assert!(
-            matches!(recover_of(&bytes), Disposition::Resume { .. }),
-            "展示层与恢复层必须同判"
-        );
-    }
-
-    #[test]
-    fn a_tail_after_a_terminal_frame_is_manual_in_both_layers() {
-        // 终态帧 + 残尾：残尾可能掩盖一个已提交事务，展示层不得提示"重跑原命令"。
-        let mut bytes = prefix(&[relocation_intent(), committed(1)]);
-        bytes.extend_from_slice(&torn_tail());
-        assert!(
-            matches!(decode_for_display(&bytes), Err(RecordError::IncompleteTail)),
-            "终态帧之后的残尾必须交人工"
-        );
-        assert!(
-            matches!(recover_of(&bytes), Disposition::Manual { .. }),
-            "恢复层同样交人工"
-        );
-    }
-
-    #[test]
-    fn a_tail_on_a_record_that_is_not_a_resumable_relocation_is_manual() {
-        // 非搬移记录的重做不幂等：残尾在两层都必须转人工。
-        let mut bytes = prefix(&[intent(b"step".to_vec()), progress(1)]);
-        bytes.extend_from_slice(&torn_tail());
-        assert!(matches!(
-            decode_for_display(&bytes),
-            Err(RecordError::IncompleteTail)
-        ));
-        assert!(matches!(recover_of(&bytes), Disposition::Manual { .. }));
+    fn undeclared_trailing_bytes_fail_both_display_and_recovery_for_every_record_kind() {
+        let partial_tail = {
+            let mut bytes = encode_frame(&progress(9)).expect("编码应成立");
+            bytes.truncate(bytes.len() - 1);
+            bytes
+        };
+        let complete_extra = encode_frame(&progress(9)).expect("编码应成立");
+        let cases: Vec<Vec<Frame>> = vec![
+            vec![relocation_intent(), progress(1)],
+            vec![relocation_intent(), committed(1)],
+            vec![intent(b"step".to_vec()), progress(1)],
+        ];
+        for frames in cases {
+            for extra in [&partial_tail, &complete_extra] {
+                let mut bytes = complete_record(&frames);
+                bytes.extend_from_slice(extra);
+                assert!(diskedit_core::record::decode(&bytes).is_err());
+                assert!(
+                    matches!(recover_of(&bytes), Disposition::Manual { .. }),
+                    "声明长度外字节在恢复层同样交人工"
+                );
+            }
+        }
     }
 
     fn scanned_report(
@@ -648,10 +599,12 @@ mod tests {
 
     #[test]
     fn damaged_and_unreadable_entries_stay_visible_and_incomplete_reads_mark_the_report() {
+        let mut damaged_bytes = diskedit_core::record::MAGIC.to_vec();
+        damaged_bytes.extend_from_slice(b" damaged payload");
         let records = [
             ScannedRecord::Contents {
                 path: PathBuf::from("/state/a/record"),
-                bytes: b"DREC damaged payload".to_vec(),
+                bytes: damaged_bytes,
             },
             ScannedRecord::Unreadable {
                 path: PathBuf::from("/state/b/record"),
@@ -706,12 +659,14 @@ mod tests {
     }
 
     #[test]
-    fn non_drec_is_foreign_for_verify_and_show_too() {
+    fn a_non_current_magic_is_foreign_for_verify_and_show_too() {
         for len in [4, 8, 16, 200] {
             let bytes = vec![b'Z'; len];
             assert!(has_foreign_magic(&bytes), "{len}-byte foreign prefix");
         }
         assert!(!has_foreign_magic(b"DREC"));
+        assert!(has_foreign_magic(b"XREC"));
+        assert!(!has_foreign_magic(&diskedit_core::record::MAGIC));
         assert!(!has_foreign_magic(b"Z"));
         let bytes = b"ZZZZ\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
         let id = record_id(&bytes);
@@ -745,6 +700,7 @@ mod tests {
             target: snapshot.target,
             record: snapshot.record,
             occupancy: crate::platform::Occupancy::Idle,
+            partition_usage: crate::app::observe::Probe::Known(Vec::new()),
         };
         assert!(matches!(
             super::show(&site),

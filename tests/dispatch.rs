@@ -108,8 +108,8 @@ impl diskedit::platform::ToolRunner for ReadOnlyHost {
         _program: Program,
         _args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        Err(unwired())
+    ) -> diskedit::platform::Launched<ToolRun> {
+        diskedit::platform::Launched::Unstarted(unwired())
     }
 
     fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
@@ -239,7 +239,7 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &diskedit::platform::MountFacts,
+        _facts: &diskedit::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> diskedit::platform::PlatformResult<()> {
         Ok(())
@@ -290,8 +290,13 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
         Err(unwired())
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(unwired())
+    fn bind_loop(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _len: u64,
+    ) -> diskedit::platform::Launched<diskedit::platform::LoopBindOutcome> {
+        diskedit::platform::Launched::Unstarted(unwired())
     }
 
     fn verify_loop_binding(

@@ -15,8 +15,8 @@ use diskedit_core::fs::Program;
 use sha2::{Digest, Sha256};
 
 use crate::platform::{
-    DeviceMatch, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult, PlatformRole,
-    RecordEntry, StateLock, TargetHandle, TargetKind, ToolRun, ToolRunner,
+    DeviceMatch, Launched, LoopBinding, Occupancy, Platform, PlatformError, PlatformResult,
+    PlatformRole, RecordEntry, StateLock, TargetHandle, TargetKind, ToolRun, ToolRunner,
 };
 
 mod identity;
@@ -89,8 +89,8 @@ impl crate::platform::ToolRunner for WindowsPlatform {
         _program: Program,
         _args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        Err(PlatformError::not_supported(
+    ) -> Launched<ToolRun> {
+        Launched::Unstarted(PlatformError::not_supported(
             "this host does not run external filesystem tools",
         ))
     }
@@ -254,7 +254,7 @@ impl crate::platform::MountControl for WindowsPlatform {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &crate::platform::MountFacts,
+        _facts: &crate::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> crate::platform::PlatformResult<()> {
         Err(PlatformError::not_supported(
@@ -311,8 +311,13 @@ impl crate::platform::MountControl for WindowsPlatform {
         ))
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported(
+    fn bind_loop(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _len: u64,
+    ) -> Launched<crate::platform::LoopBindOutcome> {
+        Launched::Unstarted(PlatformError::not_supported(
             "this host has no loop devices",
         ))
     }

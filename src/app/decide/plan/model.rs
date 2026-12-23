@@ -1362,8 +1362,7 @@ mod tests {
                 start_bytes: region.start(),
                 old_bytes: 0,
                 new_bytes: region.len(),
-                grow_lv: false,
-                lv: None,
+                lv_target: None,
             },
             vec![region],
         )
@@ -1390,8 +1389,7 @@ mod tests {
                 start_bytes: region.start(),
                 old_bytes: 0,
                 new_bytes: region.len(),
-                grow_lv: false,
-                lv: None,
+                lv_target: None,
             },
             vec![region],
         );
@@ -1755,8 +1753,7 @@ mod tests {
                     start_bytes: region.start(),
                     old_bytes: 512,
                     new_bytes: region.len(),
-                    grow_lv: false,
-                    lv: None,
+                    lv_target: None,
                 },
                 vec![region],
             )

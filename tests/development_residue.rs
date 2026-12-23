@@ -99,6 +99,26 @@ fn short_letter_numbers(line: &str) -> Vec<String> {
     found
 }
 
+fn k_suffix_tokens(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut found = Vec::new();
+    for (index, _) in line.match_indices('_') {
+        if !matches!(bytes.get(index + 1), Some(b'k' | b'K')) {
+            continue;
+        }
+        let digits = index + 2;
+        let mut end = digits;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let count = end - digits;
+        if (1..=2).contains(&count) && (end == bytes.len() || !is_word_byte(bytes[end])) {
+            found.push(line[index..end].to_owned());
+        }
+    }
+    found
+}
+
 fn round_tokens(line: &str) -> Vec<String> {
     let bytes = line.as_bytes();
     let mut found = Vec::new();
@@ -124,6 +144,7 @@ fn banned_tokens(line: &str) -> Vec<String> {
     found.extend(prefixed_numbers(line, REVIEW_PREFIX));
     found.extend(round_tokens(line));
     found.extend(short_letter_numbers(line));
+    found.extend(k_suffix_tokens(line));
     found.extend(
         PROCESS_WORDS
             .iter()
@@ -153,6 +174,7 @@ fn round_findings(source: &str) -> Vec<(usize, String)> {
         .flat_map(|(index, line)| {
             round_tokens(line)
                 .into_iter()
+                .chain(k_suffix_tokens(line))
                 .map(move |token| (index + 1, token))
         })
         .collect()
@@ -354,12 +376,37 @@ fn the_judgement_rejects_each_development_form() {
     for word in PROCESS_WORDS {
         assert_eq!(banned_tokens(word), vec![(*word).to_owned()]);
     }
+    let k1 = concat!("_k", "1");
+    assert_eq!(
+        banned_tokens(&format!("fn f{k1}() {{}}")),
+        vec![k1.to_owned()]
+    );
+    let k2_fn = format!("fn f{}() {{}}", concat!("_k", "2"));
+    assert_eq!(round_findings(&k2_fn).len(), 1);
+    assert!(k_suffix_tokens(concat!("_k", "123")).is_empty());
+    assert!(k_suffix_tokens(concat!("_k", "8s")).is_empty());
+    assert!(k_suffix_tokens(concat!("_K", "8s")).is_empty());
+    let upper_label = concat!("_K", "1");
+    assert_eq!(
+        k_suffix_tokens(upper_label),
+        vec![upper_label.to_owned()],
+        "大写 K 词尾编号同样须识别"
+    );
+    assert_eq!(
+        banned_tokens(&format!("fn f{upper_label}() {{}}")),
+        vec![upper_label.to_owned()]
+    );
+    assert_eq!(
+        round_findings(&format!("fn f{upper_label}() {{}}")).len(),
+        1
+    );
 }
 
 #[test]
 fn current_behavior_and_registered_identifiers_pass() {
-    let ordinary = "// 写盘之前复核；不再使用的分支改为拒绝；旧几何描述盘上状态。";
+    let ordinary = "// 写盘之前复核；未使用的分支改为拒绝；几何描述盘上状态。";
     assert!(banned_tokens(ordinary).is_empty());
+    assert!(k_suffix_tokens("fn walk_items() {} fn key_1() {} fn work_k() {}").is_empty());
     let residual = format!("D-{}", concat!("B", "24"));
     assert!(banned_tokens(&format!("// accepted-residual: {residual} — 保留边界")).is_empty());
     assert!(banned_tokens("// report-contract: RC-ROLLBACK-SUCCESS").is_empty());

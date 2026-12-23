@@ -13,13 +13,13 @@ use diskedit_core::fs::{
 
 use crate::app::lvm::{self, LvSelection, LvmError};
 use crate::platform::{
-    HostEnvironment, LoopBinding, MountControl, MountFacts, Occupancy, OccupancyProbe,
-    PartitionMount, RecordStore, TargetIo, TargetKind, ToolRunner,
+    HostEnvironment, Launched, LoopBindOutcome, LoopBinding, MountControl, MountFacts, Occupancy,
+    OccupancyProbe, PartitionMount, RecordStore, TargetIo, TargetKind, ToolRunner,
 };
 
 use super::content;
 use super::edit::{self, TableFacts};
-use super::new::{PriorState, prior_state, stamp_of};
+use super::new::{PriorState, prior_state};
 use super::records::RecordState;
 use super::snapshot::{
     CaptureError, PartitionUsageFacts, Probe, TargetFacts, capture_affected_partition,
@@ -151,30 +151,19 @@ pub fn capture_resize<
     }
     let target = open_target(platform, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
-    let observed = table::observe(handle.as_ref(), &target.geometry)?;
-    let target = TargetFacts {
-        geometry: observed.geometry,
-        ..target
-    };
-    let view = observed.view;
+    let table::ObservedTable {
+        view,
+        geometry,
+        gpt,
+        ..
+    } = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts { geometry, ..target };
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
     let is_partition_node = opened_partition_node(&target)?;
     let sector_size = target.sector_size();
-    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
-    let facts = match &view {
-        TableView::Gpt(_) => Some(edit::capture_gpt_view(
-            handle.as_ref(),
-            target.bytes,
-            sector_size,
-        )?),
-        TableView::Mbr(_) => Some(edit::capture_mbr(
-            handle.as_ref(),
-            target.bytes,
-            sector_size,
-        )?),
-        TableView::Damaged { .. } | TableView::None => None,
-    };
+    let (stamp, facts) =
+        edit::table_facts_and_stamp(handle.as_ref(), target.bytes, sector_size, &view, gpt)?;
     let whole_content = match &view {
         TableView::None => Some(crate::platform::probe::identify(
             handle.as_ref(),
@@ -270,7 +259,7 @@ pub fn capture_resize<
             resize.grow_lv,
             resize.lv.as_deref(),
             &tools,
-        )),
+        )?),
         _ => None,
     };
     // 选中 LV 的写后尺寸探针按现场识别出的文件系统族登记，只补实际需要的那一个。
@@ -366,13 +355,8 @@ fn capture_mounted<
     path: &std::path::Path,
 ) -> Result<ResizeSnapshot, CaptureError> {
     let facts = platform.mount_facts(path)?;
-    let (disk, device, number) = match &facts {
-        MountFacts::Mounted {
-            disk,
-            device,
-            partition,
-            ..
-        } => (disk.clone(), device.clone(), *partition),
+    let mounted = match &facts {
+        MountFacts::Mounted(mounted) => mounted,
         MountFacts::NotMounted => {
             return Err(CaptureError::Unreadable {
                 why: format!("{} is not a mount point", path.display()),
@@ -397,38 +381,30 @@ fn capture_mounted<
             });
         }
     };
+    let disk = mounted.disk().to_path_buf();
+    let device = mounted.device().to_path_buf();
+    let number = mounted.partition();
     let target = super::filesystem::open_disk(platform, &disk, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
     if handle.kind() == TargetKind::BlockDevice {
         platform
-            .verify_online_mount_device(&facts, handle.block_device_number())
+            .verify_online_mount_device(mounted, handle.block_device_number())
             .map_err(|error| CaptureError::Unreadable {
                 why: error.to_string(),
             })?;
     }
-    let observed = table::observe(handle.as_ref(), &target.geometry)?;
-    let target = TargetFacts {
-        geometry: observed.geometry,
-        ..target
-    };
-    let view = observed.view;
+    let table::ObservedTable {
+        view,
+        geometry,
+        gpt,
+        ..
+    } = table::observe(handle.as_ref(), &target.geometry)?;
+    let target = TargetFacts { geometry, ..target };
     let record = record_state(platform, &target)?;
     let prior = prior_state(&record);
     let sector_size = target.sector_size();
-    let stamp = stamp_of(handle.as_ref(), target.bytes, sector_size, &view)?;
-    let table_facts = match &view {
-        TableView::Gpt(_) => Some(edit::capture_gpt_view(
-            handle.as_ref(),
-            target.bytes,
-            sector_size,
-        )?),
-        TableView::Mbr(_) => Some(edit::capture_mbr(
-            handle.as_ref(),
-            target.bytes,
-            sector_size,
-        )?),
-        TableView::Damaged { .. } | TableView::None => None,
-    };
+    let (stamp, table_facts) =
+        edit::table_facts_and_stamp(handle.as_ref(), target.bytes, sector_size, &view, gpt)?;
     let selector = PartitionSelector::Number(number);
     let selected = view.find(number).cloned();
     let tools: Vec<(Program, bool)> = selected
@@ -527,7 +503,7 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
     grow_lv: bool,
     want_lv: Option<&str>,
     tools: &[(Program, bool)],
-) -> LvmFacts {
+) -> Result<LvmFacts, CaptureError> {
     let available = |program: Program| tools.iter().any(|(known, ok)| *known == program && *ok);
     if let Some(program) =
         catalog::lvm_observation_programs(grow_lv, target.kind == TargetKind::File)
@@ -539,22 +515,44 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
             "LVM tooling missing: {} not found in PATH (install lvm2)",
             platform.tool_name(program)
         ));
-        return LvmFacts {
+        return Ok(LvmFacts {
             selection: grow_lv.then(|| Err(error.clone())),
             allocated_end: Err(error.clone()),
             current: Some(Err(error)),
-        };
+        });
     }
     let start = partition.first_lba.saturating_mul(target.sector_size());
     let bytes = partition.bytes;
+    let mut binding_guard = None;
     let device = match target.kind {
         TargetKind::BlockDevice => platform
             .partition_device(&target.path, partition.number)
             .map_err(|error| LvmError::Failed(error.to_string())),
-        TargetKind::File => platform
-            .bind_loop(&target.path, start, bytes)
-            .map(|binding| binding.device().to_path_buf())
-            .map_err(|error| LvmError::Failed(error.to_string())),
+        TargetKind::File => match platform.bind_loop(&target.path, start, bytes) {
+            Launched::Unstarted(error) | Launched::Started(LoopBindOutcome::Failed(error)) => {
+                Err(LvmError::Failed(error.to_string()))
+            }
+            Launched::Started(LoopBindOutcome::Bound(binding)) => {
+                let path = binding.device().to_path_buf();
+                binding_guard = Some(binding);
+                Ok(path)
+            }
+            Launched::Started(LoopBindOutcome::Indeterminate(reason, detail)) => {
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                };
+                return Err(CaptureError::Unreadable {
+                    why: format!(
+                        "the loop binding outcome for {} is unknown ({reason}); a loop mapping \
+                         may remain attached — inspect and detach any leftover loop mapping \
+                         before retrying{suffix}",
+                        target.path.display()
+                    ),
+                });
+            }
+        },
         TargetKind::Other => Err(LvmError::Failed(
             "the target is neither an image nor a block device".to_owned(),
         )),
@@ -562,20 +560,20 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
     let device = match device {
         Ok(path) => path,
         Err(error) => {
-            return LvmFacts {
+            return Ok(LvmFacts {
                 selection: grow_lv.then(|| Err(error.clone())),
                 allocated_end: Err(error.clone()),
                 current: Some(Err(error)),
-            };
+            });
         }
     };
     let Some(device) = device.to_str() else {
         let error = LvmError::Failed("the partition device path is not valid UTF-8".to_owned());
-        return LvmFacts {
+        return Ok(LvmFacts {
             selection: grow_lv.then(|| Err(error.clone())),
             allocated_end: Err(error.clone()),
             current: Some(Err(error)),
-        };
+        });
     };
     let report = lvm::pv_size_report(platform, device);
     let allocated_end = match &report {
@@ -587,11 +585,13 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
         pv_size: report.pv_size,
         pv_pe_count: report.pv_pe_count,
     }));
-    LvmFacts {
-        selection: grow_lv.then(|| lvm::select_lv(platform, device, want_lv)),
+    let selection = grow_lv.then(|| lvm::select_lv(platform, device, want_lv));
+    drop(binding_guard);
+    Ok(LvmFacts {
+        selection,
         allocated_end,
         current,
-    }
+    })
 }
 
 /// 收缩前的最小尺寸探针：只对"离线 + 未 `--no-fs` + 可收缩族 + 收缩请求"采集。
@@ -678,9 +678,24 @@ fn probe_device<P: MountControl + ?Sized>(
             None,
         ),
         TargetKind::File => {
-            let binding = platform
-                .bind_loop(&target.path, start, bytes)
-                .map_err(|error| error.to_string())?;
+            let binding = match platform.bind_loop(&target.path, start, bytes) {
+                Launched::Unstarted(error) | Launched::Started(LoopBindOutcome::Failed(error)) => {
+                    return Err(error.to_string());
+                }
+                Launched::Started(LoopBindOutcome::Bound(binding)) => binding,
+                Launched::Started(LoopBindOutcome::Indeterminate(reason, detail)) => {
+                    let suffix = if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    };
+                    return Err(format!(
+                        "the loop binding outcome for {} is unknown ({reason}); a loop mapping \
+                         may remain attached and must be checked and detached before retrying{suffix}",
+                        target.path.display()
+                    ));
+                }
+            };
             (binding.device().to_path_buf(), Some(binding))
         }
         TargetKind::Other => {
@@ -710,13 +725,14 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     let device = probe_device(platform, target, partition)?;
     let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
         .map_err(|error| error.to_string())?;
-    let run = platform
-        .run(
-            *resize,
-            &["-P".to_owned(), target_operand.clone()],
-            crate::platform::TOOL_DEADLINE,
-        )
-        .map_err(|error| error.to_string())?;
+    let run = match platform.run(
+        *resize,
+        &["-P".to_owned(), target_operand.clone()],
+        crate::platform::TOOL_DEADLINE,
+    ) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(error.to_string()),
+    };
     if !run.succeeded() {
         return Err(format!(
             "the minimum-size probe (-P) {}: {}",
@@ -735,13 +751,14 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     if blocks == 0 {
         return Err("the minimum-size probe (-P) reported zero minimum blocks".to_owned());
     }
-    let run = platform
-        .run(
-            *dumpe,
-            &["-h".to_owned(), target_operand],
-            crate::platform::TOOL_DEADLINE,
-        )
-        .map_err(|error| error.to_string())?;
+    let run = match platform.run(
+        *dumpe,
+        &["-h".to_owned(), target_operand],
+        crate::platform::TOOL_DEADLINE,
+    ) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(error.to_string()),
+    };
     if !run.succeeded() {
         return Err(format!(
             "the superblock probe (-h) {}: {}",
@@ -774,13 +791,14 @@ fn probe_ntfs_min_bytes<P: ToolRunner + MountControl + ?Sized>(
     let device = probe_device(platform, target, partition)?;
     let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
         .map_err(|error| error.to_string())?;
-    let run = platform
-        .run(
-            *tool,
-            &["--info".to_owned(), "--force".to_owned(), target_operand],
-            crate::platform::TOOL_DEADLINE,
-        )
-        .map_err(|error| error.to_string())?;
+    let run = match platform.run(
+        *tool,
+        &["--info".to_owned(), "--force".to_owned(), target_operand],
+        crate::platform::TOOL_DEADLINE,
+    ) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(error.to_string()),
+    };
     if !run.succeeded() {
         return Err(format!(
             "the ntfs minimum-size probe (--info) {}: {}",
@@ -1008,9 +1026,10 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
         .map(|flag| (*flag).to_owned())
         .collect::<Vec<_>>();
     args.push(probe_path);
-    let run = platform
-        .run(program, &args, crate::platform::TOOL_DEADLINE)
-        .map_err(|error| error.to_string())?;
+    let run = match platform.run(program, &args, crate::platform::TOOL_DEADLINE) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(error.to_string()),
+    };
     if !run.succeeded() {
         return Err(format!(
             "{} {}: {}",

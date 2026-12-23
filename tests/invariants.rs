@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use diskedit_core::evidence::Evidence;
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::{ContentKind, FsKind, profile};
 use diskedit_core::record::{
@@ -120,18 +119,6 @@ fn non_filesystem_complement_matches_all_bidirectionally() {
         "非文件系统补集漏了类别（新增非文件系统类别必须补进 NON_FILESYSTEM）：{missing:?}"
     );
     assert!(stale.is_empty(), "固定补集列出了 ALL 之外的类别：{stale:?}");
-}
-
-#[test]
-fn unknown_format_is_not_the_same_as_absence() {
-    let unknown: Evidence<()> = Evidence::UnknownFormat {
-        why: "content matches no known signature".to_owned(),
-    };
-    assert!(!unknown.is_absent());
-    assert!(unknown.is_unknown_format());
-    let absent: Evidence<()> = Evidence::Absent;
-    assert!(absent.is_absent());
-    assert!(!absent.is_unknown_format());
 }
 
 /// 占用三态到"放行/拒绝"的判据只允许有一个来源。

@@ -5,8 +5,9 @@
 
 use std::path::Path;
 
-use super::undo::{prepare, recovery_failure, remove_record_if_matches};
-use super::{ExecError, Outcome};
+use super::attempt::{ExecutionAttempt, RecoveryCompletion};
+use super::undo::{prepare, remove_record_if_matches};
+use super::{ExecError, Outcome, SettledRecovery};
 use crate::app::decide::ConfirmedPlan;
 use crate::app::observe::RecoverMode;
 use crate::platform::{Platform, PlatformError};
@@ -16,9 +17,11 @@ const ABANDONED_PREFIX: &str = "record.";
 
 /// 执行一份已确认的放弃计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    match execute(platform, target, plan) {
-        Ok(outcome) => outcome,
-        Err((error, wrote)) => recovery_failure(error, wrote),
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute(platform, target, plan, &mut attempt) {
+        Ok(RecoveryCompletion::Settled(settled)) => attempt.settled_recovery(settled),
+        Ok(RecoveryCompletion::Absent(reason)) => attempt.recovery_absent(reason),
+        Err(error) => attempt.fail_recovery(error),
     }
 }
 
@@ -26,7 +29,8 @@ fn execute(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
-) -> Result<Outcome, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<RecoveryCompletion, ExecError> {
     let recovery_index = super::single_step_index(plan, "record recovery", |kind| {
         kind.recovery_mode().is_some()
     })?;
@@ -37,32 +41,31 @@ fn execute(
     let discard_replay = match mode {
         RecoverMode::Release { discard_replay } => discard_replay,
         RecoverMode::Undo | RecoverMode::ReplayTableOnly => {
-            return Err((
-                ExecError::InvalidPlan("the plan asks for a rollback, not a release".to_owned()),
-                false,
+            return Err(ExecError::InvalidPlan(
+                "the plan asks for a rollback, not a release".to_owned(),
             ));
         }
     };
     let identity = plan.identity();
     let site = prepare(platform, target, plan)?;
     let Some(bytes) = site.bytes else {
-        return Ok(Outcome::recovery_absent(format!(
+        return Ok(RecoveryCompletion::Absent(format!(
             "not executed: no recovery record at {} under the lock",
             site.file.display()
         )));
     };
     let total_bytes = platform
         .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), false))?
+        .map_err(ExecError::from)?
         .len();
     release(
         platform,
         &site.directory,
         &site.file,
         bytes,
-        identity,
+        diskedit_core::record::RecoveryExpectation::new(identity, total_bytes),
         discard_replay,
-        total_bytes,
+        attempt,
     )
 }
 
@@ -72,24 +75,22 @@ fn release(
     directory: &Path,
     file: &Path,
     bytes: Vec<u8>,
-    identity: diskedit_core::fingerprint::Fingerprint,
+    expectation: diskedit_core::record::RecoveryExpectation,
     discard_replay: bool,
-    total_bytes: u64,
-) -> Result<Outcome, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<RecoveryCompletion, ExecError> {
     // 锁内重读的记录可能已不是判定时看到的那一份：四道准入在这里重跑一遍。
-    let plan = diskedit_core::record::recover(
-        &bytes,
-        diskedit_core::record::RecoveryExpectation::new(identity, total_bytes),
-    );
+    let plan = diskedit_core::record::recover(&bytes, expectation);
     if let Err(block) = crate::app::recovery::admit_release(plan, discard_replay) {
-        return Err((
-            ExecError::Record(block.describe(&file.display().to_string())),
-            false,
+        return Err(ExecError::Record(
+            block.describe(&file.display().to_string()),
         ));
     }
     abandon(platform, directory, file, &bytes).map_err(|error| match error {
-        AbandonError::BeforeArchive(error) => (error, false),
-        AbandonError::ArchiveUncertain { archived, error } => (
+        AbandonError::BeforeArchive(error) => error,
+        AbandonError::ArchiveUncertain { archived, error } => {
+            // 归档写入结果不确定：可能已经产生归档副作用，按待恢复归档。
+            attempt.note_write_uncertain();
             ExecError::WithContext {
                 primary: Box::new(error),
                 context: format!(
@@ -98,10 +99,11 @@ fn release(
                     archived.display(),
                     file.display()
                 ),
-            },
-            true,
-        ),
-        AbandonError::AfterArchive { archived, error } => (
+            }
+        }
+        AbandonError::AfterArchive { archived, error } => {
+            // 归档已落盘但原记录未清理：归档副作用已经发生，按待恢复归档。
+            attempt.note_write_issued();
             ExecError::WithContext {
                 primary: Box::new(error),
                 context: format!(
@@ -110,11 +112,12 @@ fn release(
                     archived.display(),
                     file.display()
                 ),
-            },
-            true,
-        ),
+            }
+        }
     })?;
-    Ok(Outcome::released(discard_replay))
+    Ok(RecoveryCompletion::Settled(SettledRecovery::Released {
+        discard_replay,
+    }))
 }
 
 enum AbandonError {
@@ -406,8 +409,8 @@ mod tests {
             program: diskedit_core::fs::Program,
             args: &[String],
             deadline: std::time::Duration,
-        ) -> crate::platform::PlatformResult<crate::platform::ToolRun> {
-            self.inner.run(program, args, deadline)
+        ) -> crate::platform::Launched<crate::platform::ToolRun> {
+            crate::platform::ToolRunner::run(&self.inner, program, args, deadline)
         }
 
         fn tool_available(&self, program: diskedit_core::fs::Program) -> bool {
@@ -541,7 +544,7 @@ mod tests {
 
         fn verify_online_mount_device(
             &self,
-            facts: &crate::platform::MountFacts,
+            facts: &crate::platform::MountedFacts,
             disk_rdev: Option<u64>,
         ) -> crate::platform::PlatformResult<()> {
             self.inner.verify_online_mount_device(facts, disk_rdev)
@@ -592,8 +595,8 @@ mod tests {
             path: &Path,
             offset: u64,
             len: u64,
-        ) -> crate::platform::PlatformResult<crate::platform::LoopBinding> {
-            self.inner.bind_loop(path, offset, len)
+        ) -> crate::platform::Launched<crate::platform::LoopBindOutcome> {
+            crate::platform::MountControl::bind_loop(&self.inner, path, offset, len)
         }
 
         fn verify_loop_binding(

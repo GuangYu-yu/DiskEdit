@@ -28,11 +28,12 @@ pub enum LayoutField {
     DiskGuid,
     LastPart,
     Partitions,
+    CoexistingIssues,
 }
 
 impl LayoutField {
     /// 报告包含的全部顶层字段。
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Label,
         Self::Damaged,
         Self::SectorSize,
@@ -40,6 +41,7 @@ impl LayoutField {
         Self::DiskGuid,
         Self::LastPart,
         Self::Partitions,
+        Self::CoexistingIssues,
     ];
 
     /// JSON 对象里的键。
@@ -52,10 +54,11 @@ impl LayoutField {
             Self::DiskGuid => "disk_guid",
             Self::LastPart => "last_part",
             Self::Partitions => "partitions",
+            Self::CoexistingIssues => "coexisting_issues",
         }
     }
 
-    /// TEXT 里的行前缀；分区数组以 `partition ` 起行。
+    /// TEXT 里的行前缀；分区数组以 `partition ` 起行，并存问题无项时省略该前缀行。
     pub const fn text_prefix(self) -> &'static str {
         match self {
             Self::Label => "label:",
@@ -65,6 +68,7 @@ impl LayoutField {
             Self::DiskGuid => "disk_guid:",
             Self::LastPart => "last_part:",
             Self::Partitions => "partition ",
+            Self::CoexistingIssues => "coexisting_issues:",
         }
     }
 }

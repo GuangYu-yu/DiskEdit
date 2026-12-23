@@ -173,11 +173,11 @@ pub(super) fn table_preimage_needs_replay(prior: &PriorState) -> bool {
     )
 }
 
-/// 剩余内容步骤与记录中最近的不可逆意图是否属于同一阶段。
+/// 剩余内容步骤与记录中最近一条阶段意图（含非不可逆占位）是否属于同一阶段。
 ///
 /// 这里同时核对基础标签和阶段请求摘要附件：只匹配 `filesystem` / `lvm-pv` 或
-/// 在线 `direction=grow` 已不足以证明分区、起点、字节与挂载目标一致。旧记录没
-/// 有附件时返回 `false`，调用方必须拒绝自动续跑并提示 undo/replay/release。
+/// 在线 `direction=grow` 已不足以证明分区、起点、字节与挂载目标一致。记录缺少
+/// 阶段附件时返回 `false`，调用方必须拒绝自动续跑并提示 undo/replay/release。
 fn remaining_intent_matches(record: &PriorRecord, steps: &[Step], stage: [u8; 32]) -> bool {
     let Some(intent) = record.intent.as_deref() else {
         return false;
@@ -191,7 +191,10 @@ fn remaining_intent_matches(record: &PriorRecord, steps: &[Step], stage: [u8; 32
     let [step] = steps else {
         return false;
     };
-    if matches!(&step.kind, StepKind::GrowFilesystem { .. }) {
+    if matches!(
+        &step.kind,
+        StepKind::GrowFilesystem { .. } | StepKind::RebuildSwap { .. }
+    ) {
         base == FS_INTENT
     } else if matches!(&step.kind, StepKind::GrowFilesystemOnline { .. }) {
         is_online_fs_grow_intent(base)
@@ -417,35 +420,31 @@ pub(super) fn grow_remaining(
                         .to_owned(),
                 };
             }
-            // pending 记录也不能把“不可证明”折叠成 RecordConflict 或 Unchanged：
-            // 安全幂等的绑定动作可在原记录授权下重试一次；其余一律按待检/恢复拒绝。
-            if pending
-                && let Some(decision) = retry_unverifiable_bound_action(
-                    snapshot,
-                    resize,
-                    identity,
-                    &geometry,
-                    note_prefix,
-                )
-            {
-                return decision;
-            }
-            if !pending && let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-                return decision;
-            }
-            let detail = match snapshot.content_size.as_ref() {
-                Some(Err(why)) => why.clone(),
-                Some(Ok(ContentSize::Unverifiable)) => {
-                    "this content provides no reliable read-only size (for example swap or f2fs)"
-                        .to_owned()
+            // pending 记录也不能把“不可证明”折叠成 RecordConflict 或 Unchanged。
+            // 带绑定 pending 记录的 swap 重建可按证据帧绑定的身份与魔数核对、收敛，
+            // 因此交后续单步计划构造；其余无尺寸探针且无法核验身份的内容不能盲目重跑。
+            let verifiable_swap = pending
+                && snapshot.selected.as_ref().is_some_and(|partition| {
+                    partition.content == diskedit_core::fs::ContentKind::Swap
+                });
+            if !verifiable_swap {
+                if !pending && let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+                    return decision;
                 }
-                _ => "no trustworthy read-only content size is available".to_owned(),
-            };
-            return content_unknown_refusal(
-                &geometry,
-                detail,
-                matches!(snapshot.prior, PriorState::Present(_)),
-            );
+                let detail = match snapshot.content_size.as_ref() {
+                    Some(Err(why)) => why.clone(),
+                    Some(Ok(ContentSize::Unverifiable)) => {
+                        "this content provides no reliable read-only size (for example f2fs)"
+                            .to_owned()
+                    }
+                    _ => "no trustworthy read-only content size is available".to_owned(),
+                };
+                return content_unknown_refusal(
+                    &geometry,
+                    detail,
+                    matches!(snapshot.prior, PriorState::Present(_)),
+                );
+            }
         }
         ContentStage::Missing => {}
     }
@@ -569,72 +568,6 @@ fn remaining_preview(
         filesystem: snapshot.selected.as_ref().map(|p| p.content),
         grow: true,
     }
-}
-
-/// 数据内容无法证明且存在绑定意图记录时，只对可安全幂等重跑的离线内容动作
-/// （无读回探针的文件系统 grow、swap 重建）在原记录授权下重试一次。
-fn retry_unverifiable_bound_action(
-    snapshot: &ResizeSnapshot,
-    resize: &ResizeRequest,
-    identity: crate::app::decide::WriteIdentity,
-    geometry: &FsGeometry,
-    note_prefix: &str,
-) -> Option<Decision> {
-    if snapshot.online.is_some() || pv_online_held(snapshot) {
-        return None;
-    }
-    let step = build_remaining_step(snapshot, resize, geometry).ok()??;
-    let retryable = match &step.kind {
-        StepKind::GrowFilesystem { filesystem, .. } => !diskedit_core::fs::catalog::profile(
-            diskedit_core::fs::ContentKind::Filesystem(*filesystem),
-        )
-        .size_readback
-        .is_probe(),
-        StepKind::RebuildSwap { .. } => true,
-        StepKind::Inspect
-        | StepKind::Check { .. }
-        | StepKind::ListRecords
-        | StepKind::VerifyRecord { .. }
-        | StepKind::ScanRecords
-        | StepKind::WriteTable { .. }
-        | StepKind::SetProperty { .. }
-        | StepKind::MakeFilesystem { .. }
-        | StepKind::ShrinkFilesystem { .. }
-        | StepKind::GrowFilesystemOnline { .. }
-        | StepKind::ShrinkFilesystemOnline { .. }
-        | StepKind::LvmPvShrink { .. }
-        | StepKind::LvmGrowChain { .. }
-        | StepKind::CopyPartition { .. }
-        | StepKind::MovePartition { .. }
-        | StepKind::RefreshKernelView { .. }
-        | StepKind::RecoverRecords { .. } => false,
-    };
-    if !retryable {
-        return None;
-    }
-    let stage = crate::app::decide::plan::digest::stage_request_digest(
-        identity.inner(),
-        std::slice::from_ref(&step),
-    );
-    prior_content_authorization(
-        &snapshot.prior,
-        std::slice::from_ref(&step),
-        identity.inner(),
-        stage,
-    )?;
-    let plan =
-        match super::write_content_resume_plan(snapshot, vec![step], identity, snapshot.stamp) {
-            Ok(plan) => plan,
-            Err(refusal) => return Some(Decision::Refuse(refusal)),
-        };
-    let preview = remaining_preview(snapshot, geometry);
-    let note = format!(
-        "{note_prefix}partition #{} is at the requested geometry and its content cannot be \
-         independently read back; the previous bound action is pending and unverified, retrying \
-         that idempotent content stage once",
-        geometry.number
-    );
-    Some(super::finish(snapshot, resize, plan, preview, note))
 }
 
 fn pv_online_held(snapshot: &ResizeSnapshot) -> bool {
@@ -838,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn unverifiable_pending_no_probe_grow_retries_once_under_the_bound_intent() {
+    fn unverifiable_pending_no_probe_grow_refuses_blind_retry_even_under_matching_bound_intent() {
         use crate::app::observe::PartitionSelector;
         use crate::app::observe::table::PartitionView;
         use diskedit_core::fs::{ContentKind, FsKind};
@@ -929,23 +862,17 @@ mod tests {
             sector: 512,
         };
         let decision = grow_remaining(&snapshot, &resize, identity, geometry, "");
-        let Decision::Execute { plan, note } = decision else {
-            panic!("绑定的无探针幂等扩容应在原记录下重试一次：{decision:?}");
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = decision else {
+            panic!("无尺寸回读探针的 pending 内容即使有匹配绑定意图也不得盲目重跑：{decision:?}");
         };
-        assert!(note.contains("retrying"), "{note}");
-        assert_eq!(plan.steps().len(), 1, "{:?}", plan.steps());
-        assert!(
-            matches!(
-                plan.steps()[0].kind,
-                StepKind::GrowFilesystem {
-                    filesystem: FsKind::F2fs,
-                    bytes,
-                    ..
-                } if bytes == target_bytes
-            ),
-            "{:?}",
-            plan.steps()
-        );
+        for expected in [
+            "continuing automatically is unsafe",
+            "diskedit records show",
+            "diskedit replay",
+            "diskedit release",
+        ] {
+            assert!(why.contains(expected), "拒绝文案须含 {expected}：{why}");
+        }
     }
 
     #[test]
@@ -1070,11 +997,11 @@ mod tests {
             None
         );
 
-        let legacy = pending_record(identity, original, None);
+        let unbound = pending_record(identity, original, None);
         assert_eq!(
-            prior_content_authorization(&legacy, &[step], identity, stage),
+            prior_content_authorization(&unbound, &[step], identity, stage),
             None,
-            "没有阶段附件的旧记录不能自动接管剩余内容写入"
+            "没有阶段附件的记录不能自动接管剩余内容写入"
         );
     }
 }

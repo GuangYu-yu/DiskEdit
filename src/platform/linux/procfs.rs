@@ -255,6 +255,66 @@ pub(super) fn read_swap_sources(path: &Path) -> io::Result<Vec<String>> {
     Ok(sources)
 }
 
+/// `/proc/<pid>/status` 的 `NSpid:` 条目数：初始 PID namespace 恰为 1，每深一层多一项。
+///
+/// 字段缺失、重复、空列表、非数字或零 PID 都返回错误；调用方不得把缺字段当成初始
+/// namespace。老内核不输出 `NSpid` 时按无法确认处理，不猜测层级。
+pub(super) fn nspid_depth(status: &str) -> io::Result<usize> {
+    let mut found = None;
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("NSpid:") else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate NSpid field in process status",
+            ));
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let invalid = fields.is_empty()
+            || fields
+                .iter()
+                .any(|field| field.parse::<u32>().ok().is_none_or(|pid| pid == 0));
+        if invalid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NSpid field does not list positive numeric PIDs",
+            ));
+        }
+        found = Some(fields.len());
+    }
+    found.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NSpid field is missing from process status",
+        )
+    })
+}
+
+/// 确认当前进程处于初始 PID namespace 的原因；已确认处于初始 namespace 时为 `None`。
+pub(super) fn initial_pid_namespace_error() -> Option<String> {
+    initial_pid_namespace_error_from(std::fs::read_to_string("/proc/self/status"))
+}
+
+fn initial_pid_namespace_error_from(read: io::Result<String>) -> Option<String> {
+    match read {
+        Ok(status) => match nspid_depth(&status) {
+            Ok(1) => None,
+            Ok(depth) => Some(format!(
+                "this process is not in the initial PID namespace (NSpid depth {depth}); \
+                 mounts or processes outside this PID namespace cannot be enumerated completely"
+            )),
+            Err(error) => Some(format!(
+                "cannot establish the PID namespace nesting from /proc/self/status NSpid: {error}"
+            )),
+        },
+        Err(error) => Some(format!(
+            "cannot read /proc/self/status to verify the PID namespace for block-device probing: {error}"
+        )),
+    }
+}
+
 /// 本命名空间的 `/proc/self/mountinfo`。
 pub(super) fn own_mountinfo() -> PlatformResult<Vec<MountEntry>> {
     read_mountinfo(Path::new("/proc/self/mountinfo"))
@@ -1278,5 +1338,53 @@ mod tests {
 
         assert!(!is_path_source("proc"), "非路径内核来源不参与文件身份比较");
         std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn nspid_depth_accepts_only_positive_pid_lists() {
+        assert_eq!(nspid_depth("Name:\tdiskedit\nNSpid:\t1\n").ok(), Some(1));
+        assert_eq!(nspid_depth("NSpid:\t1 42 7\n").ok(), Some(3));
+        assert_eq!(
+            nspid_depth("NSpid:\t  1\t43  \n").ok(),
+            Some(2),
+            "任意空白分隔的正整数 PID 序列都按项数计层级"
+        );
+        for bad in [
+            "",
+            "Name:\tdiskedit\n",
+            "NSpid:\n",
+            "NSpid:   \n",
+            "NSpid: abc\n",
+            "NSpid: 0\n",
+            "NSpid: -1\n",
+            "NSpid: 1\nNSpid: 1\n",
+            " nspid: 1\n",
+        ] {
+            assert!(nspid_depth(bad).is_err(), "畸形 NSpid 必须报错：{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_initial_pid_namespace_passes_block_probe_gate() {
+        assert_eq!(
+            initial_pid_namespace_error_from(Ok("NSpid:\t1\n".to_owned())),
+            None
+        );
+        for bad in [
+            "NSpid:\t1\t99\n",
+            "Name:\tdiskedit\n",
+            "NSpid:\t0\n",
+            "NSpid:\n",
+        ] {
+            assert!(
+                initial_pid_namespace_error_from(Ok(bad.to_owned())).is_some(),
+                "非初始或读不出层级必须给出失败原因：{bad:?}"
+            );
+        }
+        assert!(
+            initial_pid_namespace_error_from(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+                .is_some(),
+            "status 读失败必须失败关闭"
+        );
     }
 }

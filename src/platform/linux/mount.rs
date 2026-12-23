@@ -3,12 +3,13 @@
 //! 本模块只处理"内核怎么看这块存储"；挂载文本的解析口径在 [`super::procfs`]，
 //! 块设备能力探测在 [`super::blkdev`]。
 
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::fs::LOSETUP_STEP;
@@ -20,14 +21,21 @@ use super::blkdev::{
     verified_partition_at_rdev,
 };
 use super::procfs::{
-    other_mountinfo, own_mountinfo, read_mounts, read_swap_sources, unescape_mount,
+    initial_pid_namespace_error, other_mountinfo, own_mountinfo, read_mounts, read_swap_sources,
+    unescape_mount,
 };
 use super::target::file_fingerprint;
-use super::tools;
+use super::tools::{self, ProcessLauncher};
 use crate::platform::{
-    LoopBinding, MountControl, MountFacts, PartitionMount, PlatformError, PlatformResult, TargetIo,
-    TargetKind, unix,
+    IndeterminateReason, Launched, LoopBindOutcome, LoopBinding, MountControl, MountFacts,
+    MountedFacts, PartitionMount, PlatformError, PlatformResult, TargetIo, TargetKind, ToolOutcome,
+    unix,
 };
+
+/// `losetup --find --show` 建立绑定视图的期限；超时按未完成绑定拒绝并清理进程组。
+const BIND_DEADLINE: Duration = Duration::from_secs(10);
+/// 解绑（`losetup --detach`）的期限；销毁路径尽力而为，不把失败升级成新的结果。
+const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
 impl MountControl for LinuxPlatform {
     fn filesystem_ready(&self, path: &Path) -> bool {
@@ -39,26 +47,36 @@ impl MountControl for LinuxPlatform {
     }
 
     fn mount_facts(&self, path: &Path) -> PlatformResult<MountFacts> {
+        let regular_file =
+            std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_file());
+        if !regular_file {
+            require_initial_pid_namespace(path)?;
+        }
         mount_facts(path)
     }
 
     fn device_mount_point(&self, device: &Path) -> PlatformResult<Option<std::path::PathBuf>> {
+        if std::fs::metadata(device).is_ok_and(|metadata| metadata.file_type().is_block_device()) {
+            require_initial_pid_namespace(device)?;
+        }
         device_mount_point(Path::new("/proc/self/mounts"), device)
     }
 
     fn verify_online_mount_device(
         &self,
-        facts: &MountFacts,
+        facts: &MountedFacts,
         disk_rdev: Option<u64>,
     ) -> PlatformResult<()> {
         verify_online_mount_device(facts, disk_rdev)
     }
 
     fn partition_mount(&self, disk: &Path, partition: u32) -> PlatformResult<PartitionMount> {
+        require_initial_pid_namespace(disk)?;
         partition_mount(disk, partition)
     }
 
     fn swap_active(&self, disk: &Path, partition: u32) -> PlatformResult<bool> {
+        require_initial_pid_namespace(disk)?;
         swap_active(disk, partition)
     }
 
@@ -85,37 +103,30 @@ impl MountControl for LinuxPlatform {
         )
     }
 
-    fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
-        let executable = tools::locate(LOSETUP_STEP.program).ok_or_else(|| {
-            PlatformError::not_applicable(tools::locate_failure(LOSETUP_STEP.program))
-        })?;
-        let mut command = Command::new(executable);
-        command
-            .arg("--find")
-            .arg("--show")
-            .arg("--offset")
-            .arg(offset.to_string())
-            .arg("--sizelimit")
-            .arg(len.to_string())
-            .arg(path);
-        unix::process::lock_environment(&mut command);
-        let output = command
-            .output()
-            .map_err(|error| PlatformError::io(path, error))?;
-        if !output.status.success() {
-            return Err(PlatformError::not_applicable(format!(
-                "cannot bind a block-device view for {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
+    fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> Launched<LoopBindOutcome> {
+        let Some(executable) = tools::locate(LOSETUP_STEP.program) else {
+            return Launched::Unstarted(PlatformError::not_applicable(tools::locate_failure(
+                LOSETUP_STEP.program,
             )));
+        };
+        let args: Vec<OsString> = vec![
+            "--find".into(),
+            "--show".into(),
+            "--offset".into(),
+            offset.to_string().into(),
+            "--sizelimit".into(),
+            len.to_string().into(),
+            path.as_os_str().to_owned(),
+        ];
+        match ProcessLauncher::run(&executable, &args, BIND_DEADLINE) {
+            Launched::Unstarted(error) => Launched::Unstarted(error),
+            Launched::Started(run) => Launched::Started(classify_loop_bind_run(
+                path,
+                &run.outcome,
+                &run.stdout,
+                &run.stderr,
+            )),
         }
-        let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if reported.is_empty() {
-            return Err(PlatformError::parse("losetup reported no device"));
-        }
-        let device = unix::process::validate_loop_device(&reported)
-            .ok_or_else(|| PlatformError::parse("losetup reported an unexpected device path"))?;
-        Ok(LoopBinding::new(device))
     }
 
     fn verify_loop_binding(
@@ -164,6 +175,51 @@ impl MountControl for LinuxPlatform {
             )));
         }
         Ok(candidate)
+    }
+}
+
+/// 把一次已启动的 `losetup --find --show` 结局映射为绑定结论；纯映射，不执行清理。
+///
+/// 只有明确退出非零才算 `Failed`；超时、信号或等待失败属于 `Indeterminate`，
+/// 即使内核映射已建立也不冒充"绑定未发生"。退出码为零但路径不可核验时同样不能
+/// 证明绑定落在哪台设备上，归为 `Indeterminate` 并说明原因。
+fn classify_loop_bind_run(
+    path: &Path,
+    outcome: &ToolOutcome,
+    stdout: &str,
+    stderr: &str,
+) -> LoopBindOutcome {
+    match outcome {
+        ToolOutcome::Indeterminate(reason) => {
+            LoopBindOutcome::Indeterminate(reason.clone(), stderr.trim().to_owned())
+        }
+        ToolOutcome::Failed(code) => {
+            LoopBindOutcome::Failed(PlatformError::not_applicable(format!(
+                "losetup exited with code {code} while binding {}: {}",
+                path.display(),
+                stderr.trim()
+            )))
+        }
+        ToolOutcome::Succeeded => {
+            let reported = stdout.trim();
+            if reported.is_empty() {
+                return LoopBindOutcome::Indeterminate(
+                    IndeterminateReason::WaitFailed(
+                        "losetup exited successfully without reporting a loop device".to_owned(),
+                    ),
+                    stderr.trim().to_owned(),
+                );
+            }
+            match unix::process::validate_loop_device(reported) {
+                Some(device) => LoopBindOutcome::Bound(LoopBinding::new(device)),
+                None => LoopBindOutcome::Indeterminate(
+                    IndeterminateReason::WaitFailed(
+                        "losetup reported an unexpected loop device path".to_owned(),
+                    ),
+                    stderr.trim().to_owned(),
+                ),
+            }
+        }
     }
 }
 
@@ -346,12 +402,22 @@ fn open_verified_partition(
 
 impl Drop for LoopBinding {
     fn drop(&mut self) {
-        let mut command = match tools::locate(LOSETUP_STEP.program) {
-            Some(path) => Command::new(path),
-            None => Command::new(tools::executable(LOSETUP_STEP.program)),
-        };
-        unix::process::lock_environment(&mut command);
-        drop(command.arg("--detach").arg(&self.device).output());
+        let executable = tools::locate(LOSETUP_STEP.program)
+            .unwrap_or_else(|| PathBuf::from(tools::executable(LOSETUP_STEP.program)));
+        let args = [
+            OsString::from("--detach"),
+            self.device.as_os_str().to_owned(),
+        ];
+        drop(ProcessLauncher::run(&executable, &args, DETACH_DEADLINE));
+    }
+}
+
+/// 块设备挂载与 swap 探测依赖可见的进程与挂载命名空间全集；非初始 PID namespace
+/// 无法枚举宿主任意挂载，按端口错误失败关闭，调用方转成 `Unknown` 而不是未挂载。
+fn require_initial_pid_namespace(path: &Path) -> PlatformResult<()> {
+    match initial_pid_namespace_error() {
+        Some(why) => Err(PlatformError::io(path, io::Error::other(why))),
+        None => Ok(()),
     }
 }
 
@@ -414,12 +480,12 @@ fn mount_facts(path: &Path) -> PlatformResult<MountFacts> {
             why: format!("cannot resolve the whole disk that {name} belongs to"),
         });
     };
-    Ok(MountFacts::Mounted {
-        mount_point: wanted,
+    Ok(MountFacts::Mounted(MountedFacts::new(
+        wanted,
         device,
-        disk: Path::new("/dev").join(disk_name),
-        partition: number,
-    })
+        Path::new("/dev").join(disk_name),
+        number,
+    )))
 }
 
 /// 从挂载表反查设备唯一的挂载点。
@@ -477,16 +543,11 @@ fn device_mount_point(
 
 /// 在线挂载的最小设备绑定：mountinfo 的设备号必须等于来源节点当前的 `st_rdev`，
 /// 来源 rdev 还必须是计划分区，且其父目录是已打开整盘的 sysfs 节点。
-fn verify_online_mount_device(facts: &MountFacts, disk_rdev: Option<u64>) -> PlatformResult<()> {
-    let MountFacts::Mounted {
-        mount_point,
-        device,
-        disk: disk_path,
-        partition,
-    } = facts
-    else {
-        return Ok(());
-    };
+fn verify_online_mount_device(facts: &MountedFacts, disk_rdev: Option<u64>) -> PlatformResult<()> {
+    let mount_point = facts.mount_point();
+    let device = facts.device();
+    let disk_path = facts.disk();
+    let partition = facts.partition();
     let mount_dev = mountinfo_device(mount_point)?;
     let source_metadata = std::fs::metadata(device).map_err(|error| {
         PlatformError::io(
@@ -524,7 +585,7 @@ fn verify_online_mount_device(facts: &MountFacts, disk_rdev: Option<u64>) -> Pla
         Path::new(super::blkdev::SYSFS),
         source_rdev,
         disk_rdev,
-        *partition,
+        partition,
     )
 }
 
@@ -1479,5 +1540,42 @@ mod tests {
         assert!(verify_loop_range(node, 4096, 0, 4096, 8192).is_err());
         assert!(verify_loop_range(node, 0, 8192, 4096, 8192).is_err());
         assert!(verify_loop_range(node, 4096, 4096, 4096, 8192).is_err());
+    }
+
+    #[test]
+    fn losetup_indeterminate_never_folds_into_unstarted_or_plain_failure() {
+        let path = Path::new("/tmp/image.img");
+        for reason in [
+            IndeterminateReason::TimedOut,
+            IndeterminateReason::Signaled,
+            IndeterminateReason::WaitFailed("wait failed".to_owned()),
+            IndeterminateReason::OutputCaptureFailed("pipe".to_owned()),
+        ] {
+            let mapped = classify_loop_bind_run(
+                path,
+                &ToolOutcome::Indeterminate(reason.clone()),
+                "",
+                "detail",
+            );
+            assert!(
+                matches!(mapped, LoopBindOutcome::Indeterminate(ref got, _) if *got == reason),
+                "{reason} 必须保持 Indeterminate"
+            );
+        }
+        let failed = classify_loop_bind_run(path, &ToolOutcome::Failed(1), "", "busy");
+        let LoopBindOutcome::Failed(error) = failed else {
+            panic!("非零退出必须是 Failed");
+        };
+        assert!(matches!(error, PlatformError::NotApplicable(_)));
+        assert!(error.to_string().contains("busy"));
+
+        let missing_node = classify_loop_bind_run(path, &ToolOutcome::Succeeded, "\n", "");
+        assert!(matches!(missing_node, LoopBindOutcome::Indeterminate(_, _)));
+        let unexpected_node =
+            classify_loop_bind_run(path, &ToolOutcome::Succeeded, "/dev/sda1\n", "");
+        assert!(matches!(
+            unexpected_node,
+            LoopBindOutcome::Indeterminate(_, _)
+        ));
     }
 }

@@ -10,15 +10,14 @@ pub mod stamp;
 
 pub use create::{
     CapacityError, Conflict, Format, GptContent, GptLayout, LabeledRegion, Lba0Layout,
-    PartitionSpan, PmbrIssue, PmbrSize, Segment, TableProbe, check_capacity, first_conflict,
-    gpt_content, gpt_layout, lba0_layout, new_mbr_lba0, pmbr_size_state, protective_mbr_content,
-    regions_blank, signature_sites,
+    PartitionSpan, Segment, TableProbe, check_capacity, first_conflict, gpt_content, gpt_layout,
+    lba0_layout, new_mbr_lba0, protective_mbr_content, regions_blank, signature_sites,
 };
 pub use edit::{EditError, GptFlag, GptTable, LbaExtent, MbrFlag, first_fit, fixed_start};
 pub use error::TableError;
 pub use gpt::entries::{PartitionEntry, PartitionName};
 pub use gpt::header::GptHeader;
-pub use gpt::parse::{GptCopy, GptEvidence, GptState, HeaderIssue};
+pub use gpt::parse::{GptCopy, GptEvidence, HeaderIssue};
 pub use mbr::extended::walk_extended;
 pub use mbr::primary::{Mbr, MbrEntry};
 pub use relocate::{ChunkSpan, Layout, Resume, layout, relocation_overlaps, resume};

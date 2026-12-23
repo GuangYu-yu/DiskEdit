@@ -211,8 +211,8 @@ impl diskedit::platform::ToolRunner for Memory {
         _program: diskedit_core::fs::Program,
         _args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        Err(PlatformError::not_supported("no tools"))
+    ) -> diskedit::platform::Launched<ToolRun> {
+        diskedit::platform::Launched::Unstarted(PlatformError::not_supported("no tools"))
     }
 
     fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
@@ -347,7 +347,7 @@ impl diskedit::platform::MountControl for Memory {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &diskedit::platform::MountFacts,
+        _facts: &diskedit::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> PlatformResult<()> {
         Ok(())
@@ -406,8 +406,13 @@ impl diskedit::platform::MountControl for Memory {
             .ok_or_else(|| PlatformError::not_supported("kernel partition set not injected"))
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop"))
+    fn bind_loop(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _len: u64,
+    ) -> diskedit::platform::Launched<diskedit::platform::LoopBindOutcome> {
+        diskedit::platform::Launched::Unstarted(PlatformError::not_supported("no loop"))
     }
 
     fn verify_loop_binding(
@@ -676,10 +681,16 @@ fn a_relocation_that_commits_the_table_keeps_the_record_for_the_content_stage() 
     assert!(
         decoded.frames.iter().any(
             |frame| frame.kind == diskedit_core::record::FrameKind::Intent
-                && frame.irreversible
+                && !frame.irreversible
                 && !frame.intent.is_empty()
         ),
-        "交接记录必须携带不可逆内容阶段意图：{decoded:?}"
+        "内容工具未启动前交接记录必须携带非不可逆内容占位意图：{decoded:?}"
+    );
+    assert!(
+        !decoded.frames.iter().any(
+            |frame| frame.kind == diskedit_core::record::FrameKind::Intent && frame.irreversible
+        ),
+        "交接占位阶段不得落不可逆内容意图：{decoded:?}"
     );
     assert!(
         decoded
@@ -1019,8 +1030,11 @@ mod hidden_gpt_entries {
         });
         let request = request(Command::Layout { json: true });
         let snapshot = diskedit::app::observe::capture(&platform, &request)
-            .expect("layout 只读取表与整目标占用文本，不应因 Unknown 采集失败");
-        assert!(matches!(snapshot.occupancy, Occupancy::Unknown { .. }));
+            .expect("layout 不探测占用，不应因占用 Unknown 采集失败");
+        assert!(matches!(
+            snapshot.table,
+            diskedit::app::observe::table::TableView::Gpt(_)
+        ));
         assert!(
             matches!(
                 diskedit::app::decide::command::layout::decide(&snapshot, &request),
@@ -1116,16 +1130,19 @@ mod hidden_gpt_entries {
             !view.unadopted_entries,
             "adopted 残留覆盖备份同区间已定义项时不是 Extra"
         );
-        assert!(view.needs_repair, "类型差异仍需修复");
+        assert!(
+            view.readiness.refusal_error().is_some(),
+            "类型分歧不可信，readiness 拒绝表写"
+        );
         assert!(
             view.issues
                 .contains(&diskedit_core::table::gpt::HeaderIssue::CopiesDiverge),
-            "CopiesDiverge 修复语义必须保留：{:?}",
+            "CopiesDiverge 分类事实保留：{:?}",
             view.issues
         );
         assert!(
             matches!(new::decide(&snapshot, &request), Decision::Execute { .. }),
-            "同 LBA 的类型差异不应触发隐藏区间拒绝"
+            "new --overwrite-data 按自身覆盖规则放行，不受副本分歧阻断"
         );
     }
 
@@ -1164,7 +1181,7 @@ mod hidden_gpt_entries {
     }
 
     #[test]
-    fn metadata_only_divergence_keeps_repair_but_does_not_block_normal_writes() {
+    fn metadata_divergence_refuses_table_writes_but_allows_new_overwrite() {
         for case in 0..4 {
             let bytes = divergent_metadata_image(case);
             let platform = Memory::new(bytes.clone());
@@ -1177,11 +1194,14 @@ mod hidden_gpt_entries {
                 !view.unadopted_entries,
                 "case {case}: 同 LBA 元数据差异不是隐藏区间"
             );
-            assert!(view.needs_repair, "case {case}: 副本分歧仍需修复");
+            assert!(
+                view.readiness.refusal_error().is_some(),
+                "case {case}: 副本分歧不得进入自动修复"
+            );
             assert!(
                 view.issues
                     .contains(&diskedit_core::table::gpt::HeaderIssue::CopiesDiverge),
-                "case {case}: CopiesDiverge 修复语义必须保留：{:?}",
+                "case {case}: CopiesDiverge 分类事实保留：{:?}",
                 view.issues
             );
             assert!(
@@ -1189,16 +1209,28 @@ mod hidden_gpt_entries {
                     new::decide(&snapshot, &new_request),
                     Decision::Execute { .. }
                 ),
-                "case {case}: new 不应被隐藏区间 Unknown 拒绝"
+                "case {case}: new --overwrite-data 按自身规则保护隐藏区间后仍可覆盖"
             );
 
-            let add_request = add_request();
-            let snapshot = capture_edit(&platform, &add_request).expect("观察应完成");
-            let decision = edit::add(&snapshot, &add_request);
-            assert!(
-                matches!(decision, Decision::Report { .. } | Decision::Execute { .. }),
-                "case {case}: add 应进入正常计划/报告，而非被隐藏区间拒绝：{decision:?}"
-            );
+            for dry_run in [true, false] {
+                let mut add_req = add_request();
+                if let Command::Add(add) = add_req.command() {
+                    let mut cloned = add.clone();
+                    cloned.dry_run = dry_run;
+                    add_req = request(Command::Add(cloned));
+                }
+                let snapshot = capture_edit(&platform, &add_req).expect("观察应完成");
+                let decision = edit::add(&snapshot, &add_req);
+                let Decision::Refuse(refusal @ diskedit::app::decide::Refusal::TableDamaged { .. }) =
+                    decision
+                else {
+                    panic!("case {case} dry_run={dry_run}: add 表写必须拒绝：{decision:?}");
+                };
+                assert_eq!(
+                    diskedit::app::report::exit::exit_of_refusal(&refusal),
+                    diskedit::app::report::exit::REFUSED
+                );
+            }
 
             let delete_request = request(Command::Delete {
                 partition: PartitionSelector::Number(1),
@@ -1206,16 +1238,35 @@ mod hidden_gpt_entries {
             let snapshot = capture_edit(&platform, &delete_request).expect("观察应完成");
             let decision = edit::delete(&snapshot, &delete_request);
             assert!(
-                matches!(decision, Decision::Report { .. } | Decision::Execute { .. }),
-                "case {case}: delete 应进入正常计划/报告，而非被隐藏区间拒绝：{decision:?}"
+                matches!(
+                    decision,
+                    Decision::Refuse(diskedit::app::decide::Refusal::TableDamaged { .. })
+                ),
+                "case {case}: delete 表写在副本分歧下必须拒绝：{decision:?}"
             );
 
-            let resize_request = resize_request();
-            let snapshot = capture_resize(&platform, &resize_request).expect("观察应完成");
-            let decision = resize::decide(&snapshot, &resize_request);
-            assert!(
-                matches!(decision, Decision::Report { .. } | Decision::Execute { .. }),
-                "case {case}: resize 应进入正常计划/报告，而非被隐藏区间拒绝：{decision:?}"
+            for dry_run in [true, false] {
+                let mut resize_req = resize_request();
+                if let Command::Resize(resize) = resize_req.command() {
+                    let mut cloned = resize.clone();
+                    cloned.dry_run = dry_run;
+                    resize_req = request(Command::Resize(cloned));
+                }
+                let snapshot = capture_resize(&platform, &resize_req).expect("观察应完成");
+                let decision = resize::decide(&snapshot, &resize_req);
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Refuse(diskedit::app::decide::Refusal::TableDamaged { .. })
+                    ),
+                    "case {case} dry_run={dry_run}: resize 表写在副本分歧下必须拒绝：{decision:?}"
+                );
+            }
+
+            assert_eq!(
+                platform.bytes(),
+                bytes,
+                "case {case}: 所有拒绝与预览不得改动目标任何一个字节"
             );
         }
     }
@@ -1253,25 +1304,103 @@ mod hidden_gpt_entries {
                 .output()
                 .expect("CLI 可运行");
             (
-                output.status.success(),
+                output.status.code(),
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             )
         };
 
+        let clean = image(128, false);
+        let (code, stderr) = run(&clean);
+        assert_eq!(
+            code,
+            Some(0),
+            "主备一致的健康 GPT 上 add --dry-run 应正常预览：{stderr}"
+        );
+        assert_eq!(std::fs::read(&image_path).expect("镜像可读"), clean);
+
         let metadata = divergent_metadata_image(0);
-        let (success, stderr) = run(&metadata);
-        assert!(success, "仅 name 分歧时 add --dry-run 应可计划：{stderr}");
+        let (code, stderr) = run(&metadata);
+        assert_eq!(
+            code,
+            Some(3),
+            "仅 name 分歧的副本也不自动修复，dry-run 同样拒绝：{stderr}"
+        );
+        assert!(
+            stderr.contains("does not automatically repair or adopt"),
+            "元数据分歧拒绝理由应指向副本分歧不自动修复，而非隐藏区间：{stderr}"
+        );
+        assert!(
+            !stderr.contains("partition usage is incomplete"),
+            "{stderr}"
+        );
         assert_eq!(std::fs::read(&image_path).expect("镜像可读"), metadata);
 
         let moved = moved_same_index_image();
-        let (success, stderr) = run(&moved);
-        assert!(!success, "独有 LBA 移动仍必须拒绝");
+        let (code, stderr) = run(&moved);
+        assert_eq!(code, Some(3), "独有 LBA 移动仍必须拒绝");
         assert!(
             stderr.contains("partition usage is incomplete"),
             "拒绝应来自隐藏条目的占用 Unknown，而非其他参数：{stderr}"
         );
         assert_eq!(std::fs::read(&image_path).expect("镜像可读"), moved);
         std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn damaged_primary_or_canonical_backup_header_refuses_add_delete_and_resize_without_writing() {
+        let base = image(128, false);
+        let content = gpt_content(TOTAL_BYTES, SECTOR, Guid([7; 16])).expect("GPT 可生成");
+        let primary_header = content.layout.primary_header().start() as usize;
+        let backup_header = content.layout.backup_header().start() as usize;
+
+        let mut bad_primary = base.clone();
+        bad_primary[primary_header + 16] ^= 0xFF;
+
+        let mut bad_backup = base.clone();
+        bad_backup[backup_header + 16] ^= 0xFF;
+
+        for (name, bytes) in [("primary CRC", bad_primary), ("backup CRC", bad_backup)] {
+            let platform = Memory::new(bytes.clone());
+            let add_req = add_request();
+            let snapshot = capture_edit(&platform, &add_req).expect("add 现场可采集");
+            let TableView::Gpt(view) = &snapshot.view else {
+                panic!("{name}: 仍从可读副本得到 GPT 视图");
+            };
+            assert!(
+                view.readiness.refusal_error().is_some(),
+                "{name}: 损坏副本不得进入自动修复"
+            );
+            assert!(
+                matches!(
+                    edit::add(&snapshot, &add_req),
+                    Decision::Refuse(diskedit::app::decide::Refusal::TableDamaged { .. })
+                ),
+                "{name}: add dry-run 必须因表损坏/不修复拒绝"
+            );
+
+            let delete_req = request(Command::Delete {
+                partition: PartitionSelector::Number(1),
+            });
+            let snapshot = capture_edit(&platform, &delete_req).expect("delete 现场可采集");
+            assert!(
+                matches!(
+                    edit::delete(&snapshot, &delete_req),
+                    Decision::Refuse(diskedit::app::decide::Refusal::TableDamaged { .. })
+                ),
+                "{name}: delete 必须拒绝"
+            );
+
+            let resize_req = resize_request();
+            let snapshot = capture_resize(&platform, &resize_req).expect("resize 现场可采集");
+            assert!(
+                matches!(
+                    resize::decide(&snapshot, &resize_req),
+                    Decision::Refuse(diskedit::app::decide::Refusal::TableDamaged { .. })
+                ),
+                "{name}: resize 必须拒绝"
+            );
+            assert_eq!(platform.bytes(), bytes, "{name}: 目标字节必须逐字节不变");
+        }
     }
 
     #[test]

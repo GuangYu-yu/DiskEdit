@@ -4,8 +4,9 @@
 //! [`super::resize`]。
 
 use crate::app::execute::ExecError;
+use crate::app::execute::attempt::ExecutionAttempt;
 use crate::app::execute::preflight::verify_identity;
-use crate::app::execute::transaction::RecordSession;
+use crate::app::execute::transaction::{DiscardOutcome, RecordSession};
 use crate::app::observe::records::hex16;
 use crate::app::recovery::ONLINE_FS_INTENT_PREFIX;
 
@@ -19,7 +20,7 @@ use diskedit_core::fs::{
 use super::verify::{SizeDirection, read_size_geometry, verify_size};
 use crate::app::decide::{ConfirmedPlan, Step, StepKind};
 use crate::platform::{
-    MountControl, MountFacts, Platform, TargetHandle, TargetKind, ToolOutcome, ToolRunner,
+    Launched, MountControl, Platform, TargetHandle, TargetKind, ToolOutcome, ToolRunner,
 };
 
 pub(super) struct Online<'a> {
@@ -36,9 +37,10 @@ pub(super) struct Online<'a> {
 pub(super) fn execute_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
-) -> Result<(), (ExecError, bool)> {
-    let step = online_step(plan).map_err(|error| (error, false))?;
-    execute_online_step(platform, plan, step)
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    let step = online_step(plan)?;
+    execute_online_step(platform, plan, step, attempt)
 }
 
 /// 在任何写盘之前复核在线步骤的挂载与整盘身份。
@@ -77,42 +79,36 @@ pub(crate) fn execute_online_step(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
     step: &Step,
-) -> Result<(), (ExecError, bool)> {
-    let online = online_facts(step).map_err(|error| (error, false))?;
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    let online = online_facts(step)?;
     // 只读探针与它回报的目标长度都不改目标字节；探针留到写前闸之后再关，闸按同一
     // 句柄复核身份、表摘要与几何。
     let probe = platform
         .open_target_read_only(online.disk)
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(ExecError::from)?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare_for_plan(platform, online.disk, plan, total_bytes)
-        .map_err(|error| (error, false))?;
-    // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
-    // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
-    let continued = session.resumed();
-    // `prepare` 之后、工具启动之前的失败出口全部走这里：本次没启动工具，但盘上的
-    // 续跑记录说明上一次运行可能已经动过目标字节，这时不能再报"目标未改"。
-    let fail = |error: ExecError| (error, continued);
-    let planned_sector = super::super::preflight::planned_sector_size(plan).map_err(fail)?;
+    let mut session =
+        RecordSession::prepare_for_plan(platform, online.disk, plan, total_bytes, attempt)?;
+    let planned_sector = super::super::preflight::planned_sector_size(plan)?;
     let invocation = match online_invocation(&online) {
         Ok(invocation) => invocation,
-        Err(error) => return Err(fail(ExecError::InvalidPlan(error.to_string()))),
+        Err(error) => return Err(ExecError::InvalidPlan(error.to_string())),
     };
     let Some((program, args)) = invocation else {
         // 在线能力表说这个内容没有在线方式：按表给出的理由拒绝，不去试探载体，
         // 也不会启动任何工具。
-        return Err(fail(ExecError::Unsupported(online_refusal(&online))));
+        return Err(ExecError::Unsupported(online_refusal(&online)));
     };
-    confirm_mount(platform, &online, probe.as_ref()).map_err(fail)?;
-    verify_identity(plan, probe.as_ref()).map_err(fail)?;
+    confirm_mount(platform, &online, probe.as_ref())?;
+    verify_identity(plan, probe.as_ref())?;
     // 在线步骤直接改写挂载分区上的字节：工具启动之前过同一道写前重验闸。
     let step_index = super::super::single_step_index(plan, "online filesystem", |kind| {
         matches!(
             kind,
             StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
         )
-    })
-    .map_err(|(error, _)| fail(error))?;
+    })?;
     let phase = crate::app::execute::preflight::phase_for_step(plan, step_index);
     crate::app::execute::preflight::gate_for_step(
         platform,
@@ -122,23 +118,21 @@ pub(crate) fn execute_online_step(
         probe.as_ref(),
         None,
         phase,
-    )
-    .map_err(fail)?;
+    )?;
     let (native, tool) = online_tool_label(platform, program, &args);
     let base = online_intent(plan.identity(), &online, &tool);
     let intent = plan
         .bound_stage_intent(step_index, &base)
-        .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
-    session
-        .begin_irreversible(plan.request_digest(), &intent)
-        .map_err(fail)?;
-    // 不可逆意图帧已经落盘：此后任何失败都有一条待恢复记录留在盘上，不能报"未写"。
-    let written = |error: ExecError| (error, true);
+        .map_err(ExecError::InvalidPlan)?;
+    session.begin_irreversible(attempt, plan.request_digest(), &intent)?;
+    // 完成帧已在盘：写后核对与同步此前已完成，只做只读尺寸回读确认目标仍满足，
+    // 再走提交/清理收尾，不重跑在线 resize 工具或载体。
     if session.irreversible_completed() {
-        return Err(written(ExecError::Record(
-            "the recorded online filesystem action already completed; inspect the target and release the record"
-                .to_owned(),
-        )));
+        verify_online_size(platform, &online)?;
+        let synced = if native { online.device } else { online.disk };
+        let durable = super::super::write::sync_external_writer(platform, synced)?;
+        session.commit(attempt, &durable).settle()?;
+        return Ok(());
     }
     // 意图落盘与工具选择之后、真正 spawn 之前再缩小一次 TOCTOU 窗口；只读目标
     // 探针仍由本函数持有，不提前释放。几何闸必须再次覆盖独立 fs-only 的在线 grow，
@@ -151,13 +145,12 @@ pub(crate) fn execute_online_step(
         probe.as_ref(),
         None,
         phase,
-    )
-    .map_err(written)?;
-    verify_online(platform, plan, probe.as_ref()).map_err(written)?;
-    verify_online_device(platform, &online, step, probe.as_ref()).map_err(written)?;
+    )?;
+    verify_online(platform, plan, probe.as_ref())?;
+    verify_online_device(platform, &online, step, probe.as_ref())?;
 
     let result = if native {
-        run_online_native(platform, &online, program, &args)
+        run_online_native(platform, &online, program, &args, attempt)
     } else {
         run_online_carrier(
             platform,
@@ -165,40 +158,43 @@ pub(crate) fn execute_online_step(
             plan.identity(),
             total_bytes,
             planned_sector,
+            attempt,
         )
     };
     match result {
         Ok(()) => {
             let synced = if native { online.device } else { online.disk };
-            let durable =
-                super::super::write::sync_external_writer(platform, synced).map_err(written)?;
-            session.complete_irreversible(&durable).map_err(written)?;
-            session.commit(&durable).into_exec(true)?;
+            let durable = super::super::write::sync_external_writer(platform, synced)?;
+            session.complete_irreversible(attempt, &durable)?;
+            session.commit(attempt, &durable).settle()?;
             Ok(())
         }
-        Err((error, started)) => {
-            if !started {
-                // 工具没能启动：本次没有写目标字节，撤回本次刚写下的意图帧；续跑
-                // 读到的记录不属于本次，`discard_unstarted` 会原样留给恢复流程。
-                if let Err(cleanup) = session.discard_unstarted() {
-                    // 撤回失败时本次新记录可能仍在盘上，不能证明操作回到"未写"。
-                    return Err((
-                        ExecError::WithContext {
-                            primary: Box::new(error),
-                            context: format!(
-                                "the intent record could not be removed after the online tool \
-                                 did not start: {cleanup}"
-                            ),
-                        },
-                        true,
-                    ));
+        Err(OnlineToolFailure::Unstarted(error)) => {
+            // 工具/来宾在启动阶段外失败：只有撤回凭据才允许把尝试退回未写；
+            // 接手记录或未落盘记录保持原暴露，失败由归档判成待恢复。
+            match session.discard_unstarted() {
+                Ok(DiscardOutcome::Withdrawn(witness)) => attempt.note_withdrawn(witness),
+                Ok(DiscardOutcome::KeptExisting | DiscardOutcome::NotPersisted) => {}
+                Err(cleanup) => {
+                    return Err(ExecError::WithContext {
+                        primary: Box::new(error),
+                        context: format!(
+                            "the intent record could not be removed after the online tool \
+                             did not start: {cleanup}"
+                        ),
+                    });
                 }
             }
-            // 工具没启动不等于目标字节未变：本次新建的意图帧已经撤回，但续跑读到的
-            // 记录仍留在盘上，说明上一次运行可能已经动过它。
-            Err((error, started || continued))
+            Err(error)
         }
+        Err(OnlineToolFailure::Started(error)) => Err(error),
     }
+}
+
+/// 在线外部步骤失败的阶段分类；由 `Launched` 直接决定，不查 `attempt` 暴露反推。
+pub(super) enum OnlineToolFailure {
+    Unstarted(ExecError),
+    Started(ExecError),
 }
 
 fn online_tool_label<P: ToolRunner + ?Sized>(
@@ -268,8 +264,7 @@ pub(super) fn online_step(plan: &ConfirmedPlan) -> Result<&Step, ExecError> {
             kind,
             StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
         )
-    })
-    .map_err(|(error, _)| error)?;
+    })?;
     Ok(&plan.steps()[index])
 }
 
@@ -339,28 +334,25 @@ pub(super) fn confirm_mount<P: MountControl + ?Sized>(
     let facts = platform
         .mount_facts(online.mount_point)
         .map_err(ExecError::from)?;
-    match &facts {
-        MountFacts::Mounted {
-            device,
-            disk,
-            partition,
-            ..
-        } if device == online.device && disk == online.disk && *partition == online.partition => {}
-        MountFacts::Mounted { .. }
-        | MountFacts::NotMounted
-        | MountFacts::NotPartition { .. }
-        | MountFacts::Ambiguous
-        | MountFacts::Unmapped { .. } => {
-            return Err(ExecError::IdentityChanged(
-                "the mount point no longer resolves to the confirmed partition".to_owned(),
-            ));
-        }
+    // 只有已证明的 Mounted 事实可以进入设备绑定核对；其余分支一律视为身份变化。
+    let Some(mounted) = facts.mounted() else {
+        return Err(ExecError::IdentityChanged(
+            "the mount point no longer resolves to the confirmed partition".to_owned(),
+        ));
+    };
+    if mounted.device() != online.device
+        || mounted.disk() != online.disk
+        || mounted.partition() != online.partition
+    {
+        return Err(ExecError::IdentityChanged(
+            "the mount point no longer resolves to the confirmed partition".to_owned(),
+        ));
     }
     if disk.kind() != TargetKind::BlockDevice {
         return Ok(());
     }
     platform
-        .verify_online_mount_device(&facts, disk.block_device_number())
+        .verify_online_mount_device(mounted, disk.block_device_number())
         .map_err(|error| {
             ExecError::IdentityChanged(format!(
                 "the online mount device is not bound to its source: {error}"
@@ -462,21 +454,31 @@ pub(super) fn run_online_native(
     online: &Online<'_>,
     program: Program,
     args: &[String],
-) -> Result<(), (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), OnlineToolFailure> {
     match platform.run(program, args, crate::platform::TOOL_DEADLINE) {
-        Err(error) => Err((ExecError::from(error), false)),
-        Ok(run) => match run.outcome {
-            ToolOutcome::Succeeded => verify_online_size(platform, online),
-            ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => Err((
-                ExecError::Postcondition(format!(
-                    "{} {}: {}",
-                    platform.tool_name(program),
-                    run.outcome_text(),
-                    run.stderr.trim()
-                )),
-                true,
-            )),
-        },
+        Launched::Unstarted(error) => Err(OnlineToolFailure::Unstarted(ExecError::from(error))),
+        Launched::Started(run) => {
+            // 工具已启动：目标字节可能已被改动；结局不明按写不确定记账。
+            if matches!(run.outcome, ToolOutcome::Indeterminate(_)) {
+                attempt.note_write_uncertain();
+            } else {
+                attempt.note_write_issued();
+            }
+            match run.outcome {
+                ToolOutcome::Succeeded => {
+                    verify_online_size(platform, online).map_err(OnlineToolFailure::Started)
+                }
+                ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => Err(
+                    OnlineToolFailure::Started(ExecError::Postcondition(format!(
+                        "{} {}: {}",
+                        platform.tool_name(program),
+                        run.outcome_text(),
+                        run.stderr.trim()
+                    ))),
+                ),
+            }
+        }
     }
 }
 
@@ -485,7 +487,7 @@ pub(super) fn run_online_native(
 pub(super) fn verify_online_size(
     platform: &dyn Platform,
     online: &Online<'_>,
-) -> Result<(), (ExecError, bool)> {
+) -> Result<(), ExecError> {
     let direction = if online.shrink {
         SizeDirection::Shrink
     } else {
@@ -499,7 +501,6 @@ pub(super) fn verify_online_size(
         online.bytes,
         direction,
     )
-    .map_err(|error| (error, true))
 }
 /// 本机没有在线工具时交给虚拟机载体；没有载体就按"不支持"拒绝，而不是照常尝试。
 pub(super) fn run_online_carrier(
@@ -508,41 +509,44 @@ pub(super) fn run_online_carrier(
     planned_identity: Fingerprint,
     known_len: u64,
     sector_size: u64,
-) -> Result<(), (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), OnlineToolFailure> {
     use crate::platform::PlatformError;
     if online.shrink {
-        return Err((
-            ExecError::Unsupported(
-                "online shrink needs the local btrfs tool; the VM carrier only grows".to_owned(),
-            ),
-            false,
-        ));
+        return Err(OnlineToolFailure::Unstarted(ExecError::Unsupported(
+            "online shrink needs the local btrfs tool; the VM carrier only grows".to_owned(),
+        )));
     }
     let carrier = platform
         .carrier()
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(ExecError::from)
+        .map_err(OnlineToolFailure::Unstarted)?;
     let Some(carrier) = carrier else {
-        return Err((
-            ExecError::Unsupported(format!(
+        return Err(OnlineToolFailure::Unstarted(ExecError::Unsupported(
+            format!(
                 "no online grow tool for {} is available and no VM carrier is configured; install \
-                 the filesystem tools or set DISKEDIT_VM_BUNDLE",
+             the filesystem tools or set DISKEDIT_VM_BUNDLE",
                 online.filesystem.as_str()
-            )),
-            false,
-        ));
+            ),
+        )));
     };
     let request = online_carrier_request(online, planned_identity, known_len, sector_size);
     match carrier.online_grow(&request) {
-        Ok(report) => match confirm_online_completion(platform, online, &report) {
-            Ok(()) => Ok(()),
-            Err(why) => Err((ExecError::Postcondition(why), true)),
-        },
-        Err(PlatformError::NotSupported(why)) => Err((ExecError::Unsupported(why), false)),
-        Err(error @ PlatformError::CarrierNotStarted(_)) => {
-            Err((ExecError::Platform(error), false))
+        Launched::Unstarted(PlatformError::NotSupported(why)) => {
+            Err(OnlineToolFailure::Unstarted(ExecError::Unsupported(why)))
         }
-        // 来宾已经启动过：目标可能已被改动，按"已写、待恢复"报告。
-        Err(error) => Err((ExecError::Postcondition(error.to_string()), true)),
+        Launched::Unstarted(error) => Err(OnlineToolFailure::Unstarted(ExecError::Platform(error))),
+        Launched::Started(result) => {
+            // 来宾已经启动过：目标可能已被改动，按"已写、待恢复"报告。
+            attempt.note_write_issued();
+            let report = result.map_err(|error| {
+                OnlineToolFailure::Started(ExecError::Postcondition(error.to_string()))
+            })?;
+            match confirm_online_completion(platform, online, &report) {
+                Ok(()) => Ok(()),
+                Err(why) => Err(OnlineToolFailure::Started(ExecError::Postcondition(why))),
+            }
+        }
     }
 }
 
@@ -647,365 +651,28 @@ fn check_online_geometry(expected: u64, blocks: u64, block_size: u64) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
-    use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, online_grow, profile};
+    use diskedit_core::evidence::{Observation, Source};
+    use diskedit_core::fs::{ContentKind, FsKind, ProgramKind, online_grow, profile};
+    use diskedit_core::record::{self, FrameKind, RecordBody, length_generation};
+    use diskedit_core::region::Region;
+    use diskedit_core::table::TableSnapshot;
 
     use super::*;
-    use crate::platform::PlatformError;
-
-    mod carrier_stub {
-        use std::path::{Path, PathBuf};
-        use std::time::Duration;
-
-        use diskedit_core::fingerprint::Fingerprint;
-        use diskedit_core::fs::Program;
-
-        use crate::platform::{
-            Carrier, DeviceMatch, HostEnvironment, LoopBinding, MountControl, MountFacts,
-            Occupancy, OccupancyProbe, OnlineReport, OnlineRequest, PartitionMount, Platform,
-            PlatformError, PlatformResult, PlatformRole, RecordEntry, RecordListing, RecordStore,
-            StateLock, TargetHandle, TargetIo, TargetKind, ToolRun, ToolRunner,
-        };
-
-        fn unsupported<T>() -> PlatformResult<T> {
-            Err(PlatformError::not_supported("stub platform"))
-        }
-
-        struct StubTarget;
-
-        impl TargetHandle for StubTarget {
-            fn path(&self) -> &Path {
-                Path::new("disk0")
-            }
-
-            fn len(&self) -> u64 {
-                64 << 20
-            }
-
-            fn kind(&self) -> TargetKind {
-                TargetKind::File
-            }
-
-            fn raw_fd(&self) -> Option<i32> {
-                None
-            }
-
-            fn sector_size(&self) -> Option<u64> {
-                Some(512)
-            }
-
-            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PlatformResult<usize> {
-                Ok(0)
-            }
-
-            fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
-                unsupported()
-            }
-
-            fn barrier(&mut self) -> PlatformResult<()> {
-                Ok(())
-            }
-
-            fn refresh_partitions(&mut self) -> PlatformResult<()> {
-                Ok(())
-            }
-        }
-
-        struct NotStartedCarrier;
-
-        impl Carrier for NotStartedCarrier {
-            fn online_grow(&self, _request: &OnlineRequest) -> PlatformResult<OnlineReport> {
-                Err(PlatformError::carrier_not_started(
-                    "the reopened target is not the object the plan was made for; no guest write was started",
-                ))
-            }
-        }
-
-        pub(super) struct CarrierErrorPlatform;
-
-        impl PlatformRole for CarrierErrorPlatform {}
-
-        impl RecordStore for CarrierErrorPlatform {
-            fn state_root(&self) -> Option<PathBuf> {
-                None
-            }
-
-            fn is_directory(&self, _path: &Path) -> bool {
-                false
-            }
-
-            fn list_record_entries(
-                &self,
-                _root: &Path,
-                _name: &str,
-            ) -> PlatformResult<RecordListing> {
-                unsupported()
-            }
-
-            fn read_record(&self, _path: &Path) -> PlatformResult<RecordEntry> {
-                unsupported()
-            }
-
-            fn write_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn create_record(&self, _path: &Path, _bytes: &[u8]) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn remove_record(&self, _path: &Path) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn rename_record(&self, _from: &Path, _to: &Path) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn lock_state(&self, _path: &Path) -> PlatformResult<Box<dyn StateLock>> {
-                unsupported()
-            }
-        }
-
-        impl ToolRunner for CarrierErrorPlatform {
-            fn run(
-                &self,
-                _program: Program,
-                _args: &[String],
-                _deadline: Duration,
-            ) -> PlatformResult<ToolRun> {
-                unsupported()
-            }
-
-            fn check_arguments(&self, _program: Program) -> &'static [&'static str] {
-                &[]
-            }
-
-            fn tool_available(&self, _program: Program) -> bool {
-                false
-            }
-
-            fn tool_name(&self, _program: Program) -> &'static str {
-                "unavailable"
-            }
-
-            fn entropy(&self, _len: usize) -> PlatformResult<Vec<u8>> {
-                unsupported()
-            }
-        }
-
-        impl TargetIo for CarrierErrorPlatform {
-            fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-                unsupported()
-            }
-
-            fn open_target_read_only(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-                Ok(Box::new(StubTarget))
-            }
-
-            fn open_target_direct(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
-                unsupported()
-            }
-
-            fn path_kind(&self, _path: &Path) -> TargetKind {
-                TargetKind::File
-            }
-
-            fn partition_node_probe(&self, _path: &Path) -> PlatformResult<bool> {
-                Ok(false)
-            }
-
-            fn identity(&self, _path: &Path) -> PlatformResult<Fingerprint> {
-                unsupported()
-            }
-
-            fn compare_devices(&self, _target: &Path, _reported: &Path) -> DeviceMatch {
-                DeviceMatch::Unknown("stub".to_owned())
-            }
-        }
-
-        impl OccupancyProbe for CarrierErrorPlatform {
-            fn occupancy(&self, _path: &Path) -> PlatformResult<Occupancy> {
-                unsupported()
-            }
-
-            fn occupancy_attached_to(
-                &self,
-                _path: &Path,
-                _handle: &dyn crate::platform::TargetHandle,
-                _request: crate::platform::OccupancyRequest,
-            ) -> PlatformResult<Occupancy> {
-                unsupported()
-            }
-
-            fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
-                unsupported()
-            }
-
-            fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
-                Ok(None)
-            }
-
-            fn content_occupancy_at(
-                &self,
-                _path: &Path,
-                _offset: u64,
-            ) -> PlatformResult<Occupancy> {
-                unsupported()
-            }
-        }
-
-        impl MountControl for CarrierErrorPlatform {
-            fn filesystem_ready(&self, _path: &Path) -> bool {
-                false
-            }
-
-            fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
-                unsupported()
-            }
-
-            fn device_mount_point(
-                &self,
-                _device: &Path,
-            ) -> PlatformResult<Option<std::path::PathBuf>> {
-                unsupported()
-            }
-
-            fn verify_online_mount_device(
-                &self,
-                _facts: &MountFacts,
-                _disk_rdev: Option<u64>,
-            ) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn partition_mount(
-                &self,
-                _disk: &Path,
-                _partition: u32,
-            ) -> PlatformResult<PartitionMount> {
-                unsupported()
-            }
-
-            fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-                unsupported()
-            }
-
-            fn resize_partition_live(
-                &self,
-                _disk: &Path,
-                _partition: u32,
-                _start_bytes: u64,
-                _len_bytes: u64,
-                _expected: Fingerprint,
-            ) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn kernel_partition(
-                &self,
-                _disk: &Path,
-                _partition: u32,
-            ) -> PlatformResult<Option<(u64, u64)>> {
-                unsupported()
-            }
-
-            fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
-                unsupported()
-            }
-
-            fn bind_loop(
-                &self,
-                _path: &Path,
-                _offset: u64,
-                _len: u64,
-            ) -> PlatformResult<LoopBinding> {
-                unsupported()
-            }
-
-            fn verify_loop_binding(
-                &self,
-                _binding: &LoopBinding,
-                _target: &Path,
-                _expected_target: Fingerprint,
-                _offset: u64,
-                _len: u64,
-            ) -> PlatformResult<()> {
-                unsupported()
-            }
-
-            fn open_verified_partition(
-                &self,
-                _disk: &Path,
-                _expected_disk_rdev: Option<u64>,
-                _partition: u32,
-                _start: u64,
-                _len: u64,
-            ) -> PlatformResult<PathBuf> {
-                unsupported()
-            }
-
-            fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-                unsupported()
-            }
-        }
-
-        impl HostEnvironment for CarrierErrorPlatform {
-            fn carrier(&self) -> PlatformResult<Option<Box<dyn Carrier>>> {
-                Ok(Some(Box::new(NotStartedCarrier)))
-            }
-
-            fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
-                Ok(())
-            }
-
-            fn remove_directory(&self, _path: &Path) -> PlatformResult<()> {
-                Ok(())
-            }
-
-            fn remove_directory_tree(&self, _path: &Path) -> PlatformResult<()> {
-                Ok(())
-            }
-
-            fn temporary_directory(&self, _tag: &str) -> PlatformResult<PathBuf> {
-                unsupported()
-            }
-        }
-
-        impl Platform for CarrierErrorPlatform {}
-    }
-
-    #[test]
-    fn a_carrier_rejection_before_guest_start_is_not_a_written_target() {
-        use crate::app::execute::{ExecutionState, FailureKind};
-
-        let platform = carrier_stub::CarrierErrorPlatform;
-        let online = online_step_facts(FsKind::Ext, false);
-        let identity = Fingerprint::strong([0x42; 32]);
-        let (error, started) = run_online_carrier(&platform, &online, identity, 64 << 20, 512)
-            .expect_err("载体启动前拒绝必须返回错误");
-        assert!(!started, "载体启动前核验失败不得视为来宾已写目标");
-        let ExecError::Platform(PlatformError::CarrierNotStarted(why)) = &error else {
-            panic!("应为 Platform(CarrierNotStarted): {error:?}");
-        };
-        assert!(why.contains("no guest write was started"), "{why}");
-
-        let outcome = crate::app::execute::failure(error, started);
-        assert_eq!(
-            outcome.state(),
-            ExecutionState::Unwritten,
-            "启动前拒绝应撤回未启动记录并按未写报告：{outcome:?}"
-        );
-        assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
-        assert!(
-            outcome
-                .reason()
-                .is_some_and(|reason| reason.contains("no guest write was started")),
-            "{:?}",
-            outcome.reason()
-        );
-    }
+    use crate::app::decide::{
+        GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, WriteContext, confirm,
+    };
+    use crate::app::execute::{ExecutionState, FailureKind};
+    use crate::app::observe::records::{RECORD_FILE, hex16};
+    use crate::app::report::{exit, text};
+    use crate::platform::testing::{FakePlatform, IDENTITY};
+    use crate::platform::{
+        IndeterminateReason, Launched, MountFacts, MountedFacts, Occupancy, PlatformError,
+        ToolOutcome, ToolRun,
+    };
 
     /// 一个在线步骤的现场事实；路径都是常量，生命周期足够跑完用例。
     fn online_step_facts(filesystem: FsKind, shrink: bool) -> Online<'static> {
@@ -1219,5 +886,242 @@ mod tests {
         );
         assert!(check_online_report(FsKind::Ext, expected, &report(2)).is_err());
         assert!(check_online_report(FsKind::Ext, expected, &report(4)).is_err());
+    }
+
+    const ONLINE_BYTES: u64 = 8192;
+
+    fn confirmed_online_plan(filesystem: FsKind) -> ConfirmedPlan {
+        let region = Region::sized(0, ONLINE_BYTES).expect("在线区间");
+        let snapshot =
+            TableSnapshot::from_parts(vec![region], &[&vec![0x5Au8; ONLINE_BYTES as usize]]);
+        let step = Step::new(
+            StepKind::GrowFilesystemOnline {
+                mount_point: PathBuf::from("/mnt"),
+                device: PathBuf::from("/dev/sda1"),
+                disk: PathBuf::from("/dev/sda"),
+                partition: 1,
+                filesystem,
+                bytes: ONLINE_BYTES,
+            },
+            vec![region],
+        );
+        let context = WriteContext::new(
+            snapshot,
+            OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::NotApplicable(512),
+        );
+        let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), context)
+            .expect("在线计划可构造");
+        confirm(
+            plan,
+            true,
+            &Observation::known(IDENTITY, Source::new("test")),
+        )
+        .expect("在线计划可确认")
+    }
+
+    fn online_fake_platform() -> (Vec<u8>, FakePlatform) {
+        let bytes = vec![0x5Au8; ONLINE_BYTES as usize];
+        let mut platform = FakePlatform::with_target(bytes.clone()).with_occupancy(Occupancy::Idle);
+        platform.mount_facts_reply = Some(MountFacts::Mounted(MountedFacts::new(
+            PathBuf::from("/mnt"),
+            PathBuf::from("/dev/sda1"),
+            PathBuf::from("/dev/sda"),
+            1,
+        )));
+        platform.kernel_geometry = Some((0, ONLINE_BYTES));
+        (bytes, platform)
+    }
+
+    fn record_file_path() -> PathBuf {
+        PathBuf::from("/state")
+            .join("images")
+            .join(hex16(IDENTITY))
+            .join(RECORD_FILE)
+    }
+
+    fn assert_recovery_record_kept(
+        platform: &FakePlatform,
+        original_target: &[u8],
+        original_frame_intent: Option<&[u8]>,
+    ) {
+        let files = platform.files.lock().unwrap();
+        let bytes = files
+            .get(&record_file_path())
+            .expect("恢复记录文件必须留在记录位置")
+            .clone();
+        let decoded = record::decode(&bytes).expect("盘上记录可完整解码");
+        if let Some(intent) = original_frame_intent {
+            assert_eq!(
+                decoded.frames[0].intent, intent,
+                "接手的原始记录帧必须原样保留"
+            );
+        } else {
+            assert!(
+                decoded
+                    .frames
+                    .iter()
+                    .any(|f| f.kind == FrameKind::Intent && f.irreversible && !f.completed),
+                "盘上必须有未完成的不可逆意图帧：{decoded:?}"
+            );
+        }
+        drop(files);
+        assert_eq!(
+            platform.target_bytes(),
+            original_target,
+            "目标字节必须逐字节不变"
+        );
+    }
+
+    fn assert_partial_with_guidance(outcome: &crate::app::execute::Outcome, what: &str) {
+        assert_eq!(
+            outcome.state(),
+            ExecutionState::NeedsRecovery,
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.failure(),
+            Some(FailureKind::NeedsRecovery),
+            "{what}"
+        );
+        let code = exit::exit_of(outcome);
+        assert_eq!(code, exit::PARTIAL, "{what}: {outcome:?}");
+        assert!(exit::is_partial(code));
+        let guidance = text::recovery(outcome.reason().expect("待恢复必须给原因"));
+        assert!(guidance.contains("diskedit undo"), "{what}: {guidance}");
+        assert!(guidance.contains("diskedit release"), "{what}: {guidance}");
+        assert!(!guidance.contains("IndeterminateReason"), "{guidance}");
+        assert!(!guidance.contains("PlatformError"), "{guidance}");
+    }
+
+    #[test]
+    fn real_online_executor_withdraws_fresh_record_when_carrier_never_starts() {
+        let plan = confirmed_online_plan(FsKind::Ext);
+
+        // 启动前能力不支持 -> fresh 意图记录撤回、盘上无记录文件、目标不变、exit 6。
+        let (bytes, mut platform) = online_fake_platform();
+        platform.tools_available = false;
+        let queue = Arc::new(Mutex::new(VecDeque::from([Launched::Unstarted(
+            PlatformError::not_supported("carrier block device fd was not opened with O_DIRECT"),
+        )])));
+        platform.carrier_replies = Some(Arc::clone(&queue));
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+        assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+        assert_eq!(outcome.failure(), Some(FailureKind::Unsupported));
+        assert_eq!(exit::exit_of(&outcome), exit::UNSUPPORTED, "{outcome:?}");
+        assert!(
+            !platform
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&record_file_path()),
+            "撤回成功后盘上记录文件必须消失"
+        );
+        assert_eq!(platform.target_bytes(), bytes);
+        assert!(queue.lock().unwrap().is_empty(), "载体端口确实被调用过一次");
+
+        // 启动前槽位占用 -> fresh 记录撤回、exit 4。
+        let (bytes, mut platform) = online_fake_platform();
+        platform.tools_available = false;
+        platform.carrier_replies =
+            Some(Arc::new(Mutex::new(VecDeque::from([Launched::Unstarted(
+                PlatformError::not_applicable(
+                    "another carrier request is already in progress for this target",
+                ),
+            )]))));
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+        assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+        assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
+        assert_eq!(exit::exit_of(&outcome), exit::ENVIRONMENT, "{outcome:?}");
+        assert!(
+            !platform
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&record_file_path())
+        );
+        assert_eq!(platform.target_bytes(), bytes);
+    }
+
+    #[test]
+    fn real_online_executor_keeps_adopted_record_on_pre_start_failure() {
+        let plan = confirmed_online_plan(FsKind::Ext);
+        let (bytes, mut platform) = online_fake_platform();
+        platform.tools_available = false;
+        let adopted = record::encode(
+            &RecordBody {
+                target: IDENTITY,
+                length_generation: length_generation(ONLINE_BYTES),
+                plan_digest: plan.request_digest(),
+            },
+            &[record::Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: b"earlier-stage-intent".to_vec(),
+                regions: Vec::new(),
+            }],
+        )
+        .expect("既有记录可编码");
+        platform
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_file_path(), adopted);
+        platform.carrier_replies =
+            Some(Arc::new(Mutex::new(VecDeque::from([Launched::Unstarted(
+                PlatformError::not_supported("this host's target handle exposes no descriptor"),
+            )]))));
+
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+        assert_partial_with_guidance(&outcome, "接手记录后载体启动前拒绝");
+        assert_recovery_record_kept(&platform, &bytes, Some(b"earlier-stage-intent"));
+    }
+
+    #[test]
+    fn real_online_executor_keeps_record_and_exit_five_after_start_failures() {
+        let plan = confirmed_online_plan(FsKind::Ext);
+
+        // 工具启动后超时 Indeterminate。
+        let (bytes, platform) = online_fake_platform();
+        platform.replies.lock().unwrap().push_back(ToolRun {
+            outcome: ToolOutcome::Indeterminate(IndeterminateReason::TimedOut),
+            stdout: String::new(),
+            stderr: "resize timed out".to_owned(),
+        });
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+        assert_partial_with_guidance(&outcome, "在线工具启动后超时");
+        assert_recovery_record_kept(&platform, &bytes, None);
+
+        // 来宾握手 IO/管道失败。
+        let (bytes, mut platform) = online_fake_platform();
+        platform.tools_available = false;
+        platform.carrier_replies = Some(Arc::new(Mutex::new(VecDeque::from([Launched::Started(
+            Err(PlatformError::io(
+                Path::new("carrier-channel"),
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "guest pipe closed"),
+            )),
+        )]))));
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+        assert_partial_with_guidance(&outcome, "来宾握手管道失败");
+        assert_recovery_record_kept(&platform, &bytes, None);
+
+        // 来宾启动后 worker 摘要/版本不符（Started 内 NotSupported）也不得报不支持 6 或撤回。
+        let (bytes, mut platform) = online_fake_platform();
+        platform.tools_available = false;
+        platform.carrier_replies = Some(Arc::new(Mutex::new(VecDeque::from([Launched::Started(
+            Err(PlatformError::not_supported(
+                "the running guest worker does not match the bundle's worker digest",
+            )),
+        )]))));
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+        assert_partial_with_guidance(&outcome, "来宾启动后摘要核对失败");
+        assert_recovery_record_kept(&platform, &bytes, None);
     }
 }

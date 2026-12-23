@@ -26,8 +26,9 @@ use diskedit::app::report::exit::{
     ENVIRONMENT, PARTIAL, REFUSED, SUCCESS, UNSUPPORTED, exit_of, exit_of_diagnose,
 };
 use diskedit::platform::{
-    LoopBinding, Occupancy, PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry,
-    StateLock, TargetHandle, TargetKind, ToolRun,
+    Carrier, IndeterminateReason, Launched, LoopBindOutcome, LoopBinding, MountedFacts, Occupancy,
+    OnlineReport, OnlineRequest, PartitionMount, Platform, PlatformError, PlatformResult,
+    RecordEntry, StateLock, TargetHandle, TargetKind, ToolRun,
 };
 use diskedit_core::evidence::{Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
@@ -244,7 +245,28 @@ struct Memory {
     kernel_geometry: Mutex<Option<(u64, u64)>>,
     /// 外部工具按序回答；`None` 表示没有配置工具结果。
     tool_reply: Option<ToolRun>,
+    /// 下一次外部工具 spawn 失败（不消耗 `tool_reply`）。
+    tool_spawn_error: Mutex<Option<PlatformError>>,
+    /// `bind_loop` 的脚本结局；空时沿用 `loop_ready`。
+    loop_script: Mutex<std::collections::VecDeque<LoopBindScript>>,
+    /// 载体的模拟结局；`None` 表示无载体。
+    carrier_mode: Option<CarrierMode>,
     tool_args: Mutex<Vec<Vec<String>>>,
+}
+
+#[derive(Clone, Copy)]
+enum LoopBindScript {
+    Unstarted,
+    Failed,
+    Indeterminate,
+}
+
+#[derive(Clone)]
+enum CarrierMode {
+    UnstartedNotSupported(&'static str),
+    UnstartedOther(&'static str),
+    StartedFailure(&'static str),
+    StartedUnsupported(&'static str),
 }
 
 impl Memory {
@@ -277,6 +299,9 @@ impl Memory {
             mount: Mutex::new(None),
             kernel_geometry: Mutex::new(None),
             tool_reply: None,
+            tool_spawn_error: Mutex::new(None),
+            loop_script: Mutex::new(std::collections::VecDeque::new()),
+            carrier_mode: None,
             tool_args: Mutex::new(Vec::new()),
         }
     }
@@ -390,12 +415,17 @@ impl diskedit::platform::RecordStore for Memory {
             return Err(PlatformError::parse("injected record write failure"));
         }
         let event = match decode(bytes) {
-            Ok(decoded) => match decoded.frames.last().map(|frame| frame.kind) {
-                Some(FrameKind::Progress) => "progress-record",
-                Some(FrameKind::Committed) => "commit-record",
-                Some(FrameKind::Intent) => "intent-record",
-                Some(FrameKind::Preimage) => "preimage-record",
-                Some(FrameKind::Aborted) => "abort-record",
+            Ok(decoded) => match decoded
+                .frames
+                .last()
+                .map(|frame| (frame.kind, frame.completed))
+            {
+                Some((FrameKind::Progress, true)) => "progress-record",
+                Some((FrameKind::Progress, false)) => "evidence-record",
+                Some((FrameKind::Committed, _)) => "commit-record",
+                Some((FrameKind::Intent, _)) => "intent-record",
+                Some((FrameKind::Preimage, _)) => "preimage-record",
+                Some((FrameKind::Aborted, _)) => "abort-record",
                 None => "empty-record",
             },
             Err(_) => "undecoded-record",
@@ -464,14 +494,18 @@ impl diskedit::platform::ToolRunner for Memory {
         _program: diskedit_core::fs::Program,
         args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
-        self.counts.tool_runs.fetch_add(1, Ordering::SeqCst);
+    ) -> Launched<ToolRun> {
         self.tool_args.lock().unwrap().push(args.to_vec());
+        if let Some(error) = self.tool_spawn_error.lock().unwrap().take() {
+            return Launched::Unstarted(error);
+        }
+        self.counts.tool_runs.fetch_add(1, Ordering::SeqCst);
+        let Some(reply) = self.tool_reply.clone() else {
+            return Launched::Unstarted(PlatformError::not_supported("no tools"));
+        };
         self.counts.events.lock().unwrap().push("external-tool");
         self.counts.events.lock().unwrap().push("target-write");
-        self.tool_reply
-            .clone()
-            .ok_or_else(|| PlatformError::not_supported("no tools"))
+        Launched::Started(reply)
     }
 
     fn check_arguments(&self, _program: diskedit_core::fs::Program) -> &'static [&'static str] {
@@ -638,7 +672,7 @@ impl diskedit::platform::MountControl for Memory {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &diskedit::platform::MountFacts,
+        _facts: &diskedit::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> diskedit::platform::PlatformResult<()> {
         if self.online_mount_error {
@@ -688,12 +722,26 @@ impl diskedit::platform::MountControl for Memory {
         Ok(vec![1])
     }
 
-    fn bind_loop(&self, _path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding> {
+    fn bind_loop(&self, _path: &Path, offset: u64, len: u64) -> Launched<LoopBindOutcome> {
         self.loop_calls.lock().unwrap().push((offset, len));
-        if self.loop_ready {
-            Ok(LoopBinding::new(PathBuf::from("/dev/loop-test")))
-        } else {
-            Err(PlatformError::not_supported("no loop"))
+        let script = self.loop_script.lock().unwrap().pop_front();
+        match script {
+            Some(LoopBindScript::Unstarted) => {
+                Launched::Unstarted(PlatformError::not_supported("no loop"))
+            }
+            Some(LoopBindScript::Failed) => Launched::Started(LoopBindOutcome::Failed(
+                PlatformError::not_applicable("losetup exited with code 1: device busy"),
+            )),
+            Some(LoopBindScript::Indeterminate) => {
+                Launched::Started(LoopBindOutcome::Indeterminate(
+                    IndeterminateReason::TimedOut,
+                    "injected losetup timeout".to_owned(),
+                ))
+            }
+            None if self.loop_ready => Launched::Started(LoopBindOutcome::Bound(LoopBinding::new(
+                PathBuf::from("/dev/loop-test"),
+            ))),
+            None => Launched::Unstarted(PlatformError::not_supported("no loop")),
         }
     }
 
@@ -747,11 +795,38 @@ impl diskedit::platform::MountControl for Memory {
     }
 }
 
+struct FaultCarrier {
+    mode: CarrierMode,
+}
+
+impl Carrier for FaultCarrier {
+    fn online_grow(&self, _request: &OnlineRequest) -> Launched<PlatformResult<OnlineReport>> {
+        match &self.mode {
+            CarrierMode::UnstartedNotSupported(why) => {
+                Launched::Unstarted(PlatformError::not_supported(*why))
+            }
+            CarrierMode::UnstartedOther(why) => {
+                Launched::Unstarted(PlatformError::not_applicable(*why))
+            }
+            CarrierMode::StartedFailure(why) => Launched::Started(Err(PlatformError::io(
+                Path::new("carrier-channel"),
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, *why),
+            ))),
+            CarrierMode::StartedUnsupported(why) => {
+                Launched::Started(Err(PlatformError::not_supported(*why)))
+            }
+        }
+    }
+}
+
 impl diskedit::platform::HostEnvironment for Memory {
     fn carrier(
         &self,
     ) -> diskedit::platform::PlatformResult<Option<Box<dyn diskedit::platform::Carrier>>> {
-        Ok(None)
+        Ok(self
+            .carrier_mode
+            .clone()
+            .map(|mode| Box::new(FaultCarrier { mode }) as Box<dyn Carrier>))
     }
 
     fn create_directory_all(&self, _path: &Path) -> PlatformResult<()> {
@@ -949,23 +1024,6 @@ fn assert_target_is_synced_before_progress_events(memory: &Memory) {
             _ => {}
         }
     }
-}
-
-#[test]
-fn a_step_cannot_mint_a_second_write_token() {
-    use diskedit::app::execute::transaction::RecordSession;
-
-    let memory = Memory::new(initial_bytes(), Faults::default());
-    let mut session = RecordSession::prepare(&memory, IDENTITY, TOTAL).expect("记录会话");
-    let region = Region::sized(0, SECTOR).expect("区间");
-    session.token(7, &[region]).expect("首枚令牌");
-    let error = session
-        .token(7, &[region])
-        .expect_err("同一步骤不能铸第二枚令牌，重放没有令牌可用");
-    assert!(
-        error.to_string().contains("already spent"),
-        "实际错误：{error}"
-    );
 }
 
 #[test]
@@ -2891,8 +2949,7 @@ fn a_grow_chain_naming_a_smaller_target_than_its_recorded_size_is_invalid() {
             start_bytes: 0,
             old_bytes: 2 * 1024 * 1024,
             new_bytes: 1024 * 1024,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
         vec![region],
     );
@@ -3192,7 +3249,7 @@ fn an_external_writer_barrier_failure_leaves_no_completion_frame() {
 }
 
 #[test]
-fn an_adopted_intent_only_record_still_checks_the_old_stamp_before_preimage() {
+fn an_adopted_intent_frame_without_preimage_still_checks_the_old_stamp() {
     let bytes = initial_bytes();
     let plan = table_only_plan(&bytes);
     let memory = Memory::new(bytes.clone(), Faults::default());
@@ -3217,7 +3274,7 @@ fn an_adopted_intent_only_record_still_checks_the_old_stamp_before_preimage() {
     memory.target.lock().unwrap()[7] ^= 0xFF;
 
     let outcome = table::run(&memory, Path::new("memory"), &plan);
-    assert_partial(&outcome, "intent-only 续跑仍按接手记录归档");
+    assert_partial(&outcome, "仅有非不可逆意图帧的续跑仍按接手记录归档");
     assert!(
         outcome
             .reason()
@@ -3574,12 +3631,12 @@ fn an_adopted_online_record_is_not_reported_as_unwritten_when_the_mount_changed(
     let bytes = initial_bytes();
     let plan = online_plan(&bytes);
     let memory = Memory::new(bytes.clone(), Faults::default());
-    memory.set_mount(diskedit::platform::MountFacts::Mounted {
-        mount_point: PathBuf::from("/mnt"),
-        device: PathBuf::from("/dev/sdb1"),
-        disk: PathBuf::from("/dev/sdb"),
-        partition: 1,
-    });
+    memory.set_mount(diskedit::platform::MountFacts::Mounted(MountedFacts::new(
+        PathBuf::from("/mnt"),
+        PathBuf::from("/dev/sdb1"),
+        PathBuf::from("/dev/sdb"),
+        1,
+    )));
     adopt_online_record(&memory, &plan);
 
     let outcome = filesystem::run_online(&memory, &plan);
@@ -3620,12 +3677,12 @@ fn an_adopted_online_record_is_not_reported_as_unwritten_when_the_pre_write_gate
     let bytes = initial_bytes();
     let plan = online_plan(&bytes);
     let memory = Memory::new(bytes.clone(), Faults::default());
-    memory.set_mount(diskedit::platform::MountFacts::Mounted {
-        mount_point: PathBuf::from("/mnt"),
-        device: PathBuf::from("/dev/sda1"),
-        disk: PathBuf::from("/dev/sda"),
-        partition: 1,
-    });
+    memory.set_mount(diskedit::platform::MountFacts::Mounted(MountedFacts::new(
+        PathBuf::from("/mnt"),
+        PathBuf::from("/dev/sda1"),
+        PathBuf::from("/dev/sda"),
+        1,
+    )));
     adopt_online_record(&memory, &plan);
     // 计划之后表区被外部改动：身份与挂载都对得上，只有闸里的表摘要核对拦得住。
     let mut changed = bytes.clone();
@@ -3649,12 +3706,12 @@ fn an_adopted_online_record_is_not_reported_as_unwritten_when_the_pre_write_gate
 fn mounted_online_memory(bytes: Vec<u8>, faults: Faults) -> Memory {
     let mut memory = Memory::new(bytes, faults);
     memory.tools_available = true;
-    memory.set_mount(diskedit::platform::MountFacts::Mounted {
-        mount_point: PathBuf::from("/mnt"),
-        device: PathBuf::from("/dev/sda1"),
-        disk: PathBuf::from("/dev/sda"),
-        partition: 1,
-    });
+    memory.set_mount(diskedit::platform::MountFacts::Mounted(MountedFacts::new(
+        PathBuf::from("/mnt"),
+        PathBuf::from("/dev/sda1"),
+        PathBuf::from("/dev/sda"),
+        1,
+    )));
     // 与在线扩容计划声明的分区区间一致，使写前几何闸通过。
     memory.set_kernel_partition(0, TOTAL);
     memory
@@ -3781,6 +3838,392 @@ fn an_online_tool_that_does_not_start_after_a_completed_withdrawal_stays_unwritt
     assert_eq!(*memory.target.lock().unwrap(), bytes, "目标字节不得改变");
 }
 
+/// 接手一条不带不可逆未完成意图、且摘要匹配当前计划的既有记录（模拟上一阶段交接）。
+fn adopt_non_irreversible_record(memory: &Memory, plan: &diskedit::app::decide::ConfirmedPlan) {
+    let record = diskedit_core::record::encode(
+        &diskedit_core::record::RecordBody {
+            target: IDENTITY,
+            length_generation: diskedit_core::record::length_generation(TOTAL),
+            plan_digest: plan.request_digest(),
+        },
+        &[diskedit_core::record::Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: b"stage-handoff-intent".to_vec(),
+            regions: Vec::new(),
+        }],
+    )
+    .expect("既有记录可编码");
+    memory.files.lock().unwrap().insert(record_path(), record);
+}
+
+fn assert_recovery_guidance(outcome: &Outcome, what: &str) {
+    let code = exit_of(outcome);
+    assert_eq!(code, PARTIAL, "{what}: {outcome:?}");
+    assert!(diskedit::app::report::exit::is_partial(code));
+    let guidance =
+        diskedit::app::report::text::recovery(outcome.reason().expect("待恢复结果必须给出原因"));
+    assert!(guidance.contains("diskedit undo"), "{what}: {guidance}");
+    assert!(guidance.contains("diskedit release"), "{what}: {guidance}");
+    assert!(
+        guidance.contains("diskedit records show"),
+        "{what}: {guidance}"
+    );
+}
+
+#[test]
+fn a_spawn_failure_of_online_tool_or_carrier_withdraws_fresh_record_and_keeps_target() {
+    let bytes = initial_bytes();
+
+    // 本机工具 spawn 失败：外部进程未建立，fresh 意图记录撤回，报环境失败 4。
+    let plan = online_plan(&bytes);
+    let memory = mounted_online_memory(
+        bytes.clone(),
+        Faults {
+            fail_state_remove: None,
+            ..Faults::default()
+        },
+    );
+    *memory.tool_spawn_error.lock().unwrap() = Some(PlatformError::io(
+        Path::new("resize2fs"),
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    ));
+    let outcome = diskedit::app::execute::run(&memory, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
+    assert_eq!(exit_of(&outcome), ENVIRONMENT, "{outcome:?}");
+    assert!(
+        !memory.files.lock().unwrap().contains_key(&record_path()),
+        "启动前失败且撤回成功后盘上不得残留记录"
+    );
+    assert_eq!(*memory.target.lock().unwrap(), bytes);
+    assert_eq!(memory.counts.tool_runs.load(Ordering::SeqCst), 0);
+
+    // 载体启动前能力拒绝：fresh 记录撤回，报不支持 6。
+    let mut unsupported_memory = mounted_online_memory(bytes.clone(), Faults::default());
+    unsupported_memory.tools_available = false;
+    unsupported_memory.carrier_mode = Some(CarrierMode::UnstartedNotSupported(
+        "carrier block device fd was not opened with O_DIRECT",
+    ));
+    let outcome = diskedit::app::execute::run(&unsupported_memory, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(outcome.failure(), Some(FailureKind::Unsupported));
+    assert_eq!(exit_of(&outcome), UNSUPPORTED, "{outcome:?}");
+    assert!(
+        !unsupported_memory
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path())
+    );
+    assert_eq!(*unsupported_memory.target.lock().unwrap(), bytes);
+
+    // 载体槽位占用发生在 spawn 前：撤回 fresh 记录，按环境失败 4。
+    let mut busy_memory = mounted_online_memory(bytes.clone(), Faults::default());
+    busy_memory.tools_available = false;
+    busy_memory.carrier_mode = Some(CarrierMode::UnstartedOther(
+        "another carrier request is already in progress for this target",
+    ));
+    let outcome = diskedit::app::execute::run(&busy_memory, Path::new("/dev/sda"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
+    assert_eq!(exit_of(&outcome), ENVIRONMENT, "{outcome:?}");
+    assert!(
+        !busy_memory
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path())
+    );
+    assert_eq!(*busy_memory.target.lock().unwrap(), bytes);
+}
+
+#[test]
+fn a_spawn_failure_with_an_adopted_record_keeps_that_record_and_reports_recovery() {
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+
+    let native = mounted_online_memory(bytes.clone(), Faults::default());
+    adopt_non_irreversible_record(&native, &plan);
+    *native.tool_spawn_error.lock().unwrap() =
+        Some(PlatformError::not_applicable("tool vanished before exec"));
+    let outcome = diskedit::app::execute::run(&native, Path::new("/dev/sda"), &plan);
+    assert_recovery_guidance(&outcome, "接手记录后本机工具未启动");
+    let kept = native
+        .files
+        .lock()
+        .unwrap()
+        .get(&record_path())
+        .cloned()
+        .expect("接手记录必须保留，不得删除");
+    let decoded = decode(&kept).expect("保留的记录仍可解码");
+    assert_eq!(decoded.frames[0].intent, b"stage-handoff-intent");
+    assert_eq!(*native.target.lock().unwrap(), bytes);
+
+    let carrier = {
+        let mut m = mounted_online_memory(bytes.clone(), Faults::default());
+        m.tools_available = false;
+        m.carrier_mode = Some(CarrierMode::UnstartedNotSupported(
+            "this host's target handle exposes no descriptor for the VM carrier",
+        ));
+        adopt_non_irreversible_record(&m, &plan);
+        m
+    };
+    let outcome = diskedit::app::execute::run(&carrier, Path::new("/dev/sda"), &plan);
+    assert_recovery_guidance(&outcome, "接手记录后载体启动前拒绝");
+    assert!(
+        carrier.files.lock().unwrap().contains_key(&record_path()),
+        "载体未启动但已接手的记录必须保留"
+    );
+    assert_eq!(*carrier.target.lock().unwrap(), bytes);
+}
+
+#[test]
+fn started_online_tools_and_carrier_failures_keep_record_and_report_partial() {
+    let bytes = initial_bytes();
+    let plan = online_plan(&bytes);
+
+    // 工具启动后超时 Indeterminate：记录保留、待恢复 exit 5、输出恢复指引。
+    let mut indeterminate = mounted_online_memory(bytes.clone(), Faults::default());
+    indeterminate.tool_reply = Some(ToolRun {
+        outcome: diskedit::platform::ToolOutcome::Indeterminate(IndeterminateReason::TimedOut),
+        stdout: String::new(),
+        stderr: "timed out".to_owned(),
+    });
+    let outcome = diskedit::app::execute::run(&indeterminate, Path::new("/dev/sda"), &plan);
+    assert_recovery_guidance(&outcome, "在线工具启动后 Indeterminate");
+    assert!(
+        indeterminate
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path())
+    );
+    assert_eq!(*indeterminate.target.lock().unwrap(), bytes);
+
+    // 来宾握手/管道失败：Started(Err(Io)) -> 待恢复 exit 5，记录保留。
+    let mut pipe_failure = mounted_online_memory(bytes.clone(), Faults::default());
+    pipe_failure.tools_available = false;
+    pipe_failure.carrier_mode = Some(CarrierMode::StartedFailure(
+        "guest handshake channel closed unexpectedly",
+    ));
+    let outcome = diskedit::app::execute::run(&pipe_failure, Path::new("/dev/sda"), &plan);
+    assert_recovery_guidance(&outcome, "来宾启动后握手管道失败");
+    assert!(
+        pipe_failure
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path())
+    );
+    assert_eq!(*pipe_failure.target.lock().unwrap(), bytes);
+
+    // 来宾启动后报告 NotSupported（例如 worker 摘要或版本不符）：必须按已启动待恢复 5，
+    // 不得凭 NotSupported 变体退回不支持 6 或撤回记录。
+    let mut digest_mismatch = mounted_online_memory(bytes.clone(), Faults::default());
+    digest_mismatch.tools_available = false;
+    digest_mismatch.carrier_mode = Some(CarrierMode::StartedUnsupported(
+        "the running guest worker does not match the bundle's worker digest",
+    ));
+    let outcome = diskedit::app::execute::run(&digest_mismatch, Path::new("/dev/sda"), &plan);
+    assert_recovery_guidance(&outcome, "来宾启动后 worker 摘要不符");
+    assert!(
+        digest_mismatch
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path())
+    );
+    assert_eq!(*digest_mismatch.target.lock().unwrap(), bytes);
+}
+
+fn partition_one_mkfs_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+    let start = 8 * SECTOR;
+    let len = 8 * SECTOR;
+    let region = Region::sized(start, len).expect("分区一区间");
+    let step = Step::new(
+        StepKind::MakeFilesystem {
+            partition: 1,
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+        vec![region],
+    );
+    let context = WriteContext::new(
+        stamp_of(bytes),
+        support::write_context::idle_occupancy(),
+        GeometryExpectation::Compare(512, geometry()),
+    );
+    let plan = Plan::write(vec![step], IDENTITY.try_strong().expect("强身份"), context)
+        .expect("分区 mkfs 计划可构造");
+    confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("计划可确认")
+}
+
+#[test]
+fn loop_bind_outcomes_drive_record_retention_and_exit_codes_through_real_executor() {
+    let bytes = mbr_bytes();
+    let plan = partition_one_mkfs_plan(&bytes);
+
+    // 1. losetup 未启动：fresh 会话未落记录、不推写发出，报环境失败 4，无残留记录。
+    let mut unstarted = Memory::new(bytes.clone(), Faults::default());
+    unstarted.tools_available = true;
+    unstarted
+        .loop_script
+        .lock()
+        .unwrap()
+        .push_back(LoopBindScript::Unstarted);
+    let outcome = diskedit::app::execute::run(&unstarted, Path::new("memory"), &plan);
+    assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+    assert_eq!(outcome.failure(), Some(FailureKind::FailedBeforeWrite));
+    assert_eq!(exit_of(&outcome), ENVIRONMENT, "{outcome:?}");
+    assert!(!unstarted.files.lock().unwrap().contains_key(&record_path()));
+    assert_eq!(*unstarted.target.lock().unwrap(), bytes);
+
+    // 2. losetup 已启动但退出非零：不得报 Unwritten；非不可逆占位记录落盘保留，写发出记账，exit 5。
+    let mut failed = Memory::new(bytes.clone(), Faults::default());
+    failed.tools_available = true;
+    failed
+        .loop_script
+        .lock()
+        .unwrap()
+        .push_back(LoopBindScript::Failed);
+    let outcome = diskedit::app::execute::run(&failed, Path::new("memory"), &plan);
+    assert_recovery_guidance(&outcome, "losetup 明确退出非零");
+    assert!(
+        outcome.reason().is_some_and(
+            |why| why.contains("loop binding failed") && why.contains("leftover loop mapping")
+        ),
+        "{:?}",
+        outcome.reason()
+    );
+    let record = failed
+        .files
+        .lock()
+        .unwrap()
+        .get(&record_path())
+        .cloned()
+        .expect("loop 绑定失败后必须保留恢复记录");
+    let decoded = decode(&record).expect("保留记录可解码");
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .any(|f| f.kind == FrameKind::Intent && !f.irreversible && !f.completed),
+        "loop 绑定失败时尚未执行内容工具，盘上应留非不可逆占位意图：{:?}",
+        decoded.frames
+    );
+    assert!(
+        !decoded
+            .frames
+            .iter()
+            .any(|f| f.kind == FrameKind::Intent && f.irreversible),
+        "loop 绑定失败时不得落无基线的不可逆意图：{:?}",
+        decoded.frames
+    );
+    assert_eq!(*failed.target.lock().unwrap(), bytes);
+    assert_eq!(
+        failed.counts.writes.load(Ordering::SeqCst),
+        0,
+        "目标扇区不得被直接写"
+    );
+
+    // 3. losetup 结局不明（超时）：note_write_uncertain + 恢复记录保留 + exit 5 + 明确残留提示。
+    let mut uncertain = Memory::new(bytes.clone(), Faults::default());
+    uncertain.tools_available = true;
+    uncertain
+        .loop_script
+        .lock()
+        .unwrap()
+        .push_back(LoopBindScript::Indeterminate);
+    let outcome = diskedit::app::execute::run(&uncertain, Path::new("memory"), &plan);
+    assert_recovery_guidance(&outcome, "losetup 结局不明");
+    assert!(
+        outcome.reason().is_some_and(|why| why.contains("uncertain")
+            && why.contains("may remain attached")
+            && why.contains("leftover loop mapping")),
+        "{:?}",
+        outcome.reason()
+    );
+    assert!(uncertain.files.lock().unwrap().contains_key(&record_path()));
+    assert_eq!(*uncertain.target.lock().unwrap(), bytes);
+}
+
+#[test]
+fn a_foreign_device_record_is_refused_with_exit_three_on_both_table_and_relocation() {
+    let bytes = initial_bytes();
+    let foreign_owner = Fingerprint::strong([0x99; 32]);
+    assert_ne!(foreign_owner.bytes(), IDENTITY.bytes());
+
+    let relocate_plan = move_plan(stamp_of(&bytes));
+    let table_plan = table_only_plan(&bytes);
+
+    for (kind, plan) in [("relocate", relocate_plan), ("table", table_plan)] {
+        let total_len = TOTAL;
+        let foreign_record = diskedit_core::record::encode(
+            &diskedit_core::record::RecordBody {
+                target: foreign_owner,
+                length_generation: diskedit_core::record::length_generation(total_len),
+                plan_digest: plan.request_digest(),
+            },
+            &[diskedit_core::record::Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: true,
+                intent: b"foreign-device-intent".to_vec(),
+                regions: Vec::new(),
+            }],
+        )
+        .expect("他设备记录可编码");
+        let memory = Memory::new(bytes.clone(), Faults::default());
+        memory
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_path(), foreign_record.clone());
+
+        let outcome = diskedit::app::execute::run(&memory, Path::new("memory"), &plan);
+        assert_eq!(
+            outcome.state(),
+            ExecutionState::Unwritten,
+            "{kind}: 他设备记录必须按未写拒绝：{outcome:?}"
+        );
+        assert_eq!(
+            outcome.failure(),
+            Some(FailureKind::Refused),
+            "{kind}: 他设备记录必须归 Refused 而非 NeedsRecovery：{outcome:?}"
+        );
+        assert_eq!(
+            exit_of(&outcome),
+            REFUSED,
+            "{kind}: 他设备记录退出码必须为 3，实际 {:?} ({outcome:?})",
+            exit_of(&outcome)
+        );
+        assert_eq!(
+            diskedit::app::report::exit::failure_prefix(exit_of(&outcome)),
+            "refused"
+        );
+        assert!(!diskedit::app::report::exit::is_partial(exit_of(&outcome)));
+        assert_eq!(
+            *memory.target.lock().unwrap(),
+            bytes,
+            "{kind}: 拒绝他设备记录不得改动目标字节"
+        );
+        assert_eq!(
+            memory.files.lock().unwrap().get(&record_path()),
+            Some(&foreign_record),
+            "{kind}: 拒绝他设备记录不得改写或删除外来记录"
+        );
+    }
+}
+
 /// 复合在线计划：写表、内核视图与在线文件系统三步，次序与判定层一致。
 ///
 /// 扩容先写表再扩文件系统；收缩先缩文件系统再写表（收缩只有 btrfs 有在线形态）。
@@ -3885,12 +4328,12 @@ fn an_adopted_record_on_a_compound_online_grow_is_not_refused_when_the_mount_cha
     let bytes = initial_bytes();
     let plan = online_table_plan(&bytes, false);
     let memory = Memory::new(bytes.clone(), Faults::default());
-    memory.set_mount(diskedit::platform::MountFacts::Mounted {
-        mount_point: PathBuf::from("/mnt"),
-        device: PathBuf::from("/dev/sdb1"),
-        disk: PathBuf::from("/dev/sdb"),
-        partition: 1,
-    });
+    memory.set_mount(diskedit::platform::MountFacts::Mounted(MountedFacts::new(
+        PathBuf::from("/mnt"),
+        PathBuf::from("/dev/sdb1"),
+        PathBuf::from("/dev/sdb"),
+        1,
+    )));
     adopt_online_record(&memory, &plan);
 
     let outcome = resize::run_online(&memory, &plan);
@@ -3910,12 +4353,12 @@ fn an_adopted_record_on_a_compound_online_shrink_is_not_refused_when_the_mount_c
     let bytes = initial_bytes();
     let plan = online_table_plan(&bytes, true);
     let memory = Memory::new(bytes.clone(), Faults::default());
-    memory.set_mount(diskedit::platform::MountFacts::Mounted {
-        mount_point: PathBuf::from("/mnt"),
-        device: PathBuf::from("/dev/sdb1"),
-        disk: PathBuf::from("/dev/sdb"),
-        partition: 1,
-    });
+    memory.set_mount(diskedit::platform::MountFacts::Mounted(MountedFacts::new(
+        PathBuf::from("/mnt"),
+        PathBuf::from("/dev/sdb1"),
+        PathBuf::from("/dev/sdb"),
+        1,
+    )));
     adopt_online_record(&memory, &plan);
 
     let outcome = resize::run_online(&memory, &plan);
@@ -4095,12 +4538,12 @@ fn mounted_resize_observation_refuses_when_the_mount_device_check_fails() {
     let mut memory = Memory::new(bytes, Faults::default());
     memory.kind = TargetKind::BlockDevice;
     memory.online_mount_error = true;
-    memory.set_mount(diskedit::platform::MountFacts::Mounted {
-        mount_point: PathBuf::from("/mnt"),
-        device: PathBuf::from("/dev/sda1"),
-        disk: PathBuf::from("/dev/sda"),
-        partition: 1,
-    });
+    memory.set_mount(diskedit::platform::MountFacts::Mounted(MountedFacts::new(
+        PathBuf::from("/mnt"),
+        PathBuf::from("/dev/sda1"),
+        PathBuf::from("/dev/sda"),
+        1,
+    )));
     let request = Request::new(
         TargetSpec::new("/mnt", None),
         Command::Resize(ResizeRequest {

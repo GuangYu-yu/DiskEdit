@@ -5,6 +5,8 @@
 
 pub mod evidence;
 pub mod process;
+pub mod process_command;
+pub mod production_ast;
 pub mod write_context;
 
 use std::collections::BTreeSet;

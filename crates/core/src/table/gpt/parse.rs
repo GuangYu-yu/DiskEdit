@@ -18,14 +18,7 @@ pub enum GptCopyKind {
     Backup,
 }
 
-/// 表头几何状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GptState {
-    Valid,
-    NeedsRepair { cause: HeaderIssue },
-}
-
-/// 需要重写头部的原因。
+/// 整盘 GPT 分类发现的副本可用性、备份位置、副本一致性或条目形状问题。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderIssue {
     /// 备份头停在旧末端。
@@ -45,8 +38,7 @@ pub enum HeaderIssue {
 pub struct GptCopy {
     pub header: GptHeader,
     pub entries: Vec<PartitionEntry>,
-    pub state: GptState,
-    /// 不改变主修复状态的附加问题；写准入拒绝其中不可自动修复的几何问题。
+    /// 这一份副本读出来时发现的全部问题；表写就绪策略按完整集合决定维护或拒绝。
     pub issues: Vec<HeaderIssue>,
 }
 
@@ -173,9 +165,6 @@ pub fn parse_backup(
             // 编辑事实以规范主布局为基准：主数组固定在 LBA 2，备份数组由写回路径
             // 按当前几何重新推导。原始观测区间仍由观察层单独保留用于摘要。
             copy.header.partition_entry_lba = PRIMARY_ARRAY_LBA;
-            copy.state = GptState::NeedsRepair {
-                cause: HeaderIssue::PrimaryUnreadable,
-            };
             copy.issues.push(HeaderIssue::PrimaryUnreadable);
             ParsedCopy::Usable(copy)
         }
@@ -227,34 +216,34 @@ fn parse_copy(
     if array_crc(&array[..logical]) != header.entry_array_crc32 {
         return ParsedCopy::Damaged(TableError::EntryArrayCrcMismatch);
     }
-    let state = match validate_read_layout(&header, &entries, last_lba, sector_size, view) {
-        Ok(state) => state,
+    let stale = match validate_read_layout(&header, &entries, last_lba, sector_size, view) {
+        Ok(stale) => stale,
         Err(error) => return ParsedCopy::Damaged(error),
     };
-    let mut state = state;
+    let issues = collect_issues(stale, &header);
+    // 备份返回路径把“主不可读”作为附加问题；主副本自身的 stale 已在上面收集。
+    ParsedCopy::Usable(GptCopy {
+        header,
+        entries,
+        issues,
+    })
+}
+
+/// 把只读布局校验发现的头部陈旧与条目步长问题合成完整问题集合。
+fn collect_issues(stale: Option<HeaderIssue>, header: &GptHeader) -> Vec<HeaderIssue> {
     let mut issues = Vec::new();
-    if let GptState::NeedsRepair { cause } = state {
+    if let Some(cause) = stale {
         issues.push(cause);
     }
     if !header
         .size_of_partition_entry
         .is_multiple_of(ENTRY_MIN_BYTES as u32)
     {
-        let cause = HeaderIssue::EntrySizeNotMultiple {
+        issues.push(HeaderIssue::EntrySizeNotMultiple {
             size: header.size_of_partition_entry,
-        };
-        issues.push(cause);
-        if state == GptState::Valid {
-            state = GptState::NeedsRepair { cause };
-        }
+        });
     }
-    // 备份返回路径把“主不可读”作为附加问题；主副本自身的 stale 已在上面收集。
-    ParsedCopy::Usable(GptCopy {
-        header,
-        entries,
-        state,
-        issues,
-    })
+    issues
 }
 
 /// 只读布局校验：头几何 + 条目区间/重叠；非 128 倍数步长留作具名问题。
@@ -264,39 +253,43 @@ fn validate_read_layout(
     last_lba: u64,
     sector_size: u64,
     view: GptCopyKind,
-) -> Result<GptState, TableError> {
-    let state = validate_geometry(header, last_lba, sector_size, view)?;
+) -> Result<Option<HeaderIssue>, TableError> {
+    let stale = validate_geometry(header, last_lba, sector_size, view)?;
     if entries.len() != header.number_of_partition_entries as usize {
         return Err(TableError::InvalidGeometry(
             "entry count does not match the array length",
         ));
     }
     validate_entries(entries, header.first_usable_lba, header.last_usable_lba)?;
-    Ok(state)
+    Ok(stale)
 }
 
-/// 写准入：在只读布局结论之上，再拒绝不能写出的条目步长。
+/// 写准入：在只读布局结论之上，再拒绝不能写出的条目步长；通过时返回 `Ok(())`。
+///
+/// 写格式校验已拒绝非 128 倍数步长，因此这里只表达“可写/不可写”，不返回问题切片。
 pub fn validate_layout(
     header: &GptHeader,
     entries: &[PartitionEntry],
     last_lba: u64,
     sector_size: u64,
     view: GptCopyKind,
-) -> Result<GptState, TableError> {
+) -> Result<(), TableError> {
     validate_write_shape(
         header.number_of_partition_entries,
         header.size_of_partition_entry,
     )?;
-    validate_read_layout(header, entries, last_lba, sector_size, view)
+    validate_read_layout(header, entries, last_lba, sector_size, view)?;
+    Ok(())
 }
 
-/// 几何校验：头字段自洽、不越出容器，且条目数组不侵占可用区。
+/// 几何校验：头字段自洽、不越出容器，且条目数组不侵占可用区；主副本备份指针
+/// 停在旧末端时返回唯一的陈旧问题。
 pub fn validate_geometry(
     header: &GptHeader,
     last_lba: u64,
     sector_size: u64,
     view: GptCopyKind,
-) -> Result<GptState, TableError> {
+) -> Result<Option<HeaderIssue>, TableError> {
     let invalid = TableError::InvalidGeometry;
     // 只设高版本上限：更高版本可能改变条目语义。低于 1.2 的修订沿用同一固定头
     // 布局，没有规范依据仅因版本号偏低而拒绝。
@@ -377,14 +370,12 @@ pub fn validate_geometry(
         }
     }
     if view == GptCopyKind::Primary && header.backup_lba != last_lba {
-        Ok(GptState::NeedsRepair {
-            cause: HeaderIssue::BackupLbaStale {
-                expected: last_lba,
-                actual: header.backup_lba,
-            },
-        })
+        Ok(Some(HeaderIssue::BackupLbaStale {
+            expected: last_lba,
+            actual: header.backup_lba,
+        }))
     } else {
-        Ok(GptState::Valid)
+        Ok(None)
     }
 }
 
@@ -412,7 +403,7 @@ fn same_table(left: &GptCopy, right: &GptCopy) -> bool {
         && left.header.entry_array_crc32 == right.header.entry_array_crc32
 }
 
-/// 整盘判定：主副本优先；主副本不可用时回退备份并标记需要修复。
+/// 整盘判定：主副本优先；主副本不可用时回退可用备份供只读报告并记录 `PrimaryUnreadable`。
 pub fn classify(
     primary_header: &[u8],
     primary_array: &[u8],
@@ -428,20 +419,10 @@ pub fn classify(
             ParsedCopy::Usable(backup) => {
                 if !same_table(&copy, &backup) {
                     copy.issues.push(HeaderIssue::CopiesDiverge);
-                    if copy.state == GptState::Valid {
-                        copy.state = GptState::NeedsRepair {
-                            cause: HeaderIssue::CopiesDiverge,
-                        };
-                    }
                 }
             }
             ParsedCopy::Absent | ParsedCopy::Damaged(_) => {
                 copy.issues.push(HeaderIssue::BackupUnreadable);
-                if copy.state == GptState::Valid {
-                    copy.state = GptState::NeedsRepair {
-                        cause: HeaderIssue::BackupUnreadable,
-                    };
-                }
             }
         }
         return GptEvidence::Usable(copy);
@@ -644,7 +625,7 @@ mod tests {
             panic!("没有规范依据拒绝低 revision");
         };
         assert_eq!(copy.header.revision, 0);
-        assert_eq!(copy.state, GptState::Valid);
+        assert!(copy.issues.is_empty());
     }
 
     #[test]
@@ -669,7 +650,7 @@ mod tests {
         let ParsedCopy::Usable(copy) = parse_primary(&sector, &array, last, SS) else {
             panic!("主副本应可用");
         };
-        assert_eq!(copy.state, GptState::Valid);
+        assert!(copy.issues.is_empty());
         assert_eq!(copy.entries[0].starting_lba, 40);
     }
 
@@ -703,15 +684,11 @@ mod tests {
         let ParsedCopy::Usable(copy) = parse_primary(&stale, &array, last, SS) else {
             panic!("主副本应可用");
         };
-        assert_eq!(
-            copy.state,
-            GptState::NeedsRepair {
-                cause: HeaderIssue::BackupLbaStale {
-                    expected: last,
-                    actual: 2047
-                }
-            }
-        );
+        assert!(copy.issues.contains(&HeaderIssue::BackupLbaStale {
+            expected: last,
+            actual: 2047
+        }));
+        assert_eq!(copy.issues.len(), 1);
     }
 
     #[test]
@@ -721,12 +698,8 @@ mod tests {
         let bad_primary = vec![0u8; SECTOR];
         let evidence = classify(&bad_primary, &array, &backup, &backup_array, last, SS);
         let copy = evidence.usable().expect("应回退到备份");
-        assert_eq!(
-            copy.state,
-            GptState::NeedsRepair {
-                cause: HeaderIssue::PrimaryUnreadable
-            }
-        );
+        assert!(copy.issues.contains(&HeaderIssue::PrimaryUnreadable));
+        assert_eq!(copy.issues.len(), 1);
     }
 
     #[test]
@@ -742,12 +715,7 @@ mod tests {
             .expect("序列化应成功");
         let evidence = classify(&primary, &array, &changed_backup, &changed_array, last, SS);
         let copy = evidence.usable().expect("主副本应可用");
-        assert_eq!(
-            copy.state,
-            GptState::NeedsRepair {
-                cause: HeaderIssue::CopiesDiverge
-            }
-        );
+        assert!(copy.issues.contains(&HeaderIssue::CopiesDiverge));
     }
 
     #[test]
@@ -763,16 +731,10 @@ mod tests {
         let evidence = classify(&primary, &array, &backup, &array, last, SS);
         let copy = evidence.usable().expect("主副本应可用");
         assert!(copy.issues.contains(&HeaderIssue::CopiesDiverge));
-        assert_eq!(
-            copy.state,
-            GptState::NeedsRepair {
-                cause: HeaderIssue::CopiesDiverge
-            }
-        );
     }
 
     #[test]
-    fn stale_primary_keeps_stale_state_and_reports_backup_divergence() {
+    fn stale_primary_keeps_stale_issue_and_reports_backup_divergence() {
         let last = 4095;
         let (_, array, _, _) = pair(last);
         let crc = array_crc(&array[..128 * 128]);
@@ -789,15 +751,6 @@ mod tests {
 
         let evidence = classify(&stale, &array, &backup, &changed_array, last, SS);
         let copy = evidence.usable().expect("主副本仍应可读");
-        assert_eq!(
-            copy.state,
-            GptState::NeedsRepair {
-                cause: HeaderIssue::BackupLbaStale {
-                    expected: last,
-                    actual: 2047
-                }
-            }
-        );
         assert!(copy.issues.contains(&HeaderIssue::CopiesDiverge));
         assert!(copy.issues.contains(&HeaderIssue::BackupLbaStale {
             expected: last,
@@ -844,12 +797,11 @@ mod tests {
         let ParsedCopy::Usable(copy) = parsed else {
             panic!("非倍数步长在只读路径应保留为可用副本");
         };
-        assert_eq!(
-            copy.state,
-            GptState::NeedsRepair {
-                cause: HeaderIssue::EntrySizeNotMultiple { size: 130 }
-            }
+        assert!(
+            copy.issues
+                .contains(&HeaderIssue::EntrySizeNotMultiple { size: 130 })
         );
+        assert_eq!(copy.issues.len(), 1);
         assert_eq!(copy.entries.len(), count as usize);
         assert!(
             validate_layout(&copy.header, &copy.entries, last, SS, GptCopyKind::Primary).is_err()

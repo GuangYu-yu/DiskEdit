@@ -311,8 +311,8 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
         &[device_text.clone(), mount_text.clone()],
         crate::platform::TOOL_DEADLINE,
     ) {
-        Ok(run) if run.succeeded() => {}
-        Ok(run) => {
+        crate::platform::Launched::Started(run) if run.succeeded() => {}
+        crate::platform::Launched::Started(run) => {
             remove_empty_directory_best_effort(platform, &mount);
             return Reply::Failed(format!(
                 "mount {}: {}",
@@ -320,25 +320,25 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
                 run.stderr.trim()
             ));
         }
-        Err(error) => {
+        crate::platform::Launched::Unstarted(error) => {
             remove_empty_directory_best_effort(platform, &mount);
             return Reply::Failed(error.to_string());
         }
     }
     let reply = match platform.run(step.program, &invocation, crate::platform::TOOL_DEADLINE) {
-        Ok(run) if run.succeeded() => {
+        crate::platform::Launched::Started(run) if run.succeeded() => {
             match read_geometry(platform, content, &device_text, &mount_text) {
                 Ok(report) => Reply::Applied(report),
                 Err(cause) => Reply::Failed(cause),
             }
         }
-        Ok(run) => Reply::Failed(format!(
+        crate::platform::Launched::Started(run) => Reply::Failed(format!(
             "{} {}: {}",
             platform.tool_name(step.program),
             run.outcome_text(),
             run.stderr.trim()
         )),
-        Err(error) => Reply::Failed(error.to_string()),
+        crate::platform::Launched::Unstarted(error) => Reply::Failed(error.to_string()),
     };
 
     // 临时挂载点只在卸载成功后回收：卸载失败、被信号终止或出错都保留目录，
@@ -349,16 +349,18 @@ fn grow(platform: &dyn Platform, request: &GrowRequest) -> Reply {
         crate::platform::TOOL_DEADLINE,
     );
     let unmount_error = match unmount {
-        Ok(run) if crate::platform::execution::may_remove_after_umount(&run) => {
+        crate::platform::Launched::Started(run)
+            if crate::platform::execution::may_remove_after_umount(&run) =>
+        {
             remove_empty_directory_best_effort(platform, &mount);
             None
         }
-        Ok(run) => Some(format!(
+        crate::platform::Launched::Started(run) => Some(format!(
             "umount {}: {}",
             run.outcome_text(),
             run.stderr.trim()
         )),
-        Err(error) => Some(error.to_string()),
+        crate::platform::Launched::Unstarted(error) => Some(error.to_string()),
     };
     if let Some(unmount_error) = unmount_error {
         return Reply::Failed(unmount_failure(&reply, &unmount_error, &mount_text));
@@ -409,9 +411,10 @@ fn read_geometry(
     };
     let mut args: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
     args.push(path.to_owned());
-    let run = platform
-        .run(program, &args, crate::platform::TOOL_DEADLINE)
-        .map_err(|error| error.to_string())?;
+    let run = match platform.run(program, &args, crate::platform::TOOL_DEADLINE) {
+        crate::platform::Launched::Started(run) => run,
+        crate::platform::Launched::Unstarted(error) => return Err(error.to_string()),
+    };
     if !run.succeeded() {
         return Err(format!(
             "{} {}: {}",

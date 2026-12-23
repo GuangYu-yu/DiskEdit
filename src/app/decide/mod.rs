@@ -34,9 +34,9 @@ pub(crate) fn prior_admission(prior: &PriorState, path: impl Fn() -> String) -> 
         PriorState::Unreadable { why } => {
             if why.foreign {
                 PriorAdmission::Refused(Refusal::RecordForeign {
-                    why: "format: the record magic is not recognized as DREC, so the record is \
-                          foreign and was not decoded — keep it for manual inspection; no write \
-                          may adopt or overwrite it"
+                    why: "format: the record magic is not the current record format, so the \
+                          record is foreign and was not decoded — keep it for manual inspection; \
+                          no write may adopt or overwrite it"
                         .to_owned(),
                 })
             } else {
@@ -102,9 +102,9 @@ pub(crate) fn admit_prior_plan(
 /// 普通计划只接受记录体摘要等于当前请求摘要。
 ///
 /// `stage_digest` 为 `Some` 时表示当前是表已提交后的剩余阶段：记录体必须是调用
-/// 方从同一授权关系取得的 `original_digest`，且最近不可逆意图必须携带当前步骤
-/// 摘要附件。附件缺失的旧记录、附件/原摘要不符以及目标不符都按冲突拒绝；这里
-/// 没有“任意 prior_digest 覆盖”，也不接受调用方任意指定一个原摘要。
+/// 方从同一授权关系取得的 `original_digest`，且最近一条阶段意图（含非不可逆占位）
+/// 必须携带当前步骤摘要附件。附件缺失的记录、附件/原摘要不符以及目标不符都按
+/// 冲突拒绝；这里没有“任意 prior_digest 覆盖”，也不接受调用方任意指定一个原摘要。
 #[doc(hidden)]
 pub fn admit_prior_plan_with_stage(
     prior: &PriorState,
@@ -149,7 +149,7 @@ pub(crate) use plan::ExecutionShape;
 pub use plan::confirmed::{ConfirmedPlan, confirm};
 pub use plan::identity::{DeclaredIdentity, WriteIdentity};
 pub use plan::refusal::Refusal;
-pub use plan::step::{Access, PropertyValue, Step, StepKind, TableWriteIntent};
+pub use plan::step::{Access, LvGrowTarget, PropertyValue, Step, StepKind, TableWriteIntent};
 pub use plan::{GeometryExpectation, Plan, RecordBinding, WriteContext};
 pub use report_value::Report;
 

@@ -176,11 +176,13 @@ macro_rules! unsupported_platform {
                 _program: diskedit_core::fs::Program,
                 _args: &[String],
                 _deadline: std::time::Duration,
-            ) -> $crate::platform::PlatformResult<$crate::platform::ToolRun> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no external-tool backend"
-                )))
+            ) -> $crate::platform::Launched<$crate::platform::ToolRun> {
+                $crate::platform::Launched::Unstarted(
+                    $crate::platform::PlatformError::not_supported(concat!(
+                        $os,
+                        " has no external-tool backend"
+                    )),
+                )
             }
 
             fn tool_available(&self, _program: diskedit_core::fs::Program) -> bool {
@@ -345,7 +347,7 @@ macro_rules! unsupported_platform {
 
             fn verify_online_mount_device(
                 &self,
-                _facts: &$crate::platform::MountFacts,
+                _facts: &$crate::platform::MountedFacts,
                 _disk_rdev: Option<u64>,
             ) -> $crate::platform::PlatformResult<()> {
                 Err($crate::platform::PlatformError::not_supported(
@@ -412,11 +414,13 @@ macro_rules! unsupported_platform {
                 _path: &std::path::Path,
                 _offset: u64,
                 _len: u64,
-            ) -> $crate::platform::PlatformResult<$crate::platform::LoopBinding> {
-                Err($crate::platform::PlatformError::not_supported(concat!(
-                    $os,
-                    " has no loop devices"
-                )))
+            ) -> $crate::platform::Launched<$crate::platform::LoopBindOutcome> {
+                $crate::platform::Launched::Unstarted(
+                    $crate::platform::PlatformError::not_supported(concat!(
+                        $os,
+                        " has no loop devices"
+                    )),
+                )
             }
 
             fn verify_loop_binding(
@@ -571,8 +575,6 @@ pub enum PlatformError {
     Parse(String),
     /// 当前对象不适用该操作。
     NotApplicable(String),
-    /// 载体在启动来宾或写入目标之前就拒绝，未开始任何目标写入。
-    CarrierNotStarted(String),
 }
 
 impl PlatformError {
@@ -609,8 +611,7 @@ impl PlatformError {
             Self::RecordStateUncertain { .. }
             | Self::NotSupported(_)
             | Self::Parse(_)
-            | Self::NotApplicable(_)
-            | Self::CarrierNotStarted(_) => None,
+            | Self::NotApplicable(_) => None,
         }
     }
 
@@ -642,11 +643,6 @@ impl PlatformError {
     pub fn not_applicable(why: impl Into<String>) -> Self {
         Self::NotApplicable(why.into())
     }
-
-    /// 载体在启动来宾或写入目标之前就拒绝，未开始任何目标写入。
-    pub fn carrier_not_started(why: impl Into<String>) -> Self {
-        Self::CarrierNotStarted(why.into())
-    }
 }
 
 impl fmt::Display for PlatformError {
@@ -661,10 +657,9 @@ impl fmt::Display for PlatformError {
                     "{path}: the record directory entry may have changed but its final state is uncertain: {message}"
                 )
             }
-            Self::NotSupported(why)
-            | Self::Parse(why)
-            | Self::NotApplicable(why)
-            | Self::CarrierNotStarted(why) => f.write_str(why),
+            Self::NotSupported(why) | Self::Parse(why) | Self::NotApplicable(why) => {
+                f.write_str(why)
+            }
         }
     }
 }
@@ -673,6 +668,32 @@ impl std::error::Error for PlatformError {}
 
 /// 端口调用的结果。
 pub type PlatformResult<T> = Result<T, PlatformError>;
+
+/// 一次外部进程或虚拟机来宾启动的阶段化结果。
+///
+/// `Unstarted` 只允许在子进程或来宾尚未建立时构造（程序缺失、能力不支持、
+/// 启动前现场核对拒绝、spawn 系统调用失败、来宾槽位占用或来宾 `prepare` 阶段拒绝）。
+/// 一旦 spawn 建立子进程或来宾，之后的任何失败——管道初始化、I/O、超时、握手、
+/// 摘要核对或退出码非零——都必须放进 `Started`，不得退回 `Unstarted`。
+#[derive(Debug)]
+pub enum Launched<T> {
+    /// 子进程或来宾未建立。
+    Unstarted(PlatformError),
+    /// 子进程或来宾已建立，载荷承载启动后的全部结果。
+    Started(T),
+}
+
+impl<T> Launched<T> {
+    /// 子进程或来宾未建立。
+    pub fn is_unstarted(&self) -> bool {
+        matches!(self, Self::Unstarted(_))
+    }
+
+    /// 子进程或来宾已建立。
+    pub fn is_started(&self) -> bool {
+        matches!(self, Self::Started(_))
+    }
+}
 
 /// 目标在宿主上的存在形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -747,8 +768,8 @@ pub enum DeviceMatch {
 
 /// 外部程序的一次运行结果。
 ///
-/// 结局是三态而不是"退出码或缺失"：被信号终止、等待失败与超时都属于"结局不可知"，
-/// 不能被折叠成普通失败，也不能让调用方以为目标一个字节都没动。
+/// 结局是三态而不是"退出码或缺失"：被信号终止、等待失败、输出捕获初始化失败与超时
+/// 都属于"结局不可知"，不能被折叠成普通失败，也不能让调用方以为目标一个字节都没动。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRun {
     /// 这次运行的结局。
@@ -764,7 +785,7 @@ pub enum ToolOutcome {
     Succeeded,
     /// 进程正常退出但退出码非零。
     Failed(i32),
-    /// 进程没有给出可解释的退出码：被信号终止、等待失败或超过时限。
+    /// 进程没有给出可解释的退出码：被信号终止、等待失败、输出捕获初始化失败或超过时限。
     Indeterminate(IndeterminateReason),
 }
 
@@ -777,6 +798,8 @@ pub enum IndeterminateReason {
     Signaled,
     /// 收集进程状态失败。
     WaitFailed(String),
+    /// 子进程已经启动，但输出捕获管道初始化失败，无法等待它的退出状态。
+    OutputCaptureFailed(String),
 }
 
 impl fmt::Display for IndeterminateReason {
@@ -785,6 +808,10 @@ impl fmt::Display for IndeterminateReason {
             Self::TimedOut => f.write_str("the command exceeded its deadline and was killed"),
             Self::Signaled => f.write_str("the command was terminated by a signal"),
             Self::WaitFailed(why) => write!(f, "the command's exit status is unavailable: {why}"),
+            Self::OutputCaptureFailed(why) => write!(
+                f,
+                "the command started but its output capture could not be prepared: {why}"
+            ),
         }
     }
 }
@@ -847,6 +874,20 @@ pub enum RecordEntry {
     NotARecoveryFile,
 }
 
+/// `losetup` 进程已启动后的绑定结局。
+#[derive(Debug)]
+pub enum LoopBindOutcome {
+    /// 退出码为零且报告了合法的 loop 节点。
+    Bound(LoopBinding),
+    /// 进程以非零退出码结束；仅凭退出码未核验内核 loop 映射是否残留（工具自身清理失败时可能残留）。
+    /// 退出码为零但节点缺失或不可核验属于 Indeterminate。
+    Failed(PlatformError),
+    /// 进程超时、被信号终止或退出状态不可知：内核 loop 映射可能已经建立。
+    ///
+    /// 字符串保存已捕获的标准错误详情（可为空）。
+    Indeterminate(IndeterminateReason, String),
+}
+
 /// 临时绑定到目标的块设备视图；销毁时解除绑定。
 #[derive(Debug)]
 pub struct LoopBinding {
@@ -878,16 +919,52 @@ pub fn worker_entry(_args: &[std::ffi::OsString]) -> Option<u8> {
     None
 }
 
+/// 已经证明是挂载点、且挂载源是某块整盘上分区的挂载事实。
+///
+/// 字段私有，只有 [`MountedFacts::new`] 一个构造入口；在线挂载设备核对
+/// （[`MountControl::verify_online_mount_device`]）只接受这个类型，非挂载点、
+/// 整盘挂载源、歧义或无法映射到整盘的 [`MountFacts`] 在调用前就必须被拒绝。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedFacts {
+    mount_point: PathBuf,
+    device: PathBuf,
+    disk: PathBuf,
+    partition: u32,
+}
+
+impl MountedFacts {
+    /// 由已经完成挂载点/分区/整盘归类的事实建立挂载结论。
+    pub fn new(mount_point: PathBuf, device: PathBuf, disk: PathBuf, partition: u32) -> Self {
+        Self {
+            mount_point,
+            device,
+            disk,
+            partition,
+        }
+    }
+
+    pub fn mount_point(&self) -> &Path {
+        &self.mount_point
+    }
+
+    pub fn device(&self) -> &Path {
+        &self.device
+    }
+
+    pub fn disk(&self) -> &Path {
+        &self.disk
+    }
+
+    pub fn partition(&self) -> u32 {
+        self.partition
+    }
+}
+
 /// 一个挂载点反查出的挂载事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MountFacts {
     /// 路径是挂载点，挂载源是某块整盘上的分区。
-    Mounted {
-        mount_point: PathBuf,
-        device: PathBuf,
-        disk: PathBuf,
-        partition: u32,
-    },
+    Mounted(MountedFacts),
     /// 路径不是任何挂载点。
     NotMounted,
     /// 挂载源不是分区：整盘、或非块设备的挂载源。
@@ -896,6 +973,19 @@ pub enum MountFacts {
     Ambiguous,
     /// 挂载源无法映射到单个整盘。
     Unmapped { why: String },
+}
+
+impl MountFacts {
+    /// 只有已证明的挂载事实才能进入在线挂载设备核对。
+    pub fn mounted(&self) -> Option<&MountedFacts> {
+        match self {
+            Self::Mounted(facts) => Some(facts),
+            Self::NotMounted
+            | Self::NotPartition { .. }
+            | Self::Ambiguous
+            | Self::Unmapped { .. } => None,
+        }
+    }
 }
 
 /// 一个分区在挂载命名空间里的使用情况。
@@ -1039,11 +1129,15 @@ pub trait PlatformRole: Send + Sync {}
 /// 虚拟机载体端口：把宿主做不了的在线操作交给来宾。
 pub trait Carrier: Send + Sync {
     /// 在来宾里把 `request.device` 上的文件系统撑满分区。
-    fn online_grow(&self, request: &OnlineRequest) -> PlatformResult<OnlineReport>;
+    ///
+    /// 返回 [`Launched::Unstarted`] 只表示来宾尚未启动（含目标重开核验、槽位占用、
+    /// 参数与扇区核对或 QEMU spawn 失败）；握手、管道、请求下发与结果回读失败一律
+    /// 返回 `Launched::Started(Err(..))`。
+    fn online_grow(&self, request: &OnlineRequest) -> Launched<PlatformResult<OnlineReport>>;
 
-    /// 在来宾里按绝对偏移写整盘；默认按"不支持"返回。
-    fn write_disk(&self, _request: &DiskWriteRequest) -> PlatformResult<()> {
-        Err(PlatformError::not_supported(
+    /// 在来宾里按绝对偏移写整盘；默认在启动前按"不支持"拒绝。
+    fn write_disk(&self, _request: &DiskWriteRequest) -> Launched<PlatformResult<()>> {
+        Launched::Unstarted(PlatformError::not_supported(
             "this carrier cannot write a whole disk",
         ))
     }
@@ -1157,14 +1251,19 @@ pub trait RecordStore: PlatformRole {
 pub trait ToolRunner: PlatformRole {
     /// 运行一个外部程序。程序身份到可执行名与参数的映射留在本层。
     ///
+    /// 返回 [`Launched::Unstarted`] 只表示外部进程没有建立（程序不在受信目录或
+    /// spawn 失败）；进程一旦建立，管道、超时、等待失败与非零退出都放在
+    /// `Launched::Started` 的 [`ToolRun::outcome`] 里。调用方按外层枚举判断阶段，
+    /// 不得按 [`PlatformError`] 变体猜测。
+    ///
     /// `deadline` 是运行方的义务，不是调用方的美德：实现必须在超过时限时终止
-    /// 子进程并返回 [`ToolOutcome::Indeterminate`]，而不是无限等待。
+    /// 子进程并在 `Started` 内返回 [`ToolOutcome::Indeterminate`]，而不是无限等待。
     fn run(
         &self,
         program: Program,
         args: &[String],
         deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun>;
+    ) -> Launched<ToolRun>;
 
     /// 只读检查类程序必须带上的固定旗标（例如 `e2fsck -f -n`）；其他调用为空。
     fn check_arguments(&self, _program: Program) -> &'static [&'static str];
@@ -1284,11 +1383,14 @@ pub trait MountControl: PlatformRole {
     fn device_mount_point(&self, device: &Path) -> PlatformResult<Option<PathBuf>>;
 
     /// 核对在线挂载来源、已打开整盘与计划分区仍是同一内核对象。
-    /// Linux 实现中，`None` 表示句柄没有提供整盘设备号，无法证明时不得放行；
-    /// 其他宿主维持既有的非 Linux 放行语义。
+    ///
+    /// 参数是已证明的 [`MountedFacts`]：调用方必须先拒绝非挂载点、非分区挂载源
+    /// 等其余 [`MountFacts`] 分支，不能把"未挂载"当成功。Linux 实现中，`None`
+    /// 表示句柄没有提供整盘设备号，无法证明时不得放行；不支持核对的宿主显式报
+    /// `NotSupported`。
     fn verify_online_mount_device(
         &self,
-        facts: &MountFacts,
+        facts: &MountedFacts,
         disk_rdev: Option<u64>,
     ) -> PlatformResult<()>;
 
@@ -1329,7 +1431,11 @@ pub trait MountControl: PlatformRole {
     fn kernel_partitions(&self, disk: &Path) -> PlatformResult<Vec<u32>>;
 
     /// 把文件的字节区间绑定为块设备视图。
-    fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> PlatformResult<LoopBinding>;
+    ///
+    /// 外层 [`Launched`] 区分 `losetup` 进程是否建立；内层 [`LoopBindOutcome`] 区分
+    /// 绑定成功、明确退出非零与结局不明（内核映射可能已建立）。不支持 loop 的宿主
+    /// 在 `Unstarted` 返回 `NotSupported`。
+    fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> Launched<LoopBindOutcome>;
 
     /// 核对 loop 节点仍绑定到给定文件对象与精确字节区间。
     ///

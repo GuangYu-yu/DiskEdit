@@ -171,6 +171,7 @@ const FACES: &[FaceSpec] = &[
             "disk_guid",
             "last_part",
             "partitions",
+            "coexisting_issues",
         ],
         owner: "src/app/report/mod.rs",
         kind: Kind::Derived,

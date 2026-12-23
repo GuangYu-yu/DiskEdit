@@ -1016,7 +1016,7 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
     )
 }
 
-/// 把快照里的表事实变成可编辑的表；GPT 先按修复判据落新上界与保护 MBR。
+/// 把快照里的表事实变成可编辑的表；GPT 先按 readiness 落位置/保护 MBR 维护或拒绝损坏/分歧表。
 pub(super) fn editable(snapshot: &ResizeSnapshot) -> Result<(Resizable, Option<Vec<u8>>), Refusal> {
     let Some(facts) = &snapshot.facts else {
         return Err(unusable(snapshot));
@@ -1027,9 +1027,7 @@ pub(super) fn editable(snapshot: &ResizeSnapshot) -> Result<(Resizable, Option<V
             entries,
             sector_size,
             total_bytes,
-            state,
-            pmbr,
-            lba0,
+            readiness,
         } => {
             let mut gpt = GptTable {
                 header: header.clone(),
@@ -1037,7 +1035,7 @@ pub(super) fn editable(snapshot: &ResizeSnapshot) -> Result<(Resizable, Option<V
                 sector_size: *sector_size,
                 total_bytes: *total_bytes,
             };
-            let repaired = super::super::repair::adopt(&mut gpt, *state, *pmbr, lba0)?;
+            let repaired = super::super::repair::adopt(&mut gpt, readiness)?;
             Ok((Resizable::Gpt(gpt), repaired.protective_mbr))
         }
         TableFacts::Mbr { lba0, total_lba } => Ok((mbr_resizable(lba0, *total_lba)?, None)),

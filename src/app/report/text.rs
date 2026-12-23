@@ -28,6 +28,12 @@ pub fn layout(report: &LayoutReport) -> String {
     for partition in &report.partitions {
         lines.push(partition_line(partition));
     }
+    for issue in &report.coexisting_issues {
+        lines.push(format!(
+            "{} {issue}",
+            LayoutField::CoexistingIssues.text_prefix()
+        ));
+    }
     lines.join("\n")
 }
 
@@ -270,14 +276,6 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
         (_, Occupancy::Unknown { .. }) => {
             "occupancy cannot be decided; treat the target as occupied"
         }
-        (
-            RecordVerdict::Present {
-                resumable: true, ..
-            },
-            _,
-        ) => {
-            "record present and resumable; rerun the original command to continue from the last complete frame"
-        }
         (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
         (RecordVerdict::Absent, Occupancy::Idle) => "no record and no usage; target is idle",
     }
@@ -365,39 +363,25 @@ mod tests {
     }
 
     #[test]
-    fn a_resumable_record_points_at_rerunning_and_any_other_record_at_undo() {
-        // `records show` 的下一步文案由判定层给出的 `resumable` 决定：可续跑才提示
-        // 重跑原命令，其余（含终态帧 + 残尾、非搬移残尾）一律转人工。
-        let resumable = RecordVerdict::Present {
+    fn a_present_record_points_at_undo_and_occupancy_takes_priority() {
+        let present = RecordVerdict::Present {
             bytes: 128,
             decoded: "request digest".to_owned(),
-            resumable: true,
         };
-        let text = verdict(&resumable, &Occupancy::Idle);
-        assert!(text.contains("rerun the original command"), "{text}");
-
-        let manual = RecordVerdict::Present {
-            bytes: 128,
-            decoded: "request digest".to_owned(),
-            resumable: false,
-        };
-        let text = verdict(&manual, &Occupancy::Idle);
+        let text = verdict(&present, &Occupancy::Idle);
         assert!(text.contains("run undo"), "{text}");
-        assert!(!text.contains("rerun the original command"), "{text}");
 
-        // 占用与未知占用优先于记录状态：有记录但目标正在使用时，先说明只读
-        // 命令仍可用，不展示会被占用闸拒绝的续跑指引。
         let mounted = Occupancy::Mounted {
             evidence: "mounted at /mnt".to_owned(),
         };
-        let busy = verdict(&resumable, &mounted);
+        let busy = verdict(&present, &mounted);
         assert!(busy.contains("target is in use"), "{busy}");
-        assert!(!busy.contains("rerun the original command"), "{busy}");
+        assert!(!busy.contains("run undo"), "{busy}");
         let unknown = Occupancy::Unknown {
             why: "holders unreadable".to_owned(),
         };
-        let blocked = verdict(&resumable, &unknown);
+        let blocked = verdict(&present, &unknown);
         assert!(blocked.contains("cannot be decided"), "{blocked}");
-        assert!(!blocked.contains("rerun the original command"), "{blocked}");
+        assert!(!blocked.contains("run undo"), "{blocked}");
     }
 }

@@ -7,4 +7,4 @@ pub mod write;
 
 pub use entries::{PartitionEntry, PartitionName};
 pub use header::GptHeader;
-pub use parse::{GptCopy, GptEvidence, GptState, HeaderIssue};
+pub use parse::{GptCopy, GptEvidence, HeaderIssue};

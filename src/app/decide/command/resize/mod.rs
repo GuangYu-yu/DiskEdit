@@ -202,8 +202,8 @@ fn write_plan_with_geometry(
             });
         }
         // `grow_remaining` 已先把终态与不可读记录交给 `prior_admission`；走到
-        // 这里的 Present 是 pending。缺少附件、附件不符或目标不符都不得回退到
-        // “记录体恰好等于当前单步摘要”的普通准入——旧记录同样必须拒绝。
+        // 这里的 Present 是 pending。缺少附件、附件不符或目标不符的记录都不得回退到
+        // “记录体恰好等于当前单步摘要”的普通准入，必须拒绝。
         Some(
             resume::prior_content_authorization(
                 &snapshot.prior,

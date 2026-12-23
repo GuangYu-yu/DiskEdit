@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use diskedit_core::fs::{ContentKind, Program};
 use diskedit_core::table::LbaExtent;
 
+use crate::app::observe::table::CoexistingTableIssue;
 use crate::platform::Occupancy;
 
 use super::plan::step::Step;
@@ -47,6 +48,8 @@ pub struct LayoutReport {
     pub disk_guid: Option<String>,
     pub last_part: Option<u32>,
     pub partitions: Vec<LayoutPartition>,
+    /// 主视图之外同时观察到的另一表族损伤或读故障；主视图分区列表仍保留。
+    pub coexisting_issues: Vec<CoexistingTableIssue>,
 }
 
 /// 表形态的展示名。
@@ -129,8 +132,6 @@ pub enum RecordVerdict {
     Present {
         bytes: u64,
         decoded: String,
-        /// 残尾不可认证但可续跑（可续跑搬移记录）：下一步是重跑原命令，不是回滚。
-        resumable: bool,
     },
 }
 
@@ -148,11 +149,11 @@ pub struct RecordsReport {
 /// 一条记录在列表中的结构状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordEntryState {
-    /// 字节可读且记录结构可解码；可续跑残尾仍在此列，摘要另有说明。
+    /// 字节可读且记录结构可完整解码。
     Valid,
     /// 字节可读，但记录结构损坏或无法解码。
     Damaged,
-    /// 记录格式属于其它版本，或记录声明的目标与当前目标不符。
+    /// 记录使用其它格式标识，或记录声明的目标与当前目标不符。
     Foreign,
     /// 目录项存在，但内容读不出来或读取时已消失。
     Unreadable,

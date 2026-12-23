@@ -1,7 +1,8 @@
-// 事实位是 `Observation<T>`，不是内层值：未观测的事实不能冒充已观测的值。
-use diskedit_core::evidence::Observation;
+// 快照分区占用事实位是 `Probe<Occupancy>`，不是内层值：未知占用不能冒充已探到的占用结论。
+use diskedit::app::observe::Probe;
+use diskedit::platform::Occupancy;
 
 fn main() {
-    let fact: Observation<u64> = Observation::unknown("探测结果不可解析");
-    let _value: u64 = fact;
+    let fact: Probe<Occupancy> = Probe::unknown("holders unreadable");
+    let _value: Occupancy = fact;
 }

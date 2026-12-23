@@ -87,8 +87,7 @@ fn lvm_grow_step() -> Step {
             start_bytes: 200 * 512,
             old_bytes: 2 * 512,
             new_bytes: 4 * 512,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
         vec![region(200, 4)],
     )
@@ -342,8 +341,7 @@ fn online_and_lvm_orders_match_the_existing_constructors() {
             start_bytes: 100 * 512,
             old_bytes: 512,
             new_bytes: 1024,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
         vec![region(100, 2)],
     );
@@ -490,8 +488,7 @@ fn content_geometry_is_checked_after_step_order_for_every_write_constructor() {
             start_bytes: 0,
             old_bytes: 512,
             new_bytes: 4 * 512,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
         vec![region(100, 4)],
     );

@@ -4,9 +4,9 @@
 //! 属于执行层，位于 `app::execute::lvm`。设备身份按 [`DeviceMatch`] 三态判定：
 //! "无法证明相同"不等于"不同"，按拒绝处理。
 //!
-//! accepted-residual: D-DECIDABLE — LV 扩容以本次增量折算 extent 下发，中断窗口内
-//! "LV 是否已按原计划到位"没有落盘记录可独立判定；已带新尺寸但仍有空闲 extent 时
-//! 只报需人工确认。f2fs 扩容没有尺寸读回、btrfs 在线收缩下界由执行期工具判定，
+//! accepted-residual: D-DECIDABLE — LV 扩容使用步骤携带的绝对 LV 目标，中断窗口内
+//! 记录不携带独立的 LV 目标事实；只看到仍未吸收 PV 的新判定无法重建待完成的 LV
+//! 目标并拒绝。f2fs 扩容没有尺寸读回、btrfs 在线收缩下界由执行期工具判定，
 //! 同属这一类。
 
 use std::path::Path;
@@ -86,6 +86,16 @@ pub(crate) fn tool_stdout<P: ToolRunner + ?Sized>(
     program: Program,
     args: &[String],
 ) -> Result<String, LvmError> {
+    tool_stdout_with(platform, program, args, &mut |_| {})
+}
+
+/// 同 [`tool_stdout`]，但在解释工具结局前先把工具结局交给调用方（写工具据此登记暴露）。
+pub(crate) fn tool_stdout_with<P: ToolRunner + ?Sized>(
+    platform: &P,
+    program: Program,
+    args: &[String],
+    on_outcome: &mut dyn FnMut(&ToolOutcome),
+) -> Result<String, LvmError> {
     validate_arguments(program, args)?;
     let name = platform.tool_name(program);
     if !platform.tool_available(program) {
@@ -93,9 +103,16 @@ pub(crate) fn tool_stdout<P: ToolRunner + ?Sized>(
             "LVM tooling missing: {name} not found in PATH (install lvm2)"
         )));
     }
-    let run = platform
-        .run(program, args, crate::platform::TOOL_DEADLINE)
-        .map_err(|error| LvmError::Failed(format!("{name} failed: {}", describe(&error))))?;
+    let run = match platform.run(program, args, crate::platform::TOOL_DEADLINE) {
+        crate::platform::Launched::Started(run) => run,
+        crate::platform::Launched::Unstarted(error) => {
+            return Err(LvmError::Failed(format!(
+                "{name} failed: {}",
+                describe(&error)
+            )));
+        }
+    };
+    on_outcome(&run.outcome);
     match run.outcome {
         ToolOutcome::Succeeded => Ok(run.stdout),
         // 结局不可知不知道外部动作是否已发生：文案与普通非零退出分开，上层据此

@@ -1,8 +1,8 @@
-//! 事实快照：一次打开、一次身份与记录探测；完整快照另含分区表与占用。
+//! 事实快照：一次打开、一次身份与记录探测；完整快照另含分区表与并存表问题。
 //!
 //! 判定层只消费快照；快照之后目标如何变化与判定无关。读失败如实向上报，不折叠
-//! 成"没有表"或"没有记录"。不同命令只采集自己需要的事实：`records *` 不读分区表，
-//! 只有 `layout`/`check` 需要完整视图。
+//! 成"没有表"或"没有记录"。不同命令只采集自己需要的事实：`records list`/`verify`
+//! 不读分区表，`records show` 另聚合分区使用事实，`layout`/`check` 读取表视图。
 
 use std::path::PathBuf;
 
@@ -16,7 +16,7 @@ use std::io::ErrorKind;
 
 use super::geometry::GeometryContext;
 use super::records::{self, RecordState};
-use super::table::{self, ObserveError, TableView};
+use super::table::{self, CoexistingTableIssue, ObserveError, TableView};
 use super::{Command, Request};
 
 /// 一项"采集可能失败"的事实。
@@ -333,7 +333,8 @@ pub struct Snapshot {
     pub target: TargetFacts,
     pub table: TableView,
     pub record: RecordState,
-    pub occupancy: Occupancy,
+    /// 主表视图之外同时观察到的另一表族损伤或读故障。
+    pub coexisting_issues: Vec<CoexistingTableIssue>,
 }
 
 impl Snapshot {
@@ -343,12 +344,14 @@ impl Snapshot {
     }
 }
 
-/// `records show` 消费的现场：目标、记录与占用，不含分区表。
+/// `records show` 消费的现场：目标、记录、整目标占用与分区使用事实。
 #[derive(Clone, Debug)]
 pub struct RecordSiteSnapshot {
     pub target: TargetFacts,
     pub record: RecordState,
     pub occupancy: Occupancy,
+    /// 分区使用事实集合；表或内核分区枚举不完整时为 `Unknown`。
+    pub partition_usage: Probe<Vec<PartitionUsageFacts>>,
 }
 
 /// `records *` 消费的现场：目标与记录。
@@ -373,8 +376,8 @@ pub struct RecoverSnapshot {
     pub is_partition_node: bool,
 }
 
-/// 采集完整快照（`layout`、`check`）。
-pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
+/// 采集完整快照（`layout`、`check`）；不探测无消费者的整盘占用，避免占用读失败阻断只读表视图。
+pub fn capture<P: TargetIo + RecordStore + ?Sized>(
     platform: &P,
     request: &Request,
 ) -> Result<Snapshot, CaptureError> {
@@ -391,27 +394,28 @@ pub fn capture<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
         ..target
     };
     let record = record_state(platform, &target)?;
-    let occupancy = platform.occupancy(&target.path)?;
     Ok(Snapshot {
         target,
         table: observed.view,
         record,
-        occupancy,
+        coexisting_issues: observed.coexisting_issues,
     })
 }
 
-/// 采集 `records show` 的现场：目标、记录与占用。
-pub fn capture_record_site<P: TargetIo + RecordStore + OccupancyProbe + ?Sized>(
+/// 采集 `records show` 的现场：目标、记录、整目标占用与分区使用事实。
+pub fn capture_record_site<P: TargetIo + RecordStore + OccupancyProbe + MountControl + ?Sized>(
     platform: &P,
     request: &Request,
 ) -> Result<RecordSiteSnapshot, CaptureError> {
     let target = open_target(platform, request)?;
     let record = record_state(platform, &target)?;
     let occupancy = platform.occupancy(&target.path)?;
+    let (target, partition_usage) = partition_facts(platform, target);
     Ok(RecordSiteSnapshot {
         target,
         record,
         occupancy,
+        partition_usage,
     })
 }
 
@@ -447,7 +451,7 @@ pub fn capture_recover<P: TargetIo + RecordStore + OccupancyProbe + MountControl
 /// 目标上每个分区的使用事实；表读不出时如实报 `Unknown`，不折成"没有分区"。
 ///
 /// 门禁观察与文件系统命令一样只消费 `TargetFacts` 的统一几何上下文，并把它观察到
-/// 的表扇区回写进目标事实，后续消费者不再各自猜测。
+/// 的表扇区回写进目标事实，后续消费者直接读取同一几何上下文。
 fn partition_facts<P: TargetIo + OccupancyProbe + MountControl + ?Sized>(
     platform: &P,
     mut target: TargetFacts,
@@ -559,13 +563,16 @@ pub(super) fn partition_facts_for_view<P: OccupancyProbe + MountControl + ?Sized
 
 /// 表格解析是否可能漏掉仍存在的条目。`Damaged`、MBR damage、GPT 条目尺寸异常
 /// 与另一副本中经验证的未采纳非空条目，都可能让当前视图不完整；镜像无法借助
-/// 内核枚举补齐，只能整体 Unknown。主副本损坏但备份自洽不属于这一类：备份修复
-/// 必须能进入写准入，且其唯一可信条目集已由 classify 选中。
+/// 内核枚举补齐，只能整体 Unknown。主副本头不可解析但备份自洽时，已完整认证的
+/// 备份条目集可给出 Known 占用事实供只读报告与恢复判断，普通表写仍由 `write_blocker`
+/// 对主副本不可读失败关闭。
 pub(super) fn table_may_have_hidden_entries(view: &TableView) -> bool {
     match view {
         TableView::Mbr(view) => view.damage.is_some(),
         TableView::Damaged { .. } => true,
-        TableView::Gpt(view) => view.write_blocker().is_some() || view.unadopted_entries,
+        TableView::Gpt(view) => {
+            view.readiness.has_unsupported_entry_size() || view.unadopted_entries
+        }
         TableView::None => false,
     }
 }
@@ -786,12 +793,16 @@ mod tests {
         }
 
         fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
-            Ok(self
-                .partition_occupancy
+            // 未注入占用结论时明确拒绝，由调用方落成 Unknown；不能默认空闲放行写命令。
+            self.partition_occupancy
                 .lock()
                 .expect("partition occupancy lock")
                 .clone()
-                .unwrap_or(Occupancy::Idle))
+                .ok_or_else(|| {
+                    PlatformError::not_supported(
+                        "this test did not configure a partition occupancy probe",
+                    )
+                })
         }
 
         fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
@@ -818,7 +829,7 @@ mod tests {
 
         fn verify_online_mount_device(
             &self,
-            _facts: &crate::platform::MountFacts,
+            _facts: &crate::platform::MountedFacts,
             _disk_rdev: Option<u64>,
         ) -> PlatformResult<()> {
             Ok(())
@@ -879,8 +890,13 @@ mod tests {
             }
         }
 
-        fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-            Err(PlatformError::not_supported("not probed"))
+        fn bind_loop(
+            &self,
+            _path: &Path,
+            _offset: u64,
+            _len: u64,
+        ) -> crate::platform::Launched<crate::platform::LoopBindOutcome> {
+            crate::platform::Launched::Unstarted(PlatformError::not_supported("not probed"))
         }
 
         fn verify_loop_binding(
@@ -1039,14 +1055,34 @@ mod tests {
         if copies_diverge {
             issues.push(diskedit_core::table::gpt::HeaderIssue::CopiesDiverge);
         }
+        let header = diskedit_core::table::GptHeader {
+            revision: 0x0001_0000,
+            primary_lba: 1,
+            backup_lba: 4095,
+            first_usable_lba: 34,
+            last_usable_lba: 4062,
+            disk_guid: diskedit_core::table::Guid::ZERO,
+            partition_entry_lba: 2,
+            number_of_partition_entries: 128,
+            size_of_partition_entry: if entry_size_issue { 130 } else { 128 },
+            header_size: 92,
+            entry_array_crc32: 0,
+        };
+        let copy = diskedit_core::table::gpt::parse::GptCopy {
+            header,
+            entries: Vec::new(),
+            issues: issues.clone(),
+        };
+        let pmbr = diskedit_core::policy::gpt::PmbrPlan::Keep;
+        let readiness = diskedit_core::policy::gpt::GptReadiness::derive(&copy, &pmbr, 4095, 512);
         TableView::Gpt(crate::app::observe::table::GptView {
             sector_size: 512,
             disk_guid: String::new(),
-            last_usable_lba: 0,
+            last_usable_lba: 4062,
             partitions: Vec::new(),
             reserved_damaged: false,
-            needs_repair: copies_diverge,
             issues,
+            readiness,
             stamp_regions: Vec::new(),
             entry_arrays: [None, None],
             unadopted_entries: unadopted,
@@ -1123,6 +1159,68 @@ mod tests {
             "完整认证且没有额外项的 GPT 不依赖内核枚举"
         );
         assert_eq!(probe.kernel_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pmbr_refuse_does_not_mask_unsupported_entry_size_in_image_partition_probe() {
+        let target = TargetFacts {
+            kind: TargetKind::File,
+            path: PathBuf::from("disk.img"),
+            ..block_target()
+        };
+        for pmbr_error in [
+            diskedit_core::policy::gpt::PmbrError::Inconsistent,
+            diskedit_core::policy::gpt::PmbrError::NotNormalizable,
+        ] {
+            let issues =
+                vec![diskedit_core::table::gpt::HeaderIssue::EntrySizeNotMultiple { size: 130 }];
+            let header = diskedit_core::table::GptHeader {
+                revision: 0x0001_0000,
+                primary_lba: 1,
+                backup_lba: 4095,
+                first_usable_lba: 35,
+                last_usable_lba: 4061,
+                disk_guid: diskedit_core::table::Guid::ZERO,
+                partition_entry_lba: 2,
+                number_of_partition_entries: 128,
+                size_of_partition_entry: 130,
+                header_size: 92,
+                entry_array_crc32: 0,
+            };
+            let copy = diskedit_core::table::gpt::parse::GptCopy {
+                header,
+                entries: Vec::new(),
+                issues: issues.clone(),
+            };
+            for pmbr in [
+                diskedit_core::policy::gpt::PmbrPlan::Refuse(pmbr_error),
+                diskedit_core::policy::gpt::PmbrPlan::Keep,
+            ] {
+                let readiness =
+                    diskedit_core::policy::gpt::GptReadiness::derive(&copy, &pmbr, 4095, 512);
+                let view = TableView::Gpt(crate::app::observe::table::GptView {
+                    sector_size: 512,
+                    disk_guid: String::new(),
+                    last_usable_lba: 4061,
+                    partitions: Vec::new(),
+                    reserved_damaged: false,
+                    issues: issues.clone(),
+                    readiness,
+                    stamp_regions: Vec::new(),
+                    entry_arrays: [None, None],
+                    unadopted_entries: false,
+                });
+                assert!(table_may_have_hidden_entries(&view), "{pmbr:?}");
+                let probe = PartitionProbe::new(Some(ErrorKind::NotFound), false);
+                assert!(
+                    matches!(
+                        partition_facts_for_view(&probe, &target, &view),
+                        Probe::Unknown { .. }
+                    ),
+                    "{pmbr:?}: 130-byte entry stride must keep image partition probe Unknown"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1383,6 +1481,98 @@ mod tests {
             }
         }
 
+        impl MountControl for HandleProbe {
+            fn filesystem_ready(&self, _path: &Path) -> bool {
+                false
+            }
+
+            fn mount_facts(&self, _path: &Path) -> PlatformResult<crate::platform::MountFacts> {
+                Err(PlatformError::not_supported("not supported"))
+            }
+
+            fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
+                Err(PlatformError::not_supported("not supported"))
+            }
+
+            fn verify_online_mount_device(
+                &self,
+                _facts: &crate::platform::MountedFacts,
+                _disk_rdev: Option<u64>,
+            ) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn partition_mount(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+            ) -> PlatformResult<PartitionMount> {
+                Ok(PartitionMount::NotMounted)
+            }
+
+            fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+                Ok(false)
+            }
+
+            fn resize_partition_live(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+                _start_bytes: u64,
+                _len_bytes: u64,
+                _expected: diskedit_core::fingerprint::Fingerprint,
+            ) -> PlatformResult<()> {
+                Err(PlatformError::not_supported("not supported"))
+            }
+
+            fn kernel_partition(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+            ) -> PlatformResult<Option<(u64, u64)>> {
+                Ok(None)
+            }
+
+            fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+                Ok(Vec::new())
+            }
+
+            fn bind_loop(
+                &self,
+                _path: &Path,
+                _offset: u64,
+                _len: u64,
+            ) -> crate::platform::Launched<crate::platform::LoopBindOutcome> {
+                crate::platform::Launched::Unstarted(PlatformError::not_supported("not supported"))
+            }
+
+            fn verify_loop_binding(
+                &self,
+                _binding: &LoopBinding,
+                _target: &Path,
+                _expected_target: diskedit_core::fingerprint::Fingerprint,
+                _offset: u64,
+                _len: u64,
+            ) -> PlatformResult<()> {
+                Err(PlatformError::not_supported("not supported"))
+            }
+
+            fn open_verified_partition(
+                &self,
+                _disk: &Path,
+                _expected_disk_rdev: Option<u64>,
+                _partition: u32,
+                _start: u64,
+                _len: u64,
+            ) -> PlatformResult<PathBuf> {
+                Err(PlatformError::not_supported("not supported"))
+            }
+
+            fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+                Err(PlatformError::not_supported("not supported"))
+            }
+        }
+
         #[test]
         fn opened_handle_topology_is_reused_without_a_second_path_probe() {
             let platform = HandleProbe {
@@ -1477,5 +1667,370 @@ mod tests {
             probe_identity(&UnsupportedPlatform, std::path::Path::new("disk.img")).is_err(),
             "探测失败不得折成没有身份"
         );
+    }
+
+    mod record_site_occupancy {
+        use super::*;
+        use crate::platform::testing::FakePlatform;
+        use crate::platform::{PartitionMount, PlatformRole, RecordListing};
+
+        struct BlockViewHandle(Box<dyn TargetHandle>);
+
+        impl TargetHandle for BlockViewHandle {
+            fn path(&self) -> &Path {
+                self.0.path()
+            }
+
+            fn len(&self) -> u64 {
+                self.0.len()
+            }
+
+            fn kind(&self) -> TargetKind {
+                TargetKind::BlockDevice
+            }
+
+            fn raw_fd(&self) -> Option<i32> {
+                None
+            }
+
+            fn sector_size(&self) -> Option<u64> {
+                Some(512)
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+                self.0.read_at(offset, buf)
+            }
+
+            fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+                Err(PlatformError::not_supported("read-only handle"))
+            }
+
+            fn barrier(&mut self) -> PlatformResult<()> {
+                self.0.barrier()
+            }
+
+            fn refresh_partitions(&mut self) -> PlatformResult<()> {
+                self.0.refresh_partitions()
+            }
+        }
+
+        struct PartitionUserPlatform {
+            inner: FakePlatform,
+            mount_result: bool,
+        }
+
+        impl PlatformRole for PartitionUserPlatform {}
+
+        impl RecordStore for PartitionUserPlatform {
+            fn state_root(&self) -> Option<PathBuf> {
+                self.inner.state_root()
+            }
+
+            fn is_directory(&self, _path: &Path) -> bool {
+                true
+            }
+
+            fn list_record_entries(
+                &self,
+                root: &Path,
+                name: &str,
+            ) -> PlatformResult<RecordListing> {
+                self.inner.list_record_entries(root, name)
+            }
+
+            fn read_record(&self, path: &Path) -> PlatformResult<crate::platform::RecordEntry> {
+                self.inner.read_record(path)
+            }
+
+            fn write_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+                self.inner.write_record(path, bytes)
+            }
+
+            fn create_record(&self, path: &Path, bytes: &[u8]) -> PlatformResult<()> {
+                self.inner.create_record(path, bytes)
+            }
+
+            fn remove_record(&self, path: &Path) -> PlatformResult<()> {
+                self.inner.remove_record(path)
+            }
+
+            fn rename_record(&self, from: &Path, to: &Path) -> PlatformResult<()> {
+                self.inner.rename_record(from, to)
+            }
+
+            fn lock_state(
+                &self,
+                path: &Path,
+            ) -> PlatformResult<Box<dyn crate::platform::StateLock>> {
+                self.inner.lock_state(path)
+            }
+        }
+
+        impl TargetIo for PartitionUserPlatform {
+            fn open_target(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                self.open_target_read_only(path)
+            }
+
+            fn open_target_read_only(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                let inner = self.inner.open_target_read_only(path)?;
+                Ok(Box::new(BlockViewHandle(inner)))
+            }
+
+            fn open_target_direct(&self, path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
+                self.open_target_read_only(path)
+            }
+
+            fn path_kind(&self, _path: &Path) -> TargetKind {
+                TargetKind::BlockDevice
+            }
+
+            fn partition_node_probe(&self, path: &Path) -> PlatformResult<bool> {
+                self.inner.partition_node_probe(path)
+            }
+
+            fn partition_node_probe_handle(
+                &self,
+                handle: &dyn TargetHandle,
+            ) -> PlatformResult<bool> {
+                self.inner.partition_node_probe_handle(handle)
+            }
+
+            fn identity(
+                &self,
+                path: &Path,
+            ) -> PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+                self.inner.identity(path)
+            }
+
+            fn compare_devices(
+                &self,
+                target: &Path,
+                reported: &Path,
+            ) -> crate::platform::DeviceMatch {
+                self.inner.compare_devices(target, reported)
+            }
+        }
+
+        impl OccupancyProbe for PartitionUserPlatform {
+            fn occupancy(&self, path: &Path) -> PlatformResult<Occupancy> {
+                self.inner.occupancy(path)
+            }
+
+            fn occupancy_attached_to(
+                &self,
+                path: &Path,
+                handle: &dyn TargetHandle,
+                request: crate::platform::OccupancyRequest,
+            ) -> PlatformResult<Occupancy> {
+                self.inner.occupancy_attached_to(path, handle, request)
+            }
+
+            fn minimum_content_bytes(&self, _path: &Path) -> PlatformResult<Option<u64>> {
+                Ok(None)
+            }
+
+            fn content_occupancy_at(
+                &self,
+                _path: &Path,
+                _offset: u64,
+            ) -> PlatformResult<Occupancy> {
+                Ok(Occupancy::Idle)
+            }
+
+            fn partition_occupancy(&self, _disk: &Path, _number: u32) -> PlatformResult<Occupancy> {
+                Ok(Occupancy::Idle)
+            }
+        }
+
+        impl MountControl for PartitionUserPlatform {
+            fn filesystem_ready(&self, _path: &Path) -> bool {
+                false
+            }
+
+            fn mount_facts(&self, _path: &Path) -> PlatformResult<crate::platform::MountFacts> {
+                Err(PlatformError::not_supported("not needed"))
+            }
+
+            fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
+                Err(PlatformError::not_supported("not needed"))
+            }
+
+            fn verify_online_mount_device(
+                &self,
+                _facts: &crate::platform::MountedFacts,
+                _disk_rdev: Option<u64>,
+            ) -> PlatformResult<()> {
+                Ok(())
+            }
+
+            fn partition_mount(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+            ) -> PlatformResult<PartitionMount> {
+                if self.mount_result {
+                    Ok(PartitionMount::Here {
+                        mount_point: PathBuf::from("/mnt/part1"),
+                    })
+                } else {
+                    Err(PlatformError::io(
+                        Path::new("/proc/self/status"),
+                        std::io::Error::other("PID namespace unreadable"),
+                    ))
+                }
+            }
+
+            fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
+                Ok(false)
+            }
+
+            fn resize_partition_live(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+                _start_bytes: u64,
+                _len_bytes: u64,
+                _expected: diskedit_core::fingerprint::Fingerprint,
+            ) -> PlatformResult<()> {
+                Err(PlatformError::not_supported("not needed"))
+            }
+
+            fn kernel_partition(
+                &self,
+                _disk: &Path,
+                _partition: u32,
+            ) -> PlatformResult<Option<(u64, u64)>> {
+                Ok(Some((34 * 512, 100 * 512)))
+            }
+
+            fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
+                Ok(vec![1])
+            }
+
+            fn bind_loop(
+                &self,
+                _path: &Path,
+                _offset: u64,
+                _len: u64,
+            ) -> crate::platform::Launched<crate::platform::LoopBindOutcome> {
+                crate::platform::Launched::Unstarted(PlatformError::not_supported("no loop"))
+            }
+
+            fn verify_loop_binding(
+                &self,
+                _binding: &LoopBinding,
+                _target: &Path,
+                _expected_target: diskedit_core::fingerprint::Fingerprint,
+                _offset: u64,
+                _len: u64,
+            ) -> PlatformResult<()> {
+                Err(PlatformError::not_supported("no loop"))
+            }
+
+            fn open_verified_partition(
+                &self,
+                _disk: &Path,
+                _expected_disk_rdev: Option<u64>,
+                _partition: u32,
+                _start: u64,
+                _len: u64,
+            ) -> PlatformResult<PathBuf> {
+                Err(PlatformError::not_supported("no loop"))
+            }
+
+            fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
+                Ok(PathBuf::from("/dev/sda1"))
+            }
+        }
+
+        #[test]
+        fn records_show_includes_partition_users_and_unknown_partition_facts() {
+            let image = {
+                let content = diskedit_core::table::create::gpt_content(
+                    1 << 20,
+                    512,
+                    diskedit_core::table::Guid([7; 16]),
+                )
+                .expect("GPT 内容可生成");
+                let layout = content.layout;
+                let mut bytes = vec![0u8; 1 << 20];
+                for segment in content.segments {
+                    let start = segment.region.start() as usize;
+                    let end = segment.region.end() as usize;
+                    bytes[start..end].copy_from_slice(&segment.bytes);
+                }
+                let mut entries =
+                    vec![diskedit_core::table::gpt::entries::PartitionEntry::EMPTY; 128];
+                entries[0] = diskedit_core::table::edit::new_entry(
+                    34,
+                    133,
+                    diskedit_core::table::Guid([0x0c; 16]),
+                    diskedit_core::table::Guid([0x22; 16]),
+                    "data",
+                );
+                let raw =
+                    diskedit_core::table::gpt::entries::serialize_entries(&entries, 128, 128, 512)
+                        .expect("条目数组可序列化");
+                let array_crc = diskedit_core::table::gpt::write::array_crc(&raw);
+                for array in [layout.primary_array(), layout.backup_array()] {
+                    let start = array.start() as usize;
+                    bytes[start..start + raw.len()].copy_from_slice(&raw);
+                }
+                for header_region in [layout.primary_header(), layout.backup_header()] {
+                    let at = header_region.start() as usize;
+                    bytes[at + 88..at + 92].copy_from_slice(&array_crc.to_le_bytes());
+                    bytes[at + 16..at + 20].fill(0);
+                    let crc = diskedit_core::table::crc32(&bytes[at..at + 92]);
+                    bytes[at + 16..at + 20].copy_from_slice(&crc.to_le_bytes());
+                }
+                bytes
+            };
+
+            let mounted = PartitionUserPlatform {
+                inner: FakePlatform::with_target(image.clone())
+                    .with_occupancy(Occupancy::Idle)
+                    .with_content_occupancy(Occupancy::Idle),
+                mount_result: true,
+            };
+            let request = Request::new(TargetSpec::new("memory", None), Command::RecordsShow);
+            let site = capture_record_site(&mounted, &request).expect("records show 现场可采集");
+            let Decision::Report { report, .. } = crate::app::decide::plan::records::show(&site)
+            else {
+                panic!("records show 应给出报告：{site:?}");
+            };
+            let crate::app::decide::Report::Show(report) = report else {
+                panic!("应为 Show 报告");
+            };
+            let text = crate::app::report::text::show(&report);
+            assert!(
+                text.contains("occupancy: used: partition #1 is mounted"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("target is idle"),
+                "分区 1 挂载时 records show 绝不能报 idle：{text}"
+            );
+
+            let unknown = PartitionUserPlatform {
+                inner: FakePlatform::with_target(image)
+                    .with_occupancy(Occupancy::Idle)
+                    .with_content_occupancy(Occupancy::Idle),
+                mount_result: false,
+            };
+            let site = capture_record_site(&unknown, &request).expect("未知现场仍可采集");
+            let Decision::Report { report, .. } = crate::app::decide::plan::records::show(&site)
+            else {
+                panic!("records show 应给出报告");
+            };
+            let crate::app::decide::Report::Show(report) = report else {
+                panic!("应为 Show 报告");
+            };
+            let text = crate::app::report::text::show(&report);
+            assert!(text.contains("occupancy: undecidable:"), "{text}");
+            assert!(
+                text.contains("occupancy cannot be decided"),
+                "未知占用不得落到 idle 判词：{text}"
+            );
+        }
     }
 }

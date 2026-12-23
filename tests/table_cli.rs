@@ -269,7 +269,7 @@ fn an_external_rewrite_is_visible_to_the_next_read() {
     assert_eq!(report["label"], "gpt", "备份副本仍可识别：{stdout}");
     assert_eq!(
         report["damaged"], true,
-        "主副本被覆盖必须显示待修复：{stdout}"
+        "主副本被覆盖必须显示 damaged 标志：{stdout}"
     );
     assert_eq!(
         report["partitions"][0]["num"], 1,

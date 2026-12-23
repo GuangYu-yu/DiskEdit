@@ -111,9 +111,9 @@ pub enum Refusal {
     RecordUnreadable { path: String, why: String },
     /// 记录不可用，且现场给不出可命名的文件路径（例如目标身份无法建立）。
     RecordUnavailable { why: String },
-    /// DREC 记录结构损坏：截断、校验不符或帧/载荷不符合本格式。
+    /// 当前格式标识的记录结构损坏：截断、校验不符或帧/载荷不符合本格式。
     RecordDamaged { why: String },
-    /// 记录属于另一个目标，或使用非 DREC 的外来格式。
+    /// 记录属于另一个目标，或使用非当前格式标识的外来格式。
     RecordForeign { why: String },
     /// 目标上有一条针对别的工作的未收尾记录。
     RecordConflict { path: String },
@@ -182,7 +182,9 @@ impl Refusal {
                 "use resize to shrink the partition and filesystem together"
             }
             Self::TableDamaged { .. } => {
-                "inspect the evidence with read-only commands first, and recover from a backup copy if necessary"
+                "inspect the evidence with read-only commands; for an unfinished record left by \
+                 this tool, run `diskedit records show` then `diskedit undo` or `diskedit replay`; \
+                 otherwise leave the table unchanged"
             }
             Self::GptRequired { .. } => {
                 "use a target whose partition table is GPT, or drop the flag that needs it"

@@ -1,11 +1,9 @@
-//! 外部事实的三态容器：已观测、不可判定、不适用。
+//! 身份指纹确认的三态容器：已观测、不可判定、不适用。
 //!
-//! 一条事实 = 值 + 来源。事实位不得用 `Option` 或空集合表达"不知道"；
-//! "未观测"与"观测到没有"在类型上不同。读不到、判不出只能是 [`Observation::Unknown`]，
-//! 不适用且已证明不适用才是 [`Observation::NotApplicable`]。
-//!
-//! [`Evidence`] 描述对一个对象的识别结论：存在且已解释、已证明不存在、
-//! 存在但不属于任何已知格式、读取失败。后两者不得进入修复或清理路径。
+//! 一条确认事实 = 值 + 来源。确认前复探的身份指纹位不得用 `Option` 或空集合表达
+//! "不知道"；读不到、判不出只能是 [`Observation::Unknown`]，不适用且已证明不适用
+//! 才是 [`Observation::NotApplicable`]。快照中的占用、挂载等探测事实由应用观察层的
+//! `Probe<T>` 表达（`Known` / `Unknown`）。
 
 /// 事实来源：产生这条观测的探测点或工具的稳定标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,54 +92,6 @@ impl<T> Observation<T> {
     }
 }
 
-/// 对一个对象的识别证据。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Evidence<T> {
-    /// 对象存在，且已按已知格式解释。
-    Present(T),
-    /// 已证明对象不存在。
-    Absent,
-    /// 对象存在可读内容，但不匹配任何已知格式。
-    UnknownFormat { why: String },
-    /// 读取失败，无法判定对象是否存在。
-    Unreadable { why: String },
-}
-
-impl<T> Evidence<T> {
-    /// 已解释的对象；其余形态返回 `None`。
-    pub fn present(&self) -> Option<&T> {
-        match self {
-            Self::Present(value) => Some(value),
-            Self::Absent | Self::UnknownFormat { .. } | Self::Unreadable { .. } => None,
-        }
-    }
-
-    pub fn is_absent(&self) -> bool {
-        matches!(self, Self::Absent)
-    }
-
-    pub fn is_unknown_format(&self) -> bool {
-        matches!(self, Self::UnknownFormat { .. })
-    }
-
-    pub fn why(&self) -> Option<&str> {
-        match self {
-            Self::Present(_) | Self::Absent => None,
-            Self::UnknownFormat { why } | Self::Unreadable { why } => Some(why),
-        }
-    }
-
-    /// 只变换已解释的对象；其余形态原样保留。
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Evidence<U> {
-        match self {
-            Self::Present(value) => Evidence::Present(f(value)),
-            Self::Absent => Evidence::Absent,
-            Self::UnknownFormat { why } => Evidence::UnknownFormat { why },
-            Self::Unreadable { why } => Evidence::Unreadable { why },
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,44 +136,5 @@ mod tests {
 
         let absent: Observation<u8> = Observation::not_applicable("不适用");
         assert!(absent.map(u64::from).is_not_applicable());
-    }
-
-    #[test]
-    fn evidence_separates_absence_from_unknown_format() {
-        let present: Evidence<u32> = Evidence::Present(7);
-        assert_eq!(present.present(), Some(&7));
-        assert!(!present.is_absent());
-
-        let absent: Evidence<u32> = Evidence::Absent;
-        assert!(absent.is_absent());
-        assert_eq!(absent.present(), None);
-        assert_eq!(absent.why(), None);
-
-        let unknown: Evidence<u32> = Evidence::UnknownFormat {
-            why: "签名不匹配".to_owned(),
-        };
-        assert!(unknown.is_unknown_format());
-        assert!(!unknown.is_absent());
-        assert_eq!(unknown.why(), Some("签名不匹配"));
-
-        let unreadable: Evidence<u32> = Evidence::Unreadable {
-            why: "读取失败".to_owned(),
-        };
-        assert_eq!(unreadable.present(), None);
-        assert_eq!(unreadable.why(), Some("读取失败"));
-    }
-
-    #[test]
-    fn evidence_map_touches_only_present() {
-        let mapped = Evidence::Present(3u8).map(u64::from);
-        assert_eq!(mapped.present(), Some(&3));
-        assert!(Evidence::<u8>::Absent.map(u64::from).is_absent());
-        assert!(
-            Evidence::<u8>::UnknownFormat {
-                why: "x".to_owned()
-            }
-            .map(u64::from)
-            .is_unknown_format()
-        );
     }
 }

@@ -8,11 +8,12 @@ use crate::app::observe::table::TableView;
 
 use super::super::Refusal;
 
-/// 表写前的几何准入；`None` 表示表视图不存在，由调用方按命令语义处理。
+/// 表写前的统一准入；`None` 表示表视图不存在，由调用方按命令语义处理。
 ///
-/// 主备分歧且未采纳副本带未覆盖区间时，镜像的分区占用集通常已经是 `Unknown`：
-/// 保持既有的“占用不完整”拒绝；块设备的内核枚举可以是 `Known`，此时给出明确的
-/// 分歧拒绝，不把内核枚举当成丢失备份条目的授权。
+/// 表结构、步长、分歧与保护 MBR 之外的表阻断文案只来自 `TableView::write_blocker`。
+/// 未采纳副本可能隐藏表外分区（`divergence_blocker`）且分区占用集为 `Unknown` 时，
+/// 单独归为占用不完整的 `OccupancyUnknown`；分区占用已枚举时同样由 `write_blocker`
+/// 给出 `TableDamaged` 拒绝，不维护第二套表结构判据。
 pub(crate) fn admit_table_write(
     view: &TableView,
     partitions: &Probe<Vec<PartitionUsageFacts>>,
@@ -21,18 +22,15 @@ pub(crate) fn admit_table_write(
         TableView::None => None,
         TableView::Damaged { why, .. } => Some(Refusal::TableDamaged { why: why.clone() }),
         TableView::Gpt(_) | TableView::Mbr(_) => {
-            if let Some(why) = view.divergence_blocker() {
-                if let Probe::Unknown { why: unknown } = partitions {
-                    return Some(Refusal::OccupancyUnknown {
-                        why: format!("the target's partition usage is incomplete: {unknown}"),
-                    });
-                }
-                return Some(Refusal::TableDamaged { why });
+            if view.divergence_blocker().is_some()
+                && let Probe::Unknown { why: unknown } = partitions
+            {
+                return Some(Refusal::OccupancyUnknown {
+                    why: format!("the target's partition usage is incomplete: {unknown}"),
+                });
             }
-            if let Some(why) = view.write_blocker() {
-                return Some(Refusal::TableDamaged { why });
-            }
-            None
+            view.write_blocker()
+                .map(|why| Refusal::TableDamaged { why })
         }
     }
 }

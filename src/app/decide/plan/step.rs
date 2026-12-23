@@ -75,6 +75,13 @@ pub enum PropertyValue {
     Generate,
 }
 
+/// LVM 扩容链要扩展的目标 LV 路径与绝对目标字节数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LvGrowTarget {
+    pub path: String,
+    pub target_bytes: u64,
+}
+
 /// 一步做什么。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepKind {
@@ -177,8 +184,9 @@ pub enum StepKind {
         start_bytes: u64,
         old_bytes: u64,
         new_bytes: u64,
-        grow_lv: bool,
-        lv: Option<String>,
+        /// 需要扩展 LV 时携带目标路径与判定层算出的绝对目标字节数；为 `None` 时只扩 PV。
+        /// 执行层按该目标状态收敛，不从当前 LV 尺寸反推。
+        lv_target: Option<LvGrowTarget>,
     },
     /// 把源分区内容复制到给定的目标区间。
     CopyPartition {
@@ -357,7 +365,7 @@ impl StepKind {
             }
             Self::RebuildSwap { .. } => swap_rebuild_programs(),
             Self::LvmPvShrink { .. } => lvm_shrink_programs(),
-            Self::LvmGrowChain { grow_lv, .. } => lvm_grow_chain_programs(*grow_lv),
+            Self::LvmGrowChain { lv_target, .. } => lvm_grow_chain_programs(lv_target.is_some()),
             Self::Inspect
             | Self::Check { .. }
             | Self::ListRecords

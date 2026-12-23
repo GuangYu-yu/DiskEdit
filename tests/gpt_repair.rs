@@ -1,8 +1,9 @@
-//! GPT 修复：扩容后的旧表在写命令里重写为双副本一致的规范形态。
+//! GPT 表写位置维护与损坏/分歧拒绝。
 //!
-//! 现场是"容器变大了、表还停在旧末端"：主头的 `BackupLBA` 指向旧尾，
-//! 保护 MBR 的 `SizeInLBA` 也停在旧容器。写命令把修复并入同一次表写：
-//! 重写主备头、把备份副本搬到新末端、按本容器的大小重写保护 MBR。
+//! 主副本自洽而仅备份指针停在旧容器末端（`BackupLbaStale`）或保护 MBR 需要规范化时，
+//! 正常表写把备份位置与保护 MBR 维护并入同一次表写。主头/规范位置备头不可读或主备副本
+//! 分歧时，普通表写拒绝并原样保留字节；只读 `layout` 仍可报告可读副本。本工具自身写表
+//! 中断的现场只由认证 `DREC` 记录驱动的 `undo`/`replay` 恢复。
 
 mod fixtures;
 mod support;
@@ -260,7 +261,7 @@ fn a_noncanonical_backup_is_used_when_the_primary_header_is_missing() {
 
 #[test]
 fn a_stale_backup_and_protective_mbr_are_reported_before_the_write() {
-    // 判定期就能看见需要修复：同一镜像的 `check`/`layout` 不允许把损坏说成没有表。
+    // 判定期就能看见需要维护：同一镜像的 `layout` 不允许把旧备份位置说成没有表。
     let path = extended_image("grown-layout.img");
     let output = support::process::diskedit("gpt-repair")
         .args(["layout", &path, "--json"])
@@ -268,4 +269,124 @@ fn a_stale_backup_and_protective_mbr_are_reported_before_the_write() {
         .expect("运行 layout");
     assert_eq!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stdout).contains("\"label\":\"gpt\""));
+}
+
+#[cfg(target_os = "linux")]
+fn gpt_image_bytes() -> Vec<u8> {
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::{gpt_content, protective_mbr_image};
+    use diskedit_core::table::edit::{GptTable, new_entry};
+
+    let total_bytes: u64 = 16 << 20;
+    let sector: u64 = 512;
+    let content = gpt_content(total_bytes, sector, Guid([0x31; 16])).expect("GPT content");
+    let layout = content.layout;
+    let mut bytes = vec![0u8; total_bytes as usize];
+    for segment in content.segments {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    let header = diskedit_core::table::GptHeader::parse(&bytes[512..1024]).expect("header");
+    let mut entries = vec![diskedit_core::table::PartitionEntry::EMPTY; 128];
+    entries[0] = new_entry(2048, 4095, Guid([0x83; 16]), Guid([0x11; 16]), "one");
+    let table = GptTable {
+        header,
+        entries: entries.clone(),
+        sector_size: sector,
+        total_bytes,
+    };
+    for segment in table.segments(&entries).expect("segments") {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    let pmbr = protective_mbr_image(&[0u8; 512], layout.last_lba + 1);
+    bytes[..512].copy_from_slice(&pmbr);
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+fn fix_header_crc(bytes: &mut [u8], header_at: usize) {
+    let size =
+        u32::from_le_bytes(bytes[header_at + 12..header_at + 16].try_into().unwrap()) as usize;
+    bytes[header_at + 16..header_at + 20].fill(0);
+    let crc = diskedit_core::table::crc32(&bytes[header_at..header_at + size]);
+    bytes[header_at + 16..header_at + 20].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_table_writes_refuse_damaged_or_diverging_gpt_and_keep_bytes_unchanged() {
+    let directory = "target/fixtures/repair-refuse";
+    std::fs::create_dir_all(directory).expect("目录可建");
+    let path = format!("{directory}/damaged.img");
+    let base = gpt_image_bytes();
+    let last_lba = base.len() / 512 - 1;
+    let backup_header = last_lba * 512;
+
+    let mut primary_crc = base.clone();
+    primary_crc[512 + 16] ^= 0xFF;
+    let mut backup_crc = base.clone();
+    backup_crc[backup_header + 16] ^= 0xFF;
+    let mut diverge = base.clone();
+    diverge[1024 + 56] = b'Z';
+    let array_crc = diskedit_core::table::crc32(&diverge[1024..1024 + 16_384]);
+    diverge[512 + 88..512 + 92].copy_from_slice(&array_crc.to_le_bytes());
+    fix_header_crc(&mut diverge, 512);
+
+    let part = format!("{path}:1");
+    for (name, bytes) in [
+        ("primary header CRC", primary_crc),
+        ("backup header CRC", backup_crc),
+        ("metadata divergence", diverge),
+    ] {
+        for argv in [
+            vec![
+                "add",
+                path.as_str(),
+                "1M",
+                "--yes",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            ],
+            vec![
+                "add",
+                path.as_str(),
+                "1M",
+                "--dry-run",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            ],
+            vec!["set", part.as_str(), "name", "renamed", "--yes"],
+            vec!["set", part.as_str(), "flag", "boot", "on", "--yes"],
+            vec!["delete", part.as_str(), "--yes"],
+        ] {
+            std::fs::write(&path, &bytes).expect("写测试镜像");
+            let output = support::process::diskedit("gpt-repair-refuse")
+                .args(&argv)
+                .output()
+                .expect("运行 diskedit");
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "{name} {argv:?} 必须以 REFUSED(3) 拒绝：{:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("does not automatically repair or adopt"),
+                "{name} {argv:?} 拒绝理由应说明不自动修复/采纳：{stderr}"
+            );
+            assert!(
+                stderr.contains("records show"),
+                "{name} {argv:?} 拒绝指引应指向 records show 与记录恢复：{stderr}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("读取镜像"),
+                bytes,
+                "{name} {argv:?} 拒绝后镜像必须逐字节不变"
+            );
+        }
+    }
 }

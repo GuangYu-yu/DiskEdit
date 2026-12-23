@@ -218,18 +218,17 @@ fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind, include_stamp: bool
             start_bytes,
             old_bytes,
             new_bytes,
-            grow_lv,
-            lv,
+            lv_target,
         } => {
             encoder.u32(*partition);
             encoder.u64(*start_bytes);
             encoder.u64(*old_bytes);
             encoder.u64(*new_bytes);
-            encoder.u8(u8::from(*grow_lv));
-            match lv {
-                Some(text) => {
+            match lv_target {
+                Some(target) => {
                     encoder.u8(1);
-                    encoder.field(text.as_bytes());
+                    encoder.field(target.path.as_bytes());
+                    encoder.u64(target.target_bytes);
                 }
                 None => encoder.u8(0),
             }
@@ -293,7 +292,7 @@ mod tests {
     use diskedit_core::fs::{ContentKind, FsKind, MkfsKind};
     use diskedit_core::region::Region;
 
-    use super::super::step::TableSegment;
+    use super::super::step::{LvGrowTarget, TableSegment};
     use super::*;
 
     /// 每个变体一份代表；类型码必须两两不同，否则两份不同的计划会得到同一摘要。
@@ -391,8 +390,7 @@ mod tests {
                 start_bytes: 0,
                 old_bytes: 0,
                 new_bytes: 0,
-                grow_lv: false,
-                lv: None,
+                lv_target: None,
             },
         ];
         let mut tags: Vec<u8> = kinds.iter().map(StepKind::tag).collect();
@@ -400,6 +398,128 @@ mod tests {
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(count, tags.len(), "两个步骤种类共用了同一个类型码");
+    }
+
+    #[test]
+    fn the_lv_target_size_participates_in_the_request_digest() {
+        let identity = Fingerprint::strong([0x21; 32]);
+        let step = |target: Option<u64>| {
+            vec![Step::new(
+                StepKind::LvmGrowChain {
+                    partition: 1,
+                    start_bytes: 0,
+                    old_bytes: 0,
+                    new_bytes: 0,
+                    lv_target: target.map(|target_bytes| LvGrowTarget {
+                        path: "vg0/data".to_owned(),
+                        target_bytes,
+                    }),
+                },
+                Vec::new(),
+            )]
+        };
+        let base = request_digest(Some(identity), &step(Some(8 << 20)));
+        assert_eq!(base, request_digest(Some(identity), &step(Some(8 << 20))));
+        assert_ne!(base, request_digest(Some(identity), &step(Some(12 << 20))));
+        assert_ne!(
+            request_digest(Some(identity), &step(None)),
+            request_digest(Some(identity), &step(Some(0)))
+        );
+        assert_ne!(
+            request_digest(
+                Some(identity),
+                &[Step::new(
+                    StepKind::LvmGrowChain {
+                        partition: 1,
+                        start_bytes: 0,
+                        old_bytes: 0,
+                        new_bytes: 0,
+                        lv_target: Some(LvGrowTarget {
+                            path: "vg0/other".to_owned(),
+                            target_bytes: 8 << 20,
+                        }),
+                    },
+                    Vec::new(),
+                )]
+            ),
+            base
+        );
+    }
+
+    #[test]
+    fn non_lvm_step_digest_encoding_is_unchanged() {
+        let identity = Fingerprint::strong([0x21; 32]);
+        assert_eq!(
+            request_digest(Some(identity), &[Step::new(StepKind::Inspect, Vec::new())]),
+            [
+                229, 155, 183, 178, 27, 217, 248, 198, 252, 74, 40, 248, 208, 138, 224, 190, 4,
+                224, 252, 40, 69, 27, 104, 17, 251, 26, 142, 47, 37, 43, 54, 62,
+            ]
+        );
+    }
+
+    #[test]
+    fn lvm_grow_chain_digest_uses_one_fixed_option_target_encoding() {
+        let identity = Fingerprint::strong([0x21; 32]);
+        let expected = |target: Option<(&str, u64)>| {
+            seal::digest(seal::PLAN_DOMAIN, |encoder| {
+                encoder.field(b"identity");
+                encoder.field(&identity.bytes());
+                encoder.u8(1);
+                encoder.u8(0);
+                encoder.u64(1);
+                encoder.u8(2);
+                encoder.u8(22);
+                encoder.u32(1);
+                encoder.u64(0);
+                encoder.u64(1024);
+                encoder.u64(2048);
+                match target {
+                    Some((path, bytes)) => {
+                        encoder.u8(1);
+                        encoder.field(path.as_bytes());
+                        encoder.u64(bytes);
+                    }
+                    None => encoder.u8(0),
+                }
+                encoder.u64(0);
+            })
+        };
+        let step = |target: Option<(&str, u64)>| {
+            Step::new(
+                StepKind::LvmGrowChain {
+                    partition: 1,
+                    start_bytes: 0,
+                    old_bytes: 1024,
+                    new_bytes: 2048,
+                    lv_target: target.map(|(path, target_bytes)| LvGrowTarget {
+                        path: path.to_owned(),
+                        target_bytes,
+                    }),
+                },
+                Vec::new(),
+            )
+        };
+        assert_eq!(
+            request_digest(Some(identity), &[step(None)]),
+            expected(None)
+        );
+        assert_eq!(
+            request_digest(Some(identity), &[step(Some(("vg0/data", 8 << 20)))]),
+            expected(Some(("vg0/data", 8 << 20)))
+        );
+        assert_ne!(
+            request_digest(Some(identity), &[step(None)]),
+            request_digest(Some(identity), &[step(Some(("vg0/data", 8 << 20)))])
+        );
+        assert_ne!(
+            request_digest(Some(identity), &[step(Some(("vg0/data", 8 << 20)))]),
+            request_digest(Some(identity), &[step(Some(("vg0/data2", 8 << 20)))])
+        );
+        assert_ne!(
+            request_digest(Some(identity), &[step(Some(("vg0/data", 8 << 20)))]),
+            request_digest(Some(identity), &[step(Some(("vg0/data", 12 << 20)))])
+        );
     }
 
     #[test]

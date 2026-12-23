@@ -226,7 +226,7 @@ fn verify_checks_the_id_before_decoding_or_ownership() {
 #[test]
 fn verify_refuses_a_27_byte_damaged_record_after_matching_id() {
     let mut bytes = vec![0x5a; 27];
-    bytes[..4].copy_from_slice(b"DREC");
+    bytes[..4].copy_from_slice(&diskedit_core::record::MAGIC);
     let id = records::record_id(&bytes);
     let decision = records::verify(&snapshot(Some(bytes), None), &id);
     assert!(
@@ -272,4 +272,105 @@ fn constructed_record_snapshots_still_defend_ownership_without_a_comparable_iden
         ),
         "缺少目标身份时不能把无法认证说成外来记录，实际：{decision:?}"
     );
+}
+
+fn with_magic(bytes: &[u8], magic: &[u8; 4]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[..4].copy_from_slice(magic);
+    let crc = diskedit_core::table::crc32(&bytes[..12]);
+    bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn site_snapshot(record: RecordState) -> diskedit::app::observe::RecordSiteSnapshot {
+    diskedit::app::observe::RecordSiteSnapshot {
+        target: snapshot(None, None).target,
+        record,
+        occupancy: diskedit::platform::Occupancy::Idle,
+        partition_usage: diskedit::app::observe::Probe::Known(Vec::new()),
+    }
+}
+
+#[test]
+fn magic_decides_foreign_and_layout_validation_decides_damage_for_list_verify_and_show() {
+    use diskedit::app::decide::report_value::RecordEntryState;
+    use diskedit_core::record::{
+        Disposition, ManualReason, RecordError, RecoveryExpectation, decode, recover,
+    };
+
+    let body = RecordBody {
+        target: TARGET,
+        length_generation: length_generation(4 * 1024 * 1024),
+        plan_digest: [0x11; 32],
+    };
+    let intent = diskedit_core::record::Frame {
+        seq: 0,
+        kind: diskedit_core::record::FrameKind::Intent,
+        completed: false,
+        irreversible: false,
+        intent: b"write-table".to_vec(),
+        regions: Vec::new(),
+    };
+    let intact = encode(&body, &[intent]).expect("记录可编码");
+    let foreign = with_magic(&intact, b"ZZZZ");
+    assert_eq!(
+        recover(&foreign, RecoveryExpectation::new(TARGET, 4 * 1024 * 1024)),
+        Disposition::Foreign { magic: *b"ZZZZ" }
+    );
+    let foreign_snapshot = snapshot(Some(foreign.clone()), None);
+    let report = listed(records::list(&foreign_snapshot, Some("state".into())));
+    let diskedit::app::decide::Report::Records(report) = report else {
+        panic!("外来记录必须给出记录报告");
+    };
+    assert_eq!(report.records[0].state, RecordEntryState::Foreign);
+    assert_eq!(report.records[0].state.as_str(), "foreign");
+    let foreign_id = records::record_id(&foreign);
+    assert!(matches!(
+        records::verify(&foreign_snapshot, &foreign_id),
+        Decision::Refuse(Refusal::RecordForeign { .. })
+    ));
+    let site = site_snapshot(foreign_snapshot.record.clone());
+    assert!(matches!(
+        records::show(&site),
+        Decision::Refuse(Refusal::RecordForeign { .. })
+    ));
+
+    let mut trailing = with_magic(&intact, b"DREC");
+    trailing.extend_from_slice(b"undeclared-tail");
+    let mut short = with_magic(&intact, b"DREC");
+    short.pop();
+
+    for damaged in [trailing, short] {
+        assert!(matches!(
+            decode(&damaged),
+            Err(RecordError::PayloadLengthMismatch { .. })
+        ));
+        let disposition = recover(&damaged, RecoveryExpectation::new(TARGET, 4 * 1024 * 1024));
+        assert!(
+            matches!(
+                disposition,
+                Disposition::Manual {
+                    why: ManualReason::ShortPayload { .. } | ManualReason::TrailingBytes { .. }
+                }
+            ),
+            "DREC 标识下长度不符属于损坏记录，实际：{disposition:?}"
+        );
+        let snap = snapshot(Some(damaged.clone()), None);
+        let report = listed(records::list(&snap, Some("state".into())));
+        let diskedit::app::decide::Report::Records(report) = report else {
+            panic!("损坏记录必须给出记录报告");
+        };
+        assert_eq!(report.records[0].state, RecordEntryState::Damaged);
+        assert_eq!(report.records[0].state.as_str(), "damaged");
+        let id = records::record_id(&damaged);
+        assert!(matches!(
+            records::verify(&snap, &id),
+            Decision::Refuse(Refusal::RecordDamaged { .. })
+        ));
+        let site = site_snapshot(snap.record.clone());
+        assert!(matches!(
+            records::show(&site),
+            Decision::Refuse(Refusal::RecordDamaged { .. })
+        ));
+    }
 }

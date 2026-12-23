@@ -1144,7 +1144,7 @@ fn a_write_refuses_when_the_record_cannot_be_decoded() {
         (
             {
                 let mut damaged = vec![0u8; 200];
-                damaged[..4].copy_from_slice(b"DREC");
+                damaged[..4].copy_from_slice(&diskedit_core::record::MAGIC);
                 damaged
             },
             false,
@@ -1711,7 +1711,7 @@ fn two_partition_gpt(image: &str) {
     }
 }
 
-/// 混合 MBR（GPT 的 PMBR 里带一条 legacy 条目）在 gdisk 里被识别并保留；本实现只读
+/// 混合 MBR（GPT 的 PMBR 里带一条非保护分区条目）在 gdisk 里被识别并保留；本实现只读
 /// 时接受原样，任何表写都把 PMBR 重写为规范的单一 0xEE 全覆盖记录。
 #[cfg(target_os = "linux")]
 #[test]
@@ -1727,7 +1727,7 @@ fn a_hybrid_mbr_is_read_as_is_and_preserved_on_table_write() {
     let first = u64::from_le_bytes(bytes[1024 + 32..1024 + 40].try_into().unwrap());
     let last = u64::from_le_bytes(bytes[1024 + 40..1024 + 48].try_into().unwrap());
     let total = (bytes.len() / sector) as u64;
-    // 第 0 条：一条 legacy Linux 记录（0x0C）覆盖分区 1，并置启动位。
+    // 第 0 条：一条非保护 MBR 分区条目（0x0C）覆盖分区 1，并置启动位。
     bytes[446] = 0x80;
     bytes[450] = 0x0C;
     bytes[454..458].copy_from_slice(&u32::try_from(first).unwrap().to_le_bytes());

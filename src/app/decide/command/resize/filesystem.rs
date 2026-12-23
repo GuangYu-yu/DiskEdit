@@ -645,17 +645,15 @@ pub(super) fn filesystem_online(
             return refuse("the mountpoint form takes an absolute BYTES value or none");
         }
     };
-    let Some(MountFacts::Mounted {
-        mount_point,
-        device,
-        disk,
-        partition: number,
-    }) = snapshot.mount.clone()
-    else {
+    let Some(MountFacts::Mounted(mounted)) = snapshot.mount.clone() else {
         return Decision::Refuse(Refusal::FactUnknown {
             what: "the mount point did not resolve to a mounted partition".to_owned(),
         });
     };
+    let mount_point = mounted.mount_point().to_path_buf();
+    let device = mounted.device().to_path_buf();
+    let disk = mounted.disk().to_path_buf();
+    let number = mounted.partition();
     let Some(selected) = snapshot
         .selected
         .as_ref()
@@ -907,15 +905,15 @@ mod tests {
     #[test]
     fn mountpoint_form_obeys_the_online_grow_capability_table_at_plan_time() {
         use crate::app::observe::{Command, Request, TargetSpec};
-        use crate::platform::MountFacts;
+        use crate::platform::{MountFacts, MountedFacts};
 
         let mut snapshot = snapshot(ContentKind::Filesystem(FsKind::F2fs), Vec::new());
-        snapshot.mount = Some(MountFacts::Mounted {
-            mount_point: std::path::PathBuf::from("/mnt"),
-            device: std::path::PathBuf::from("/dev/sda1"),
-            disk: std::path::PathBuf::from("/dev/sda"),
-            partition: 1,
-        });
+        snapshot.mount = Some(MountFacts::Mounted(MountedFacts::new(
+            std::path::PathBuf::from("/mnt"),
+            std::path::PathBuf::from("/dev/sda1"),
+            std::path::PathBuf::from("/dev/sda"),
+            1,
+        )));
         let request = Request::new(
             TargetSpec::new("/mnt", None),
             Command::Resize(ResizeRequest {
@@ -947,18 +945,18 @@ mod tests {
     #[test]
     fn mountpoint_online_grow_uses_the_carrier_only_with_host_readback() {
         use crate::app::observe::{CarrierStatus, Command, Request, TargetSpec};
-        use crate::platform::MountFacts;
+        use crate::platform::{MountFacts, MountedFacts};
 
         let mounted = |snapshot: &mut FilesystemSnapshot, carrier, tools| {
             snapshot.target.bytes = 8 << 20;
             snapshot.tools = tools;
             snapshot.carrier = carrier;
-            snapshot.mount = Some(MountFacts::Mounted {
-                mount_point: std::path::PathBuf::from("/mnt"),
-                device: std::path::PathBuf::from("/dev/sda1"),
-                disk: std::path::PathBuf::from("/dev/sda"),
-                partition: 1,
-            });
+            snapshot.mount = Some(MountFacts::Mounted(MountedFacts::new(
+                std::path::PathBuf::from("/mnt"),
+                std::path::PathBuf::from("/dev/sda1"),
+                std::path::PathBuf::from("/dev/sda"),
+                1,
+            )));
         };
         let request = Request::new(
             TargetSpec::new("/mnt", None),

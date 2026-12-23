@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use diskedit::app::cli::{declare, declared_entries};
 use diskedit::app::decide::Refusal;
-use diskedit::app::execute::{FailureKind, Outcome};
+use diskedit::app::execute::RecoveryResult;
 use diskedit::app::report::exit;
 
 mod support;
@@ -275,20 +275,13 @@ fn outcomes_and_refusals_map_to_the_seven_codes() {
     ];
     assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6]);
 
-    assert_eq!(exit::exit_of(&Outcome::completed()), exit::SUCCESS);
-    assert_eq!(
-        exit::exit_of(&Outcome::unwritten(FailureKind::Refused, "no")),
-        exit::REFUSED
-    );
-    assert_eq!(
-        exit::exit_of(&Outcome::unwritten(FailureKind::Unsupported, "no")),
-        exit::UNSUPPORTED
-    );
-    assert_eq!(
-        exit::exit_of(&Outcome::unwritten(FailureKind::FailedBeforeWrite, "no")),
-        exit::ENVIRONMENT
-    );
-    assert_eq!(exit::exit_of(&Outcome::needs_recovery("no")), exit::PARTIAL);
+    for (result, code) in [
+        (RecoveryResult::RolledBack, exit::SUCCESS),
+        (RecoveryResult::Absent, exit::REFUSED),
+        (RecoveryResult::NeedsRecovery, exit::PARTIAL),
+    ] {
+        assert_eq!(exit::exit_of_recovery(result), code, "{result:?}");
+    }
     assert_eq!(
         exit::exit_of_refusal(&Refusal::ConfirmationRequired),
         exit::USAGE

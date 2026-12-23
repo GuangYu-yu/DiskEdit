@@ -216,6 +216,89 @@ fn release_requires_discard_when_the_ranges_cannot_be_enumerated() {
     );
 }
 
+fn with_magic(bytes: &[u8], magic: &[u8; 4]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[..4].copy_from_slice(magic);
+    let crc = diskedit_core::table::crc32(&bytes[..12]);
+    bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn foreign_magic_releases_without_waiver_but_drec_length_damage_needs_it() {
+    use diskedit::app::decide::admission::replay;
+    use diskedit_core::record::{
+        Disposition, ManualReason, RecoveryExpectation, decode, length_generation, recover,
+    };
+
+    let bound_body = RecordBody {
+        length_generation: length_generation(4 * MIB),
+        ..body(TARGET)
+    };
+    let frames = [intent_frame(0), preimage_frame(1, &[0xAA; 4])];
+    let intact = encode(&bound_body, &frames).expect("记录可编码");
+
+    let foreign = with_magic(&intact, b"ZZZZ");
+    assert!(matches!(
+        release_decision(&snapshot(Some(foreign.clone()), None), false),
+        Decision::Execute { .. }
+    ));
+    assert!(matches!(
+        undo_decision(&snapshot(Some(foreign), None)),
+        Decision::Refuse(Refusal::RecoveryRefused { .. })
+    ));
+
+    let mut trailing = with_magic(&intact, b"DREC");
+    trailing
+        .extend_from_slice(&encode_frame(&preimage_frame(2, &[0xBB; 4])).expect("追加帧可编码"));
+    let mut short = with_magic(&intact, b"DREC");
+    short.pop();
+
+    let declared = intact.len() - 16;
+    let cases = [
+        (trailing.len() - 16, trailing, true),
+        (short.len() - 16, short, false),
+    ];
+    for (actual, bytes, is_trailing) in cases {
+        let why = if is_trailing {
+            ManualReason::TrailingBytes { declared, actual }
+        } else {
+            ManualReason::ShortPayload { declared, actual }
+        };
+        assert!(matches!(
+            decode(&bytes),
+            Err(diskedit_core::record::RecordError::PayloadLengthMismatch { .. })
+        ));
+        assert_eq!(
+            recover(&bytes, RecoveryExpectation::new(TARGET, 4 * MIB)),
+            Disposition::Manual { why }
+        );
+        let snap = snapshot(Some(bytes.clone()), None);
+        for refusal in [
+            undo_decision(&snap),
+            replay::decide(&snap, &request(Command::Replay)),
+        ] {
+            let Decision::Refuse(Refusal::RecoveryRefused { why }) = refusal else {
+                panic!("长度损坏记录不得被 undo/replay 执行，实际：{refusal:?}");
+            };
+            assert!(
+                why.contains("not replayable")
+                    && !why.contains("was not written by this implementation"),
+                "长度损坏必须走人工拒绝而非外来格式分支：{why}"
+            );
+        }
+        let refused = release_decision(&snap, false);
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = refused else {
+            panic!("可回放区间未知的 DREC 记录无 waiver 不得释放，实际：{refused:?}");
+        };
+        assert!(why.contains("discard-replay"), "{why}");
+        assert!(
+            matches!(release_decision(&snap, true), Decision::Execute { .. }),
+            "显式 --discard-replay 应允许归档 DREC 长度损坏记录"
+        );
+    }
+}
+
 #[test]
 fn a_foreign_layout_is_released_only_as_an_explicit_abandon() {
     // 标识不是本实现的：布局可确认，其载荷不被读取，显式放弃仍可释放。

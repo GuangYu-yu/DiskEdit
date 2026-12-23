@@ -78,9 +78,16 @@ pub fn run<P: ToolRunner + MountControl + TargetIo + ?Sized>(
     }
     let device = match resolve(platform, &query.target) {
         Ok(device) => device,
-        Err(error) => {
+        Err(ResolveFailure::Refused(error)) => {
             return DiagnoseResult::Refused {
                 message: format!("check failed: {error}"),
+            };
+        }
+        Err(ResolveFailure::Unavailable(message)) => {
+            return DiagnoseResult::CheckUnavailable {
+                message: format!(
+                    "checker did not complete; the target was not certified: {message}"
+                ),
             };
         }
     };
@@ -99,8 +106,8 @@ pub fn run<P: ToolRunner + MountControl + TargetIo + ?Sized>(
     };
     args.push(target);
     let run = match platform.run(query.program, &args, crate::platform::TOOL_DEADLINE) {
-        Ok(run) => run,
-        Err(error) => {
+        crate::platform::Launched::Started(run) => run,
+        crate::platform::Launched::Unstarted(error) => {
             return DiagnoseResult::CheckUnavailable {
                 message: format!(
                     "checker did not complete; the target was not certified: could not start {}: {error}",
@@ -261,10 +268,22 @@ impl Device {
     }
 }
 
+/// 检查前目标解析失败：启动前 `Unstarted`/身份不符等前置拒绝，或 `losetup` 启动后失败/结局不明（内核残留映射未经证明排除）。
+enum ResolveFailure {
+    Refused(PlatformError),
+    Unavailable(String),
+}
+
+impl From<PlatformError> for ResolveFailure {
+    fn from(error: PlatformError) -> Self {
+        Self::Refused(error)
+    }
+}
+
 fn resolve<P: MountControl + TargetIo + ?Sized>(
     platform: &P,
     target: &CheckTarget,
-) -> Result<Device, PlatformError> {
+) -> Result<Device, ResolveFailure> {
     match target {
         CheckTarget::PartitionDevice {
             disk,
@@ -282,7 +301,8 @@ fn resolve<P: MountControl + TargetIo + ?Sized>(
                 return Err(PlatformError::parse(format!(
                     "{} is no longer the whole disk captured by the snapshot",
                     disk.display()
-                )));
+                ))
+                .into());
             }
             let disk_rdev = handle.block_device_number().ok_or_else(|| {
                 PlatformError::parse(format!(
@@ -305,11 +325,44 @@ fn resolve<P: MountControl + TargetIo + ?Sized>(
         } => {
             let expected = snapshot_identity(*identity, "image")?;
             if *len == 0 {
-                return Err(PlatformError::parse(
-                    "the snapshot image region has zero length",
-                ));
+                return Err(
+                    PlatformError::parse("the snapshot image region has zero length").into(),
+                );
             }
-            let binding = platform.bind_loop(path, *offset, *len)?;
+            let binding = match platform.bind_loop(path, *offset, *len) {
+                crate::platform::Launched::Unstarted(error) => {
+                    return Err(ResolveFailure::Refused(error));
+                }
+                crate::platform::Launched::Started(crate::platform::LoopBindOutcome::Failed(
+                    error,
+                )) => {
+                    // losetup 启动后非零退出只证明退出码非零，不能排除内核残留映射，保守报 check_unavailable。
+                    return Err(ResolveFailure::Unavailable(format!(
+                        "loop binding failed with non-zero exit for {}: {error}; a loop mapping may \
+                         remain attached — inspect and detach any leftover loop mapping \
+                         before retrying",
+                        path.display()
+                    )));
+                }
+                crate::platform::Launched::Started(crate::platform::LoopBindOutcome::Bound(
+                    binding,
+                )) => binding,
+                crate::platform::Launched::Started(
+                    crate::platform::LoopBindOutcome::Indeterminate(reason, detail),
+                ) => {
+                    let suffix = if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    };
+                    return Err(ResolveFailure::Unavailable(format!(
+                        "loop binding outcome is unknown for {}: {reason}; a loop mapping may \
+                         remain attached — inspect and detach any leftover loop mapping \
+                         before retrying{suffix}",
+                        path.display()
+                    )));
+                }
+            };
             platform.verify_loop_binding(&binding, path, expected, *offset, *len)?;
             Ok(Device {
                 path: path.clone(),
@@ -695,6 +748,104 @@ mod tests {
             classify(CheckGrammar::E2fsck, &ToolOutcome::Succeeded, &clean),
             Verdict::Clean
         ));
+    }
+
+    #[test]
+    fn indeterminate_loop_binding_is_check_unavailable_not_refused() {
+        use crate::app::decide::report_value::{CheckQuery, CheckTarget};
+        use crate::platform::testing::{FakePlatform, IDENTITY};
+        use crate::platform::{IndeterminateReason, Launched, LoopBindOutcome};
+        use diskedit_core::fs::{ContentKind, FsKind, ProgramKind};
+
+        let platform = FakePlatform::default();
+        platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(Launched::Started(LoopBindOutcome::Indeterminate(
+                IndeterminateReason::TimedOut,
+                "loop attach timed out".to_owned(),
+            )));
+        let query = CheckQuery {
+            program: diskedit_core::fs::Program::from_kind(ProgramKind::E2fsck),
+            partition: 1,
+            content: ContentKind::Filesystem(FsKind::Ext),
+            target: CheckTarget::ImageRegion {
+                path: std::path::PathBuf::from("disk.img"),
+                identity: Some(IDENTITY),
+                offset: 0,
+                len: 8192,
+            },
+        };
+        let result = super::run(&platform, &query);
+        assert!(
+            matches!(result, DiagnoseResult::CheckUnavailable { .. }),
+            "loop 结局不明不能声称无持久状态改变：{result:?}"
+        );
+        assert_eq!(result.status(), "check_unavailable");
+        assert_eq!(crate::app::report::exit::exit_of_diagnose(&result), 3);
+        assert_eq!(result.conclusion(), None);
+        assert!(
+            result.message().contains("leftover loop mapping"),
+            "{result:?}"
+        );
+        assert!(
+            !result.message().contains("changed no persistent state"),
+            "{result:?}"
+        );
+        let json = crate::app::report::json::check(&result);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("JSON 可解析");
+        assert_eq!(value["status"], "check_unavailable");
+        assert_eq!(value["completed"], false);
+        let text = crate::app::report::text::check(&result);
+        assert!(text.starts_with("check_unavailable:"), "{text}");
+        assert!(!text.contains("refused:"), "{text}");
+
+        let failed_platform = FakePlatform::default();
+        failed_platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(Launched::Started(LoopBindOutcome::Failed(
+                crate::platform::PlatformError::not_applicable("losetup exited with code 1"),
+            )));
+        let failed = super::run(&failed_platform, &query);
+        assert!(
+            matches!(failed, DiagnoseResult::CheckUnavailable { .. }),
+            "losetup 启动后非零退出仅凭退出码不能排除残留映射，须报 check_unavailable：{failed:?}"
+        );
+        assert_eq!(failed.status(), "check_unavailable");
+        assert_eq!(crate::app::report::exit::exit_of_diagnose(&failed), 3);
+        assert_eq!(failed.conclusion(), None);
+        assert!(failed.message().contains("code 1"), "{failed:?}");
+        assert!(
+            failed.message().contains("leftover loop mapping"),
+            "{failed:?}"
+        );
+        assert!(
+            !failed.message().contains("changed no persistent state"),
+            "{failed:?}"
+        );
+        let failed_json: serde_json::Value =
+            serde_json::from_str(&crate::app::report::json::check(&failed)).expect("JSON 可解析");
+        assert_eq!(failed_json["status"], "check_unavailable");
+        assert!(crate::app::report::text::check(&failed).starts_with("check_unavailable:"));
+
+        let unstarted_platform = FakePlatform::default();
+        unstarted_platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(Launched::Unstarted(
+                crate::platform::PlatformError::not_applicable("losetup could not be spawned"),
+            ));
+        let refused = super::run(&unstarted_platform, &query);
+        assert!(
+            matches!(refused, DiagnoseResult::Refused { .. }),
+            "losetup 未启动的 Unstarted 失败保持前置拒绝：{refused:?}"
+        );
+        assert_eq!(refused.status(), "refused");
+        assert_eq!(crate::app::report::exit::exit_of_diagnose(&refused), 3);
     }
 
     #[test]

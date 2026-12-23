@@ -63,22 +63,31 @@ pub fn exit_of_recovery(result: RecoveryResult) -> u8 {
 
 /// 一次执行结果对应的退出码。
 pub fn exit_of(outcome: &Outcome) -> u8 {
-    if let Some(result) = outcome.recovery() {
+    exit_of_parts(outcome.recovery(), outcome.state(), outcome.failure())
+}
+
+/// 纯映射：恢复结果、终态状态与失败类别到进程退出码；不依赖 `Outcome` 构造。
+fn exit_of_parts(
+    recovery: Option<RecoveryResult>,
+    state: ExecutionState,
+    failure: Option<FailureKind>,
+) -> u8 {
+    if let Some(result) = recovery {
         return exit_of_recovery(result);
     }
-    match outcome.state() {
+    match state {
         // report-contract: RC-ROLLBACK-SUCCESS
-        state if is_success_state(state) => SUCCESS,
-        ExecutionState::CommittedUnsynced | ExecutionState::NeedsRecovery => PARTIAL,
-        ExecutionState::Armed => PARTIAL,
-        ExecutionState::Unwritten => match outcome.failure() {
+        ExecutionState::Committed | ExecutionState::RolledBack => SUCCESS,
+        ExecutionState::CommittedUnsynced
+        | ExecutionState::NeedsRecovery
+        | ExecutionState::Armed => PARTIAL,
+        ExecutionState::Unwritten => match failure {
             Some(FailureKind::Refused) => REFUSED,
             Some(FailureKind::Unsupported) => UNSUPPORTED,
             Some(FailureKind::FailedBeforeWrite) => ENVIRONMENT,
             Some(FailureKind::NeedsRecovery) => PARTIAL,
             Some(FailureKind::Internal) | None => INTERNAL,
         },
-        ExecutionState::Committed | ExecutionState::RolledBack => SUCCESS,
     }
 }
 
@@ -182,6 +191,8 @@ mod tests {
     use diskedit_core::fs::ProgramKind;
 
     use super::*;
+    use crate::app::execute::ExecutionAttempt;
+    use crate::app::execute::{ExecError, SettledRecovery};
 
     #[test]
     fn every_recovery_result_has_one_code() {
@@ -206,11 +217,20 @@ mod tests {
             (RecoveryResult::NeedsRecovery, PARTIAL),
         ] {
             assert_eq!(exit_of_recovery(result), expected, "{result:?}");
+            assert_eq!(
+                exit_of_parts(
+                    Some(result),
+                    ExecutionState::Unwritten,
+                    Some(FailureKind::Refused)
+                ),
+                expected
+            );
         }
-        assert_eq!(exit_of(&Outcome::recovery_absent("gone")), REFUSED);
-        assert_eq!(exit_of(&Outcome::recovery_changed("changed")), REFUSED);
-        assert_eq!(exit_of(&Outcome::replayed()), SUCCESS);
-        assert_eq!(exit_of(&Outcome::released(true)), SUCCESS);
+        let absent = ExecutionAttempt::for_test().recovery_absent("gone");
+        assert_eq!(exit_of(&absent), REFUSED);
+        let settled =
+            ExecutionAttempt::for_test().settled_recovery(SettledRecovery::AlreadyCommitted);
+        assert_eq!(exit_of(&settled), SUCCESS);
     }
 
     #[test]
@@ -222,21 +242,64 @@ mod tests {
             (FailureKind::NeedsRecovery, PARTIAL),
             (FailureKind::Internal, INTERNAL),
         ] {
-            let outcome = Outcome::for_test(ExecutionState::Unwritten, Some(failure), None);
-            assert_eq!(exit_of(&outcome), expected, "{failure:?}");
+            assert_eq!(
+                exit_of_parts(None, ExecutionState::Unwritten, Some(failure)),
+                expected,
+                "{failure:?}"
+            );
         }
+        assert_eq!(
+            exit_of_parts(None, ExecutionState::Unwritten, None),
+            INTERNAL
+        );
     }
 
     #[test]
     fn success_and_partial_states_are_fixed() {
-        for (state, expected) in [
-            (ExecutionState::Committed, SUCCESS),
-            (ExecutionState::RolledBack, SUCCESS),
-            (ExecutionState::CommittedUnsynced, PARTIAL),
-            (ExecutionState::NeedsRecovery, PARTIAL),
+        for (state, failure, expected) in [
+            (ExecutionState::Committed, None, SUCCESS),
+            (ExecutionState::RolledBack, None, SUCCESS),
+            (
+                ExecutionState::CommittedUnsynced,
+                Some(FailureKind::NeedsRecovery),
+                PARTIAL,
+            ),
+            (
+                ExecutionState::NeedsRecovery,
+                Some(FailureKind::NeedsRecovery),
+                PARTIAL,
+            ),
+            (ExecutionState::Armed, None, PARTIAL),
         ] {
-            let outcome = Outcome::for_test(state, None, None);
-            assert_eq!(exit_of(&outcome), expected, "{state:?}");
+            assert_eq!(exit_of_parts(None, state, failure), expected, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn real_attempt_outcomes_agree_with_pure_mapping_and_never_mix_success_with_failure() {
+        let mut issued = ExecutionAttempt::for_test();
+        issued.note_write_issued();
+        let outcomes = [
+            ExecutionAttempt::for_test().completed(None),
+            ExecutionAttempt::for_test().completed(Some("unsynced".to_owned())),
+            ExecutionAttempt::for_test().fail(ExecError::Record("refuse".to_owned())),
+            ExecutionAttempt::for_test().fail(ExecError::Unsupported("no".to_owned())),
+            issued.fail(ExecError::Io("io".to_owned())),
+            ExecutionAttempt::for_test().settled_recovery(SettledRecovery::Released {
+                discard_replay: true,
+            }),
+            ExecutionAttempt::for_test().recovery_absent("gone"),
+        ];
+        for outcome in &outcomes {
+            assert_eq!(
+                exit_of(outcome),
+                exit_of_parts(outcome.recovery(), outcome.state(), outcome.failure())
+            );
+            if exit_of(outcome) == SUCCESS {
+                assert!(outcome.failure().is_none());
+            } else {
+                assert!(!is_success_state(outcome.state()));
+            }
         }
     }
 
@@ -252,13 +315,6 @@ mod tests {
         ] {
             assert!(!is_success_state(state), "{state:?}");
         }
-    }
-
-    #[test]
-    fn an_armed_state_is_partial_not_success() {
-        let outcome = Outcome::for_test(ExecutionState::Armed, None, None);
-        assert_eq!(exit_of(&outcome), PARTIAL, "持锁待执行不得报成功");
-        assert_ne!(exit_of(&outcome), SUCCESS);
     }
 
     #[test]

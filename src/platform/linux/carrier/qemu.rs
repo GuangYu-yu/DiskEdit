@@ -9,14 +9,14 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::platform::{PlatformError, PlatformResult, unix};
+use crate::platform::linux::tools::ProcessLauncher;
+use crate::platform::{Launched, PlatformError, PlatformResult, unix};
 
 use super::manifest::Artifact;
 use super::{direct_io_matches, fd_flags, protocol};
@@ -34,6 +34,69 @@ const REAP_GRACE: Duration = Duration::from_millis(500);
 const CONSOLE_LINE_LIMIT: usize = 4096;
 const CONSOLE_TOTAL_LIMIT: usize = 1 << 20;
 
+/// 启动前的全部核对与命令行准备；返回前尚未建立子进程。
+struct Prepared {
+    executable: PathBuf,
+    program: &'static str,
+    args: Vec<String>,
+    inherited: [RawFd; 3],
+    parent: libc::pid_t,
+}
+
+/// 在建立子进程之前完成扇区、描述符、制品一致性与参数构造。
+///
+/// 这里的任何失败都还没有启动来宾，由调用方统一归成"启动前拒绝"。
+fn prepare_guest(
+    kernel: &Artifact,
+    initramfs: &Artifact,
+    fd: i32,
+    sector_size: u64,
+    token: &str,
+) -> PlatformResult<Prepared> {
+    check_sector(sector_size)?;
+    let inherited = [fd, kernel.fd(), initramfs.fd()];
+    check_inherited_fds(&inherited)?;
+    let fd_flags = fd_flags(fd).map_err(|error| PlatformError::io(Path::new(GUEST_DISK), error))?;
+    if !direct_io_matches(fd_flags) {
+        return Err(PlatformError::not_supported(
+            "carrier block device fd was not opened with O_DIRECT",
+        ));
+    }
+    kernel.ensure_unchanged()?;
+    initramfs.ensure_unchanged()?;
+    let (program, machine, console, serial) =
+        emulator(std::env::consts::ARCH).ok_or_else(|| {
+            PlatformError::not_supported(format!(
+                "no virtual machine carrier is available for architecture {}",
+                std::env::consts::ARCH
+            ))
+        })?;
+    let executable = locate(program)?;
+    let (accel, cpu) = acceleration();
+    let kernel_path = kernel.proc_path();
+    let initramfs_path = initramfs.proc_path();
+    let args = arguments(
+        &kernel_path,
+        &initramfs_path,
+        sector_size,
+        token,
+        program,
+        machine,
+        console,
+        serial,
+        fd,
+        accel,
+        cpu,
+    );
+    Ok(Prepared {
+        executable,
+        program,
+        args,
+        inherited,
+        parent: std::process::id() as libc::pid_t,
+    })
+}
+
 /// 一台已启动的来宾。
 pub struct Guest {
     child: Child,
@@ -47,60 +110,31 @@ impl Guest {
     /// 启动来宾。`fd` 必须以 `O_RDWR|O_DIRECT` 打开；QEMU 经继承的副本访问同一对象，
     /// 不在来宾启动时按路径另开一份。内核与 initramfs 同样以已校验的打开对象交给
     /// QEMU，不按 bundle 路径二次打开。
+    ///
+    /// 返回 [`Launched::Unstarted`] 只表示 QEMU 子进程未建立（准备核对失败或 spawn
+    /// 失败）；spawn 之后管道非阻塞设置失败返回 `Launched::Started(Err(..))`，
+    /// 已建立的子进程在返回前终止并回收。
     pub fn start(
         kernel: &Artifact,
         initramfs: &Artifact,
         fd: i32,
         sector_size: u64,
         token: &str,
-    ) -> PlatformResult<Self> {
-        check_sector(sector_size)?;
-        let inherited = [fd, kernel.fd(), initramfs.fd()];
-        check_inherited_fds(&inherited)?;
-        let fd_flags =
-            fd_flags(fd).map_err(|error| PlatformError::io(Path::new(GUEST_DISK), error))?;
-        if !direct_io_matches(fd_flags) {
-            return Err(PlatformError::not_supported(
-                "carrier block device fd was not opened with O_DIRECT",
-            ));
-        }
-        kernel.ensure_unchanged()?;
-        initramfs.ensure_unchanged()?;
-        let (program, machine, console, serial) =
-            emulator(std::env::consts::ARCH).ok_or_else(|| {
-                PlatformError::not_supported(format!(
-                    "no virtual machine carrier is available for architecture {}",
-                    std::env::consts::ARCH
-                ))
-            })?;
-        let executable = locate(program)?;
-        let (accel, cpu) = acceleration();
-        let kernel_path = kernel.proc_path();
-        let initramfs_path = initramfs.proc_path();
-        let args = arguments(
-            &kernel_path,
-            &initramfs_path,
-            sector_size,
-            token,
+    ) -> Launched<PlatformResult<Self>> {
+        let Prepared {
+            executable,
             program,
-            machine,
-            console,
-            serial,
-            fd,
-            accel,
-            cpu,
-        );
-        let mut command = Command::new(&executable);
-        command.args(&args);
-        unix::process::lock_environment(&mut command);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: pre_exec 只做 setpgid/fcntl/prctl/getppid/_exit 这些 async-signal-safe 调用。
-        unsafe {
-            command.pre_exec(move || {
+            args,
+            inherited,
+            parent,
+        } = match prepare_guest(kernel, initramfs, fd, sector_size, token) {
+            Ok(prepared) => prepared,
+            Err(error) => return Launched::Unstarted(error),
+        };
+        let child = match ProcessLauncher::spawn_guest(&executable, &args, move || {
+            // SAFETY: pre_exec 只做 setpgid/fcntl/prctl/getppid/_exit 这些
+            // async-signal-safe 调用；启动由平台层唯一启动器完成。
+            unsafe {
                 // 直接派生的 QEMU 成为新进程组首，PGID 等于其 PID；终止时只向
                 // 这个组发信号。自行 setsid 脱离组的后代不在这层覆盖范围内。
                 if libc::setpgid(0, 0) == -1 {
@@ -117,33 +151,42 @@ impl Guest {
                     libc::_exit(127);
                 }
                 Ok(())
-            });
-        }
-        let mut child = command.spawn().map_err(|error| {
-            PlatformError::not_supported(format!("cannot start {program}: {error}"))
-        })?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let console = child.stderr.take().map(spawn_console_sanitizer);
-        // 会话用 poll 给每帧读写设截止时间；管道必须非阻塞，等待才能被截止时间打断。
-        if let Err(error) = make_nonblocking(&stdin, &stdout) {
-            terminate_child(&mut child);
-            if let Some((handle, done)) = console {
-                match done.recv_timeout(REAP_GRACE) {
-                    Ok(()) | Err(_) => {}
-                }
-                drop(handle);
             }
-            return Err(PlatformError::io(Path::new(protocol::CHANNEL), error));
+        }) {
+            Ok(child) => child,
+            Err(error) => {
+                return Launched::Unstarted(PlatformError::not_supported(format!(
+                    "cannot start {program}: {error}"
+                )));
+            }
+        };
+        let mut guest = Self::from_spawned(child);
+        // 会话用 poll 给每帧读写设截止时间；管道必须非阻塞，等待才能被截止时间打断。
+        if let Err(error) = make_nonblocking(
+            guest.stdin.as_ref().map(AsRawFd::as_raw_fd),
+            guest
+                .stdout
+                .as_ref()
+                .map(|reader| reader.get_ref().as_raw_fd()),
+        ) {
+            guest.terminate();
+            return Launched::Started(Err(PlatformError::io(Path::new(protocol::CHANNEL), error)));
         }
-        let stdout = stdout.map(std::io::BufReader::new);
-        Ok(Self {
+        Launched::Started(Ok(guest))
+    }
+
+    /// 接管已经 spawn 成功的子进程及其三路管道；调用方负责后续非阻塞与握手检查。
+    pub(in crate::platform::linux::carrier) fn from_spawned(mut child: Child) -> Self {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().map(std::io::BufReader::new);
+        let console = child.stderr.take().map(spawn_console_sanitizer);
+        Self {
             child,
             terminated: false,
             stdin,
             stdout,
             console,
-        })
+        }
     }
 
     pub fn write(&mut self, frame: &serde_json::Value) -> PlatformResult<()> {
@@ -252,13 +295,6 @@ fn wait_group_gone(pid: libc::pid_t, grace: Duration) {
     }
 }
 
-fn terminate_child(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    kill_process_group(child);
-    reap_bounded(child, REAP_GRACE);
-    wait_group_gone(pid, REAP_GRACE);
-}
-
 /// 继承给 QEMU 的描述符必须高于 stdio（0/1/2），且互不重复：目标、
 /// 内核与 initramfs 不能被误当成协议管道或终端描述符。
 fn check_inherited_fds(fds: &[RawFd]) -> PlatformResult<()> {
@@ -336,14 +372,8 @@ impl Drop for Guest {
 }
 
 /// 把承载协议的管道置为非阻塞；失败时调用方负责回收已启动的子进程。
-fn make_nonblocking(
-    stdin: &Option<ChildStdin>,
-    stdout: &Option<ChildStdout>,
-) -> std::io::Result<()> {
-    let fds: [Option<RawFd>; 2] = [
-        stdin.as_ref().map(AsRawFd::as_raw_fd),
-        stdout.as_ref().map(AsRawFd::as_raw_fd),
-    ];
+fn make_nonblocking(stdin: Option<RawFd>, stdout: Option<RawFd>) -> std::io::Result<()> {
+    let fds: [Option<RawFd>; 2] = [stdin, stdout];
     for fd in fds.into_iter().flatten() {
         // SAFETY: fcntl 只读写该描述符自身的状态标志。
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -472,6 +502,9 @@ fn arguments(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
     use super::*;
 
     fn args(sector: u64) -> Vec<String> {
@@ -689,7 +722,7 @@ mod tests {
             .spawn()
             .expect("启动不读 stdin 的测试子进程");
         let stdin = child.stdin.take();
-        make_nonblocking(&stdin, &None).expect("管道应可置非阻塞");
+        make_nonblocking(stdin.as_ref().map(AsRawFd::as_raw_fd), None).expect("管道应可置非阻塞");
         let mut guest = Guest {
             child,
             terminated: false,

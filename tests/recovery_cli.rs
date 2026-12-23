@@ -200,7 +200,7 @@ fn records_verify_finds_the_record_it_names() {
 fn records_list_keeps_a_damaged_record_visible() {
     let scene = scene("list-damaged");
     let mut garbage = vec![0x5Au8; 200];
-    garbage[..4].copy_from_slice(b"DREC");
+    garbage[..4].copy_from_slice(&diskedit_core::record::MAGIC);
     write_record(&scene, &garbage);
     let (code, stdout, stderr) = run(&["records", "list", &scene.image], &scene.state);
     assert_eq!(code, 0, "损坏记录仍应被列出：{stderr}");

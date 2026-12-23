@@ -20,9 +20,9 @@ use diskedit::app::observe::{
 };
 use diskedit::app::report::exit;
 use diskedit::platform::{
-    Carrier, IndeterminateReason, LoopBinding, MountFacts, Occupancy, OnlineReport, OnlineRequest,
-    PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry, StateLock, TargetHandle,
-    TargetKind, ToolOutcome, ToolRun,
+    Carrier, IndeterminateReason, LoopBinding, MountFacts, MountedFacts, Occupancy, OnlineReport,
+    OnlineRequest, PartitionMount, Platform, PlatformError, PlatformResult, RecordEntry, StateLock,
+    TargetHandle, TargetKind, ToolOutcome, ToolRun,
 };
 use diskedit_core::evidence::{Observation, Source};
 use diskedit_core::fingerprint::Fingerprint;
@@ -214,7 +214,7 @@ impl diskedit::platform::ToolRunner for Fake {
         program: Program,
         _args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
+    ) -> diskedit::platform::Launched<ToolRun> {
         self.calls.lock().unwrap().push(program);
         // 工具启动的那一刻记录里必须已有内容；把它原样留作断言依据。
         if let Some(bytes) = self.files.lock().unwrap().get(&record_path()).cloned() {
@@ -227,7 +227,7 @@ impl diskedit::platform::ToolRunner for Fake {
             .pop_front()
             .unwrap_or(Call::Exits(Some(0), String::new()));
         match reply {
-            Call::Exits(code, stdout) => Ok(ToolRun {
+            Call::Exits(code, stdout) => diskedit::platform::Launched::Started(ToolRun {
                 outcome: tool_outcome(code),
                 stdout,
                 stderr: String::new(),
@@ -317,6 +317,8 @@ impl diskedit::platform::TargetIo for Fake {
             bytes: Arc::clone(&self.image),
             writes: Arc::new(Mutex::new(Vec::new())),
             refresh_ok: Arc::new(Mutex::new(true)),
+            barrier_calls: Arc::new(Mutex::new(0)),
+            fail_barrier_at: Arc::new(Mutex::new(0)),
             kind: TargetKind::File,
         }))
     }
@@ -395,12 +397,12 @@ impl diskedit::platform::MountControl for Fake {
     }
 
     fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
-        Ok(MountFacts::Mounted {
-            mount_point: PathBuf::from("/mnt"),
-            device: PathBuf::from("/dev/sda1"),
-            disk: PathBuf::from("/dev/sda"),
-            partition: 1,
-        })
+        Ok(MountFacts::Mounted(MountedFacts::new(
+            PathBuf::from("/mnt"),
+            PathBuf::from("/dev/sda1"),
+            PathBuf::from("/dev/sda"),
+            1,
+        )))
     }
 
     fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
@@ -409,7 +411,7 @@ impl diskedit::platform::MountControl for Fake {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &MountFacts,
+        _facts: &diskedit::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> PlatformResult<()> {
         Ok(())
@@ -456,8 +458,8 @@ impl diskedit::platform::MountControl for Fake {
         match self.kernel.lock().unwrap().clone() {
             Some(Ok(geometry)) => Ok(geometry),
             Some(Err(why)) => Err(PlatformError::not_supported(why)),
-            // 旧在线执行用例使用 0..64 MiB 的单步区间；需要证明旧/不可读内核的
-            // 用例会显式覆盖该默认值。
+            // 未显式设置内核几何的用例使用 0..64 MiB 的默认区间；验证内核视图滞后
+            // 或不可读的用例会显式覆盖该默认值。
             None => Ok(Some((0, 64 << 20))),
         }
     }
@@ -468,8 +470,15 @@ impl diskedit::platform::MountControl for Fake {
         ))
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop device in this test"))
+    fn bind_loop(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _len: u64,
+    ) -> diskedit::platform::Launched<diskedit::platform::LoopBindOutcome> {
+        diskedit::platform::Launched::Unstarted(PlatformError::not_supported(
+            "no loop device in this test",
+        ))
     }
 
     fn verify_loop_binding(
@@ -538,8 +547,11 @@ struct ReportCarrier {
 }
 
 impl Carrier for ReportCarrier {
-    fn online_grow(&self, _request: &OnlineRequest) -> PlatformResult<OnlineReport> {
-        Ok(self.report.clone())
+    fn online_grow(
+        &self,
+        _request: &OnlineRequest,
+    ) -> diskedit::platform::Launched<PlatformResult<OnlineReport>> {
+        diskedit::platform::Launched::Started(Ok(self.report.clone()))
     }
 }
 
@@ -637,7 +649,10 @@ fn independent_online_grow_refuses_stale_or_unreadable_kernel_before_intent_and_
                 && !reason.contains("post-table"),
             "{reason}"
         );
-        assert!(fake.calls().is_empty(), "旧/不可读内核时不得启动 FS 工具");
+        assert!(
+            fake.calls().is_empty(),
+            "内核视图滞后或不可读时不得启动 FS 工具"
+        );
         for bytes in fake.files.lock().unwrap().values() {
             let record = decode(bytes).expect("测试记录应可解码");
             assert!(
@@ -1627,7 +1642,7 @@ fn a_stage_authorization_requires_the_record_body_original_digest() {
 }
 
 #[test]
-fn a_legacy_record_without_stage_binding_is_refused() {
+fn a_record_without_stage_binding_is_refused() {
     let original_digest = [0xD; 32];
     let mut snapshot = satisfied_ext_snapshot(1024 * 512);
     snapshot.prior = pending_content_record(IDENTITY, original_digest, b"filesystem");
@@ -1636,7 +1651,7 @@ fn a_legacy_record_without_stage_binding_is_refused() {
         &resize_request(None, Some(4095)),
     );
     let diskedit::app::decide::Decision::Refuse(Refusal::RecordConflict { .. }) = decision else {
-        panic!("旧记录没有阶段附件时必须拒绝自动续跑并走 undo/replay/release：{decision:?}");
+        panic!("记录没有阶段附件时必须拒绝自动续跑并走 undo/replay/release：{decision:?}");
     };
 }
 
@@ -3024,6 +3039,8 @@ struct MemHandle {
     bytes: Arc<Mutex<Vec<u8>>>,
     writes: Arc<Mutex<Vec<(u64, usize)>>>,
     refresh_ok: Arc<Mutex<bool>>,
+    barrier_calls: Arc<Mutex<usize>>,
+    fail_barrier_at: Arc<Mutex<usize>>,
     kind: TargetKind,
 }
 
@@ -3070,6 +3087,11 @@ impl TargetHandle for MemHandle {
         Ok(buf.len())
     }
     fn barrier(&mut self) -> PlatformResult<()> {
+        let mut calls = self.barrier_calls.lock().unwrap();
+        *calls += 1;
+        if *self.fail_barrier_at.lock().unwrap() == *calls {
+            return Err(PlatformError::parse("injected live barrier failure"));
+        }
         Ok(())
     }
     fn refresh_partitions(&mut self) -> PlatformResult<()> {
@@ -3083,6 +3105,8 @@ impl TargetHandle for MemHandle {
     }
 }
 
+type RunHook = std::sync::Arc<dyn Fn(Program, &[String]) -> Option<ToolRun> + Send + Sync>;
+
 /// 内存宿主：带上表字节、记录目录与内核视图调用记录。
 struct LivePlatform {
     image: Arc<Mutex<Vec<u8>>>,
@@ -3090,6 +3114,7 @@ struct LivePlatform {
     live: Mutex<Vec<(u32, u64, u64)>>,
     live_result: Mutex<Result<(), String>>,
     replies: Mutex<std::collections::VecDeque<Call>>,
+    run_hook: Option<RunHook>,
     calls: Mutex<Vec<Program>>,
     arg_calls: Mutex<Vec<(Program, Vec<String>)>>,
     writes: Arc<Mutex<Vec<(u64, usize)>>>,
@@ -3101,6 +3126,8 @@ struct LivePlatform {
     verified_partition: Mutex<Option<(u32, u64, u64)>>,
     partition_mount: Mutex<PartitionMount>,
     refresh_ok: Arc<Mutex<bool>>,
+    barrier_calls: Arc<Mutex<usize>>,
+    fail_barrier_at: Arc<Mutex<usize>>,
 }
 
 impl LivePlatform {
@@ -3111,6 +3138,7 @@ impl LivePlatform {
             live: Mutex::new(Vec::new()),
             live_result: Mutex::new(Ok(())),
             replies: Mutex::new(replies.into()),
+            run_hook: None,
             calls: Mutex::new(Vec::new()),
             arg_calls: Mutex::new(Vec::new()),
             writes: Arc::new(Mutex::new(Vec::new())),
@@ -3120,6 +3148,8 @@ impl LivePlatform {
             verified_partition: Mutex::new(None),
             partition_mount: Mutex::new(PartitionMount::NotMounted),
             refresh_ok: Arc::new(Mutex::new(true)),
+            barrier_calls: Arc::new(Mutex::new(0)),
+            fail_barrier_at: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -3234,12 +3264,17 @@ impl diskedit::platform::ToolRunner for LivePlatform {
         program: Program,
         _args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
+    ) -> diskedit::platform::Launched<ToolRun> {
         self.calls.lock().unwrap().push(program);
         self.arg_calls
             .lock()
             .unwrap()
             .push((program, _args.to_vec()));
+        if let Some(hook) = &self.run_hook
+            && let Some(reply) = hook(program, _args)
+        {
+            return diskedit::platform::Launched::Started(reply);
+        }
         let reply = self
             .replies
             .lock()
@@ -3247,7 +3282,7 @@ impl diskedit::platform::ToolRunner for LivePlatform {
             .pop_front()
             .unwrap_or(Call::Exits(Some(0), String::new()));
         match reply {
-            Call::Exits(code, stdout) => Ok(ToolRun {
+            Call::Exits(code, stdout) => diskedit::platform::Launched::Started(ToolRun {
                 outcome: tool_outcome(code),
                 stdout,
                 stderr: String::new(),
@@ -3278,6 +3313,8 @@ impl diskedit::platform::TargetIo for LivePlatform {
             bytes: Arc::clone(&self.image),
             writes: Arc::clone(&self.writes),
             refresh_ok: Arc::clone(&self.refresh_ok),
+            barrier_calls: Arc::clone(&self.barrier_calls),
+            fail_barrier_at: Arc::clone(&self.fail_barrier_at),
             kind: self.kind,
         }))
     }
@@ -3359,12 +3396,12 @@ impl diskedit::platform::MountControl for LivePlatform {
     }
 
     fn mount_facts(&self, _path: &Path) -> PlatformResult<MountFacts> {
-        Ok(MountFacts::Mounted {
-            mount_point: PathBuf::from("/mnt"),
-            device: PathBuf::from("/dev/sda1"),
-            disk: PathBuf::from("/dev/sda"),
-            partition: 1,
-        })
+        Ok(MountFacts::Mounted(MountedFacts::new(
+            PathBuf::from("/mnt"),
+            PathBuf::from("/dev/sda1"),
+            PathBuf::from("/dev/sda"),
+            1,
+        )))
     }
 
     fn device_mount_point(&self, _device: &Path) -> PlatformResult<Option<PathBuf>> {
@@ -3373,7 +3410,7 @@ impl diskedit::platform::MountControl for LivePlatform {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &MountFacts,
+        _facts: &diskedit::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> PlatformResult<()> {
         Ok(())
@@ -3427,8 +3464,15 @@ impl diskedit::platform::MountControl for LivePlatform {
         }
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop device in this test"))
+    fn bind_loop(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _len: u64,
+    ) -> diskedit::platform::Launched<diskedit::platform::LoopBindOutcome> {
+        diskedit::platform::Launched::Unstarted(PlatformError::not_supported(
+            "no loop device in this test",
+        ))
     }
 
     fn verify_loop_binding(
@@ -4384,7 +4428,7 @@ fn pv_online_grow_plans_table_then_kernel_view_then_pv_chain() {
         start_bytes,
         old_bytes,
         new_bytes,
-        grow_lv,
+        lv_target,
         ..
     } = kinds[2]
     else {
@@ -4394,7 +4438,7 @@ fn pv_online_grow_plans_table_then_kernel_view_then_pv_chain() {
     assert_eq!(*start_bytes, 2048 * 512);
     assert_eq!(*old_bytes, 1024 * 512);
     assert_eq!(*new_bytes, 6144 * 512);
-    assert!(!*grow_lv);
+    assert!(lv_target.is_none());
 }
 
 #[test]
@@ -4488,8 +4532,7 @@ fn rerun_after_pv_table_commit_adopts_only_a_bound_lvm_stage() {
             start_bytes: 2048 * 512,
             old_bytes,
             new_bytes: target_bytes,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
         vec![Region::sized(2048 * 512, target_bytes).expect("PV 区间")],
     );
@@ -4628,8 +4671,7 @@ fn pv_online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPla
             start_bytes: 2048 * 512,
             old_bytes: 1024 * 512,
             new_bytes: PV_NEW_BYTES,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
         vec![lvm_region],
     );
@@ -4646,9 +4688,9 @@ fn pv_online_execution_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPla
 #[test]
 fn pv_online_runs_the_pv_chain_only_after_the_kernel_view() {
     let bytes = vec![0u8; DISK_BYTES as usize];
-    // 写前读一次 PV 报表（吸收判据看增量），Pvresize 随后失败：表与内核视图
-    // 已成，PV 链失败应归档为待恢复。
-    let pvs_row = "/dev/sda1|3145728|2097152|1048576|1|0\n";
+    // 写前读一次 PV 报表（设备视图仍未到目标边界，必须 apply），Pvresize
+    // 随后失败：表与内核视图已成，PV 链失败应归档为待恢复。
+    let pvs_row = "/dev/sda1|2097152|1572864|1048576|1|0\n";
     let platform = LivePlatform::new_block(
         bytes.clone(),
         vec![
@@ -4709,6 +4751,139 @@ fn pv_online_lvm_device_failure_after_table_commit_is_not_reported_unwritten() {
         ),
         "前置失败只留下未完成的阶段意图：{:?}",
         decoded.frames
+    );
+}
+
+const SATISFIED_START_BYTES: u64 = 2048 * 512;
+const SATISFIED_OLD_BYTES: u64 = 20 << 20;
+const SATISFIED_NEW_BYTES: u64 = 40 << 20;
+const SATISFIED_DISK_BYTES: u64 = 64 << 20;
+const SATISFIED_NEW_SECTORS: u32 = (SATISFIED_NEW_BYTES / 512) as u32;
+/// 已吸收目标的 `pvs` 行：40 MiB 设备、1 MiB pe_start、4 MiB extent、9 个 extent。
+const SATISFIED_PVS_ROW: &str = "/dev/sda1|41943040|37748736|1048576|9|0\n";
+
+fn pv_online_already_satisfied_image() -> Vec<u8> {
+    let mut bytes = vec![0u8; SATISFIED_DISK_BYTES as usize];
+    bytes[..512].copy_from_slice(&mbr_lba0(2048, SATISFIED_NEW_SECTORS));
+    bytes
+}
+
+/// 复合计划：写表 → 同步内核视图 → LVM 扩容；表段与当前盘面字节相同，
+/// 使同一计划可重复执行到 LVM 阶段。
+fn pv_online_already_satisfied_plan(bytes: &[u8]) -> diskedit::app::decide::ConfirmedPlan {
+    let table_region = Region::sized(0, 512).expect("表区区间可构造");
+    let table = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            format: TableFormat::Mbr,
+            segment_size: 512,
+            stamp: image_stamp(bytes).digest(),
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: mbr_lba0(2048, SATISFIED_NEW_SECTORS),
+            }],
+        },
+        vec![table_region],
+    );
+    let refresh = Step::new(
+        StepKind::RefreshKernelView {
+            disk: PathBuf::from("/dev/sda"),
+            partition: 1,
+            start_bytes: SATISFIED_START_BYTES,
+            bytes: SATISFIED_NEW_BYTES,
+        },
+        Vec::new(),
+    );
+    let lvm_region =
+        Region::sized(SATISFIED_START_BYTES, SATISFIED_NEW_BYTES).expect("PV 区间可构造");
+    let lvm = Step::new(
+        StepKind::LvmGrowChain {
+            partition: 1,
+            start_bytes: SATISFIED_START_BYTES,
+            old_bytes: SATISFIED_OLD_BYTES,
+            new_bytes: SATISFIED_NEW_BYTES,
+            lv_target: None,
+        },
+        vec![lvm_region],
+    );
+    let plan = Plan::write(
+        vec![table, refresh, lvm],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(image_stamp(bytes)),
+    )
+    .expect("在线 PV 计划可构造");
+    let current = Observation::known(IDENTITY, Source::new("test"));
+    confirm(plan, true, &current).expect("计划可确认")
+}
+
+#[test]
+fn a_satisfied_pv_step_after_the_table_stage_skips_pvresize_on_composite_rerun() {
+    let bytes = pv_online_already_satisfied_image();
+    let plan = pv_online_already_satisfied_plan(&bytes);
+    // 目标与旧的 PV 布局同属一个 4 MiB extent：首跑前设备仍停在旧目标
+    // 20 MiB / 4 个 extent，pvresize 后到达 40 MiB / 9 个 extent。
+    let old_row = "/dev/sda1|20971520|16777216|1048576|4|0\n";
+    let platform = LivePlatform::new_block(
+        bytes,
+        vec![
+            Call::Exits(Some(0), old_row.to_owned()),
+            Call::Exits(Some(0), String::new()),
+            Call::Exits(Some(0), SATISFIED_PVS_ROW.to_owned()),
+        ],
+    );
+    platform.permit_partition(1, SATISFIED_START_BYTES, SATISFIED_NEW_BYTES);
+    // 第一次运行在 LVM 阶段的目标屏障（第 2 次 barrier：表写收尾、PV 外部动作收尾）
+    // 失败，保留阶段记录供同一复合计划重跑。
+    *platform.fail_barrier_at.lock().unwrap() = 2;
+
+    let first = resize::run_pv_online(&platform, &plan);
+    assert_eq!(
+        first.state(),
+        ExecutionState::NeedsRecovery,
+        "屏障失败后必须保留待恢复记录：{first:?}"
+    );
+    assert_eq!(
+        platform.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Pvs),
+            Program::from_kind(ProgramKind::Pvresize),
+            Program::from_kind(ProgramKind::Pvs)
+        ],
+        "首跑即使表已提交，也必须执行 pvresize 并由吸收证明复核：{:?}",
+        platform.arg_calls()
+    );
+    assert_eq!(
+        platform.files.lock().unwrap().len(),
+        1,
+        "LVM 阶段未收尾时阶段记录必须保留"
+    );
+
+    *platform.fail_barrier_at.lock().unwrap() = 0;
+    platform
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Call::Exits(Some(0), SATISFIED_PVS_ROW.to_owned()));
+    let second = resize::run_pv_online(&platform, &plan);
+    assert_eq!(
+        second.state(),
+        ExecutionState::Committed,
+        "接手续跑记录的同一计划重跑必须收敛成功：{second:?}"
+    );
+    assert_eq!(
+        platform.calls(),
+        vec![
+            Program::from_kind(ProgramKind::Pvs),
+            Program::from_kind(ProgramKind::Pvresize),
+            Program::from_kind(ProgramKind::Pvs),
+            Program::from_kind(ProgramKind::Pvs)
+        ],
+        "复合计划续跑时表步已记账，已满足目标的 PV 步骤只读回一次，不得重跑 pvresize：{:?}",
+        platform.arg_calls()
+    );
+    assert!(
+        platform.files.lock().unwrap().is_empty(),
+        "收敛完成后记录应已提交并清理"
     );
 }
 
@@ -5101,4 +5276,920 @@ fn a_definitely_held_partition_is_refused() {
         });
     }
     assert!(matches!(refuse_of(&snapshot), Refusal::Occupied { .. }));
+}
+
+fn pv_pvs_pipe_row(dev_size: u64, pv_size: u64, pe_count: u64) -> String {
+    format!("/dev/sda1|{dev_size}|{pv_size}|1048576|{pe_count}|0\n")
+}
+
+fn prior_state_from_record_bytes(bytes: &[u8]) -> PriorState {
+    let decoded = decode(bytes).expect("记录可解码");
+    PriorState::Present(diskedit::app::observe::PriorRecord {
+        target: decoded.body.target,
+        plan_digest: decoded.body.plan_digest,
+        pending: decoded
+            .frames
+            .last()
+            .is_none_or(|frame| !frame.kind.is_terminal()),
+        intent: decoded
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| frame.kind == diskedit_core::record::FrameKind::Intent)
+            .map(|frame| frame.intent.clone()),
+        table_preimage: false,
+        create_intent: false,
+        relocation_chunk: None,
+    })
+}
+
+fn handoff_pv_composite_plan(
+    start_lba: u64,
+    old_sectors: u32,
+    new_sectors: u32,
+    image_before: &[u8],
+) -> diskedit::app::decide::ConfirmedPlan {
+    let table_region = Region::sized(0, 512).expect("表区");
+    let table = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            format: TableFormat::Mbr,
+            segment_size: 512,
+            stamp: image_stamp(image_before).digest(),
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: mbr_lba0(start_lba as u32, new_sectors),
+            }],
+        },
+        vec![table_region],
+    );
+    let start_bytes = start_lba * 512;
+    let target_bytes = new_sectors as u64 * 512;
+    let lvm = Step::new(
+        StepKind::LvmGrowChain {
+            partition: 1,
+            start_bytes,
+            old_bytes: old_sectors as u64 * 512,
+            new_bytes: target_bytes,
+            lv_target: None,
+        },
+        vec![Region::sized(start_bytes, target_bytes).expect("PV 区间")],
+    );
+    let plan = Plan::write(
+        vec![table, lvm],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(image_stamp(image_before)),
+    )
+    .expect("表 + PV 复合计划可构造");
+    confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("复合计划可确认")
+}
+
+#[test]
+fn a_table_handoff_pv_grow_records_baseline_evidence_with_its_intent() {
+    let start_lba = 2048u64;
+    let old_sectors = 37 * 2048u32;
+    let new_sectors = 41 * 2048u32;
+    let target_bytes = new_sectors as u64 * 512;
+    let old_pv = 36u64 << 20;
+    let mut image = vec![0u8; 64 << 20];
+    image[..512].copy_from_slice(&mbr_lba0(start_lba as u32, old_sectors));
+    let plan = handoff_pv_composite_plan(start_lba, old_sectors, new_sectors, &image);
+
+    let mut platform = LivePlatform::new_block(image, Vec::new());
+    platform.permit_partition(1, start_lba * 512, target_bytes);
+    let pvs_row = pv_pvs_pipe_row(target_bytes, old_pv, 9);
+    platform.run_hook = Some(std::sync::Arc::new(move |program, _args| {
+        if program.kind() == ProgramKind::Pvs {
+            return Some(ToolRun {
+                outcome: ToolOutcome::Succeeded,
+                stdout: pvs_row.clone(),
+                stderr: String::new(),
+            });
+        }
+        if program.kind() == ProgramKind::Pvresize {
+            return Some(ToolRun {
+                outcome: ToolOutcome::Succeeded,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+
+    let outcome = diskedit::app::execute::run(&platform, Path::new("/dev/sda"), &plan);
+    assert_eq!(
+        exit::exit_of(&outcome),
+        exit::PARTIAL,
+        "表已提交、PV 未吸收必须按待恢复保留记录：{outcome:?}"
+    );
+    let files = platform.files.lock().unwrap();
+    assert_eq!(files.len(), 1, "记录必须保留：{outcome:?}");
+    let decoded = decode(files.values().next().expect("记录文件")).expect("记录可解码");
+    drop(files);
+
+    assert_eq!(
+        platform
+            .calls()
+            .iter()
+            .filter(|program| program.kind() == ProgramKind::Pvresize)
+            .count(),
+        1,
+        "首跑必须实际调用一次 pvresize"
+    );
+    let intent_count = decoded
+        .frames
+        .iter()
+        .filter(|frame| {
+            frame.kind == diskedit_core::record::FrameKind::Intent && frame.irreversible
+        })
+        .count();
+    assert_eq!(intent_count, 1, "内容意图帧不得重复：{:?}", decoded.frames);
+    assert!(
+        decoded.frames.iter().any(|frame| {
+            frame.kind == diskedit_core::record::FrameKind::Progress
+                && frame.irreversible
+                && !frame.completed
+                && frame.intent.starts_with(b"lvm-pv-baseline-v1:")
+        }),
+        "盘上交接后的记录必须带写前 PV 基线证据 Progress 帧：{:?}",
+        decoded.frames
+    );
+}
+
+#[derive(Clone, Copy)]
+struct PvResumeGeom {
+    start_lba: u64,
+    new_sectors: u32,
+    disk_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PvSample {
+    pv_size: u64,
+    pe_count: u64,
+}
+
+struct PvResumeCase {
+    record: Vec<u8>,
+    image: Vec<u8>,
+    geom: PvResumeGeom,
+}
+
+fn pv_resume_snapshot_for_record(
+    record_bytes: &[u8],
+    geom: PvResumeGeom,
+    pv: PvSample,
+    committed_image: &[u8],
+) -> ResizeSnapshot {
+    let PvResumeGeom {
+        start_lba,
+        new_sectors,
+        disk_bytes,
+    } = geom;
+    let target_bytes = new_sectors as u64 * 512;
+    let current_pv_size = pv.pv_size;
+    let pv_pe_count = pv.pe_count;
+    let mut snapshot = block_partition_snapshot(start_lba, new_sectors as u64);
+    snapshot.target.bytes = disk_bytes;
+    snapshot.stamp = image_stamp(committed_image).digest();
+    if let Some(part) = snapshot.selected.as_mut() {
+        part.content = ContentKind::Lvm2Pv;
+        part.bytes = target_bytes;
+    }
+    if let TableView::Mbr(view) = &mut snapshot.view {
+        view.partitions[0].content = ContentKind::Lvm2Pv;
+        view.partitions[0].bytes = target_bytes;
+        view.partitions[0].last_lba = start_lba + new_sectors as u64 - 1;
+    }
+    if let Some(TableFacts::Mbr { lba0, total_lba }) = snapshot.facts.as_mut() {
+        *lba0 = mbr_lba0(start_lba as u32, new_sectors);
+        *total_lba = disk_bytes / 512;
+    }
+    snapshot.kernel_partition = Some(Ok(Some((start_lba * 512, target_bytes))));
+    snapshot.content_size = Some(Ok(diskedit::app::observe::ContentSize::Pv(
+        diskedit::app::observe::LvmCurrent {
+            dev_size: target_bytes,
+            pv_size: current_pv_size,
+            pv_pe_count,
+        },
+    )));
+    snapshot.lvm = Some(diskedit::app::observe::resize::LvmFacts {
+        selection: None,
+        allocated_end: Ok(1_048_576),
+        current: Some(Ok(diskedit::app::observe::LvmCurrent {
+            dev_size: target_bytes,
+            pv_size: current_pv_size,
+            pv_pe_count,
+        })),
+    });
+    snapshot.tools = vec![
+        (Program::from_kind(ProgramKind::Pvs), true),
+        (Program::from_kind(ProgramKind::Vgs), true),
+        (Program::from_kind(ProgramKind::Pvresize), true),
+    ];
+    snapshot.prior = prior_state_from_record_bytes(record_bytes);
+    snapshot.record.file = Some(record_path());
+    snapshot.record.bytes = Some(record_bytes.to_vec());
+    snapshot
+}
+
+fn run_pv_resume_case(
+    case: PvResumeCase,
+    before: PvSample,
+    after: PvSample,
+    pvresize_outcome: ToolOutcome,
+) -> (
+    diskedit::app::execute::Outcome,
+    usize,
+    u64,
+    bool,
+    usize,
+    Option<Vec<u8>>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let PvResumeCase {
+        record,
+        image: committed_image,
+        geom,
+    } = case;
+    let PvResumeGeom {
+        start_lba,
+        new_sectors,
+        ..
+    } = geom;
+    let start_bytes = start_lba * 512;
+    let target_bytes = new_sectors as u64 * 512;
+    let mut second = LivePlatform::new_block(committed_image.clone(), Vec::new());
+    second
+        .files
+        .lock()
+        .unwrap()
+        .insert(record_path(), record.clone());
+    second.permit_partition(1, start_bytes, target_bytes);
+
+    let pvs_reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let last_pv_size = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pvresize_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let reads = std::sync::Arc::clone(&pvs_reads);
+    let last_seen = std::sync::Arc::clone(&last_pv_size);
+    let resize_count = std::sync::Arc::clone(&pvresize_calls);
+    second.run_hook = Some(std::sync::Arc::new(move |program, _args| {
+        let kind = program.kind();
+        if kind == ProgramKind::Pvs {
+            let n = reads.fetch_add(1, Ordering::SeqCst);
+            let sample = if n == 0 { before } else { after };
+            last_seen.store(sample.pv_size, Ordering::SeqCst);
+            Some(ToolRun {
+                outcome: ToolOutcome::Succeeded,
+                stdout: pv_pvs_pipe_row(target_bytes, sample.pv_size, sample.pe_count),
+                stderr: String::new(),
+            })
+        } else if kind == ProgramKind::Pvresize {
+            resize_count.fetch_add(1, Ordering::SeqCst);
+            Some(ToolRun {
+                outcome: pvresize_outcome.clone(),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        } else {
+            None
+        }
+    }));
+
+    let snapshot = pv_resume_snapshot_for_record(&record, geom, before, committed_image.as_slice());
+    let last_lba = start_lba + new_sectors as u64 - 1;
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(last_lba)),
+    );
+    let Decision::Execute { plan, .. } = decision else {
+        panic!("无证据绑定意图经真实 grow_remaining 应给出剩余 LVM 执行计划：{decision:?}");
+    };
+    assert_eq!(plan.steps().len(), 1, "只续跑剩余单步 LVM 计划");
+    let plan = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("阶段续跑计划可确认");
+    let outcome = diskedit::app::execute::run(&second, Path::new("/dev/sda"), &plan);
+    let calls = pvresize_calls.load(Ordering::SeqCst);
+    let last_pv = last_pv_size.load(Ordering::SeqCst);
+    let remaining = second.files.lock().unwrap().get(&record_path()).cloned();
+    let cleaned = remaining.is_none();
+    (
+        outcome,
+        calls,
+        last_pv,
+        cleaned,
+        platform_call_total(&second),
+        remaining,
+    )
+}
+
+fn platform_call_total(platform: &LivePlatform) -> usize {
+    platform.calls().len()
+}
+
+#[test]
+fn a_cross_process_handoff_placeholder_admits_and_upgrades_atomically() {
+    let start_lba = 2048u64;
+    let old_sectors = 37 * 2048u32;
+    let new_sectors = 41 * 2048u32;
+    let target_bytes = new_sectors as u64 * 512;
+
+    let mut image = vec![0u8; 64 << 20];
+    image[..512].copy_from_slice(&mbr_lba0(start_lba as u32, old_sectors));
+    let plan = handoff_pv_composite_plan(start_lba, old_sectors, new_sectors, &image);
+    let mut first = LivePlatform::new_block(image, Vec::new());
+    first.permit_partition(1, start_lba * 512, target_bytes);
+    // 交接落盘后、读取内容基线前让只读 pvs 失败：盘上留下 commit_stage_handoff 写出的原样占位记录。
+    first.run_hook = Some(std::sync::Arc::new(move |program, _args| {
+        if program.kind() == ProgramKind::Pvs {
+            Some(ToolRun {
+                outcome: ToolOutcome::Failed(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        } else {
+            None
+        }
+    }));
+    let first_outcome = diskedit::app::execute::run(&first, Path::new("/dev/sda"), &plan);
+    assert_ne!(exit::exit_of(&first_outcome), 0, "{first_outcome:?}");
+    let committed_image = first.image.lock().unwrap().clone();
+    let placeholder_bytes = first
+        .files
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .cloned()
+        .expect("交接记录存在");
+    let decoded = decode(&placeholder_bytes).expect("交接占位记录可完整解码");
+    let placeholder_intent = decoded
+        .frames
+        .iter()
+        .find(|frame| {
+            frame.kind == diskedit_core::record::FrameKind::Intent
+                && !frame.irreversible
+                && frame.intent.starts_with(b"lvm-pv")
+        })
+        .map(|frame| frame.intent.clone())
+        .expect("非不可逆内容占位意图存在");
+    assert!(
+        decoded.frames.iter().all(|frame| !(frame.kind
+            == diskedit_core::record::FrameKind::Intent
+            && frame.irreversible)),
+        "纯交接占位记录不得携带不可逆内容 Intent：{decoded:?}"
+    );
+    assert!(
+        !decoded
+            .frames
+            .iter()
+            .any(|frame| frame.kind == diskedit_core::record::FrameKind::Preimage),
+        "交接占位记录不携带表原像"
+    );
+    let prior = prior_state_from_record_bytes(&placeholder_bytes);
+    let PriorState::Present(prior_record) = &prior else {
+        panic!("占位记录应判为存在：{prior:?}");
+    };
+    assert_eq!(
+        prior_record.intent.as_deref(),
+        Some(placeholder_intent.as_slice())
+    );
+
+    let resume_geom = PvResumeGeom {
+        start_lba,
+        new_sectors,
+        disk_bytes: committed_image.len() as u64,
+    };
+    let before_pv = PvSample {
+        pv_size: 36u64 << 20,
+        pe_count: 9,
+    };
+    // 跨进程接手非不可逆占位：经真实 grow_remaining 准入后原子升级并执行首跑基线证明。
+    let (outcome, pvresize_calls, last_pv, cleaned, _, _) = run_pv_resume_case(
+        PvResumeCase {
+            record: placeholder_bytes.clone(),
+            image: committed_image.clone(),
+            geom: resume_geom,
+        },
+        before_pv,
+        PvSample {
+            pv_size: 40u64 << 20,
+            pe_count: 10,
+        },
+        ToolOutcome::Succeeded,
+    );
+    assert_eq!(
+        pvresize_calls, 1,
+        "占位证明内容工具未启动，必须执行 pvresize：{outcome:?}"
+    );
+    assert_eq!(outcome.state(), ExecutionState::Committed, "{outcome:?}");
+    assert_eq!(exit::exit_of(&outcome), 0, "{outcome:?}");
+    assert!(last_pv > before_pv.pv_size);
+    assert!(cleaned, "完成后记录必须清理");
+
+    // 占位升级后工具失败：盘上只剩一条该不可逆 Intent 与一条配对基线 Progress，不留占位副本。
+    let (failed_outcome, failed_calls, _, failed_cleaned, _, kept) = run_pv_resume_case(
+        PvResumeCase {
+            record: placeholder_bytes,
+            image: committed_image,
+            geom: resume_geom,
+        },
+        before_pv,
+        before_pv,
+        ToolOutcome::Failed(1),
+    );
+    assert_eq!(failed_calls, 1);
+    assert_eq!(
+        exit::exit_of(&failed_outcome),
+        exit::PARTIAL,
+        "{failed_outcome:?}"
+    );
+    assert!(!failed_cleaned);
+    let kept = kept.expect("失败后记录保留");
+    let kept_decoded = decode(&kept).expect("保留记录可解码");
+    let content_irreversible: Vec<_> = kept_decoded
+        .frames
+        .iter()
+        .filter(|frame| {
+            frame.kind == diskedit_core::record::FrameKind::Intent && frame.irreversible
+        })
+        .collect();
+    assert_eq!(content_irreversible.len(), 1, "{kept_decoded:?}");
+    assert_eq!(content_irreversible[0].intent, placeholder_intent);
+    assert!(
+        !kept_decoded.frames.iter().any(|frame| {
+            frame.kind == diskedit_core::record::FrameKind::Intent
+                && !frame.irreversible
+                && frame.intent == placeholder_intent
+        }),
+        "占位必须被原位替换而非保留两条同载荷 Intent"
+    );
+    let baseline_progress = kept_decoded
+        .frames
+        .iter()
+        .filter(|frame| {
+            frame.kind == diskedit_core::record::FrameKind::Progress
+                && frame.irreversible
+                && !frame.completed
+                && frame.intent.starts_with(b"lvm-pv-baseline-v1:")
+        })
+        .count();
+    assert_eq!(baseline_progress, 1, "{kept_decoded:?}");
+}
+
+fn swap_resume_snapshot(
+    record_bytes: &[u8],
+    start_lba: u64,
+    new_sectors: u32,
+    target_bytes: u64,
+    disk_bytes: u64,
+    committed_image: &[u8],
+) -> ResizeSnapshot {
+    let mut snapshot = block_partition_snapshot(start_lba, new_sectors as u64);
+    snapshot.target.bytes = disk_bytes;
+    snapshot.stamp = image_stamp(committed_image).digest();
+    if let Some(part) = snapshot.selected.as_mut() {
+        part.content = ContentKind::Swap;
+        part.bytes = target_bytes;
+    }
+    if let TableView::Mbr(view) = &mut snapshot.view {
+        view.partitions[0].content = ContentKind::Swap;
+        view.partitions[0].bytes = target_bytes;
+        view.partitions[0].last_lba = start_lba + new_sectors as u64 - 1;
+    }
+    if let Some(TableFacts::Mbr { lba0, total_lba }) = snapshot.facts.as_mut() {
+        *lba0 = mbr_lba0(start_lba as u32, new_sectors);
+        *total_lba = disk_bytes / 512;
+    }
+    snapshot.kernel_partition = Some(Ok(Some((start_lba * 512, target_bytes))));
+    snapshot.content_size = Some(Ok(ContentSize::Unverifiable));
+    let mut tools: Vec<(Program, bool)> = Vec::new();
+    for program in diskedit_core::fs::swap_rebuild_programs() {
+        if !tools.iter().any(|(known, _)| *known == program) {
+            tools.push((program, true));
+        }
+    }
+    snapshot.tools = tools;
+    snapshot.prior = prior_state_from_record_bytes(record_bytes);
+    snapshot.record.file = Some(record_path());
+    snapshot.record.bytes = Some(record_bytes.to_vec());
+    snapshot
+}
+
+fn write_swap_uuid_label_in_image(
+    image: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    start_bytes: u64,
+    args: &[String],
+) {
+    let mut bytes = image.lock().unwrap();
+    let at = start_bytes as usize;
+    bytes[at + 1036..at + 1068].fill(0);
+    bytes[at + 4096 - 10..at + 4096].copy_from_slice(b"SWAPSPACE2");
+    if let Some(pos) = args.iter().position(|arg| arg == "-U") {
+        let hex: String = args[pos + 1].chars().filter(|c| *c != '-').collect();
+        for i in 0..16 {
+            bytes[at + 1036 + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+    }
+    if let Some(pos) = args.iter().position(|arg| arg == "-L") {
+        let label = args[pos + 1].as_bytes();
+        bytes[at + 1052..at + 1052 + label.len()].copy_from_slice(label);
+    }
+}
+
+#[test]
+fn swap_rebuild_resume_is_admitted_by_grow_remaining_and_converges() {
+    let start_lba = 2048u64;
+    let start_bytes = start_lba * 512;
+    let old_sectors = 2048u32;
+    let new_sectors = 4096u32;
+    let target_bytes = new_sectors as u64 * 512;
+    let uuid_bytes: [u8; 16] = [
+        0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0x4b, 0xab, 0x8d, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+        0xab,
+    ];
+    let mut image = vec![0u8; 16 << 20];
+    image[..512].copy_from_slice(&mbr_lba0(start_lba as u32, old_sectors));
+    image[start_bytes as usize + 1036..start_bytes as usize + 1052].copy_from_slice(&uuid_bytes);
+    image[start_bytes as usize + 1052..start_bytes as usize + 1058].copy_from_slice(b"SWAPME");
+    image[start_bytes as usize + 4096 - 10..start_bytes as usize + 4096]
+        .copy_from_slice(b"SWAPSPACE2");
+
+    let table_region = Region::sized(0, 512).expect("表区");
+    let table = Step::new(
+        StepKind::WriteTable {
+            intent: diskedit::app::decide::TableWriteIntent::Edit,
+            format: TableFormat::Mbr,
+            segment_size: 512,
+            stamp: image_stamp(&image).digest(),
+            segments: vec![TableSegment {
+                region: table_region,
+                bytes: mbr_lba0(start_lba as u32, new_sectors),
+            }],
+        },
+        vec![table_region],
+    );
+    let swap = Step::new(
+        StepKind::RebuildSwap {
+            partition: 1,
+            start_bytes,
+            bytes: target_bytes,
+        },
+        vec![Region::sized(start_bytes, target_bytes).expect("swap 区间")],
+    );
+    let plan = Plan::write(
+        vec![table, swap],
+        IDENTITY.try_strong().expect("强身份"),
+        support::write_context::for_stamp(image_stamp(&image)),
+    )
+    .expect("表 + swap 计划可构造");
+    let plan = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("计划可确认");
+
+    let mut first = LivePlatform::new_block(image, Vec::new());
+    first.permit_partition(1, start_bytes, target_bytes);
+    let first_image = std::sync::Arc::clone(&first.image);
+    first.run_hook = Some(std::sync::Arc::new(move |program, _args| {
+        if program == diskedit_core::fs::SWAP_REBUILD_STEP.program {
+            first_image.lock().unwrap()[start_bytes as usize + 1036..start_bytes as usize + 1068]
+                .fill(0);
+            return Some(ToolRun {
+                outcome: ToolOutcome::Failed(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+    let first_outcome = diskedit::app::execute::run(&first, Path::new("/dev/sda"), &plan);
+    assert_eq!(
+        exit::exit_of(&first_outcome),
+        exit::PARTIAL,
+        "{first_outcome:?}"
+    );
+    let committed_image = first.image.lock().unwrap().clone();
+    let pending_bytes = first
+        .files
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .cloned()
+        .expect("首跑留下交接记录");
+
+    // 跨进程重跑 A：两轮之间盘头 UUID/label 已被擦花，经真实 grow_remaining 准入后按绑定身份重建。
+    let mut second = LivePlatform::new_block(committed_image.clone(), Vec::new());
+    second
+        .files
+        .lock()
+        .unwrap()
+        .insert(record_path(), pending_bytes.clone());
+    second.permit_partition(1, start_bytes, target_bytes);
+    let second_image = std::sync::Arc::clone(&second.image);
+    let mkswap_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mkswap_counter = std::sync::Arc::clone(&mkswap_count);
+    second.run_hook = Some(std::sync::Arc::new(move |program, args| {
+        if program == diskedit_core::fs::SWAP_REBUILD_STEP.program {
+            mkswap_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            write_swap_uuid_label_in_image(&second_image, start_bytes, args);
+            return Some(ToolRun {
+                outcome: ToolOutcome::Succeeded,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+    let snapshot_a = swap_resume_snapshot(
+        &pending_bytes,
+        start_lba,
+        new_sectors,
+        target_bytes,
+        committed_image.len() as u64,
+        &committed_image,
+    );
+    let last_lba = start_lba + new_sectors as u64 - 1;
+    let decision_a = diskedit::app::decide::command::resize::decide(
+        &snapshot_a,
+        &resize_request(None, Some(last_lba)),
+    );
+    assert!(
+        matches!(decision_a, Decision::Execute { .. }),
+        "带绑定意图的 swap 剩余阶段必须经 grow_remaining 准入为 Execute 而非 RecoveryRefused：{decision_a:?}"
+    );
+    let Decision::Execute { plan, .. } = decision_a else {
+        unreachable!();
+    };
+    let plan_a = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("swap 续跑计划可确认");
+    let outcome_a = diskedit::app::execute::run(&second, Path::new("/dev/sda"), &plan_a);
+    assert_eq!(
+        outcome_a.state(),
+        ExecutionState::Committed,
+        "擦花盘头后按绑定身份重建应成功提交：{outcome_a:?}"
+    );
+    assert_eq!(exit::exit_of(&outcome_a), 0, "{outcome_a:?}");
+    assert_eq!(
+        mkswap_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "盘头被擦花时必须调用一次 mkswap"
+    );
+    assert!(second.files.lock().unwrap().is_empty(), "成功后记录清理");
+    {
+        let bytes = second.image.lock().unwrap();
+        assert_eq!(
+            &bytes[start_bytes as usize + 1036..start_bytes as usize + 1052],
+            &uuid_bytes
+        );
+        assert_eq!(
+            &bytes[start_bytes as usize + 1052..start_bytes as usize + 1058],
+            b"SWAPME"
+        );
+    }
+
+    // 跨进程重跑 B：盘头 UUID/label 与魔数均已匹配绑定身份时跳过 mkswap 并收尾清理。
+    let mut third = LivePlatform::new_block(second.image.lock().unwrap().clone(), Vec::new());
+    third
+        .files
+        .lock()
+        .unwrap()
+        .insert(record_path(), pending_bytes.clone());
+    third.permit_partition(1, start_bytes, target_bytes);
+    third.run_hook = Some(std::sync::Arc::new(|program, _args| {
+        if program == diskedit_core::fs::SWAP_REBUILD_STEP.program {
+            return Some(ToolRun {
+                outcome: ToolOutcome::Failed(99),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+    let snapshot_b = swap_resume_snapshot(
+        &pending_bytes,
+        start_lba,
+        new_sectors,
+        target_bytes,
+        committed_image.len() as u64,
+        &committed_image,
+    );
+    let decision_b = diskedit::app::decide::command::resize::decide(
+        &snapshot_b,
+        &resize_request(None, Some(last_lba)),
+    );
+    let Decision::Execute { plan, .. } = decision_b else {
+        panic!("已重建盘头的绑定记录同样经准入进入只读核对：{decision_b:?}");
+    };
+    let plan_b = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("计划可确认");
+    let outcome_b = diskedit::app::execute::run(&third, Path::new("/dev/sda"), &plan_b);
+    assert_eq!(
+        outcome_b.state(),
+        ExecutionState::Committed,
+        "{outcome_b:?}"
+    );
+    assert_eq!(
+        third
+            .calls()
+            .iter()
+            .filter(|program| **program == diskedit_core::fs::SWAP_REBUILD_STEP.program)
+            .count(),
+        0,
+        "身份与魔数均已匹配时不得重跑 mkswap"
+    );
+    assert!(third.files.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unpaired_irreversible_pv_intent_is_refused_without_tools_or_fake_commit() {
+    let start_lba = 2048u64;
+    let old_sectors = 33 * 2048u32;
+    let new_sectors = 49 * 2048u32;
+    let target_bytes = new_sectors as u64 * 512;
+    let mut image = vec![0u8; 64usize << 20];
+    image[..512].copy_from_slice(&mbr_lba0(start_lba as u32, old_sectors));
+    let plan = handoff_pv_composite_plan(start_lba, old_sectors, new_sectors, &image);
+    let partial_pv = 36u64 << 20;
+
+    let mut first = LivePlatform::new_block(image, Vec::new());
+    first.permit_partition(1, start_lba * 512, target_bytes);
+    let first_row = pv_pvs_pipe_row(target_bytes, partial_pv, 9);
+    first.run_hook = Some(std::sync::Arc::new(move |program, _args| {
+        let kind = program.kind();
+        if kind == ProgramKind::Pvs {
+            Some(ToolRun {
+                outcome: ToolOutcome::Succeeded,
+                stdout: first_row.clone(),
+                stderr: String::new(),
+            })
+        } else if kind == ProgramKind::Pvresize {
+            Some(ToolRun {
+                outcome: ToolOutcome::Failed(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        } else {
+            None
+        }
+    }));
+    let first_outcome = diskedit::app::execute::run(&first, Path::new("/dev/sda"), &plan);
+    assert_eq!(
+        exit::exit_of(&first_outcome),
+        exit::PARTIAL,
+        "{first_outcome:?}"
+    );
+    let committed_image = first.image.lock().unwrap().clone();
+    let recorded = first
+        .files
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .cloned()
+        .expect("首跑留下带基线的记录");
+
+    // 手工构造损坏形态：不可逆内容 Intent 在盘上但没有配对基线 Progress。
+    let decoded = decode(&recorded).expect("记录可解码");
+    let mut unpaired_frames: Vec<_> = decoded
+        .frames
+        .iter()
+        .filter(|frame| {
+            !(frame.kind == diskedit_core::record::FrameKind::Progress
+                && frame.intent.starts_with(b"lvm-pv-baseline-v1:"))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        unpaired_frames.iter().any(
+            |frame| frame.kind == diskedit_core::record::FrameKind::Intent && frame.irreversible
+        )
+    );
+    for (seq, frame) in unpaired_frames.iter_mut().enumerate() {
+        frame.seq = u32::try_from(seq).expect("帧序号");
+    }
+    let unpaired =
+        diskedit_core::record::encode(&decoded.body, &unpaired_frames).expect("损坏样本可编码");
+
+    let geom = PvResumeGeom {
+        start_lba,
+        new_sectors,
+        disk_bytes: committed_image.len() as u64,
+    };
+    // 经真实 grow_remaining 准入后进入执行层：缺基线的不可逆意图在执行入口失败关闭。
+    let low = PvSample {
+        pv_size: partial_pv,
+        pe_count: 9,
+    };
+    let (outcome, pvresize_calls, _, cleaned, _, kept) = run_pv_resume_case(
+        PvResumeCase {
+            record: unpaired.clone(),
+            image: committed_image.clone(),
+            geom,
+        },
+        low,
+        low,
+        ToolOutcome::Succeeded,
+    );
+    assert_eq!(
+        pvresize_calls, 0,
+        "缺基线拒绝前不得运行 pvresize：{outcome:?}"
+    );
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "接手记录暴露已持久化，损坏记录失败关闭按待恢复报告：{outcome:?}"
+    );
+    assert_eq!(exit::exit_of(&outcome), exit::PARTIAL, "{outcome:?}");
+    assert!(!cleaned, "不得删除损坏记录");
+    assert_eq!(kept, Some(unpaired.clone()), "原记录逐字节保留");
+
+    // 即使当前 pv_size 已落在目标区间或更高，也只能拒绝或只读收尾，绝不运行 pvresize 或删除记录。
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for sample in [
+        PvSample {
+            pv_size: 44u64 << 20,
+            pe_count: 11,
+        },
+        PvSample {
+            pv_size: 48u64 << 20,
+            pe_count: 12,
+        },
+    ] {
+        let mut second = LivePlatform::new_block(committed_image.clone(), Vec::new());
+        second
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_path(), unpaired.clone());
+        second.permit_partition(1, start_lba * 512, target_bytes);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&calls);
+        let row = pv_pvs_pipe_row(target_bytes, sample.pv_size, sample.pe_count);
+        second.run_hook = Some(std::sync::Arc::new(move |program, _args| {
+            if program.kind() == ProgramKind::Pvresize {
+                counter.fetch_add(1, Ordering::SeqCst);
+                return Some(ToolRun {
+                    outcome: ToolOutcome::Failed(99),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if program.kind() == ProgramKind::Pvs {
+                return Some(ToolRun {
+                    outcome: ToolOutcome::Succeeded,
+                    stdout: row.clone(),
+                    stderr: String::new(),
+                });
+            }
+            None
+        }));
+        let snapshot =
+            pv_resume_snapshot_for_record(&unpaired, geom, sample, committed_image.as_slice());
+        let last_lba = start_lba + new_sectors as u64 - 1;
+        let decision = diskedit::app::decide::command::resize::decide(
+            &snapshot,
+            &resize_request(None, Some(last_lba)),
+        );
+        if let Decision::Execute { plan, .. } = decision {
+            let confirmed = confirm(
+                plan,
+                true,
+                &Observation::known(IDENTITY, Source::new("test")),
+            )
+            .expect("计划可确认");
+            let outcome = diskedit::app::execute::run(&second, Path::new("/dev/sda"), &confirmed);
+            assert_ne!(
+                outcome.state(),
+                ExecutionState::Committed,
+                "损坏记录不得提交成功：{outcome:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "不得下发 pvresize");
+        assert_eq!(
+            second.files.lock().unwrap().get(&record_path()),
+            Some(&unpaired),
+            "损坏记录逐字节保留"
+        );
+    }
 }

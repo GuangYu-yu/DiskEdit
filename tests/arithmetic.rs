@@ -247,8 +247,7 @@ fn every_step_kind() -> Vec<StepKind> {
             start_bytes: 0,
             old_bytes: 0,
             new_bytes: 0,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         },
     ]
 }
@@ -341,8 +340,7 @@ fn plan_region_requirement_follows_access_writes_target_bytes() {
                                     start_bytes: 0,
                                     old_bytes: 0,
                                     new_bytes: 512,
-                                    grow_lv: false,
-                                    lv: None,
+                                    lv_target: None,
                                 },
                                 vec![region],
                             ),

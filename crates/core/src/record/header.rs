@@ -1,19 +1,18 @@
-//! 记录头：16 字节固定布局，两段 CRC 分别覆盖头与载荷前缀。
+//! 记录头：16 字节固定布局，两段 CRC 分别覆盖头与完整载荷。
 //!
-//! 字节序为小端。头 CRC 覆盖前 12 字节；载荷 CRC 覆盖 `payload_len` 声明的前缀。
-//! 当前写者经 [`super::codec::encode`] 把完整帧序列纳入声明长度与 CRC，并整文件
-//! 替换记录。头长度只覆盖初始前缀的记录按声明前缀及其后的完整帧解析；声明长度
-//! 之后的字节不属于载荷 CRC 范围，其中完整帧由各自的帧内 CRC 认证，帧序列由统一
-//! 判据检查。这类记录的残尾里可能存在未被解析的完整提交帧（D-TAIL），恢复层按
-//! 记录类型决定处置。头只负责"这段字节是不是一份记录的开头"，不解释载荷内容。
+//! 字节序为小端。头 CRC 覆盖前 12 字节；载荷 CRC 覆盖 `payload_len` 声明的全部
+//! 载荷。当前写者经 [`super::codec::encode`] 把完整帧序列写入载荷并整文件替换
+//! 记录；载荷声明长度必须与记录实际载荷字节数一致。头只负责"这段字节是不是一份
+//! 当前格式的记录开头"，不解释载荷内容。
 
 use super::MAX_PAYLOAD_BYTES;
 use crate::table::crc32;
 
-/// 记录文件的格式标识。
+/// DiskEdit 记录格式标识 `DREC`。
 ///
-/// 名字里不带版本号：布局或语义变化就换一个新标识，旧标识的记录按外来格式
-/// 拒绝；清理只能走 `diskedit release`，能归属本实现布局的归档，归属不了的拒绝。
+/// 标识本身不带版本号：布局或语义变化就换一个新标识。非本标识的记录按外来格式
+/// 处理：原样保留、不读取执行；`release` 将归属为外来格式的记录归档为
+/// `record.<N>.abandoned` 移出活动槽位，归属不了的拒绝。
 pub const MAGIC: [u8; 4] = *b"DREC";
 
 /// 记录头长度，字节。
@@ -117,8 +116,21 @@ mod tests {
 
     #[test]
     fn the_record_magic_is_drec() {
-        // 记录标识是跨实现契约：布局或语义变化必须换新标识，不能沿用旧值。
         assert_eq!(MAGIC, *b"DREC");
+    }
+
+    #[test]
+    fn a_non_drec_magic_is_treated_as_a_foreign_format() {
+        let mut bytes = RecordHeader::of_payload(b"x")
+            .expect("载荷应可编码")
+            .to_bytes();
+        bytes[..4].copy_from_slice(b"XREC");
+        let crc = crc32(&bytes[HEADER_CRC_RANGE]);
+        bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            RecordHeader::parse(&bytes),
+            Err(HeaderError::ForeignFormat { magic: *b"XREC" })
+        );
     }
 
     #[test]

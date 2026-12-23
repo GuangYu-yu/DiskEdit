@@ -3,7 +3,7 @@
 //! 这里只做纯计算：字节从哪里来（观察层）、写到哪（步骤区间）、什么情况下
 //! 不写（拒绝成因）。磁盘 GUID 已由观察层从宿主随机源取好。
 
-use diskedit_core::table::create::{self, Lba0Layout, PmbrSize, TableProbe};
+use diskedit_core::table::create::{self, Lba0Layout, TableProbe};
 
 use crate::app::observe::new::NewSnapshot;
 use crate::app::observe::table::TableView;
@@ -267,26 +267,31 @@ fn build_segments(
                         replace_ordinary_mbr = true;
                     }
                     Lba0Layout::ProtectiveOrBlank => {
-                        match create::pmbr_size_state(
+                        match diskedit_core::policy::gpt::PmbrPlan::derive(
                             lba0,
                             snapshot.target.bytes,
                             snapshot.target.sector_size(),
                         ) {
-                            PmbrSize::Inconsistent => {
+                            diskedit_core::policy::gpt::PmbrPlan::Refuse(
+                                diskedit_core::policy::gpt::PmbrError::Inconsistent,
+                            ) => {
                                 return Err(Refusal::PmbrInconsistent {
                                     why: "the protective MBR size exceeds both sector-size \
                                           interpretations"
                                         .to_owned(),
                                 });
                             }
-                            PmbrSize::NonProtective => {
+                            diskedit_core::policy::gpt::PmbrPlan::Refuse(
+                                diskedit_core::policy::gpt::PmbrError::NotNormalizable,
+                            ) => {
                                 return Err(Refusal::TableDamaged {
                                     why: "the protective MBR layout is neither blank nor pure \
                                           protective and cannot be normalized"
                                         .to_owned(),
                                 });
                             }
-                            PmbrSize::Normal | PmbrSize::NeedsRepair { .. } => {}
+                            diskedit_core::policy::gpt::PmbrPlan::Keep
+                            | diskedit_core::policy::gpt::PmbrPlan::Write(_) => {}
                         }
                     }
                 }

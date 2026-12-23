@@ -4,6 +4,7 @@
 
 use crate::app::decide::admission::usage::UsageReading;
 use crate::app::execute::ExecError;
+use crate::app::execute::attempt::ExecutionAttempt;
 
 use std::path::Path;
 
@@ -13,7 +14,9 @@ use diskedit_core::fs::{
 };
 
 use super::verify::{SizeDirection, ToolDisposition, run_outcome, verify_size};
-use crate::platform::{Platform, ToolRun, ToolRunner, remove_empty_directory_best_effort};
+use crate::platform::{
+    Launched, Platform, ToolRun, ToolRunner, remove_empty_directory_best_effort,
+};
 
 fn profile_for(kind: FsKind) -> catalog::Profile {
     catalog::profile(ContentKind::Filesystem(kind))
@@ -46,12 +49,12 @@ pub(super) fn grow(
     kind: FsKind,
     device: &Path,
     bytes: u64,
-) -> Result<(), (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
     let profile = profile_for(kind);
     let Some(steps) = profile.support(Verb::Grow).steps() else {
-        return Err((
-            ExecError::InvalidPlan("this filesystem has no grow program".to_owned()),
-            false,
+        return Err(ExecError::InvalidPlan(
+            "this filesystem has no grow program".to_owned(),
         ));
     };
     if profile.mount != MountNeed::Never {
@@ -61,23 +64,17 @@ pub(super) fn grow(
             steps,
             bytes,
             Some((kind, bytes, SizeDirection::Grow)),
+            attempt,
         );
     }
-    let mut touched = false;
     for step in steps {
-        let args = step_args(*step, device, None, bytes).map_err(|error| (error, touched))?;
-        match run_checked(platform, step.program, &args) {
-            Ok(_) => touched = true,
-            Err((error, spawned)) => {
-                return Err((error, touched || spawned));
-            }
-        }
+        let args = step_args(*step, device, None, bytes)?;
+        run_checked(platform, step.program, &args, attempt)?;
     }
     // 有只读探针的族回读核对；没有探针的族（如 F2fs）维持以工具退出码为结果，
     // 这条事实只在档案的 `size_readback` 里登记一次。
     if profile.size_readback.is_probe() {
-        verify_size(platform, kind, device, None, bytes, SizeDirection::Grow)
-            .map_err(|error| (error, touched))?;
+        verify_size(platform, kind, device, None, bytes, SizeDirection::Grow)?;
     }
     Ok(())
 }
@@ -88,45 +85,36 @@ pub(super) fn shrink(
     kind: FsKind,
     device: &Path,
     bytes: u64,
-) -> Result<(), (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
     let profile = profile_for(kind);
     let Some(steps) = profile.support(Verb::Shrink).steps() else {
-        return Err((
-            ExecError::InvalidPlan("this filesystem has no offline shrink program".to_owned()),
-            false,
+        return Err(ExecError::InvalidPlan(
+            "this filesystem has no offline shrink program".to_owned(),
         ));
     };
     // 多设备 btrfs 收缩不受支持：任何成员设备都不能单独改小。占用证据在挂载前
     // 由目标自己的 superblock 给出，所以未挂载也能拒绝，且不写任何字节。
     if profile.shrink_occupancy == ShrinkPrecondition::IdleOnly {
-        let occupancy = platform
-            .occupancy(device)
-            .map_err(|error| (ExecError::from(error), false))?;
+        let occupancy = platform.occupancy(device).map_err(ExecError::from)?;
         match UsageReading::of(&occupancy) {
             UsageReading::Idle => {}
             UsageReading::Occupied(evidence) => {
-                return Err((
-                    ExecError::Occupied(format!(
-                        "the btrfs filesystem is in use: {evidence}; unmount it first"
-                    )),
-                    false,
-                ));
+                return Err(ExecError::Occupied(format!(
+                    "the btrfs filesystem is in use: {evidence}; unmount it first"
+                )));
             }
             UsageReading::MultiDeviceMember(evidence) => {
-                return Err((
-                    ExecError::Unsupported(format!(
-                        "cannot shrink this btrfs filesystem: {evidence}"
-                    )),
-                    false,
-                ));
+                return Err(ExecError::Unsupported(format!(
+                    "cannot shrink this btrfs filesystem: {evidence}"
+                )));
             }
             // Unknown 不是空闲：无法证明安全时按拒绝处理，不能让"没看到占用"
             // 冒充"没有占用"。
             UsageReading::Unknown(why) => {
-                return Err((
-                    ExecError::UsageUnknown(format!("cannot shrink this btrfs filesystem: {why}")),
-                    false,
-                ));
+                return Err(ExecError::UsageUnknown(format!(
+                    "cannot shrink this btrfs filesystem: {why}"
+                )));
             }
         }
     }
@@ -137,22 +125,35 @@ pub(super) fn shrink(
             steps,
             bytes,
             Some((kind, bytes, SizeDirection::Shrink)),
+            attempt,
         );
     }
-    let mut touched = false;
     for step in steps {
-        let args = step_args(*step, device, None, bytes).map_err(|error| (error, touched))?;
-        match run_checked(platform, step.program, &args) {
-            Ok(_) => touched = true,
-            Err((error, spawned)) => return Err((error, touched || spawned)),
-        }
+        let args = step_args(*step, device, None, bytes)?;
+        run_checked(platform, step.program, &args, attempt)?;
     }
     // 与扩容共用同一判据：档案登记了只读探针才回读核对，没有探针的族只看工具退出码。
     if profile.size_readback.is_probe() {
-        verify_size(platform, kind, device, None, bytes, SizeDirection::Shrink)
-            .map_err(|error| (error, true))?;
+        verify_size(platform, kind, device, None, bytes, SizeDirection::Shrink)?;
     }
     Ok(())
+}
+
+/// 临时挂载前确认目标当前未被挂载：已有挂载（含上次中断遗留挂载）不叠挂第二次，
+/// 挂载表探测失败也不能把“不知道是否已挂载”当成未挂载而盲目挂载。
+fn ensure_target_not_mounted(
+    mount_point: Result<Option<std::path::PathBuf>, crate::platform::PlatformError>,
+    device: &Path,
+) -> Result<(), ExecError> {
+    match mount_point {
+        Err(error) => Err(ExecError::from(error)),
+        Ok(Some(existing)) => Err(ExecError::Occupied(format!(
+            "the filesystem on {} is already mounted at {}; unmount it before this offline resize so DiskEdit does not stack a second mount or unmount a mount it does not own",
+            device.display(),
+            existing.display()
+        ))),
+        Ok(None) => Ok(()),
+    }
 }
 
 /// 临时挂载后运行外部工具，再卸载；扩容与收缩共用。
@@ -167,14 +168,15 @@ pub(super) fn run_while_mounted(
     steps: &[Step],
     bytes: u64,
     verify: Option<(FsKind, u64, SizeDirection)>,
-) -> Result<(), (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    ensure_target_not_mounted(platform.device_mount_point(device), device)?;
     let mount_point = platform
         .temporary_directory("mount")
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(ExecError::from)?;
     let mount_args = [
-        path_operand(device).map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?,
-        path_operand(&mount_point)
-            .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?,
+        path_operand(device).map_err(|error| ExecError::InvalidPlan(error.to_string()))?,
+        path_operand(&mount_point).map_err(|error| ExecError::InvalidPlan(error.to_string()))?,
     ];
     let mounted = platform.run(
         MOUNT_STEP.program,
@@ -182,20 +184,19 @@ pub(super) fn run_while_mounted(
         crate::platform::TOOL_DEADLINE,
     );
     let mount_error = match mounted {
-        Ok(run) if run.succeeded() => None,
-        Ok(run) => Some(ExecError::Postcondition(format!(
+        Launched::Started(run) if run.succeeded() => None,
+        Launched::Started(run) => Some(ExecError::Postcondition(format!(
             "mount {}: {}",
             run.outcome_text(),
             run.stderr.trim()
         ))),
-        Err(error) => Some(ExecError::from(error)),
+        Launched::Unstarted(error) => Some(ExecError::from(error)),
     };
     if let Some(error) = mount_error {
         remove_empty_directory_best_effort(platform, &mount_point);
-        return Err((error, false));
+        return Err(error);
     }
 
-    let mut touched = false;
     let mut failure = None;
     for step in steps {
         let args = match step_args(*step, device, Some(mount_point.as_path()), bytes) {
@@ -205,16 +206,15 @@ pub(super) fn run_while_mounted(
                 break;
             }
         };
-        match run_checked(platform, step.program, &args) {
-            Ok(_) => touched = true,
-            Err((error, spawned)) => {
-                touched |= spawned;
+        match run_checked(platform, step.program, &args, attempt) {
+            Ok(_) => {}
+            Err(error) => {
                 failure = Some(error);
                 break;
             }
         }
     }
-    // 挂载期间的核对必须在卸载之前做；失败的核对算"工具已写过"。
+    // 挂载期间的核对必须在卸载之前做。
     if failure.is_none()
         && let Some((kind, bytes, direction)) = verify
         && profile_for(kind).size_readback.is_probe()
@@ -227,7 +227,6 @@ pub(super) fn run_while_mounted(
             direction,
         )
     {
-        touched = true;
         failure = Some(error);
     }
 
@@ -236,13 +235,13 @@ pub(super) fn run_while_mounted(
         Err(_) => None,
     };
     let unmount_error = match unmount {
-        Some(Ok(run)) if run.succeeded() => None,
-        Some(Ok(run)) => Some(ExecError::Postcondition(format!(
+        Some(Launched::Started(run)) if run.succeeded() => None,
+        Some(Launched::Started(run)) => Some(ExecError::Postcondition(format!(
             "umount {}: {}",
             run.outcome_text(),
             run.stderr.trim()
         ))),
-        Some(Err(error)) => Some(ExecError::from(error)),
+        Some(Launched::Unstarted(error)) => Some(ExecError::from(error)),
         None => Some(ExecError::InvalidPlan(
             "the temporary mount point cannot be turned into a safe umount operand".to_owned(),
         )),
@@ -261,15 +260,15 @@ pub(super) fn run_while_mounted(
             },
             None => error,
         };
-        return Err((error, touched));
+        return Err(error);
     }
     if let Some(error) = unmount_error {
-        return Err((error, touched));
+        return Err(error);
     }
     Ok(())
 }
 
-/// 运行一个写类工具；令牌是"本步原像已落盘"的唯一凭据，调用点无法跳过登记。
+/// 运行一个写类工具；工具一旦启动，目标字节就可能已经改变，由执行尝试记账。
 ///
 /// 文件系统检查工具的退出码 1/2 表示"检查出问题并已修复"（例如脏 ext），那是成功而不是
 /// 失败；修复本身已写目标，后续步骤若失败，调用方按"已写过"归入部分完成。
@@ -277,24 +276,37 @@ pub(super) fn run_checked<P: ToolRunner + ?Sized>(
     platform: &P,
     program: Program,
     args: &[String],
-) -> Result<ToolRun, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<ToolRun, ExecError> {
     match run_outcome(
         program,
         platform.run(program, args, crate::platform::TOOL_DEADLINE),
     ) {
-        ToolDisposition::Done(run) => Ok(run),
-        // 进程跑过、结局已知或不可知：目标可能已被改动，进恢复流程。
-        ToolDisposition::Failed(run) | ToolDisposition::Indeterminate(run) => Err((
-            ExecError::Postcondition(format!(
+        ToolDisposition::Done(run) => {
+            attempt.note_write_issued();
+            Ok(run)
+        }
+        // 明确非零退出属于已发出写；结局不确定属于写不确定：两者都进恢复流程。
+        ToolDisposition::Failed(run) => {
+            attempt.note_write_issued();
+            Err(ExecError::Postcondition(format!(
                 "{} {}: {}",
                 platform.tool_name(program),
                 run.outcome_text(),
                 run.stderr.trim()
-            )),
-            true,
-        )),
+            )))
+        }
+        ToolDisposition::Indeterminate(run) => {
+            attempt.note_write_uncertain();
+            Err(ExecError::Postcondition(format!(
+                "{} {}: {}",
+                platform.tool_name(program),
+                run.outcome_text(),
+                run.stderr.trim()
+            )))
+        }
         // 进程根本没启动：目标一个字节都没动。
-        ToolDisposition::NotStarted(error) => Err((ExecError::from(error), false)),
+        ToolDisposition::NotStarted(error) => Err(ExecError::from(error)),
     }
 }
 
@@ -304,9 +316,9 @@ mod tests {
 
     use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, Verb};
 
-    use super::super::failure;
     use super::super::testing::{Probe, fail_run, ok_run};
     use super::*;
+    use crate::app::execute::attempt::Exposure;
     use crate::app::execute::{ExecError, FailureKind};
     use crate::platform::Occupancy;
 
@@ -353,23 +365,75 @@ mod tests {
     }
 
     #[test]
+    fn temporary_mount_refuses_existing_mount_or_unreadable_mount_table() {
+        // 纯分支：已挂载、查询失败均失败关闭，未挂载放行。
+        assert!(ensure_target_not_mounted(Ok(None), Path::new("dev")).is_ok());
+        assert!(matches!(
+            ensure_target_not_mounted(Ok(Some(PathBuf::from("/mnt/leftover"))), Path::new("dev")),
+            Err(ExecError::Occupied(_))
+        ));
+        assert!(
+            ensure_target_not_mounted(
+                Err(crate::platform::PlatformError::parse(
+                    "mount table unreadable"
+                )),
+                Path::new("dev")
+            )
+            .is_err()
+        );
+
+        // 走真实临时挂载路径：目标已有遗留挂载时一次 mount/umount 都不下发。
+        let platform = Probe {
+            device_mount_point: Some(PathBuf::from("/mnt/leftover")),
+            ..Probe::default()
+        };
+        let steps = catalog::profile(ContentKind::Filesystem(FsKind::Xfs))
+            .support(Verb::Grow)
+            .steps()
+            .expect("XFS 支持扩容步骤");
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = run_while_mounted(
+            &platform,
+            Path::new("dev"),
+            steps,
+            8 << 20,
+            None,
+            &mut attempt,
+        )
+        .expect_err("已有挂载不得叠挂第二次");
+        assert!(matches!(error, ExecError::Occupied(_)), "{error:?}");
+        assert_eq!(attempt.exposure(), Exposure::BeforeWrite);
+        assert!(
+            platform.calls().is_empty(),
+            "不应对遗留挂载叠挂或卸载：{:?}",
+            platform.calls()
+        );
+    }
+
+    #[test]
     fn a_used_btrfs_shrink_is_refused_as_occupied() {
         let platform = Probe::default();
         *platform.occupancy.lock().unwrap() = Some(Occupancy::Used {
             evidence: "mounted at /mnt".to_owned(),
         });
-        let (error, touched) = shrink(
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = shrink(
             &platform,
             FsKind::Btrfs,
             Path::new("fixture-partition"),
             1 << 20,
+            &mut attempt,
         )
         .expect_err("使用中的 btrfs 不能收缩");
-        assert!(!touched, "占用拒绝不得声称写过字节");
+        assert_eq!(
+            attempt.exposure(),
+            Exposure::BeforeWrite,
+            "占用拒绝不得声称写过字节"
+        );
         assert!(matches!(error, ExecError::Occupied(_)), "{error:?}");
         assert!(error.to_string().contains("unmount"), "{error}");
         assert_eq!(
-            failure(error, false).failure(),
+            attempt.fail(error).failure(),
             Some(FailureKind::Refused),
             "占用必须按拒绝映射，而不是不支持"
         );
@@ -381,17 +445,23 @@ mod tests {
         *platform.occupancy.lock().unwrap() = Some(Occupancy::Unknown {
             why: "the holders could not be read".to_owned(),
         });
-        let (error, touched) = shrink(
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = shrink(
             &platform,
             FsKind::Btrfs,
             Path::new("fixture-partition"),
             1 << 20,
+            &mut attempt,
         )
         .expect_err("占用未知的 btrfs 不能收缩");
-        assert!(!touched, "占用未知不得声称写过字节");
+        assert_eq!(
+            attempt.exposure(),
+            Exposure::BeforeWrite,
+            "占用未知不得声称写过字节"
+        );
         assert!(matches!(error, ExecError::UsageUnknown(_)), "{error:?}");
         assert_eq!(
-            failure(error, false).failure(),
+            attempt.fail(error).failure(),
             Some(FailureKind::Refused),
             "占用未知必须按拒绝映射，与判定/预检一致"
         );
@@ -401,7 +471,11 @@ mod tests {
     fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
         let temp = PathBuf::from("target/fixtures/mount-fail");
         let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run()]);
-        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None).is_err());
+        let mut attempt = ExecutionAttempt::for_test();
+        assert!(
+            run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt,)
+                .is_err()
+        );
         assert!(
             fake.removed().is_empty(),
             "卸载失败时临时目录必须保留，不得删除"
@@ -413,9 +487,16 @@ mod tests {
         let temp = PathBuf::from("target/fixtures/mount-and-step-fail");
         let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run(), fail_run()]);
         let steps = [Step::caller(Program::from_kind(ProgramKind::Resize2fs))];
-        let (error, _touched) =
-            run_while_mounted(&fake, Path::new("fixture-disk"), &steps, 0, None)
-                .expect_err("步骤与卸载都失败");
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = run_while_mounted(
+            &fake,
+            Path::new("fixture-disk"),
+            &steps,
+            0,
+            None,
+            &mut attempt,
+        )
+        .expect_err("步骤与卸载都失败");
         let message = error.to_string();
         assert!(message.contains("device busy"), "保留步骤错误：{message}");
         assert!(message.contains("additionally unmount failed"), "{message}");
@@ -423,10 +504,52 @@ mod tests {
     }
 
     #[test]
+    fn indeterminate_resize_tool_advances_attempt_to_write_uncertain() {
+        let platform = Probe::with_replies(vec![super::super::testing::tool_run(
+            crate::platform::ToolOutcome::Indeterminate(
+                crate::platform::IndeterminateReason::TimedOut,
+            ),
+            "",
+        )]);
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = run_checked(
+            &platform,
+            Program::from_kind(ProgramKind::Resize2fs),
+            &["/dev/fake".to_owned()],
+            &mut attempt,
+        )
+        .expect_err("Indeterminate 工具结局按失败返回");
+        assert!(matches!(error, ExecError::Postcondition(_)), "{error:?}");
+        assert_eq!(
+            attempt.exposure(),
+            Exposure::WriteUncertain,
+            "工具结局不确定时必须记写不确定暴露"
+        );
+    }
+
+    #[test]
+    fn failed_resize_tool_records_write_issued_not_uncertain() {
+        let platform = Probe::with_replies(vec![fail_run()]);
+        let mut attempt = ExecutionAttempt::for_test();
+        run_checked(
+            &platform,
+            Program::from_kind(ProgramKind::Resize2fs),
+            &["/dev/fake".to_owned()],
+            &mut attempt,
+        )
+        .expect_err("非零退出工具按失败返回");
+        assert_eq!(attempt.exposure(), Exposure::WriteIssued);
+    }
+
+    #[test]
     fn unmount_success_removes_the_mount_temp_dir() {
         let temp = PathBuf::from("target/fixtures/mount-ok");
         let fake = Probe::with_temp_dir(temp.clone(), vec![ok_run(), ok_run()]);
-        assert!(run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None).is_ok());
+        let mut attempt = ExecutionAttempt::for_test();
+        assert!(
+            run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt,)
+                .is_ok()
+        );
         assert_eq!(fake.removed(), vec![temp]);
     }
 }

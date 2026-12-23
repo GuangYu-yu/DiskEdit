@@ -156,7 +156,8 @@ fn recovered(outcome: &Outcome) -> bool {
 #[test]
 fn rollback_verifies_the_preimage_and_cleans_the_record() {
     let original = vec![0xAAu8; SECTOR];
-    let memory = Memory::with_target(original.clone());
+    let memory =
+        Memory::with_target(original.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[
@@ -180,6 +181,131 @@ fn rollback_verifies_the_preimage_and_cleans_the_record() {
     assert!(recovered(&outcome), "{:?}", outcome.reason());
     assert_eq!(memory.target_bytes().as_slice(), original.as_slice());
     assert!(memory.get(&record_path()).is_none(), "清理后记录不应存在");
+}
+
+#[test]
+fn undo_and_replay_restore_diverging_gpt_copies_from_record() {
+    use diskedit_core::table::GptHeader;
+
+    let total_bytes: u64 = 4 << 20;
+    let sector: u64 = SECTOR as u64;
+    let content = diskedit_core::table::create::gpt_content(
+        total_bytes,
+        sector,
+        diskedit_core::table::Guid([0x21; 16]),
+    )
+    .expect("GPT content");
+    let last_lba = content.layout.last_lba;
+    let mut clean_image = vec![0u8; total_bytes as usize];
+    for segment in &content.segments {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        clean_image[start..end].copy_from_slice(&segment.bytes);
+    }
+    let logical = 128usize * 128;
+    let array = clean_image[1024..1024 + logical].to_vec();
+    let clean_primary = clean_image[512..1024].to_vec();
+    let backup_offset = (last_lba * sector) as usize;
+    let clean_backup = clean_image[backup_offset..backup_offset + 512].to_vec();
+
+    let mut primary_header = GptHeader::parse(&clean_primary).expect("primary header");
+    let mut backup_header = GptHeader::parse(&clean_backup).expect("backup header");
+    let reduced_usable = last_lba - 33 - 10;
+    primary_header.last_usable_lba = reduced_usable;
+    backup_header.last_usable_lba = reduced_usable;
+    let post_primary = primary_header
+        .serialize(SECTOR, &array)
+        .expect("serialize primary");
+    let post_backup = backup_header
+        .serialize(SECTOR, &array)
+        .expect("serialize backup");
+
+    let mut post_image = clean_image.clone();
+    post_image[512..1024].copy_from_slice(&post_primary);
+    post_image[backup_offset..backup_offset + 512].copy_from_slice(&post_backup);
+
+    // 写表在写完主头、尚未写备份头时中断：主头是新值、备份头仍是旧值，两副本 last_usable 分歧。
+    let mut interrupted = clean_image.clone();
+    interrupted[512..1024].copy_from_slice(&post_primary);
+    let copy = match diskedit_core::table::gpt::parse::classify(
+        &interrupted[512..1024],
+        &interrupted[1024..1024 + logical],
+        &interrupted[backup_offset..backup_offset + 512],
+        &interrupted[backup_offset - logical..backup_offset],
+        last_lba,
+        sector,
+    ) {
+        diskedit_core::table::gpt::parse::GptEvidence::Usable(copy) => copy,
+        other @ (diskedit_core::table::gpt::parse::GptEvidence::Absent
+        | diskedit_core::table::gpt::parse::GptEvidence::Damaged(_)) => {
+            panic!("interrupted copies must remain parseable: {other:?}")
+        }
+    };
+    assert!(
+        copy.issues
+            .contains(&diskedit_core::table::gpt::HeaderIssue::CopiesDiverge),
+        "interrupted scene presents diverging copies: {:?}",
+        copy.issues
+    );
+
+    let region_bytes = |before: &[u8], after: &[u8], offset: u64| {
+        let mut hasher = Hasher::new();
+        hasher.update(before);
+        RecordPreimage {
+            offset,
+            len: before.len() as u64,
+            digest: hasher.finish(),
+            data: before.to_vec(),
+            after: after.to_vec(),
+        }
+    };
+    let frame = Frame {
+        seq: 1,
+        kind: FrameKind::Preimage,
+        completed: true,
+        irreversible: false,
+        intent: Vec::new(),
+        regions: vec![
+            region_bytes(&clean_primary, &post_primary, 512),
+            region_bytes(&clean_backup, &post_backup, backup_offset as u64),
+        ],
+    };
+    let regions = vec![
+        Region::sized(512, SECTOR as u64).unwrap(),
+        Region::sized(backup_offset as u64, SECTOR as u64).unwrap(),
+    ];
+
+    let memory =
+        Memory::with_target(interrupted.clone()).with_occupancy(crate::platform::Occupancy::Idle);
+    memory.put(
+        &record_path(),
+        memory.record_bytes(&[intent_frame(), frame.clone()]),
+    );
+    let undo_plan = confirmed(&memory, RecoverMode::Undo, regions.clone());
+    let undo_outcome = run(&memory, Path::new("memory"), &undo_plan);
+    assert!(recovered(&undo_outcome), "{:?}", undo_outcome.reason());
+    assert_eq!(
+        memory.target_bytes(),
+        clean_image,
+        "undo restores the recorded preimage across both copies over a diverging GPT"
+    );
+    assert!(memory.get(&record_path()).is_none());
+
+    let replay_memory =
+        Memory::with_target(interrupted).with_occupancy(crate::platform::Occupancy::Idle);
+    replay_memory.put(
+        &record_path(),
+        replay_memory.record_bytes(&[intent_frame(), frame]),
+    );
+    let replay_plan = confirmed(&replay_memory, RecoverMode::ReplayTableOnly, regions);
+    let replay_outcome = run(&replay_memory, Path::new("memory"), &replay_plan);
+    assert!(recovered(&replay_outcome), "{:?}", replay_outcome.reason());
+    assert_eq!(
+        replay_memory.target_bytes(),
+        post_image,
+        "replay completes the recorded postimage across both copies from the same diverging GPT"
+    );
+    assert!(replay_memory.get(&record_path()).is_none());
 }
 
 #[test]
@@ -264,7 +390,8 @@ fn a_record_missing_under_the_lock_is_reported_as_not_executed() {
 fn rollback_barrier_precedes_record_cleanup() {
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0x55u8; SECTOR];
-    let memory = Memory::with_target(after.clone());
+    let memory =
+        Memory::with_target(after.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
@@ -318,7 +445,8 @@ fn a_rollback_barrier_failure_keeps_the_record_and_reports_recovery() {
 #[test]
 fn cleanup_of_an_already_restored_target_still_waits_for_a_barrier() {
     let original = vec![0xAAu8; SECTOR];
-    let memory = Memory::with_target(original.clone());
+    let memory =
+        Memory::with_target(original.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent_frame(), preimage_frame(&original)]),
@@ -389,7 +517,8 @@ fn a_mismatched_region_is_refused_and_kept() {
 fn a_recorded_table_write_is_completed_to_the_postimage() {
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0xBBu8; SECTOR];
-    let memory = Memory::with_target(after.clone());
+    let memory =
+        Memory::with_target(after.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
@@ -419,7 +548,7 @@ fn replay_never_writes_a_data_area_postimage() {
     let data_after = vec![0x22u8; SECTOR];
     let mut target = table_before.clone();
     target.extend_from_slice(&data_before);
-    let memory = Memory::with_target(target);
+    let memory = Memory::with_target(target).with_occupancy(crate::platform::Occupancy::Idle);
 
     let mut data_digest = Hasher::new();
     data_digest.update(&data_before);
@@ -639,7 +768,7 @@ fn a_torn_table_write_is_completed_to_the_postimage() {
     let after = vec![0xBBu8; SECTOR];
     let mut torn = original.clone();
     torn[SECTOR / 2..].copy_from_slice(&after[SECTOR / 2..]);
-    let memory = Memory::with_target(torn);
+    let memory = Memory::with_target(torn).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
@@ -703,7 +832,8 @@ fn replay_writes_the_postimage_when_the_table_is_still_the_preimage() {
     // 不能因为"盘面仍是原像"就当成无需回写而清掉记录。
     let original = vec![0xAAu8; SECTOR];
     let after = vec![0xBBu8; SECTOR];
-    let memory = Memory::with_target(original.clone());
+    let memory =
+        Memory::with_target(original.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent_frame(), preimage_frame_with(&original, &after)]),
@@ -1145,7 +1275,8 @@ fn a_failed_rollback_write_keeps_the_rest_of_the_record_and_reports_partial() {
             },
         ],
     };
-    let memory = Memory::with_target(after.clone());
+    let memory =
+        Memory::with_target(after.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent_frame(), frame]),
@@ -1238,7 +1369,8 @@ fn a_compacted_record_still_replays_to_the_postimage() {
     progress.seq = 2;
     progress.kind = FrameKind::Progress;
     progress.completed = true;
-    let memory = Memory::with_target(original.clone());
+    let memory =
+        Memory::with_target(original.clone()).with_occupancy(crate::platform::Occupancy::Idle);
     memory.put(
         &record_path(),
         memory.record_bytes(&[intent, preimage, progress]),

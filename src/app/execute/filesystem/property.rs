@@ -1,6 +1,7 @@
 //! 内容属性（卷标、UUID）的写入与回读核对。
 
 use crate::app::execute::ExecError;
+use crate::app::execute::attempt::ExecutionAttempt;
 
 use std::path::Path;
 
@@ -11,8 +12,16 @@ use diskedit_core::fs::{
 
 use super::resize::run_checked;
 use crate::app::decide::PropertyValue;
+
+/// 一次属性写的请求事实、属性与写前值。
+pub(super) struct PropertyWrite<'a> {
+    pub(super) property: ContentProperty,
+    pub(super) value: &'a PropertyValue,
+    pub(super) content: ContentKind,
+    pub(super) before: Option<&'a str>,
+}
 use crate::app::observe::ContentProperty;
-use crate::platform::{Platform, ToolOutcome, ToolRunner};
+use crate::platform::{Launched, Platform, ToolOutcome, ToolRunner};
 
 /// 写一次内容属性：按内容与请求形态选工具，写入后按档案登记的回读出口核对。
 ///
@@ -28,11 +37,40 @@ pub(super) fn set_property(
     value: &PropertyValue,
     content: ContentKind,
     before: Option<&str>,
-) -> Result<(), (ExecError, bool)> {
-    let invocation = prepare_property(property, value, content, device)?;
-    execute_property(
-        platform, device, property, value, content, before, invocation,
-    )
+) -> Result<(), ExecError> {
+    set_property_attempt(platform, device, property, value, content, before).0
+}
+
+#[cfg(test)]
+fn set_property_attempt(
+    platform: &dyn Platform,
+    device: &Path,
+    property: ContentProperty,
+    value: &PropertyValue,
+    content: ContentKind,
+    before: Option<&str>,
+) -> (
+    Result<(), ExecError>,
+    crate::app::execute::attempt::Exposure,
+) {
+    let invocation = match prepare_property(property, value, content, device) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            return (
+                Err(error),
+                crate::app::execute::attempt::Exposure::BeforeWrite,
+            );
+        }
+    };
+    let mut attempt = ExecutionAttempt::for_test();
+    let write = PropertyWrite {
+        property,
+        value,
+        content,
+        before,
+    };
+    let result = execute_property(platform, device, write, invocation, &mut attempt);
+    (result, attempt.exposure())
 }
 
 /// 属性写的写前准备：读回出口与完整命令行都在这里确定，失败时尚未动过目标字节。
@@ -44,18 +82,15 @@ pub(super) fn prepare_property(
     value: &PropertyValue,
     content: ContentKind,
     device: &Path,
-) -> Result<(Program, Vec<String>), (ExecError, bool)> {
+) -> Result<(Program, Vec<String>), ExecError> {
     if !readback_available(property, content, device) {
-        return Err((no_readback_error(property, content), false));
+        return Err(no_readback_error(property, content));
     }
     let invocation = attr_invocation(property, value, content, device)
-        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?;
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
     invocation.ok_or_else(|| {
-        (
-            ExecError::InvalidPlan(
-                "this content kind and request form have no attribute tool".to_owned(),
-            ),
-            false,
+        ExecError::InvalidPlan(
+            "this content kind and request form have no attribute tool".to_owned(),
         )
     })
 }
@@ -64,52 +99,47 @@ pub(super) fn prepare_property(
 pub(super) fn execute_property(
     platform: &dyn Platform,
     device: &Path,
-    property: ContentProperty,
-    value: &PropertyValue,
-    content: ContentKind,
-    before: Option<&str>,
+    write: PropertyWrite<'_>,
     (program, args): (Program, Vec<String>),
-) -> Result<(), (ExecError, bool)> {
-    run_checked(platform, program, &args).map(|_| ())?;
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    let PropertyWrite {
+        property,
+        value,
+        content,
+        before,
+    } = write;
+    run_checked(platform, program, &args, attempt).map(|_| ())?;
     if property == ContentProperty::Label {
         verify_label(platform, device, content, value)?;
         return Ok(());
     }
     let read_invocation = uuid_read_invocation(content, device)
-        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), true))?;
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
     let (read_program, read_args) =
-        read_invocation.ok_or_else(|| (no_readback_error(property, content), true))?;
-    let run = platform
-        .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
-        .map_err(|error| (ExecError::from(error), true))?;
+        read_invocation.ok_or_else(|| no_readback_error(property, content))?;
+    let run = match platform.run(read_program, &read_args, crate::platform::TOOL_DEADLINE) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(ExecError::from(error)),
+    };
     let shown = run.outcome_text();
     let after = match run.outcome {
         ToolOutcome::Succeeded => uuid_from_output(content, &run.stdout).ok_or_else(|| {
-            (
-                ExecError::Postcondition(format!(
-                    "{} printed no uuid in its output",
-                    platform.tool_name(read_program)
-                )),
-                true,
-            )
+            ExecError::Postcondition(format!(
+                "{} printed no uuid in its output",
+                platform.tool_name(read_program)
+            ))
         })?,
         ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => {
-            return Err((
-                ExecError::Postcondition(format!(
-                    "{} {shown} while reading the uuid back: {}",
-                    platform.tool_name(read_program),
-                    run.stderr.trim()
-                )),
-                true,
-            ));
+            return Err(ExecError::Postcondition(format!(
+                "{} {shown} while reading the uuid back: {}",
+                platform.tool_name(read_program),
+                run.stderr.trim()
+            )));
         }
     };
-    uuid_verdict(value, before, &after).map_err(|why| {
-        (
-            ExecError::Postcondition(format!("uuid readback failed: {why}")),
-            true,
-        )
-    })
+    uuid_verdict(value, before, &after)
+        .map_err(|why| ExecError::Postcondition(format!("uuid readback failed: {why}")))
 }
 
 /// 该属性在内容类型上是否有读回出口；没有就不能开始写。
@@ -145,51 +175,42 @@ pub(super) fn verify_label<P: ToolRunner + ?Sized>(
     device: &Path,
     content: ContentKind,
     value: &PropertyValue,
-) -> Result<(), (ExecError, bool)> {
+) -> Result<(), ExecError> {
     let PropertyValue::Text(want) = value else {
-        return Err((
-            ExecError::InvalidPlan("a label cannot be generated".to_owned()),
-            true,
+        return Err(ExecError::InvalidPlan(
+            "a label cannot be generated".to_owned(),
         ));
     };
     let read_invocation = label_read_invocation(content, device)
-        .map_err(|error| (ExecError::InvalidPlan(error.to_string()), true))?;
+        .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
     let Some((read_program, read_args, parse)) = read_invocation else {
-        return Err((no_readback_error(ContentProperty::Label, content), true));
+        return Err(no_readback_error(ContentProperty::Label, content));
     };
-    let run = platform
-        .run(read_program, &read_args, crate::platform::TOOL_DEADLINE)
-        .map_err(|error| (ExecError::from(error), true))?;
+    let run = match platform.run(read_program, &read_args, crate::platform::TOOL_DEADLINE) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(ExecError::from(error)),
+    };
     match run.outcome {
         ToolOutcome::Succeeded => {}
         ToolOutcome::Failed(_) | ToolOutcome::Indeterminate(_) => {
-            return Err((
-                ExecError::Postcondition(format!(
-                    "{} {} while reading the label back: {}",
-                    platform.tool_name(read_program),
-                    run.outcome_text(),
-                    run.stderr.trim()
-                )),
-                true,
-            ));
+            return Err(ExecError::Postcondition(format!(
+                "{} {} while reading the label back: {}",
+                platform.tool_name(read_program),
+                run.outcome_text(),
+                run.stderr.trim()
+            )));
         }
     }
     let Some(after) = label_from_output(parse, &run.stdout) else {
-        return Err((
-            ExecError::Postcondition(format!(
-                "{} printed no parseable label; the written value cannot be confirmed",
-                platform.tool_name(read_program)
-            )),
-            true,
-        ));
+        return Err(ExecError::Postcondition(format!(
+            "{} printed no parseable label; the written value cannot be confirmed",
+            platform.tool_name(read_program)
+        )));
     };
     if after != *want {
-        return Err((
-            ExecError::Postcondition(format!(
-                "label read back {after:?}, expected {want:?}; the write was not confirmed"
-            )),
-            true,
-        ));
+        return Err(ExecError::Postcondition(format!(
+            "label read back {after:?}, expected {want:?}; the write was not confirmed"
+        )));
     }
     Ok(())
 }
@@ -318,9 +339,10 @@ pub(super) fn read_uuid<P: ToolRunner + ?Sized>(
         .ok_or_else(|| {
             ExecError::Unsupported("this content kind has no uuid readback".to_owned())
         })?;
-    let run = platform
-        .run(program, &args, crate::platform::TOOL_DEADLINE)
-        .map_err(ExecError::from)?;
+    let run = match platform.run(program, &args, crate::platform::TOOL_DEADLINE) {
+        Launched::Started(run) => run,
+        Launched::Unstarted(error) => return Err(ExecError::from(error)),
+    };
     match run.outcome {
         ToolOutcome::Succeeded => uuid_from_output(kind, &run.stdout).ok_or_else(|| {
             ExecError::Io(format!(
@@ -415,6 +437,7 @@ mod tests {
     use super::super::testing::{Probe, tool_run};
     use super::*;
     use crate::app::decide::PropertyValue;
+
     use crate::app::observe::ContentProperty;
     use crate::platform::{ToolOutcome, ToolRun};
 
@@ -628,7 +651,7 @@ mod tests {
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
-        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+        assert!(matches!(result, Err(ExecError::Postcondition(_))));
         assert_eq!(probe.calls().len(), 2, "不一致也要走写完回读");
     }
 
@@ -647,7 +670,7 @@ mod tests {
             None,
         );
         assert!(
-            matches!(result, Err((ExecError::Postcondition(_), true))),
+            matches!(result, Err(ExecError::Postcondition(_))),
             "read-back must not trim away a whitespace mismatch: {result:?}"
         );
     }
@@ -666,7 +689,7 @@ mod tests {
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
-        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+        assert!(matches!(result, Err(ExecError::Postcondition(_))));
     }
 
     #[test]
@@ -683,7 +706,7 @@ mod tests {
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
-        assert!(matches!(result, Err((ExecError::Postcondition(_), true))));
+        assert!(matches!(result, Err(ExecError::Postcondition(_))));
     }
 
     #[test]
@@ -792,7 +815,7 @@ mod tests {
             ContentKind::Filesystem(FsKind::Vfat),
             None,
         );
-        let Err((ExecError::Unsupported(why), _)) = result else {
+        let Err(ExecError::Unsupported(why)) = result else {
             panic!("无可读回出口的属性写入必须在写前拒绝：{result:?}");
         };
         assert!(why.contains("read-back"), "{why}");
@@ -808,7 +831,7 @@ mod tests {
     fn a_missing_write_template_is_not_marked_as_started_or_written() {
         // readback 存在但请求形态没有写模板：失败仍发生在任何工具启动之前。
         let probe = crate::platform::testing::FakePlatform::with_replies(Vec::new());
-        let result = set_property(
+        let (result, exposure) = set_property_attempt(
             &probe,
             Path::new("fake1"),
             ContentProperty::Uuid,
@@ -816,10 +839,14 @@ mod tests {
             ContentKind::Swap,
             None,
         );
-        let Err((ExecError::InvalidPlan(_), touched)) = result else {
+        let Err(ExecError::InvalidPlan(_)) = result else {
             panic!("swap 生成 UUID 写模板缺失应按计划错误拒绝：{result:?}");
         };
-        assert!(!touched, "没有启动工具就不得标记已写");
+        assert_eq!(
+            exposure,
+            crate::app::execute::attempt::Exposure::BeforeWrite,
+            "没有启动工具就不得标记已写"
+        );
         assert!(probe.calls().is_empty());
     }
 

@@ -254,8 +254,12 @@ mod linux {
         std::fs::create_dir_all(state.join("images/aa")).expect("aa 记录目录可建");
         std::fs::create_dir_all(state.join("images/bb")).expect("bb 记录目录可建");
         std::fs::create_dir_all(&tmp).expect("临时目录可建");
-        std::fs::write(state.join("images/aa/record"), b"DREC-aa-damaged").expect("aa 可写");
-        std::fs::write(state.join("images/bb/record"), b"DREC-bb-damaged").expect("bb 可写");
+        let mut aa_record = diskedit_core::record::MAGIC.to_vec();
+        aa_record.extend_from_slice(b"-aa-damaged-payload");
+        let mut bb_record = diskedit_core::record::MAGIC.to_vec();
+        bb_record.extend_from_slice(b"-bb-damaged-payload");
+        std::fs::write(state.join("images/aa/record"), aa_record).expect("aa 可写");
+        std::fs::write(state.join("images/bb/record"), bb_record).expect("bb 可写");
 
         let (code, stdout, stderr) = records_list_without_target(&state_home, &tmp);
         assert_eq!(code, 0, "损坏行仍可列出且不是条目读取失败：{stderr}");

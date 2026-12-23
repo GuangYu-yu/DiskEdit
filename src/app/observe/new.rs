@@ -42,7 +42,7 @@ pub struct PriorRecord {
     pub plan_digest: [u8; 32],
     /// 最后一帧是否已终结。
     pub pending: bool,
-    /// 最近一条不可逆意图帧的完整字节（含阶段请求摘要附件）；内容阶段用它限制续跑。
+    /// 最近一条阶段意图帧的完整字节（含阶段请求摘要附件）；非不可逆占位同样提供阶段绑定凭证。
     pub intent: Option<Vec<u8>>,
     /// 记录含有可回放的表区原像；表事务未结清时不能直接进入剩余内容阶段。
     pub table_preimage: bool,
@@ -52,7 +52,7 @@ pub struct PriorRecord {
     pub relocation_chunk: Option<u64>,
 }
 
-/// 记录无法采用的原因；`foreign` 只由完整非 DREC magic 判定。
+/// 记录无法采用的原因；`foreign` 只由完整非当前格式 magic 判定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriorReadError {
     pub message: String,
@@ -144,10 +144,7 @@ pub fn capture_new<
         &captured,
     )?;
     // 同一条记录只解码一次：这一份结果同时用来判形态与取续跑段。
-    let decoded = record
-        .bytes
-        .as_ref()
-        .map(|bytes| record::decode_prefix(bytes));
+    let decoded = record.bytes.as_ref().map(|bytes| record::decode(bytes));
     let prior = match &decoded {
         // 没有字节时跳过解码，形态只按读取失败与缺失区分。
         None => prior_state(&record),
@@ -458,21 +455,8 @@ pub(super) fn read_region(
     Ok(bytes)
 }
 
-/// 记录形态的判定：当前写者编码完整帧序列并整文件替换；头长度只覆盖初始前缀的
-/// 记录按声明前缀及其后的完整帧解析，其残尾只对可续跑的搬移记录成立，其余记录
-/// 按不可读处理；否则按最后一帧是否终结与首帧意图归档。
-fn prior_from_decoded(decoded: &record::DecodedPrefix) -> PriorState {
-    if decoded.trailing > 0
-        && (!record::torn_tail_is_resumable(&decoded.frames)
-            || !decoded.tail_is_single_truncated_frame)
-    {
-        return unreadable(
-            "incomplete tail requires manual recovery: the trailing bytes are not one truncated \
-             frame after the last complete frame or this record cannot resume from it"
-                .to_owned(),
-            false,
-        );
-    }
+/// 记录形态的判定：只接受完整解码的当前格式记录，按最后一帧是否终结与首帧意图归档。
+fn prior_from_decoded(decoded: &record::DecodedRecord) -> PriorState {
     let pending = decoded
         .frames
         .last()
@@ -486,7 +470,7 @@ fn prior_from_decoded(decoded: &record::DecodedPrefix) -> PriorState {
             .frames
             .iter()
             .rev()
-            .find(|frame| frame.kind == record::FrameKind::Intent && frame.irreversible)
+            .find(|frame| frame.kind == record::FrameKind::Intent)
             .map(|frame| frame.intent.clone()),
         table_preimage: decoded
             .frames
@@ -515,7 +499,7 @@ pub(super) fn prior_state(record: &RecordState) -> PriorState {
             _ => PriorState::Absent,
         };
     };
-    match record::decode_prefix(bytes) {
+    match record::decode(bytes) {
         Ok(decoded) => prior_from_decoded(&decoded),
         Err(error) => unreadable(error.to_string(), has_foreign_magic(bytes)),
     }
@@ -628,7 +612,8 @@ mod tests {
             ..layout.primary_header().start() as usize + 8]
             .fill(0);
 
-        let platform = crate::platform::testing::FakePlatform::with_target(image);
+        let platform = crate::platform::testing::FakePlatform::with_target(image)
+            .with_occupancy(Occupancy::Idle);
         let request = Request::new(
             TargetSpec::new("memory", None),
             Command::New {
@@ -687,7 +672,9 @@ mod tests {
             )
         ));
 
-        for bytes in [Vec::new(), b"Z".to_vec(), b"DREC damaged payload".to_vec()] {
+        let mut damaged_current = record::MAGIC.to_vec();
+        damaged_current.extend_from_slice(b" damaged payload");
+        for bytes in [Vec::new(), b"Z".to_vec(), damaged_current] {
             let prior = prior_state(&record(Some(bytes), None));
             assert!(matches!(
                 &prior,
@@ -720,8 +707,8 @@ mod tests {
         record::encode(&body, frames).expect("编码应成立")
     }
 
-    /// 首帧意图加一帧未终结的进度帧，末尾再追加一个完整帧的前 N-1 字节。
-    fn record_with_a_torn_tail(intent: Vec<u8>) -> Vec<u8> {
+    /// 完整编码的记录之后再附加一个完整帧的前 N-1 字节。
+    fn record_with_undeclared_partial_frame(intent: Vec<u8>) -> Vec<u8> {
         let mut bytes = bytes_of(&[
             record::Frame {
                 seq: 0,
@@ -755,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn prior_record_keeps_the_latest_irreversible_intent() {
+    fn prior_record_keeps_the_latest_irreversible_intent_when_it_is_last() {
         let frame = |seq: u32, irreversible: bool, intent: &[u8]| record::Frame {
             seq,
             kind: record::FrameKind::Intent,
@@ -778,9 +765,18 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_tail_on_a_resumable_relocation_record_is_present_and_resumable() {
-        // 判定层与恢复层用同一条判据：可续跑搬移记录的残尾不算损坏，仍按存在且
-        // 可续跑归档，块大小随判定结果交给调用方。
+    fn an_undeclared_partial_frame_on_a_create_table_record_is_unreadable() {
+        let bytes = record_with_undeclared_partial_frame(record::CREATE_TABLE_INTENT.to_vec());
+        let state = prior_state(&record(Some(bytes), None));
+        let PriorState::Unreadable { why } = state else {
+            panic!("未声明尾随字节必须按不可读处理，实际：{state:?}");
+        };
+        assert!(!why.foreign);
+        assert!(why.message.contains("declared"), "{why:?}");
+    }
+
+    #[test]
+    fn a_relocation_tail_beyond_the_declared_payload_is_unreadable() {
         let spec = record::RelocationSpec {
             resumable: true,
             source_lba: 2048,
@@ -790,49 +786,36 @@ mod tests {
             sector_size: 512,
             disk_len: 1 << 20,
         };
-        let bytes = record_with_a_torn_tail(spec.encode());
+        let bytes = record_with_undeclared_partial_frame(spec.encode());
         let state = prior_state(&record(Some(bytes), None));
-        let PriorState::Present(prior) = &state else {
-            panic!("可续跑搬移记录的残尾必须判为已存在，实际：{state:?}");
-        };
-        assert!(prior.pending, "最后一帧未终结，记录仍在进行中");
         assert!(
-            prior.relocation_chunk.is_some(),
-            "可续跑搬移记录的块大小必须从判定结果里带出"
-        );
-        let target = diskedit_core::fingerprint::Fingerprint::strong([0x42; 32]);
-        let path = || "record".to_owned();
-        crate::app::decide::admit_prior_plan(&state, prior.plan_digest, Some(target), path)
-            .expect("残尾不绕过原目标与 plan_digest 准入");
-        assert!(
-            crate::app::decide::admit_prior_plan(&state, [0x99; 32], Some(target), path).is_err(),
-            "plan_digest 不符仍须拒绝"
-        );
-        assert!(
-            crate::app::decide::admit_prior_plan(
-                &state,
-                prior.plan_digest,
-                Some(diskedit_core::fingerprint::Fingerprint::strong([0x24; 32])),
-                path,
-            )
-            .is_err(),
-            "目标身份不符仍须拒绝"
+            matches!(&state, PriorState::Unreadable { why } if !why.foreign),
+            "声明长度外残片必须按不可读处理：{state:?}"
         );
     }
 
     #[test]
-    fn a_torn_tail_on_a_create_table_record_is_unreadable() {
-        // 旧追加格式声明长度之后的字节不在载荷 CRC 内：建表记录的残片可能掩盖
-        // 已发生的写入，判定层按不可读处理，不按完整前缀续跑。
-        let bytes = record_with_a_torn_tail(record::CREATE_TABLE_INTENT.to_vec());
-        let state = prior_state(&record(Some(bytes), None));
-        let PriorState::Unreadable { why } = state else {
-            panic!("残尾在非搬移记录上不可认证，必须按不可读处理，实际：{state:?}");
+    fn prior_record_intent_is_the_latest_stage_intent_even_when_non_irreversible() {
+        let frame = |seq: u32, irreversible: bool, intent: &[u8]| record::Frame {
+            seq,
+            kind: record::FrameKind::Intent,
+            completed: false,
+            irreversible,
+            intent: intent.to_vec(),
+            regions: Vec::new(),
         };
-        assert!(
-            why.message
-                .contains("incomplete tail requires manual recovery"),
-            "{why:?}"
+        let bytes = bytes_of(&[
+            frame(0, false, record::WRITE_TABLE_INTENT),
+            frame(1, true, b"irreversible-step"),
+            frame(2, false, b"placeholder-step"),
+        ]);
+        let state = prior_state(&record(Some(bytes), None));
+        let PriorState::Present(prior) = state else {
+            panic!("完整意图帧应解码为存在的记录：{state:?}");
+        };
+        assert_eq!(
+            prior.intent.as_deref(),
+            Some(b"placeholder-step".as_slice())
         );
     }
 }

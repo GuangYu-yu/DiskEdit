@@ -4,7 +4,7 @@
 //! 重读记录后必须逐项比对。缺失、替换或字节改变都不得按新记录执行。
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::decode_prefix;
+use diskedit_core::record::decode;
 use diskedit_core::region::Region;
 use sha2::{Digest as _, Sha256};
 
@@ -31,7 +31,7 @@ impl RecordBinding {
 
     /// 从记录字节解析出帧里携带的区间并绑定。
     ///
-    /// 记录无法按前缀解码时区间为空；摘要与长度仍绑定原始字节，任何替换都会改变
+    /// 记录无法完整解码时区间为空；摘要与长度仍绑定原始字节，任何替换都会改变
     /// 摘要。解析得出的区间与字节一一对应，执行层重算时会再次核对。
     pub fn for_record(identity: Fingerprint, bytes: &[u8]) -> Self {
         Self::new(identity, bytes, parse_regions(bytes))
@@ -80,7 +80,7 @@ impl PartialEq for RecordBinding {
 impl Eq for RecordBinding {}
 
 fn parse_regions(bytes: &[u8]) -> Vec<Region> {
-    let Ok(decoded) = decode_prefix(bytes) else {
+    let Ok(decoded) = decode(bytes) else {
         return Vec::new();
     };
     decoded

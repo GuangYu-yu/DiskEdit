@@ -125,7 +125,7 @@ jobs:
   equivalence:
     # 旧实现是行为 oracle：从固定提交现场构建，不依赖发布资产。
     # 换基线是显式动作：改这一个提交号，并确认 tests/equivalence.rs 的漂移登记。
-    # 新→旧命令行翻译由 tests/equivalence.rs 的 legacy 适配层完成。
+    # 新→旧命令行翻译由 tests/equivalence.rs 的 baseline_argv 适配层完成。
     name: 等价对照（旧基线二进制）
     if: ${{ github.event_name == 'push' || inputs.equivalence }}
     runs-on: ubuntu-latest

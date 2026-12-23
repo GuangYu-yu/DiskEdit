@@ -6,17 +6,22 @@
 
 use std::path::{Path, PathBuf};
 
-use diskedit_core::fs::{ContentKind, FsKind, MkfsKind, catalog, mkfs_invocation, path_operand};
+use diskedit_core::fs::{
+    ContentKind, FsKind, MkfsKind, ProbeTarget, catalog, mkfs_invocation, path_operand,
+};
 use diskedit_core::region::Region;
 
-use super::failure;
+use super::attempt::ExecutionAttempt;
 use super::transaction::RecordSession;
-use super::{ExecError, Outcome, WriteChannel};
+use super::{ExecError, Outcome, WriteChannel, WriteGrant};
 use crate::app::decide::{ConfirmedPlan, PropertyValue, StepKind};
 use crate::app::observe::ContentProperty;
 use crate::app::readback::{self, ReadbackError};
 use crate::app::recovery::FS_INTENT;
-use crate::platform::{LoopBinding, MountControl, Platform, TargetHandle, TargetIo, TargetKind};
+use crate::platform::{
+    Launched, LoopBindOutcome, LoopBinding, MountControl, Platform, TargetHandle, TargetIo,
+    TargetKind,
+};
 
 /// 残留签名的擦除半径。
 const ERASE_RADIUS: u64 = 32 << 20;
@@ -44,7 +49,7 @@ use property::{
     execute_property, prepare_property, read_uuid, readback_available, uuid_read_invocation,
     verify_label,
 };
-use resize::{grow, run_checked, shrink};
+use resize::{grow, run_checked, run_while_mounted, shrink};
 use swap::rebuild as rebuild_swap;
 use wipe::erase_ranges;
 use wipe::wipe as wipe_bytes;
@@ -54,9 +59,10 @@ pub(super) use swap::preflight_swap;
 pub(super) use verify::{SizeDirection, size_probe_mount, verify_size};
 
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    match execute_plan(platform, target, plan) {
-        Ok(()) => Outcome::completed(),
-        Err((error, touched)) => failure(error, touched),
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute_plan(platform, target, plan, &mut attempt) {
+        Ok(()) => attempt.completed(None),
+        Err(error) => attempt.fail(error),
     }
 }
 
@@ -66,9 +72,10 @@ pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outc
 /// 工具启动前仍经记录会话落不可逆意图帧。工具一旦启动，目标字节就可能已经改变，
 /// 失败按"已写、待恢复"报告。
 pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
-    match execute_online(platform, plan) {
-        Ok(()) => Outcome::completed(),
-        Err((error, touched)) => failure(error, touched),
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute_online(platform, plan, &mut attempt) {
+        Ok(()) => attempt.completed(None),
+        Err(error) => attempt.fail(error),
     }
 }
 
@@ -119,21 +126,16 @@ pub(super) fn execute_plan(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
-) -> Result<(), (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
     let (step_index, action, region) = fs_action(plan)?;
-    ensure_block_capability(platform, target).map_err(|error| (error, false))?;
+    ensure_block_capability(platform, target)?;
     let probe = platform
         .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(ExecError::from)?;
     let total_bytes = probe.len();
-    let mut session = RecordSession::prepare_for_plan(platform, target, plan, total_bytes)
-        .map_err(|error| (error, false))?;
-    // 续跑读到的记录来自上一次可能已经动过目标的执行。`resumed()` 只在这里取值：
-    // 本会话随后会写下自己的不可逆意图帧，而这之后它对新会话同样为真。
-    let continued = session.resumed();
-    // `prepare` 之后、目标字节写下之前的失败出口只有这一个：本次没写目标字节，
-    // 但盘上的续跑记录说明上一次运行可能已经动过它，这时不能再报"目标未改"。
-    let fail = |error: ExecError| (error, continued);
+    let mut session =
+        RecordSession::prepare_for_plan(platform, target, plan, total_bytes, attempt)?;
     // 每个文件系统阶段在启动工具或直接擦除前都复核身份与占用；表已提交时
     // 只做内容阶段检查，不拿旧表摘要和旧偏移误判自己的写入。
     let phase = super::preflight::phase_for_step(plan, step_index);
@@ -145,9 +147,38 @@ pub(super) fn execute_plan(
         probe.as_ref(),
         None,
         phase,
-    )
-    .map_err(fail)?;
+    )?;
 
+    let fs_intent = plan
+        .bound_stage_intent(step_index, FS_INTENT)
+        .map_err(ExecError::InvalidPlan)?;
+    let baseline_tag = match &action {
+        FsAction::RebuildSwap { .. } => Some(swap::SWAP_IDENTITY_EVIDENCE_TAG),
+        FsAction::Set {
+            property: ContentProperty::Uuid,
+            value: PropertyValue::Generate,
+            content,
+            ..
+        } if catalog::profile(*content).uuid_read.is_some() => Some(GENERATED_UUID_BEFORE_TAG),
+        FsAction::Make { .. }
+        | FsAction::Grow { .. }
+        | FsAction::Shrink { .. }
+        | FsAction::Set { .. } => None,
+    };
+    if let Some(tag) = baseline_tag
+        && session.has_unfinished_irreversible(&fs_intent)
+        && session.recorded_progress(tag).is_none()
+    {
+        return Err(ExecError::Record(
+            "the record holds an unfinished irreversible content intent without its paired \
+             baseline evidence; inspect the record and release it before retrying"
+                .to_owned(),
+        ));
+    }
+    let intent_digest = plan.request_digest();
+    let mut declare_fs_intent = |attempt: &mut ExecutionAttempt| {
+        session.declare_intent_placeholder(attempt, intent_digest, &fs_intent)
+    };
     let device = resolve_device_with_probe(
         platform,
         DeviceResolution {
@@ -159,13 +190,18 @@ pub(super) fn execute_plan(
             len: region.len(),
             disk_probe: Some(probe.as_ref()),
         },
-    )
-    .map_err(fail)?;
+        attempt,
+        &mut declare_fs_intent,
+    )?;
 
-    path_operand(device.device())
-        .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?;
-    // UUID 生成需要写前值；只读回读发生在任何写入与不可逆记录之前，读失败即本次
-    // 没有动过目标字节（盘上若有续跑记录仍按记录报告）。
+    path_operand(device.device()).map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+    // UUID 生成以首次写前的 UUID 为基线：没有记录基线时（首跑或非不可逆占位接手）
+    // 只读回读当前 UUID 并与不可逆意图同批写入证据帧；已有记录基线时直接消费记录
+    // 基线，不拿后续读回的新 UUID 替换基线。
+    let recorded_generate_baseline: Option<String> = session
+        .recorded_progress(GENERATED_UUID_BEFORE_TAG)
+        .map(decode_initial_uuid)
+        .transpose()?;
     let before = match &action {
         FsAction::Set {
             property: ContentProperty::Uuid,
@@ -174,12 +210,14 @@ pub(super) fn execute_plan(
             ..
         } => {
             let has_read = uuid_read_invocation(*content, device.device())
-                .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?
+                .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
                 .is_some();
-            if has_read {
-                Some(read_uuid(platform, *content, device.device()).map_err(fail)?)
-            } else {
+            if !has_read {
                 None
+            } else if recorded_generate_baseline.is_some() {
+                recorded_generate_baseline.clone()
+            } else {
+                Some(read_uuid(platform, *content, device.device())?)
             }
         }
         FsAction::Make { .. }
@@ -197,10 +235,12 @@ pub(super) fn execute_plan(
             value,
             content,
             ..
-        } => Some(
-            prepare_property(*property, value, *content, device.device())
-                .map_err(|(error, _)| fail(error))?,
-        ),
+        } => Some(prepare_property(
+            *property,
+            value,
+            *content,
+            device.device(),
+        )?),
         FsAction::Make { .. }
         | FsAction::Grow { .. }
         | FsAction::Shrink { .. }
@@ -213,16 +253,13 @@ pub(super) fn execute_plan(
         } => {
             let (program, mut args) =
                 mkfs_invocation(*filesystem, label.as_deref()).ok_or_else(|| {
-                    fail(ExecError::InvalidPlan(
-                        "this content kind has no volume to create".to_owned(),
-                    ))
+                    ExecError::InvalidPlan("this content kind has no volume to create".to_owned())
                 })?;
             let target = path_operand(device.device())
-                .map_err(|error| fail(ExecError::InvalidPlan(error.to_string())))?;
+                .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
             args.push(target);
-            let sector_size = super::preflight::planned_sector_size(plan).map_err(fail)?;
-            let ranges = erase_ranges(region.len(), sector_size)
-                .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
+            let sector_size = super::preflight::planned_sector_size(plan)?;
+            let ranges = erase_ranges(region.len(), sector_size).map_err(ExecError::InvalidPlan)?;
             Some(((program, args), ranges))
         }
         FsAction::Grow { .. }
@@ -240,22 +277,22 @@ pub(super) fn execute_plan(
                 device.device(),
             )
             .map_err(|error| match error {
-                ReadbackError::NoProbe(reason) => fail(ExecError::Unsupported(format!(
+                ReadbackError::NoProbe(reason) => ExecError::Unsupported(format!(
                     "{} has no content-type read-back probe: {reason}",
                     filesystem.as_str()
-                ))),
-                ReadbackError::Operand(reason) => fail(ExecError::InvalidPlan(reason)),
-                ReadbackError::ToolMissing { name, .. } => fail(ExecError::Unsupported(format!(
+                )),
+                ReadbackError::Operand(reason) => ExecError::InvalidPlan(reason),
+                ReadbackError::ToolMissing { name, .. } => ExecError::Unsupported(format!(
                     "content-type read-back probe {name} is not available"
-                ))),
-                ReadbackError::Failed(reason) => fail(ExecError::InvalidPlan(reason)),
+                )),
+                ReadbackError::Failed(reason) => ExecError::InvalidPlan(reason),
             })?;
             if !platform.tool_available(probe_program) {
-                return Err(fail(ExecError::Unsupported(format!(
+                return Err(ExecError::Unsupported(format!(
                     "{} content-type read-back probe {} is not available; refusing filesystem creation before erasing",
                     filesystem.as_str(),
                     platform.tool_name(probe_program)
-                ))));
+                )));
             }
             Some((probe_program, probe_args))
         }
@@ -265,19 +302,69 @@ pub(super) fn execute_plan(
         | FsAction::Set { .. } => None,
     };
 
-    let intent = plan
-        .bound_stage_intent(step_index, FS_INTENT)
-        .map_err(|why| fail(ExecError::InvalidPlan(why)))?;
-    session
-        .begin_irreversible(plan.request_digest(), &intent)
-        .map_err(fail)?;
-    // 不可逆意图帧已经落盘：此后任何失败都有一条待恢复记录留在盘上，不能报"未写"。
-    let written = |error: ExecError| (error, true);
+    // swap 绑定身份与 Generate 的首次写前基线在没有记录基线证据时随不可逆意图
+    // 原子写入证据帧；已有记录基线证据时直接消费，不事后补写或改写。
+    let mut intent_evidence: Option<Vec<u8>> = None;
+    let mut swap_identity: Option<swap::SwapIdentity> = None;
+    match &action {
+        FsAction::RebuildSwap { start_bytes, .. } => {
+            match session.recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG) {
+                Some(payload) => {
+                    swap_identity = Some(swap::decode_identity_evidence(payload)?);
+                }
+                None => {
+                    // 只解析首部位字段；标签安全性在不可逆意图与证据落盘后的
+                    // rebuild 里校验（preflight_swap 在写表前已提前校验一次），
+                    // 使直接调用 filesystem::run 的坏标签失败仍因意图已落盘而归入待恢复。
+                    let id = swap::read_swap_identity(platform, target, *start_bytes)?;
+                    intent_evidence = Some(swap::encode_identity_evidence(&id));
+                    swap_identity = Some(id);
+                }
+            }
+        }
+        FsAction::Set {
+            property: ContentProperty::Uuid,
+            value: PropertyValue::Generate,
+            ..
+        } => {
+            if recorded_generate_baseline.is_none()
+                && let Some(initial) = before.as_deref()
+            {
+                intent_evidence = Some(encode_initial_uuid(initial));
+            }
+        }
+        FsAction::Make { .. }
+        | FsAction::Grow { .. }
+        | FsAction::Shrink { .. }
+        | FsAction::Set { .. } => {}
+    }
+    match &intent_evidence {
+        Some(evidence) => session.begin_irreversible_with_evidence(
+            attempt,
+            plan.request_digest(),
+            &fs_intent,
+            evidence,
+        )?,
+        None => session.begin_irreversible(attempt, plan.request_digest(), &fs_intent)?,
+    }
+    // 完成帧已在盘：动作与其写后核对已完成，只做只读 verify 确认目标仍满足，
+    // 然后走 RecordSession 提交/清理收尾，绝不重跑建卷、resize、swap 或属性写工具。
     if session.irreversible_completed() {
-        return Err(written(ExecError::Record(
-            "the recorded filesystem action already completed; inspect the target and release the record"
-                .to_owned(),
-        )));
+        verify_completed_fs_action(
+            platform,
+            &action,
+            CompletedFacts {
+                target,
+                device: device.device(),
+                session: &session,
+                generate_before: recorded_generate_baseline.as_deref(),
+                make_type_probe: make_type_probe.as_ref(),
+            },
+            attempt,
+        )?;
+        let durable = super::write::sync_external_writer(platform, device.device())?;
+        session.commit(attempt, &durable).settle()?;
+        return Ok(());
     }
 
     match &action {
@@ -285,50 +372,46 @@ pub(super) fn execute_plan(
             filesystem, label, ..
         } => {
             let ((program, args), ranges) = make_invocation.ok_or_else(|| {
-                written(ExecError::InvalidPlan(
-                    "the mkfs action has no invocation".to_owned(),
-                ))
+                ExecError::InvalidPlan("the mkfs action has no invocation".to_owned())
             })?;
             {
                 let mut handle = platform
                     .open_target(device.device())
-                    .map_err(|error| written(ExecError::from(error)))?;
+                    .map_err(ExecError::from)?;
                 let declared = [Region::sized(0, region.len()).map_err(|_| {
-                    written(ExecError::InvalidPlan(
-                        "the partition region is not constructible".to_owned(),
-                    ))
+                    ExecError::InvalidPlan("the partition region is not constructible".to_owned())
                 })?];
                 let step_number = u64::try_from(step_index).expect("步骤号可表示");
-                let token = session.token(step_number, &declared).map_err(written)?;
+                let token = session.token(step_number, &declared)?;
                 let mut channel = WriteChannel::new(
                     handle.as_mut(),
+                    attempt,
                     &pass,
-                    session.id(),
-                    session.bound_identity(),
-                    token,
-                    step_number,
-                    &declared,
-                )
-                .map_err(written)?;
-                wipe_bytes(&mut channel, &ranges).map_err(written)?;
-                channel.finish().map_err(written)?;
+                    WriteGrant::new(
+                        session.id(),
+                        session.bound_identity(),
+                        token,
+                        step_number,
+                        &declared,
+                    ),
+                )?;
+                wipe_bytes(&mut channel, &ranges)?;
+                channel.finish()?;
             }
-            run_checked(platform, program, &args)
-                .map(|_| ())
-                .map_err(|(error, _)| written(error))?;
+            run_checked(platform, program, &args, attempt).map(|_| ())?;
             let (probe_program, probe_args) = make_type_probe.ok_or_else(|| {
-                written(ExecError::InvalidPlan(
+                ExecError::InvalidPlan(
                     "the mkfs action has no prepared content-type probe".to_owned(),
-                ))
+                )
             })?;
             let actual_type = readback::run(platform, probe_program, &probe_args)
-                .map_err(|error| written(ExecError::Postcondition(error.to_string())))?;
+                .map_err(|error| ExecError::Postcondition(error.to_string()))?;
             let expected_type = filesystem.type_token();
             if actual_type != expected_type {
-                return Err(written(ExecError::Postcondition(format!(
+                return Err(ExecError::Postcondition(format!(
                     "filesystem creation reported success but the target identifies as {actual_type:?}, expected {expected_type:?} for {}",
                     filesystem.as_str()
-                ))));
+                )));
             }
             // 请求带卷标且该内容有已验证的回读出口时，工具退 0 之后还要从目标读回
             // 卷标逐字比对，才算建卷成功；没有回读出口的族（如 F2fs）维持退出码判据。
@@ -344,8 +427,7 @@ pub(super) fn execute_plan(
                     device.device(),
                     filesystem.content(),
                     &PropertyValue::Text(label.clone()),
-                )
-                .map_err(|(error, _)| written(error))?;
+                )?;
             }
         }
         // 工具没启动只说明本次没动目标字节；不可逆意图帧已经落盘，续跑记录说明上一次
@@ -353,18 +435,41 @@ pub(super) fn execute_plan(
         FsAction::Grow {
             filesystem, bytes, ..
         } => {
-            grow(platform, *filesystem, device.device(), *bytes)
-                .map_err(|(error, _)| written(error))?;
+            grow(platform, *filesystem, device.device(), *bytes, attempt)?;
         }
         FsAction::Shrink {
             filesystem, bytes, ..
         } => {
-            shrink(platform, *filesystem, device.device(), *bytes)
-                .map_err(|(error, _)| written(error))?;
+            shrink(platform, *filesystem, device.device(), *bytes, attempt)?;
         }
         FsAction::RebuildSwap { start_bytes, .. } => {
-            rebuild_swap(platform, target, *start_bytes, device.device())
-                .map_err(|(error, _)| written(error))?;
+            let Some(identity) = swap_identity.as_ref() else {
+                return Err(ExecError::InvalidPlan(
+                    "the swap rebuild identity was not prepared before write".to_owned(),
+                ));
+            };
+            // 有身份证据的续跑：当前首部 UUID/label 与绑定身份一致且 swap 魔数仍在
+            // 才说明重建已生效并跳过工具；身份不符或魔数缺失都按绑定身份重新下发。
+            let already_rebuilt = if session
+                .recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG)
+                .is_some()
+            {
+                let current = swap::read_swap_identity(platform, target, *start_bytes)?;
+                swap::identity_matches(identity, &current)
+                    && swap::signature_present(platform, target, *start_bytes)?
+            } else {
+                false
+            };
+            if !already_rebuilt {
+                rebuild_swap(
+                    platform,
+                    target,
+                    *start_bytes,
+                    device.device(),
+                    identity,
+                    attempt,
+                )?;
+            }
         }
         FsAction::Set {
             property,
@@ -373,27 +478,226 @@ pub(super) fn execute_plan(
             ..
         } => {
             let invocation = set_invocation.ok_or_else(|| {
-                written(ExecError::InvalidPlan(
-                    "the property action has no prepared invocation".to_owned(),
-                ))
+                ExecError::InvalidPlan("the property action has no prepared invocation".to_owned())
             })?;
-            execute_property(
-                platform,
-                device.device(),
-                *property,
-                value,
-                *content,
-                before.as_deref(),
-                invocation,
-            )
-            .map_err(|(error, _)| written(error))?;
+            // Generate UUID 接手续跑且带首次写前基线证据时：当前 UUID 已不同于首次
+            // 基线即视为上一轮已生效，跳过工具直接收尾；否则以记录基线做写后比对。
+            let skip_generated = *property == ContentProperty::Uuid
+                && matches!(value, PropertyValue::Generate)
+                && recorded_generate_baseline.is_some()
+                && match before.as_deref() {
+                    Some(initial) => {
+                        let current = read_uuid(platform, *content, device.device())?;
+                        property::normalize_uuid(&current) != property::normalize_uuid(initial)
+                    }
+                    None => false,
+                };
+            if !skip_generated {
+                execute_property(
+                    platform,
+                    device.device(),
+                    property::PropertyWrite {
+                        property: *property,
+                        value,
+                        content: *content,
+                        before: before.as_deref(),
+                    },
+                    invocation,
+                    attempt,
+                )?;
+            }
         }
     }
 
-    let durable = super::write::sync_external_writer(platform, device.device()).map_err(written)?;
-    session.complete_irreversible(&durable).map_err(written)?;
-    session.commit(&durable).into_exec(true)?;
+    let durable = super::write::sync_external_writer(platform, device.device())?;
+    session.complete_irreversible(attempt, &durable)?;
+    session.commit(attempt, &durable).settle()?;
     Ok(())
+}
+
+const GENERATED_UUID_BEFORE_TAG: &[u8] = b"uuid-generate-before-v1:";
+
+fn encode_initial_uuid(initial: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(GENERATED_UUID_BEFORE_TAG.len() + initial.len());
+    out.extend_from_slice(GENERATED_UUID_BEFORE_TAG);
+    out.extend_from_slice(initial.as_bytes());
+    out
+}
+
+/// 生成 UUID 与 NTFS 序列号文本共用的合法格式判据：32 位十六进制、16 位十六进制序列号或标准连字符 UUID。
+fn is_valid_generated_uuid_text(text: &str) -> bool {
+    let is_hex32 = text.len() == 32 && text.chars().all(|c| c.is_ascii_hexdigit());
+    let is_hex16 = text.len() == 16 && text.chars().all(|c| c.is_ascii_hexdigit());
+    is_hex32 || is_hex16 || diskedit_core::table::Guid::parse(text).is_some()
+}
+
+fn decode_initial_uuid(payload: &[u8]) -> Result<String, ExecError> {
+    let text = std::str::from_utf8(payload).map_err(|_| {
+        ExecError::Record("the recorded generated-UUID baseline is not UTF-8".to_owned())
+    })?;
+    if !is_valid_generated_uuid_text(text) {
+        return Err(ExecError::Record(
+            "the recorded generated-UUID baseline is not a valid UUID".to_owned(),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+/// 完成帧只读核对消费的记录会话事实与已准备的只读探针参数。
+struct CompletedFacts<'a, 's> {
+    target: &'a Path,
+    device: &'a Path,
+    session: &'a RecordSession<'s>,
+    generate_before: Option<&'a str>,
+    make_type_probe: Option<&'a (diskedit_core::fs::Program, Vec<String>)>,
+}
+
+/// 完成帧已在盘上的只读核对：只用只读探针验证目标仍满足该步骤的后条件，不调用
+/// 任何建卷、resize、swap 或属性写工具。无尺寸回读探针的族沿用完成帧已证明的
+/// 写后事实（执行完成帧之前必已做过该步骤的写后核对与目标同步）。
+fn verify_completed_fs_action(
+    platform: &dyn Platform,
+    action: &FsAction,
+    facts: CompletedFacts<'_, '_>,
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    let CompletedFacts {
+        target,
+        device,
+        session,
+        generate_before,
+        make_type_probe,
+    } = facts;
+    match action {
+        FsAction::Make {
+            filesystem, label, ..
+        } => {
+            let Some((probe_program, probe_args)) = make_type_probe else {
+                return Err(ExecError::InvalidPlan(
+                    "the mkfs action has no prepared content-type probe".to_owned(),
+                ));
+            };
+            let actual_type = readback::run(platform, *probe_program, probe_args)
+                .map_err(|error| ExecError::Postcondition(error.to_string()))?;
+            if actual_type != filesystem.type_token() {
+                return Err(ExecError::Postcondition(format!(
+                    "recorded filesystem creation completion is not confirmed: target identifies as {actual_type:?}, expected {:?} for {}",
+                    filesystem.type_token(),
+                    filesystem.as_str()
+                )));
+            }
+            if let Some(label) = label
+                && readback_available(ContentProperty::Label, filesystem.content(), device)
+            {
+                verify_label(
+                    platform,
+                    device,
+                    filesystem.content(),
+                    &PropertyValue::Text(label.clone()),
+                )?;
+            }
+            Ok(())
+        }
+        FsAction::Grow {
+            filesystem, bytes, ..
+        }
+        | FsAction::Shrink {
+            filesystem, bytes, ..
+        } => {
+            let direction = match action {
+                FsAction::Grow { .. } => SizeDirection::Grow,
+                FsAction::Shrink { .. } => SizeDirection::Shrink,
+                FsAction::Make { .. } | FsAction::RebuildSwap { .. } | FsAction::Set { .. } => {
+                    return Err(ExecError::InvalidPlan(
+                        "filesystem size verify requested for a non-size action".to_owned(),
+                    ));
+                }
+            };
+            let readback = catalog::profile(ContentKind::Filesystem(*filesystem)).size_readback;
+            if let Some((_, _, _, probe_target)) = readback.probe() {
+                match probe_target {
+                    ProbeTarget::MountPoint => match platform.device_mount_point(device) {
+                        Ok(Some(point)) => verify_size(
+                            platform,
+                            *filesystem,
+                            device,
+                            Some(&point),
+                            *bytes,
+                            direction,
+                        )?,
+                        Ok(None) => run_while_mounted(
+                            platform,
+                            device,
+                            &[],
+                            *bytes,
+                            Some((*filesystem, *bytes, direction)),
+                            attempt,
+                        )?,
+                        Err(error) => return Err(ExecError::from(error)),
+                    },
+                    ProbeTarget::Device => {
+                        let mounted = size_probe_mount(platform, *filesystem, device)?;
+                        verify_size(
+                            platform,
+                            *filesystem,
+                            device,
+                            mounted.as_deref(),
+                            *bytes,
+                            direction,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        FsAction::RebuildSwap { start_bytes, .. } => {
+            let after = swap::read_swap_identity(platform, target, *start_bytes)?;
+            if let Some(payload) = session.recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG) {
+                let want = swap::decode_identity_evidence(payload)?;
+                if !swap::identity_matches(&want, &after)
+                    || !swap::signature_present(platform, target, *start_bytes)?
+                {
+                    return Err(ExecError::Postcondition(
+                        "recorded swap rebuild completion is not confirmed: current swap identity or signature differs from the bound identity"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        FsAction::Set {
+            property,
+            value,
+            content,
+            ..
+        } => {
+            if !readback_available(*property, *content, device) {
+                return Ok(());
+            }
+            if *property == ContentProperty::Label {
+                return verify_label(platform, device, *content, value);
+            }
+            let after = read_uuid(platform, *content, device)?;
+            if matches!(value, PropertyValue::Generate) {
+                if let Some(initial) = generate_before {
+                    if property::normalize_uuid(&after) == property::normalize_uuid(initial) {
+                        return Err(ExecError::Postcondition(
+                            "recorded generated UUID completion is not confirmed: UUID still equals the initial baseline"
+                                .to_owned(),
+                        ));
+                    }
+                } else if !is_valid_generated_uuid_text(&after) {
+                    return Err(ExecError::Postcondition(
+                        "recorded generated UUID completion is not confirmed: current UUID/serial readback is not valid UUID or serial hex text"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            } else {
+                property::uuid_verdict(value, None, &after).map_err(ExecError::Postcondition)
+            }
+        }
+    }
 }
 
 /// 块设备目标需要块层能力（分区视图、内核重读、挂载）。
@@ -427,7 +731,7 @@ fn capability_refusal(kind: TargetKind, ready: bool) -> Option<ExecError> {
 }
 
 /// 计划里唯一的文件系统步骤、步骤号与它声明的区间。
-fn fs_action(plan: &ConfirmedPlan) -> Result<(usize, FsAction, Region), (ExecError, bool)> {
+fn fs_action(plan: &ConfirmedPlan) -> Result<(usize, FsAction, Region), ExecError> {
     let index = super::single_step_index(plan, "filesystem/content action", |kind| {
         matches!(
             kind,
@@ -500,19 +804,13 @@ fn fs_action(plan: &ConfirmedPlan) -> Result<(usize, FsAction, Region), (ExecErr
         | StepKind::MovePartition { .. }
         | StepKind::RefreshKernelView { .. }
         | StepKind::RecoverRecords { .. } => {
-            return Err((
-                ExecError::InvalidPlan(
-                    "the filesystem action index does not point to a content step".to_owned(),
-                ),
-                false,
+            return Err(ExecError::InvalidPlan(
+                "the filesystem action index does not point to a content step".to_owned(),
             ));
         }
     };
     let region = step.regions.first().copied().ok_or_else(|| {
-        (
-            ExecError::InvalidPlan("the filesystem step declares no region".to_owned()),
-            false,
-        )
+        ExecError::InvalidPlan("the filesystem step declares no region".to_owned())
     })?;
     Ok((index, action, region))
 }
@@ -558,6 +856,7 @@ pub(super) fn resolve_device<P: TargetIo + MountControl + ?Sized>(
     base: u64,
     len: u64,
 ) -> Result<Device, ExecError> {
+    let mut attempt = ExecutionAttempt::for_test();
     resolve_device_with_probe(
         platform,
         DeviceResolution {
@@ -569,14 +868,22 @@ pub(super) fn resolve_device<P: TargetIo + MountControl + ?Sized>(
             len,
             disk_probe: None,
         },
+        &mut attempt,
+        &mut |_| Ok(()),
     )
 }
 
 /// `disk_probe` 是写前闸已经打开的整盘句柄。块设备 superfloppy 必须用它证明
 /// rdev 与整盘长度，不能再按 `/dev/sda0` 拼出一个不存在的分区节点。
+///
+/// `bind_loop` 已启动但失败或结局不明时，先按已发出副作用把 `attempt` 推进到写已发出
+/// 或写不确定，再经 `declare_intent` 尝试写入非不可逆占位意图记录（内容写工具尚未启动）；
+/// 记录写入失败时同时保留 loop 残留映射警告与记录错误。`Unstarted` 不推写发出也不建记录。
 pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
     platform: &P,
     resolution: DeviceResolution<'_>,
+    attempt: &mut ExecutionAttempt,
+    declare_intent: &mut dyn FnMut(&mut ExecutionAttempt) -> Result<(), ExecError>,
 ) -> Result<Device, ExecError> {
     let DeviceResolution {
         target,
@@ -640,9 +947,51 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
             })
         }
         TargetKind::File => {
-            let binding = platform
-                .bind_loop(target, base, len)
-                .map_err(ExecError::from)?;
+            let binding = match platform.bind_loop(target, base, len) {
+                Launched::Unstarted(error) => return Err(ExecError::from(error)),
+                Launched::Started(LoopBindOutcome::Bound(binding)) => binding,
+                Launched::Started(LoopBindOutcome::Failed(error)) => {
+                    attempt.note_write_issued();
+                    let loop_why = format!(
+                        "loop binding failed for {}: {error}; a loop mapping may have been \
+                         attempted — inspect and detach any leftover loop mapping \
+                         for this image before retrying",
+                        target.display()
+                    );
+                    return Err(match declare_intent(attempt) {
+                        Ok(()) => ExecError::Postcondition(loop_why),
+                        Err(record_error) => ExecError::WithContext {
+                            primary: Box::new(ExecError::Postcondition(loop_why)),
+                            context: format!(
+                                "additionally failed to record the recovery intent: {record_error}"
+                            ),
+                        },
+                    });
+                }
+                Launched::Started(LoopBindOutcome::Indeterminate(reason, detail)) => {
+                    let suffix = if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({detail})")
+                    };
+                    let loop_why = format!(
+                        "loop binding outcome is uncertain for {}: {reason}{suffix}; a loop \
+                         mapping may remain attached — inspect and detach any \
+                         leftover loop mapping for this image before retrying",
+                        target.display()
+                    );
+                    attempt.note_write_uncertain();
+                    return Err(match declare_intent(attempt) {
+                        Ok(()) => ExecError::WriteUncertain(loop_why),
+                        Err(record_error) => ExecError::WithContext {
+                            primary: Box::new(ExecError::WriteUncertain(loop_why)),
+                            context: format!(
+                                "additionally failed to record the recovery intent: {record_error}"
+                            ),
+                        },
+                    });
+                }
+            };
             platform
                 .verify_loop_binding(&binding, target, expected_target, base, len)
                 .map_err(ExecError::from)?;
@@ -789,6 +1138,8 @@ mod tests {
                 len: 4096,
                 disk_probe: Some(probe.as_ref()),
             },
+            &mut ExecutionAttempt::for_test(),
+            &mut |_| Ok(()),
         )
         .expect("0 号 superfloppy 应直接使用已验证整盘");
         assert_eq!(device.device(), Path::new("/dev/sda"));
@@ -828,6 +1179,8 @@ mod tests {
                     len,
                     disk_probe: Some(probe.as_ref()),
                 },
+                &mut ExecutionAttempt::for_test(),
+                &mut |_| Ok(()),
             );
             assert!(
                 result.is_err(),
@@ -874,5 +1227,994 @@ mod tests {
         ));
         // 有能力时放行。
         assert!(capability_refusal(TargetKind::BlockDevice, true).is_none());
+    }
+
+    fn confirmed_fs_step_plan(
+        kind: StepKind,
+        target: &[u8],
+        resumed: Option<&[u8]>,
+    ) -> ConfirmedPlan {
+        let total_bytes = target.len() as u64;
+        let region = Region::sized(0, total_bytes).expect("全目标区间");
+        let step = crate::app::decide::Step::new(kind, vec![region]);
+        let stamp_region = Region::sized(0, 512).expect("摘要区间");
+        let stamp =
+            diskedit_core::table::TableSnapshot::from_parts(vec![stamp_region], &[&target[..512]]);
+        let occupancy = crate::app::decide::OccupancySnapshot {
+            scope: crate::app::decide::OccupancyScope::Target,
+            occupancy: crate::platform::Occupancy::Idle,
+            partition: None,
+            extra_partitions: Vec::new(),
+        };
+        let context = crate::app::decide::WriteContext::new(
+            stamp,
+            occupancy,
+            crate::app::decide::GeometryExpectation::NotApplicable(512),
+        );
+        let mut plan = crate::app::decide::Plan::write(
+            vec![step],
+            IDENTITY.try_strong().expect("强身份"),
+            context,
+        )
+        .expect("FS 计划可构造");
+        if let Some(bytes) = resumed {
+            plan.mark_resumed_scene(bytes);
+        }
+        let current = diskedit_core::evidence::Observation::known(
+            IDENTITY,
+            diskedit_core::evidence::Source::new("test"),
+        );
+        crate::app::decide::confirm(plan, true, &current).expect("FS 计划可确认")
+    }
+
+    fn fs_test_tool(
+        outcome: crate::platform::ToolOutcome,
+        stdout: &str,
+    ) -> crate::platform::ToolRun {
+        crate::platform::ToolRun {
+            outcome,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
+    fn strip_terminal_commit(bytes: &[u8]) -> Vec<u8> {
+        let decoded = diskedit_core::record::decode(bytes).expect("记录可解码");
+        let mut frames = decoded.frames;
+        assert_eq!(
+            frames.last().map(|frame| frame.kind),
+            Some(diskedit_core::record::FrameKind::Committed)
+        );
+        frames.pop();
+        diskedit_core::record::encode(&decoded.body, &frames).expect("无终态记录可编码")
+    }
+
+    fn apply_swap_header_args(target: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>, args: &[String]) {
+        let mut bytes = target.lock().unwrap();
+        bytes[1036..1068].fill(0);
+        bytes[4096 - 10..4096].copy_from_slice(b"SWAPSPACE2");
+        if let Some(at) = args.iter().position(|arg| arg == "-U") {
+            let hex: String = args[at + 1].chars().filter(|c| *c != '-').collect();
+            for i in 0..16 {
+                bytes[1036 + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+        }
+        if let Some(at) = args.iter().position(|arg| arg == "-L") {
+            let label = args[at + 1].as_bytes();
+            bytes[1052..1052 + label.len()].copy_from_slice(label);
+        }
+    }
+
+    #[test]
+    fn swap_rebuild_binds_identity_in_atomic_evidence_across_a_wiped_header_rerun() {
+        let total = 1usize << 20;
+        let mut bytes = vec![0u8; total];
+        bytes[1036..1052].copy_from_slice(&[
+            0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0x4b, 0xab, 0x8d, 0xef, 0x01, 0x23, 0x45, 0x67,
+            0x89, 0xab,
+        ]);
+        bytes[1052..1055].copy_from_slice(b"SWP");
+        bytes[4096 - 10..4096].copy_from_slice(b"SWAPSPACE2");
+        let original_uuid = "deadbeef-cafe-4bab-8def-0123456789ab";
+        let step = StepKind::RebuildSwap {
+            partition: 0,
+            start_bytes: 0,
+            bytes: total as u64,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+        let mut platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+
+        // 首跑：mkswap 把盘头擦花后失败（退出码非零）。意图与身份证据已先原子落盘。
+        let arc1 = platform.target.clone().unwrap();
+        *platform.tool_effect.lock().unwrap() = Some(Box::new(move |_, _| {
+            arc1.lock().unwrap()[1036..1068].fill(0);
+        }));
+        platform
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(fs_test_tool(crate::platform::ToolOutcome::Failed(1), ""));
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::for_test();
+        execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+            .expect_err("mkswap 失败应报错并保留记录");
+
+        let (record_path, pending_bytes) = platform
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("首跑失败留下记录");
+        let decoded = diskedit_core::record::decode(&pending_bytes).expect("记录可解码");
+        assert_eq!(decoded.frames.len(), 2, "意图与 swap 身份证据同批两帧");
+        assert!(
+            decoded.frames[1]
+                .intent
+                .starts_with(swap::SWAP_IDENTITY_EVIDENCE_TAG)
+        );
+        let record_writes = platform
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    **event,
+                    "record-write" | "completion-record" | "commit-record"
+                )
+            })
+            .count();
+        assert_eq!(record_writes, 1, "首跑写前只做一次原子记录写入");
+        let first_calls = platform.calls();
+        assert_eq!(
+            first_calls.len(),
+            1,
+            "首跑只调了一次 mkswap：{first_calls:?}"
+        );
+        assert!(first_calls[0].1.contains(&original_uuid.to_owned()));
+        assert!(first_calls[0].1.contains(&"SWP".to_owned()));
+
+        // 两轮之间盘头已是全零（上一轮擦花后未写入身份）；重跑必须从证据帧取回原身份。
+        assert!(
+            platform.target.as_ref().unwrap().lock().unwrap()[1036..1068]
+                .iter()
+                .all(|b| *b == 0)
+        );
+        platform.calls.lock().unwrap().clear();
+        let arc2 = platform.target.clone().unwrap();
+        *platform.tool_effect.lock().unwrap() = Some(Box::new(move |_, args| {
+            apply_swap_header_args(&arc2, args);
+        }));
+        platform
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""));
+        let resumed = confirmed_fs_step_plan(step, &vec![0u8; total], Some(&pending_bytes));
+        let mut attempt2 = crate::app::execute::attempt::ExecutionAttempt::begin(&resumed);
+        execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt2)
+            .expect("盘头被擦坏后重跑仍按绑定身份恢复原 UUID/label 并收尾");
+
+        let second_calls = platform.calls();
+        assert_eq!(
+            second_calls.len(),
+            1,
+            "重跑只调一次 mkswap：{second_calls:?}"
+        );
+        assert!(
+            second_calls[0].1.contains(&original_uuid.to_owned()),
+            "重跑仍必须把原 UUID 传给 -U，不得退成随机 UUID：{:?}",
+            second_calls[0].1
+        );
+        assert!(second_calls[0].1.contains(&"SWP".to_owned()));
+        assert!(
+            platform.files.lock().unwrap().is_empty(),
+            "成功后记录已清理"
+        );
+        let _ = record_path;
+    }
+
+    fn ext4_uuid_line(hyphenated: &str) -> String {
+        format!("Filesystem UUID: {hyphenated}\n")
+    }
+
+    fn seed_record_files(platform: &FakePlatform, key: PathBuf, bytes: Vec<u8>) {
+        platform.files.lock().unwrap().insert(key, bytes);
+    }
+
+    #[test]
+    fn generate_uuid_binds_initial_baseline_and_is_idempotent_on_resume() {
+        let total = 1usize << 20;
+        let bytes = vec![0u8; total];
+        let content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext);
+        let step = StepKind::SetProperty {
+            partition: 0,
+            property: ContentProperty::Uuid,
+            value: PropertyValue::Generate,
+            content,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+        let mut platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+
+        // 首跑：读初始 UUID -> tune2fs 写新 UUID -> 回读新 UUID -> 目标同步失败留记录。
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line("11111111-1111-4111-8111-111111111111"),
+            ),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line("22222222-2222-4222-8222-222222222222"),
+            ),
+        ]);
+        platform
+            .fail_barrier_at
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::for_test();
+        execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+            .expect_err("目标同步失败留下未完成的 UUID 生成记录");
+        assert_eq!(platform.calls().len(), 3, "首跑执行了写与写后回读");
+
+        let (record_path, pending_bytes) = platform
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("未完成记录");
+
+        // 重跑 A：当前盘头已是上一轮生成的新 UUID（与证据帧首次基线不同）-> 只读核对一次后跳过写工具直接收尾。
+        platform.calls.lock().unwrap().clear();
+        platform
+            .fail_barrier_at
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        platform.replies.lock().unwrap().clear();
+        platform.replies.lock().unwrap().push_back(fs_test_tool(
+            crate::platform::ToolOutcome::Succeeded,
+            &ext4_uuid_line("22222222-2222-4222-8222-222222222222"),
+        ));
+        let resumed = confirmed_fs_step_plan(step.clone(), &bytes, Some(&pending_bytes));
+        let mut attempt2 = crate::app::execute::attempt::ExecutionAttempt::begin(&resumed);
+        execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt2)
+            .expect("已改变的 UUID 重跑应跳过写工具并收敛清理记录");
+        let calls2 = platform.calls();
+        assert_eq!(calls2.len(), 1, "重跑只做一次只读 UUID 核对：{calls2:?}");
+        assert!(calls2[0].1.contains(&"-l".to_owned()), "{calls2:?}");
+        assert!(
+            !calls2[0].1.iter().any(|arg| arg == "random"),
+            "重跑 A 不得下发随机 UUID 写参数：{calls2:?}"
+        );
+        assert!(platform.files.lock().unwrap().is_empty());
+
+        // 重跑 B：当前 UUID 仍等于首次基线（上一轮工具实际未生效）-> 以证据帧基线执行一次写并按基线验收。
+        let mut platform_b =
+            FakePlatform::with_target(bytes).with_occupancy(crate::platform::Occupancy::Idle);
+        platform_b.path_kind = TargetKind::File;
+        seed_record_files(&platform_b, record_path, pending_bytes.clone());
+        platform_b.replies.lock().unwrap().extend([
+            // skip_generated 只读核对：仍是首次基线 UUID
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line("11111111-1111-4111-8111-111111111111"),
+            ),
+            // 执行 tune2fs 随机写
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            // 写后回读：变成新 UUID
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line("33333333-3333-4333-8333-333333333333"),
+            ),
+        ]);
+        let mut attempt_b = crate::app::execute::attempt::ExecutionAttempt::begin(&resumed);
+        execute_plan(&platform_b, Path::new("memory"), &resumed, &mut attempt_b)
+            .expect("未改变的 UUID 重跑必须执行写并验收新值");
+        let calls_b = platform_b.calls();
+        assert_eq!(
+            calls_b.len(),
+            3,
+            "核对 + 写 + 写后回读共 3 次工具调用：{calls_b:?}"
+        );
+        assert!(
+            calls_b[1].1.iter().any(|arg| arg == "random"),
+            "{calls_b:?}"
+        );
+        assert!(platform_b.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_fs_record_verifies_read_only_and_commits_cleanup() {
+        let total = 1usize << 20;
+        let bytes = vec![0u8; total];
+        let content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext);
+        let target_uuid = "44444444-4444-4444-8444-444444444444";
+        let step = StepKind::SetProperty {
+            partition: 0,
+            property: ContentProperty::Uuid,
+            value: PropertyValue::Text(target_uuid.to_owned()),
+            content,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+        let mut platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(target_uuid),
+            ),
+        ]);
+        platform
+            .fail_next_remove
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::for_test();
+        execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+            .expect_err("注入 remove 失败使完成帧记录留在盘上");
+        let (record_path, committed) = platform
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("完成帧记录存在");
+        let without_terminal = strip_terminal_commit(&committed);
+        seed_record_files(&platform, record_path.clone(), without_terminal.clone());
+
+        // 正例：当前 UUID 已达计划值 -> 只读回读后提交清理，不调用写工具。
+        platform.calls.lock().unwrap().clear();
+        platform.replies.lock().unwrap().push_back(fs_test_tool(
+            crate::platform::ToolOutcome::Succeeded,
+            &ext4_uuid_line(target_uuid),
+        ));
+        let resumed = confirmed_fs_step_plan(step.clone(), &bytes, Some(&without_terminal));
+        let mut attempt2 = crate::app::execute::attempt::ExecutionAttempt::begin(&resumed);
+        let result = execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt2);
+        assert!(
+            result.is_ok(),
+            "完成帧记录满足目标时应只读核对并提交清理：{result:?}"
+        );
+        assert!(platform.files.lock().unwrap().is_empty());
+        let calls = platform.calls();
+        assert_eq!(calls.len(), 1, "只应执行一次只读 UUID 回读：{calls:?}");
+        assert!(calls[0].1.contains(&"-l".to_owned()));
+
+        // 反例：目标 UUID 与计划不符 -> 只读核对失败保留记录，绝不重跑写工具。
+        seed_record_files(&platform, record_path, without_terminal);
+        platform.calls.lock().unwrap().clear();
+        platform.replies.lock().unwrap().push_back(fs_test_tool(
+            crate::platform::ToolOutcome::Succeeded,
+            &ext4_uuid_line("99999999-9999-4999-8999-999999999999"),
+        ));
+        let mut attempt3 = crate::app::execute::attempt::ExecutionAttempt::begin(&resumed);
+        let negative = execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt3);
+        assert!(negative.is_err(), "目标不满足时不得按完成帧收尾成功");
+        assert!(
+            !platform.files.lock().unwrap().is_empty(),
+            "反例必须保留记录待恢复"
+        );
+        let neg_calls = platform.calls();
+        assert_eq!(neg_calls.len(), 1, "反例只读一次也不写工具：{neg_calls:?}");
+        assert!(neg_calls[0].1.contains(&"-l".to_owned()));
+    }
+
+    fn run_loop_bind_outcome_with_failing_record_write(
+        outcome: crate::platform::LoopBindOutcome,
+    ) -> crate::app::execute::Outcome {
+        let total = 8192u64;
+        let platform = FakePlatform::with_target(vec![0u8; total as usize])
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(crate::platform::Launched::Started(outcome));
+        platform
+            .fail_next_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut attempt = ExecutionAttempt::for_test();
+        let mut session = RecordSession::prepare(&platform, fingerprint(), total, &mut attempt)
+            .expect("准备会话");
+        let mut declare = |attempt: &mut ExecutionAttempt| {
+            session.declare_intent_placeholder(attempt, [0x33; 32], b"filesystem")
+        };
+        let error = resolve_device_with_probe(
+            &platform,
+            DeviceResolution {
+                target: Path::new("disk.img"),
+                expected_target: fingerprint(),
+                expected_disk_rdev: None,
+                partition: 1,
+                base: 512,
+                len: 4096,
+                disk_probe: None,
+            },
+            &mut attempt,
+            &mut declare,
+        )
+        .err()
+        .expect("loop 失败必须返回错误");
+        drop(declare);
+        drop(session);
+        attempt.fail(error)
+    }
+
+    #[test]
+    fn loop_bind_failed_keeps_loop_context_and_needs_recovery_when_record_write_fails() {
+        let outcome = run_loop_bind_outcome_with_failing_record_write(
+            crate::platform::LoopBindOutcome::Failed(
+                crate::platform::PlatformError::not_applicable("losetup exited with code 1"),
+            ),
+        );
+        assert_eq!(
+            outcome.state(),
+            crate::app::execute::ExecutionState::NeedsRecovery,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            crate::app::report::exit::exit_of(&outcome),
+            5,
+            "{outcome:?}"
+        );
+        let reason = outcome.reason().expect("原因");
+        assert!(reason.contains("leftover loop mapping"), "{reason}");
+        assert!(reason.contains("injected record write failure"), "{reason}");
+    }
+
+    #[test]
+    fn loop_bind_indeterminate_keeps_loop_context_and_needs_recovery_when_record_write_fails() {
+        let outcome = run_loop_bind_outcome_with_failing_record_write(
+            crate::platform::LoopBindOutcome::Indeterminate(
+                crate::platform::IndeterminateReason::TimedOut,
+                "timed out".to_owned(),
+            ),
+        );
+        assert_eq!(
+            outcome.state(),
+            crate::app::execute::ExecutionState::NeedsRecovery,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            crate::app::report::exit::exit_of(&outcome),
+            5,
+            "{outcome:?}"
+        );
+        let reason = outcome.reason().expect("原因");
+        assert!(reason.contains("leftover loop mapping"), "{reason}");
+        assert!(reason.contains("injected record write failure"), "{reason}");
+    }
+
+    #[test]
+    fn sixteen_hex_ntfs_serial_is_accepted_as_generate_baseline() {
+        assert_eq!(
+            decode_initial_uuid(b"a1b2c3d4e5f60718").expect("16 位十六进制序列号可解码"),
+            "a1b2c3d4e5f60718"
+        );
+        assert!(decode_initial_uuid(b"a1b2c3d4e5f6071").is_err());
+        assert!(decode_initial_uuid(b"a1b2c3d4e5f6071g").is_err());
+        assert!(decode_initial_uuid(b"a1b2c3d4e5f6071800").is_err());
+    }
+
+    fn ntfs_serial_line(serial: &str) -> String {
+        format!("Serial number : {serial}\n")
+    }
+
+    #[test]
+    fn ntfs_generate_resume_uses_16_hex_baseline_to_skip_write_and_clean_record() {
+        let total = 1usize << 20;
+        let bytes = vec![0u8; total];
+        let content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ntfs);
+        let step = StepKind::SetProperty {
+            partition: 0,
+            property: ContentProperty::Uuid,
+            value: PropertyValue::Generate,
+            content,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+        let mut platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ntfs_serial_line("a1b2c3d4e5f60718"),
+            ),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ntfs_serial_line("b2c3d4e5f6071829"),
+            ),
+        ]);
+        platform
+            .fail_barrier_at
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut attempt = ExecutionAttempt::for_test();
+        execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+            .expect_err("完成帧前的目标屏障失败必须保留记录");
+
+        let (_, pending_bytes) = platform
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("留下未完成记录");
+        assert!(
+            diskedit_core::record::decode(&pending_bytes)
+                .expect("记录可解码")
+                .frames
+                .iter()
+                .any(|f| f.intent.starts_with(GENERATED_UUID_BEFORE_TAG)),
+            "首跑已把 16 位序列号基线写入证据帧"
+        );
+
+        platform.calls.lock().unwrap().clear();
+        platform
+            .fail_barrier_at
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        platform.replies.lock().unwrap().clear();
+        platform.replies.lock().unwrap().push_back(fs_test_tool(
+            crate::platform::ToolOutcome::Succeeded,
+            &ntfs_serial_line("b2c3d4e5f6071829"),
+        ));
+        let resumed = confirmed_fs_step_plan(step, &bytes, Some(&pending_bytes));
+        let mut attempt2 = ExecutionAttempt::begin(&resumed);
+        execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt2)
+            .expect("当前序列号已不同于记录基线时应跳过写工具并提交清理");
+        assert!(platform.files.lock().unwrap().is_empty(), "记录应被清理");
+        let calls = platform.calls();
+        assert_eq!(calls.len(), 1, "只应做一次只读序列号核对：{calls:?}");
+        assert!(
+            !calls[0].1.iter().any(|arg| arg.contains("new-serial")),
+            "重跑不得再下发 --new-serial：{calls:?}"
+        );
+    }
+
+    #[test]
+    fn completed_generate_without_baseline_evidence_only_reads_and_cleans_up() {
+        let total = 1usize << 20;
+        let bytes = vec![0u8; total];
+        let content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext);
+        let initial_uuid = "11111111-1111-4111-8111-111111111111";
+        let generated_uuid = "55555555-5555-4555-8555-555555555555";
+        let step = StepKind::SetProperty {
+            partition: 0,
+            property: ContentProperty::Uuid,
+            value: PropertyValue::Generate,
+            content,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+        let mut platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(initial_uuid),
+            ),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(generated_uuid),
+            ),
+        ]);
+        platform
+            .fail_next_remove
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut attempt = ExecutionAttempt::for_test();
+        execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+            .expect_err("注入 remove 失败使完成帧记录留在盘上");
+        let (record_path, committed) = platform
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("完成帧记录存在");
+        let with_baseline = strip_terminal_commit(&committed);
+        let mut stripped = diskedit_core::record::decode(&with_baseline).expect("记录可解码");
+        stripped
+            .frames
+            .retain(|frame| !frame.intent.starts_with(GENERATED_UUID_BEFORE_TAG));
+        for (seq, frame) in stripped.frames.iter_mut().enumerate() {
+            frame.seq = u32::try_from(seq).expect("帧序号");
+        }
+        let without_baseline = diskedit_core::record::encode(&stripped.body, &stripped.frames)
+            .expect("重编码无证据记录");
+
+        let mut no_baseline_platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        no_baseline_platform.path_kind = TargetKind::File;
+        no_baseline_platform
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_path.clone(), without_baseline.clone());
+        no_baseline_platform.replies.lock().unwrap().extend([
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(generated_uuid),
+            ),
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(generated_uuid),
+            ),
+        ]);
+        let no_baseline_plan =
+            confirmed_fs_step_plan(step.clone(), &bytes, Some(&without_baseline));
+        let mut no_baseline_attempt = ExecutionAttempt::begin(&no_baseline_plan);
+        execute_plan(
+            &no_baseline_platform,
+            Path::new("memory"),
+            &no_baseline_plan,
+            &mut no_baseline_attempt,
+        )
+        .expect("无基线证据的已完成记录只读核对可读有效后应提交清理");
+        assert!(no_baseline_platform.files.lock().unwrap().is_empty());
+        let calls = no_baseline_platform.calls();
+        assert!(!calls.is_empty(), "必须实际做只读 UUID 核对");
+        for (_, args) in &calls {
+            assert!(args.contains(&"-l".to_owned()), "只允许只读调用：{calls:?}");
+            assert!(
+                !args.iter().any(|a| a == "random"),
+                "不得下发写 UUID：{calls:?}"
+            );
+        }
+
+        let mut with_evidence_platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        with_evidence_platform.path_kind = TargetKind::File;
+        with_evidence_platform
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_path, with_baseline.clone());
+        with_evidence_platform.replies.lock().unwrap().extend([
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(initial_uuid),
+            ),
+            fs_test_tool(
+                crate::platform::ToolOutcome::Succeeded,
+                &ext4_uuid_line(initial_uuid),
+            ),
+        ]);
+        let evidence_plan = confirmed_fs_step_plan(step, &bytes, Some(&with_baseline));
+        let mut evidence_attempt = ExecutionAttempt::begin(&evidence_plan);
+        let negative = execute_plan(
+            &with_evidence_platform,
+            Path::new("memory"),
+            &evidence_plan,
+            &mut evidence_attempt,
+        );
+        assert!(
+            negative.is_err(),
+            "有证据记录当前 UUID 仍等于基线时必须失败"
+        );
+        assert!(!with_evidence_platform.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_offline_xfs_grow_without_mount_verifies_via_temporary_mount_and_cleans_up() {
+        let total = 1usize << 20;
+        let bytes = vec![0u8; total];
+        let probe_stdout = "data = bsize=4096 blocks=256\n";
+        let step = StepKind::GrowFilesystem {
+            partition: 0,
+            filesystem: diskedit_core::fs::FsKind::Xfs,
+            bytes: total as u64,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+        let mut platform = FakePlatform::with_target(bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+        platform.temp = Some(PathBuf::from("target/fixtures/xfs-completed-grow"));
+        platform.device_mount_point = None;
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, probe_stdout),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+        ]);
+        platform
+            .fail_next_remove
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut attempt = ExecutionAttempt::for_test();
+        execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+            .expect_err("首跑临时挂载扩容成功但记录删除失败留下完成帧记录");
+        let (record_path, committed) = platform
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("完成帧记录存在");
+        let pending = strip_terminal_commit(&committed);
+        platform
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_path, pending.clone());
+
+        platform.calls.lock().unwrap().clear();
+        platform.removed.lock().unwrap().clear();
+        platform.replies.lock().unwrap().clear();
+        assert_eq!(platform.device_mount_point, None);
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, probe_stdout),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+        ]);
+        let resumed = confirmed_fs_step_plan(step, &bytes, Some(&pending));
+        let mut attempt2 = ExecutionAttempt::begin(&resumed);
+        execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt2)
+            .expect("未挂载离线 XFS 完成帧记录应经临时挂载只读探尺寸后提交清理");
+        assert!(platform.files.lock().unwrap().is_empty(), "记录已清理");
+        let calls = platform.calls();
+        assert_eq!(calls.len(), 3, "只应有 mount、只读探针、umount：{calls:?}");
+        assert_eq!(
+            calls[0].0.kind(),
+            diskedit_core::fs::ProgramKind::Mount,
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls[1].0.kind(),
+            diskedit_core::fs::ProgramKind::XfsGrowfs,
+            "{calls:?}"
+        );
+        assert!(calls[1].1.contains(&"-n".to_owned()), "{calls:?}");
+        assert_eq!(
+            calls[2].0.kind(),
+            diskedit_core::fs::ProgramKind::Umount,
+            "{calls:?}"
+        );
+        assert!(
+            !platform.removed.lock().unwrap().is_empty(),
+            "临时挂载目录已卸载并清理"
+        );
+    }
+
+    #[test]
+    fn swap_resume_does_not_skip_when_magic_is_missing_despite_matching_uuid_label() {
+        let total = 1usize << 20;
+        let mut first_bytes = vec![0u8; total];
+        first_bytes[1036..1052].copy_from_slice(&[0x11; 16]);
+        first_bytes[1052..1055].copy_from_slice(b"SWP");
+        first_bytes[4096 - 10..4096].copy_from_slice(b"SWAPSPACE2");
+        let step = StepKind::RebuildSwap {
+            partition: 0,
+            start_bytes: 0,
+            bytes: total as u64,
+        };
+        let plan = confirmed_fs_step_plan(step.clone(), &first_bytes, None);
+        let mut first = FakePlatform::with_target(first_bytes.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        first.path_kind = TargetKind::File;
+        first
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(fs_test_tool(crate::platform::ToolOutcome::Failed(1), ""));
+        let mut first_attempt = ExecutionAttempt::for_test();
+        execute_plan(&first, Path::new("memory"), &plan, &mut first_attempt)
+            .expect_err("首跑 mkswap 失败留下带身份证据的记录");
+        let (record_path, pending_bytes) = first
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("首跑记录存在");
+
+        let mut damaged_bytes = first_bytes.clone();
+        damaged_bytes[4096 - 10..4096].fill(0);
+        let mut platform = FakePlatform::with_target(damaged_bytes)
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        platform.path_kind = TargetKind::File;
+        platform
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_path, pending_bytes.clone());
+        platform
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""));
+        let target = platform.target.clone().expect("目标字节");
+        *platform.tool_effect.lock().unwrap() = Some(Box::new(move |_, args| {
+            apply_swap_header_args(&target, args);
+        }));
+        let current_bytes = platform.target_bytes();
+        let resumed = confirmed_fs_step_plan(step, &current_bytes, Some(&pending_bytes));
+        let mut attempt = ExecutionAttempt::begin(&resumed);
+        execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt)
+            .expect("UUID/label 残留但魔数缺失时必须按绑定身份重跑 mkswap 并收尾");
+
+        let mkswap_calls: Vec<_> = platform
+            .calls()
+            .into_iter()
+            .filter(|(program, _)| *program == diskedit_core::fs::SWAP_REBUILD_STEP.program)
+            .collect();
+        assert_eq!(
+            mkswap_calls.len(),
+            1,
+            "魔数缺失不得跳过 mkswap：{mkswap_calls:?}"
+        );
+        assert_eq!(
+            &platform.target_bytes()[4096 - 10..4096],
+            b"SWAPSPACE2",
+            "重跑后魔数已恢复"
+        );
+        assert!(
+            platform.files.lock().unwrap().is_empty(),
+            "完成后记录已清理"
+        );
+    }
+
+    #[test]
+    fn completed_generate_without_baseline_evidence_rejects_malformed_readback() {
+        fn build_record(
+            content: ContentKind,
+            initial_stdout: &str,
+            generated_stdout: &str,
+        ) -> (StepKind, PathBuf, Vec<u8>) {
+            let total = 1usize << 20;
+            let bytes = vec![0u8; total];
+            let step = StepKind::SetProperty {
+                partition: 0,
+                property: ContentProperty::Uuid,
+                value: PropertyValue::Generate,
+                content,
+            };
+            let plan = confirmed_fs_step_plan(step.clone(), &bytes, None);
+            let mut platform = FakePlatform::with_target(bytes.clone())
+                .with_occupancy(crate::platform::Occupancy::Idle);
+            platform.path_kind = TargetKind::File;
+            platform.replies.lock().unwrap().extend([
+                fs_test_tool(crate::platform::ToolOutcome::Succeeded, initial_stdout),
+                fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+                fs_test_tool(crate::platform::ToolOutcome::Succeeded, generated_stdout),
+            ]);
+            platform
+                .fail_next_remove
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut attempt = ExecutionAttempt::for_test();
+            execute_plan(&platform, Path::new("memory"), &plan, &mut attempt)
+                .expect_err("注入 remove 失败使完成帧记录留在盘上");
+            let (record_key, committed) = platform
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .next()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .expect("完成帧记录存在");
+            let stripped = strip_terminal_commit(&committed);
+            let mut decoded = diskedit_core::record::decode(&stripped).expect("记录可解码");
+            decoded
+                .frames
+                .retain(|frame| !frame.intent.starts_with(GENERATED_UUID_BEFORE_TAG));
+            for (seq, frame) in decoded.frames.iter_mut().enumerate() {
+                frame.seq = u32::try_from(seq).expect("帧序号");
+            }
+            let record = diskedit_core::record::encode(&decoded.body, &decoded.frames)
+                .expect("重编码无证据记录");
+            (step, record_key, record)
+        }
+
+        let ext_content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext);
+        let ntfs_content = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ntfs);
+        let ext_initial = ext4_uuid_line("11111111-1111-4111-8111-111111111111");
+        let ext_generated = ext4_uuid_line("22222222-2222-4222-8222-222222222222");
+        let ntfs_initial = ntfs_serial_line("a1b2c3d4e5f60718");
+        let ntfs_generated = ntfs_serial_line("b2c3d4e5f6071829");
+
+        let mut accepted_malformed = Vec::new();
+        for (label, content, init, generated, probe, should_succeed) in [
+            (
+                "ext non-hex text",
+                ext_content,
+                ext_initial.as_str(),
+                ext_generated.as_str(),
+                ext4_uuid_line("not-a-valid-uuid"),
+                false,
+            ),
+            (
+                "ext too short digits",
+                ext_content,
+                ext_initial.as_str(),
+                ext_generated.as_str(),
+                ext4_uuid_line("123"),
+                false,
+            ),
+            (
+                "ntfs non-hex serial",
+                ntfs_content,
+                ntfs_initial.as_str(),
+                ntfs_generated.as_str(),
+                ntfs_serial_line("zz"),
+                false,
+            ),
+            (
+                "ext valid hyphenated uuid",
+                ext_content,
+                ext_initial.as_str(),
+                ext_generated.as_str(),
+                ext4_uuid_line("11111111-2222-4333-8444-555555555555"),
+                true,
+            ),
+            (
+                "ntfs valid 16 hex serial",
+                ntfs_content,
+                ntfs_initial.as_str(),
+                ntfs_generated.as_str(),
+                ntfs_serial_line("a1b2c3d4e5f60718"),
+                true,
+            ),
+        ] {
+            let (step, record_key, record) = build_record(content, init, generated);
+            let mut platform = FakePlatform::with_target(vec![0u8; 1usize << 20])
+                .with_occupancy(crate::platform::Occupancy::Idle);
+            platform.path_kind = TargetKind::File;
+            platform
+                .files
+                .lock()
+                .unwrap()
+                .insert(record_key, record.clone());
+            // 无证据记录续跑：写前只读一次当前值、完成核对再只读一次。
+            for _ in 0..2 {
+                platform.replies.lock().unwrap().push_back(fs_test_tool(
+                    crate::platform::ToolOutcome::Succeeded,
+                    &probe,
+                ));
+            }
+            let resumed = confirmed_fs_step_plan(step, &[0u8; 1usize << 20], Some(&record));
+            let mut attempt = ExecutionAttempt::begin(&resumed);
+            let result = execute_plan(&platform, Path::new("memory"), &resumed, &mut attempt);
+            if should_succeed {
+                assert!(result.is_ok(), "{label}: 合法回读应核对通过：{result:?}");
+                assert!(
+                    platform.files.lock().unwrap().is_empty(),
+                    "{label}: 记录应已清理"
+                );
+                let outcome = attempt.completed(None);
+                assert_eq!(crate::app::report::exit::exit_of(&outcome), 0, "{label}");
+            } else if let Ok(()) = result {
+                accepted_malformed.push(label);
+            } else {
+                let error = result.expect_err("已在上一分支排除 Ok");
+                assert!(
+                    !platform.files.lock().unwrap().is_empty(),
+                    "{label}: 核对失败必须保留记录，不得删除"
+                );
+                let outcome = attempt.fail(error);
+                assert_ne!(
+                    outcome.state(),
+                    crate::app::execute::ExecutionState::Committed,
+                    "{label}: 畸形回读不得进入 Committed"
+                );
+                assert_ne!(
+                    crate::app::report::exit::exit_of(&outcome),
+                    0,
+                    "{label}: 畸形回读退出码不得为 0"
+                );
+            }
+        }
+        assert!(
+            accepted_malformed.is_empty(),
+            "畸形 UUID/序列号回读被错误放行（exit 0 提交删记录）的用例：{accepted_malformed:?}"
+        )
     }
 }

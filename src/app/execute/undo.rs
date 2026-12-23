@@ -13,8 +13,9 @@ use diskedit_core::fingerprint::Fingerprint;
 use diskedit_core::record::{CleanupPermit, Disposition, Frame, RecoveryExpectation, recover};
 use diskedit_core::region::Region;
 
+use super::attempt::{ExecutionAttempt, RecoveryCompletion};
 use super::transaction::LOCK_FILE;
-use super::{ExecError, Outcome, RecoveryResult, failure};
+use super::{ExecError, Outcome, SettledRecovery};
 use crate::app::decide::ConfirmedPlan;
 use crate::app::observe::RecoverMode;
 use crate::app::observe::records::{RECORD_FILE, hex16};
@@ -22,28 +23,11 @@ use crate::platform::{Platform, TargetHandle, TargetIo};
 
 /// 执行一份已确认的回滚计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    match execute(platform, target, plan) {
-        Ok(outcome) => outcome,
-        Err((error, wrote)) => recovery_failure(error, wrote),
-    }
-}
-
-/// 恢复执行失败的结果归档：锁内记录被替换且尚未动作时报告 Changed，其余按
-/// 既有失败类别；已触及盘面或登记过风险的失败归为 NeedsRecovery。
-pub(super) fn recovery_failure(error: ExecError, wrote: bool) -> Outcome {
-    if !wrote
-        && matches!(
-            error,
-            ExecError::RecordChanged(_) | ExecError::RecordConcurrent(_)
-        )
-    {
-        return Outcome::recovery_changed(error.to_string());
-    }
-    let outcome = failure(error, wrote);
-    if outcome.state() == super::ExecutionState::NeedsRecovery {
-        outcome.with_recovery(RecoveryResult::NeedsRecovery)
-    } else {
-        outcome
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute(platform, target, plan, &mut attempt) {
+        Ok(RecoveryCompletion::Settled(settled)) => attempt.settled_recovery(settled),
+        Ok(RecoveryCompletion::Absent(reason)) => attempt.recovery_absent(reason),
+        Err(error) => attempt.fail_recovery(error),
     }
 }
 
@@ -51,7 +35,8 @@ fn execute(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
-) -> Result<Outcome, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<RecoveryCompletion, ExecError> {
     let recovery_index = super::single_step_index(plan, "record recovery", |kind| {
         kind.recovery_mode().is_some()
     })?;
@@ -62,26 +47,33 @@ fn execute(
     match mode {
         RecoverMode::Undo | RecoverMode::ReplayTableOnly => {}
         RecoverMode::Release { .. } => {
-            return Err((
-                ExecError::InvalidPlan("the plan asks for a release, not a rollback".to_owned()),
-                false,
+            return Err(ExecError::InvalidPlan(
+                "the plan asks for a release, not a rollback".to_owned(),
             ));
         }
     }
     let site = prepare(platform, target, plan)?;
     let Some(bytes) = site.bytes else {
         // 判定时确认的记录在取锁前消失：没有执行任何回滚或清理，报告未执行。
-        return Ok(Outcome::recovery_absent(format!(
+        return Ok(RecoveryCompletion::Absent(format!(
             "not executed: no recovery record at {} under the lock",
             site.file.display()
         )));
     };
     let identity = plan.identity();
-    // 锁内记录已确认仍待处理；只读打开失败发生在接手之后，继承待处理风险。
-    let handle = platform
-        .open_target_read_only(target)
-        .map_err(|error| (ExecError::from(error), true))?;
-    super::preflight::verify_identity(plan, handle.as_ref()).map_err(|error| (error, true))?;
+    // 只读打开失败发生在接手记录之后，继承待处理风险；记录内容尚未判定前，
+    // 这里的失败按盘上记录可能来自上一次执行保守归档。
+    let handle = match platform.open_target_read_only(target) {
+        Ok(handle) => handle,
+        Err(error) => {
+            attempt.note_record_persisted();
+            return Err(ExecError::from(error));
+        }
+    };
+    if let Err(error) = super::preflight::verify_identity(plan, handle.as_ref()) {
+        attempt.note_record_persisted();
+        return Err(error);
+    }
     let total_bytes = handle.len();
     rollback(
         platform,
@@ -94,6 +86,7 @@ fn execute(
             total_bytes,
         },
         mode,
+        attempt,
     )
 }
 
@@ -124,51 +117,43 @@ pub(super) fn prepare(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
-) -> Result<Site, (ExecError, bool)> {
+) -> Result<Site, ExecError> {
     let identity = plan.identity();
     let binding = plan.record_binding().ok_or_else(|| {
-        (
-            ExecError::InvalidPlan(
-                "a recovery plan must bind the confirmed record before execution".to_owned(),
-            ),
-            false,
+        ExecError::InvalidPlan(
+            "a recovery plan must bind the confirmed record before execution".to_owned(),
         )
     })?;
-    let target_lock = super::acquire_target_lock(platform, target)
-        .map_err(|error| (ExecError::from(error), false))?;
-    let root = platform.state_root().ok_or_else(|| {
-        (
-            ExecError::Record("the host has no state directory".to_owned()),
-            false,
-        )
-    })?;
+    let target_lock = super::acquire_target_lock(platform, target).map_err(ExecError::from)?;
+    let root = platform
+        .state_root()
+        .ok_or_else(|| ExecError::Record("the host has no state directory".to_owned()))?;
     // 记录目录按目标身份派生；锁与记录同目录。
     let directory: PathBuf = root.join("images").join(hex16(identity));
     platform
         .create_directory_all(&directory)
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(ExecError::from)?;
     let lock = platform
         .lock_state(&directory.join(LOCK_FILE))
-        .map_err(|error| (ExecError::from(error), false))?;
+        .map_err(ExecError::from)?;
     // 持锁后重探身份，计划指向的对象必须仍是当前对象；实际回写前还会在
     // `Restore`/`Resume` 分支要求可自证的强身份。
     match super::identity_still_matches(platform, target, identity) {
         Ok(true) => {}
         Ok(false) => {
-            return Err((
-                ExecError::IdentityChanged("target identity changed after planning".to_owned()),
-                false,
+            return Err(ExecError::IdentityChanged(
+                "target identity changed after planning".to_owned(),
             ));
         }
-        Err(error) => return Err((error, false)),
+        Err(error) => return Err(error),
     }
     let file = directory.join(RECORD_FILE);
-    let bytes = crate::app::observe::records::read_bytes(platform, &file)
-        .map_err(|error| (ExecError::from(error), false))?;
+    let bytes =
+        crate::app::observe::records::read_bytes(platform, &file).map_err(ExecError::from)?;
     if let Some(current) = bytes.as_deref()
         && let Some(why) = binding.mismatch(identity, current)
     {
-        return Err((ExecError::RecordChanged(why), false));
+        return Err(ExecError::RecordChanged(why));
     }
     Ok(Site {
         directory,
@@ -185,7 +170,8 @@ fn rollback(
     plan: &ConfirmedPlan,
     recorded: Recorded<'_>,
     mode: RecoverMode,
-) -> Result<Outcome, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<RecoveryCompletion, ExecError> {
     let Recorded {
         file,
         bytes,
@@ -194,45 +180,39 @@ fn rollback(
     } = recorded;
     match recover(&bytes, RecoveryExpectation::new(identity, total_bytes)) {
         // 文件存在而字节为空：不是"没有记录"，其布局与目标身份都读不出来。
-        Disposition::Absent => Err((
-            ExecError::Record(format!(
-                "the record at {} is empty — its layout and target cannot be read",
-                file.display()
-            )),
-            false,
-        )),
+        Disposition::Absent => Err(ExecError::Record(format!(
+            "the record at {} is empty — its layout and target cannot be read",
+            file.display()
+        ))),
         // `permit` 只在记录末帧已是已提交终态时由恢复器签发：事务已写完，只差
         // 清理记录文件；这里凭它跳过回写。
         Disposition::Discard { permit, .. } => {
-            discard(platform, file, &bytes, permit).map_err(|error| (error, true))?;
-            Ok(Outcome::already_committed())
+            attempt.note_record_persisted();
+            discard(platform, file, &bytes, permit)?;
+            Ok(RecoveryCompletion::Settled(
+                SettledRecovery::AlreadyCommitted,
+            ))
         }
-        Disposition::Foreign { magic } => Err((
-            ExecError::Record(format!(
-                "record was not written by this implementation: {:?}",
-                String::from_utf8_lossy(&magic)
-            )),
-            false,
-        )),
-        Disposition::Manual { why } => Err((ExecError::Record(why.to_string()), false)),
+        Disposition::Foreign { magic } => Err(ExecError::Record(format!(
+            "record was not written by this implementation: {:?}",
+            String::from_utf8_lossy(&magic)
+        ))),
+        Disposition::Manual { why } => Err(ExecError::Record(why.to_string())),
         Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
             // 走到这里的记录是本计划确认并接手的目标待处理记录：目标可能已被上次
             // 运行改动，后续任何失败都继承这份风险，不能报"未写"。
-            let inherited_risk = true;
+            attempt.note_record_persisted();
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
             if mode == RecoverMode::Undo && frames.iter().any(|frame| frame.irreversible) {
-                return Err((
-                    ExecError::Record(
-                        "the record contains an irreversible step; build/format or data writes \
-                         cannot be rolled back — use `release` to abandon it explicitly"
-                            .to_owned(),
-                    ),
-                    inherited_risk,
+                return Err(ExecError::Record(
+                    "the record contains an irreversible step; build/format or data writes \
+                     cannot be rolled back — use `release` to abandon it explicitly"
+                        .to_owned(),
                 ));
             }
-            let items = preimages(&frames).map_err(|error| (error, inherited_risk))?;
+            let items = preimages(&frames)?;
             // 数据步已经不可逆地搬过，记录里却没有表区写后字节：向前无处完成，退回
             // 旧表又会让唯一的完整副本失去指向。这条记录只能重跑同一命令补齐，或
             // 显式放弃。
@@ -240,39 +220,30 @@ fn rollback(
                 && items.is_empty()
                 && frames.iter().any(|frame| frame.irreversible)
             {
-                return Err((
-                    ExecError::Record(
-                        "the move copied data but the record holds no table write to \
-                         complete; rerun the same command to finish it, or use `release` \
-                         to abandon the record"
-                            .to_owned(),
-                    ),
-                    inherited_risk,
+                return Err(ExecError::Record(
+                    "the move copied data but the record holds no table write to \
+                     complete; rerun the same command to finish it, or use `release` \
+                     to abandon the record"
+                        .to_owned(),
                 ));
             }
             // 恢复器只把末帧已提交的记录判成 `Discard`；走到这里的空原像记录
             // 无法证明目标未被写，不能静默清掉。
             if items.is_empty() {
-                return Err((
-                    ExecError::Record(
-                        "the record holds no restorable preimage; keep it for inspection and \
-                         use `release` only after confirming the target's state"
-                            .to_owned(),
-                    ),
-                    inherited_risk,
+                return Err(ExecError::Record(
+                    "the record holds no restorable preimage; keep it for inspection and \
+                     use `release` only after confirming the target's state"
+                        .to_owned(),
                 ));
             }
             let payload = match mode {
                 RecoverMode::Undo => Payload::Original,
                 RecoverMode::ReplayTableOnly => {
                     if items.iter().any(|item| item.after.is_empty()) {
-                        return Err((
-                            ExecError::Record(
-                                "the record holds a table preimage without the bytes this tool \
-                                 wrote there; the table write cannot be completed"
-                                    .to_owned(),
-                            ),
-                            inherited_risk,
+                        return Err(ExecError::Record(
+                            "the record holds a table preimage without the bytes this tool \
+                             wrote there; the table write cannot be completed"
+                                .to_owned(),
                         ));
                     }
                     Payload::After
@@ -283,25 +254,15 @@ fn rollback(
             };
             // 只读判定阶段的打开与读取失败发生在确认记录仍待处理之后，不能报未写；
             // 任何拒绝都保留记录并继承待处理记录的风险。
-            admit_restore(platform, target, &items, payload)
-                .map_err(|error| (error, inherited_risk))?;
-            let (wrote, durable) = restore(
-                platform,
-                target,
-                plan,
-                identity,
-                &items,
-                payload,
-                inherited_risk,
-            )?;
-            clear_after_restore(platform, file, &bytes, &durable)
-                .map_err(|error| (error, wrote || inherited_risk))?;
+            admit_restore(platform, target, &items, payload)?;
+            let durable = restore(platform, target, plan, identity, &items, payload, attempt)?;
+            clear_after_restore(platform, file, &bytes, &durable)?;
 
-            Ok(match mode {
-                RecoverMode::Undo => Outcome::rolled_back(),
-                RecoverMode::ReplayTableOnly => Outcome::replayed(),
+            Ok(RecoveryCompletion::Settled(match mode {
+                RecoverMode::Undo => SettledRecovery::RolledBack,
+                RecoverMode::ReplayTableOnly => SettledRecovery::Replayed,
                 RecoverMode::Release { .. } => unreachable!("已在上面排除"),
-            })
+            }))
         }
     }
 }
@@ -590,22 +551,17 @@ fn restore(
     bound: Fingerprint,
     preimages: &[Preimage],
     payload: Payload,
-    inherited_risk: bool,
-) -> Result<(bool, super::TargetDurable), (ExecError, bool)> {
-    let mut handle = platform
-        .open_target(target)
-        .map_err(|error| (ExecError::from(error), inherited_risk))?;
-    super::preflight::verify_identity(plan, handle.as_ref())
-        .map_err(|error| (error, inherited_risk))?;
-    let pass = super::preflight::recovery_gate(platform, target, plan, handle.as_ref())
-        .map_err(|error| (error, inherited_risk))?;
+    attempt: &mut ExecutionAttempt,
+) -> Result<super::TargetDurable, ExecError> {
+    let mut handle = platform.open_target(target).map_err(ExecError::from)?;
+    super::preflight::verify_identity(plan, handle.as_ref())?;
+    let pass = super::preflight::recovery_gate(platform, target, plan, handle.as_ref())?;
     let declared: Vec<Region> = preimages.iter().map(|item| item.region).collect();
     // 记录原像授权具体写入；闸凭据证明打开的目标身份与占用已复核。
-    let mut channel = super::WriteChannel::for_recovery(handle.as_mut(), &pass, bound, &declared)
-        .map_err(|error| (error, inherited_risk))?;
+    let mut channel =
+        super::WriteChannel::for_recovery(handle.as_mut(), attempt, &pass, bound, &declared)?;
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut tears = TearLog::default();
-    let mut wrote = inherited_risk;
     for item in preimages.iter().rev() {
         let offset = item.region.start();
         let wanted = item.bytes(payload);
@@ -614,8 +570,7 @@ fn restore(
             offset,
             wanted.len(),
             &patches,
-        )
-        .map_err(|error| (error, wrote))?;
+        )?;
         if now == wanted {
             patches.push((offset, wanted.to_vec()));
             continue;
@@ -623,52 +578,33 @@ fn restore(
         // 写入前在这里按同一判据重新核对，使用读取到的当前字节；跨条目仍最多一个撕裂切点。
         match RecordedWrite::of(&now, &item.after, &item.data) {
             None => {
-                return Err((
-                    ExecError::Record(format!(
-                        "target bytes at [{}..{}) changed while restoring — refusing to overwrite the foreign edit (B24)",
-                        item.region.start(),
-                        item.region.end()
-                    )),
-                    wrote,
-                ));
+                return Err(ExecError::Record(format!(
+                    "target bytes at [{}..{}) changed while restoring — refusing to overwrite the foreign edit (B24)",
+                    item.region.start(),
+                    item.region.end()
+                )));
             }
             Some(RecordedWrite::Torn { cut, .. }) => {
                 if let Err(first) = tears.record(offset + cut as u64) {
-                    return Err((
-                        ExecError::Record(format!(
-                            "an interrupted write shows up at offset {first} and again at offset {} — one write stops in one place, so two separate break points mean the disk changed outside this tool; refusing to restore (B24)",
-                            offset + cut as u64
-                        )),
-                        wrote,
-                    ));
+                    return Err(ExecError::Record(format!(
+                        "an interrupted write shows up at offset {first} and again at offset {} — one write stops in one place, so two separate break points mean the disk changed outside this tool; refusing to restore (B24)",
+                        offset + cut as u64
+                    )));
                 }
             }
             Some(RecordedWrite::After | RecordedWrite::Original) => {}
         }
-        channel.write(item.region, wanted).map_err(|error| {
-            let uncertain = error.may_have_written();
-            (error, wrote || uncertain)
-        })?;
-        wrote = true;
+        channel.write(item.region, wanted)?;
         patches.push((offset, wanted.to_vec()));
     }
-    let durable = channel.finish().map_err(|error| {
-        let touched = wrote || matches!(payload, Payload::After);
-        (error, touched)
-    })?;
-    let image = image_of(preimages, payload).map_err(|error| (error, wrote))?;
-    if !target_matches_image(|at, len| channel.read_exact(at, len), &image)
-        .map_err(|error| (error, wrote))?
-    {
-        return Err((
-            ExecError::Io(
-                "the restore wrote the recorded bytes but the target holds different bytes"
-                    .to_owned(),
-            ),
-            wrote,
+    let durable = channel.finish()?;
+    let image = image_of(preimages, payload)?;
+    if !target_matches_image(|at, len| channel.read_exact(at, len), &image)? {
+        return Err(ExecError::Io(
+            "the restore wrote the recorded bytes but the target holds different bytes".to_owned(),
         ));
     }
-    Ok((wrote, durable))
+    Ok(durable)
 }
 
 /// 从目标读满 `len` 字节；短读按环境故障处理。

@@ -1,6 +1,7 @@
 //! swap 区域的签名识别与重建参数。
 
 use crate::app::execute::ExecError;
+use crate::app::execute::attempt::ExecutionAttempt;
 
 use std::path::Path;
 
@@ -28,8 +29,7 @@ pub(crate) fn preflight_swap(
 ) -> Result<(), ExecError> {
     let Some(index) = super::super::at_most_one_step(plan, "swap rebuild", |kind| {
         matches!(kind, StepKind::RebuildSwap { .. })
-    })
-    .map_err(|(error, _)| error)?
+    })?
     else {
         return Ok(());
     };
@@ -42,7 +42,7 @@ pub(crate) fn preflight_swap(
 }
 
 /// 旧首部里的卷标必须能在新 swap 区上原样保留；不合法标签在动表前拒绝。
-fn validate_identity(identity: &SwapIdentity) -> Result<(), ExecError> {
+pub(super) fn validate_identity(identity: &SwapIdentity) -> Result<(), ExecError> {
     if let Some(label) = &identity.label
         && let Some(why) = label_problem(ContentKind::Swap, label)
     {
@@ -130,40 +130,147 @@ pub(super) fn swap_invocation(identity: &SwapIdentity) -> Vec<String> {
     args
 }
 
-/// 重建 swap：先读旧首部再调工具，UUID 与卷标原样带回。
+/// 重建 swap：按调用方绑定的写前身份（不可逆证据帧或首次写前单次读数）带回 UUID 与卷标。
 ///
-/// 读不出旧身份就停在这里，不调用工具，也不生成新的随机身份——fstab 与 resume
-/// 可能正引用旧 UUID。
+/// 不在这里重读可能已被上一次 mkswap 擦花的旧盘头来推导身份；工具成功后从目标
+/// 读回写后身份并与绑定身份核对。
 pub(super) fn rebuild(
     platform: &dyn Platform,
     target: &Path,
     start_bytes: u64,
     device: &Path,
-) -> Result<(), (ExecError, bool)> {
-    let identity =
-        read_swap_identity(platform, target, start_bytes).map_err(|error| (error, false))?;
-    validate_identity(&identity).map_err(|error| (error, false))?;
-    let mut args = swap_invocation(&identity);
-    args.push(
-        path_operand(device).map_err(|error| (ExecError::InvalidPlan(error.to_string()), false))?,
-    );
-    run_checked(platform, SWAP_REBUILD_STEP.program, &args)?;
-    let after = read_swap_identity(platform, target, start_bytes).map_err(|error| (error, true))?;
-    let uuid_matches = identity
+    identity: &SwapIdentity,
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    validate_identity(identity)?;
+    let mut args = swap_invocation(identity);
+    args.push(path_operand(device).map_err(|error| ExecError::InvalidPlan(error.to_string()))?);
+    run_checked(platform, SWAP_REBUILD_STEP.program, &args, attempt)?;
+    let after = read_swap_identity(platform, target, start_bytes)?;
+    if !identity_matches(identity, &after) {
+        return Err(ExecError::Postcondition(format!(
+            "the rebuilt swap identity does not match the preserved identity: expected \
+             uuid={:?} label={:?}, read back uuid={:?} label={:?}",
+            identity.uuid, identity.label, after.uuid, after.label
+        )));
+    }
+    Ok(())
+}
+
+/// 写后身份是否满足绑定计划身份（UUID 计划非空时必须逐字相等；计划无 UUID 时 mkswap
+/// 自行生成非零 UUID，仅核对卷标）。
+pub(super) fn identity_matches(want: &SwapIdentity, after: &SwapIdentity) -> bool {
+    let uuid_matches = want
         .uuid
         .as_deref()
         .is_none_or(|want| after.uuid.as_deref() == Some(want));
-    if !uuid_matches || after.label != identity.label {
-        return Err((
-            ExecError::Postcondition(format!(
-                "the rebuilt swap identity does not match the preserved identity: expected \
-                 uuid={:?} label={:?}, read back uuid={:?} label={:?}",
-                identity.uuid, identity.label, after.uuid, after.label
-            )),
-            true,
+    uuid_matches && after.label == want.label
+}
+
+/// swap 绑定身份的不可逆证据帧标签；载荷见 [`encode_identity_evidence`]。
+pub(super) const SWAP_IDENTITY_EVIDENCE_TAG: &[u8] = b"swap-identity-v1:";
+
+/// 把绑定身份编码成不可逆证据帧载荷（含标签）：两个独立 Option 标签 + 长度前缀。
+pub(super) fn encode_identity_evidence(identity: &SwapIdentity) -> Vec<u8> {
+    let label_bytes = identity.label.as_ref().map_or(0, String::len);
+    let mut out = Vec::with_capacity(SWAP_IDENTITY_EVIDENCE_TAG.len() + 16 + label_bytes);
+    out.extend_from_slice(SWAP_IDENTITY_EVIDENCE_TAG);
+    push_optional_field(&mut out, identity.uuid.as_deref());
+    push_optional_field(&mut out, identity.label.as_deref());
+    out
+}
+
+fn push_optional_field(out: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        None => out.push(0),
+        Some(text) => {
+            debug_assert!(text.len() < u32::MAX as usize);
+            out.push(1);
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+/// 解码去掉标签后的证据载荷；拒绝截断、尾随字节、非 36 字符连字符十六进制 UUID 或
+/// 不安全卷标；合法大小写十六进制统一归一为小写规范形式（与首部读出的字节序小写一致）。
+pub(super) fn decode_identity_evidence(payload: &[u8]) -> Result<SwapIdentity, ExecError> {
+    fn read_field(cursor: &mut &[u8]) -> Result<Option<String>, ExecError> {
+        let malformed =
+            || ExecError::Record("the recorded swap identity evidence is malformed".to_owned());
+        let (tag, rest) = cursor.split_first().ok_or_else(malformed)?;
+        *cursor = rest;
+        match *tag {
+            0 => Ok(None),
+            1 => {
+                let len_bytes = cursor.get(..4).ok_or_else(malformed)?;
+                let len =
+                    u32::from_le_bytes(len_bytes.try_into().map_err(|_| malformed())?) as usize;
+                let rest = cursor.get(4..).ok_or_else(malformed)?;
+                let bytes = rest.get(..len).ok_or_else(malformed)?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| malformed())?
+                    .to_owned();
+                *cursor = &rest[len..];
+                Ok(Some(text))
+            }
+            _ => Err(malformed()),
+        }
+    }
+
+    let mut cursor = payload;
+    let uuid = read_field(&mut cursor)?;
+    let label = read_field(&mut cursor)?;
+    if !cursor.is_empty() {
+        return Err(ExecError::Record(
+            "the recorded swap identity evidence has trailing bytes".to_owned(),
         ));
     }
-    Ok(())
+    let uuid = match &uuid {
+        Some(uuid_text) => {
+            let hyphenated = uuid_text.len() == 36
+                && uuid_text
+                    .match_indices('-')
+                    .map(|(index, _)| index)
+                    .eq([8, 13, 18, 23])
+                && uuid_text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+            if !hyphenated {
+                return Err(ExecError::Record(
+                    "the recorded swap UUID is not a 36-character hyphenated hex UUID".to_owned(),
+                ));
+            }
+            Some(uuid_text.to_ascii_lowercase())
+        }
+        None => None,
+    };
+    let identity = SwapIdentity { uuid, label };
+    validate_identity(&identity)?;
+    Ok(identity)
+}
+
+/// 只读检查当前分区在 swap 页候选偏移处是否仍带内核 swap 魔数（`SWAPSPACE2`）。
+/// 候选页与偏移来自类型探针的单一来源；I/O 失败按错误传播，不折成 false。
+pub(super) fn signature_present<P: TargetIo + ?Sized>(
+    platform: &P,
+    target: &Path,
+    start_bytes: u64,
+) -> Result<bool, ExecError> {
+    let handle = platform
+        .open_target_read_only(target)
+        .map_err(ExecError::from)?;
+    let mut magic = [0u8; crate::platform::probe::SWAP_MAGIC.len()];
+    for offset in crate::platform::probe::swap_magic_offsets() {
+        let at = start_bytes.checked_add(offset).ok_or_else(|| {
+            ExecError::InvalidPlan("the swap signature offset overflows".to_owned())
+        })?;
+        let read = handle.read_at(at, &mut magic).map_err(ExecError::from)?;
+        if read == magic.len() && magic == *crate::platform::probe::SWAP_MAGIC {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -238,15 +345,146 @@ mod tests {
             replies: std::sync::Mutex::new(vec![tool_run(ToolOutcome::Succeeded, "")].into()),
             ..FakePlatform::default()
         };
+        let identity = read_swap_identity(&platform, Path::new("memory"), 0).expect("读初始身份");
         let target = platform.target.clone().expect("测试目标");
         *platform.tool_effect.lock().unwrap() = Some(Box::new(move |_, _| {
             let mut bytes = target.lock().unwrap();
             bytes[1036..1056].fill(0);
         }));
-        let result = rebuild(&platform, Path::new("memory"), 0, Path::new("/dev/sda"));
+        let mut attempt = ExecutionAttempt::for_test();
+        let result = rebuild(
+            &platform,
+            Path::new("memory"),
+            0,
+            Path::new("/dev/sda"),
+            &identity,
+            &mut attempt,
+        );
         assert!(
-            matches!(result, Err((ExecError::Postcondition(_), true))),
+            matches!(result, Err(ExecError::Postcondition(_))),
             "the rebuilt swap must prove its old UUID/label landed: {result:?}"
         );
+        assert_eq!(
+            attempt.exposure(),
+            crate::app::execute::attempt::Exposure::WriteIssued,
+            "工具已启动过后失败必须按可能已写归档"
+        );
+    }
+
+    #[test]
+    fn swap_identity_evidence_round_trips_and_rejects_malformed_payloads() {
+        for (uuid, label) in [
+            (
+                Some("deadbeef-cafe-4bab-8def-0123456789ab".to_owned()),
+                Some("SWAP".to_owned()),
+            ),
+            (None, None),
+            (
+                Some("deadbeef-cafe-4bab-8def-0123456789ab".to_owned()),
+                None,
+            ),
+            (None, Some("swap2".to_owned())),
+        ] {
+            let identity = SwapIdentity { uuid, label };
+            validate_identity(&identity).unwrap();
+            let encoded = encode_identity_evidence(&identity);
+            let payload = encoded
+                .strip_prefix(SWAP_IDENTITY_EVIDENCE_TAG)
+                .expect("编码带标签");
+            let decoded = decode_identity_evidence(payload).expect("往返解码成功");
+            assert_eq!(decoded.uuid, identity.uuid);
+            assert_eq!(decoded.label, identity.label);
+        }
+
+        let good = encode_identity_evidence(&SwapIdentity {
+            uuid: Some("11111111-2222-4333-8444-555555555555".to_owned()),
+            label: Some("SWAP".to_owned()),
+        });
+        let payload = &good[SWAP_IDENTITY_EVIDENCE_TAG.len()..];
+        for cut in 0..payload.len() {
+            assert!(
+                decode_identity_evidence(&payload[..cut]).is_err(),
+                "截断 {cut} 必须拒绝"
+            );
+        }
+        let mut trailing = payload.to_vec();
+        trailing.push(0);
+        assert!(decode_identity_evidence(&trailing).is_err());
+        // 非十六进制字符的 UUID 必须拒绝；大写十六进制归一为小写
+        let bad_uuid = encode_identity_evidence(&SwapIdentity {
+            uuid: Some("11111111-2222-4333-8444-55555555555G".to_owned()),
+            label: None,
+        });
+        assert!(decode_identity_evidence(&bad_uuid[SWAP_IDENTITY_EVIDENCE_TAG.len()..]).is_err());
+        let upper_uuid = encode_identity_evidence(&SwapIdentity {
+            uuid: Some("DEADBEEF-CAFE-4BAB-8DEF-0123456789AB".to_owned()),
+            label: None,
+        });
+        assert_eq!(
+            decode_identity_evidence(&upper_uuid[SWAP_IDENTITY_EVIDENCE_TAG.len()..])
+                .expect("大写十六进制 UUID 可解码")
+                .uuid
+                .as_deref(),
+            Some("deadbeef-cafe-4bab-8def-0123456789ab")
+        );
+    }
+
+    #[test]
+    fn rebuild_uses_bound_identity_even_when_header_was_wiped_between_runs() {
+        use super::super::testing::tool_run;
+        use crate::platform::ToolOutcome;
+        use crate::platform::testing::FakePlatform;
+
+        // 两轮之间盘头已被上一次工具擦成全零：rebuild 仍从绑定身份取 -U/-L。
+        let wiped = vec![0u8; 4096];
+        let identity = SwapIdentity {
+            uuid: Some("11111111-2222-4333-8444-555555555555".to_owned()),
+            label: Some("SWAP".to_owned()),
+        };
+        let target = std::sync::Arc::new(std::sync::Mutex::new(wiped));
+        let platform = FakePlatform {
+            target: Some(std::sync::Arc::clone(&target)),
+            path_kind: crate::platform::TargetKind::File,
+            replies: std::sync::Mutex::new(vec![tool_run(ToolOutcome::Succeeded, "")].into()),
+            ..FakePlatform::default()
+        };
+        let written = std::sync::Arc::clone(&target);
+        *platform.tool_effect.lock().unwrap() = Some(Box::new(move |_, args| {
+            // 模拟 mkswap 按收到的 -U/-L 参数重写首部字段。
+            let mut bytes = written.lock().unwrap();
+            bytes[1036..1068].fill(0);
+            if let Some(at) = args.iter().position(|arg| arg == "-U") {
+                let uuid = &args[at + 1];
+                let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+                for i in 0..16 {
+                    bytes[1036 + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+                }
+            }
+            if let Some(at) = args.iter().position(|arg| arg == "-L") {
+                let label = args[at + 1].as_bytes();
+                bytes[1052..1052 + label.len()].copy_from_slice(label);
+            }
+        }));
+
+        let mut attempt = ExecutionAttempt::for_test();
+        rebuild(
+            &platform,
+            Path::new("memory"),
+            0,
+            Path::new("/dev/sda"),
+            &identity,
+            &mut attempt,
+        )
+        .expect("绑定身份重跑后写后核对通过");
+
+        let calls = platform.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].1.contains(&"-U".to_owned()), "{calls:?}");
+        assert!(
+            calls[0].1.contains(&identity.uuid.clone().unwrap()),
+            "必须把绑定身份的原 UUID 传给 mkswap：{calls:?}"
+        );
+        assert!(calls[0].1.contains(&"-L".to_owned()));
+        assert!(calls[0].1.contains(&"SWAP".to_owned()));
     }
 }

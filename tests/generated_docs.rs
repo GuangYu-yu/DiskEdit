@@ -28,21 +28,21 @@ fn read(relative: &str) -> String {
 
 /// 写盘入口哨兵：`DISKEDIT_WRITE_DOCS` 不被读取，写盘只由 `docsgen --write` 触发。
 ///
-/// 环境里若出现 `DISKEDIT_WRITE_DOCS=1`，说明有人以为它还在控制写盘；此时用例在入口
+/// 环境里若出现 `DISKEDIT_WRITE_DOCS=1`，说明调用方试图用环境变量控制写盘；此时用例在入口
 /// 直接 panic 红出，而不是当作没有设置。其余取值（`0`、空串、`true`、乱码）都不表达
 /// 写盘请求，一律不拦。需要重新生成文档请走 `cargo run --bin docsgen -- --write`。
-fn reject_legacy_write_env() {
-    reject_legacy_write_env_value(std::env::var_os("DISKEDIT_WRITE_DOCS").as_deref());
+fn reject_env_write_override() {
+    reject_env_write_override_value(std::env::var_os("DISKEDIT_WRITE_DOCS").as_deref());
 }
 
-/// 纯判据：只有取值逐字为 `1` 才代表旧写盘请求；其余取值（`0`、空串、`true`、乱码等）
+/// 纯判据：只有取值逐字为 `1` 才拒绝；其余取值（`0`、空串、`true`、乱码等）
 /// 都不拦。抽出取值入参，便于夹具用例直接覆盖哨兵分支。
-fn reject_legacy_write_env_value(value: Option<&std::ffi::OsStr>) {
+fn reject_env_write_override_value(value: Option<&std::ffi::OsStr>) {
     if let Some(value) = value
         && value == "1"
     {
         panic!(
-            "检测到旧写盘环境变量 DISKEDIT_WRITE_DOCS={value:?}；该入口已删除，\
+            "不接受环境变量 DISKEDIT_WRITE_DOCS={value:?} 触发写盘；\
              本测试只做只读比对，不写盘。\n\
              需要重新生成文档时运行：cargo run --bin docsgen -- --write"
         );
@@ -104,7 +104,7 @@ const I18N_CATALOGUE: &str = "docs/catalogue.json";
 
 #[test]
 fn generated_docs_match_their_sources() {
-    reject_legacy_write_env();
+    reject_env_write_override();
     let mut expected = generated_files();
 
     // 双语逐段对照表：英文与中文一侧的任何增删段都会让这里失败。
@@ -134,11 +134,11 @@ fn generated_docs_match_their_sources() {
 
 /// 文档归属闸：根级条目必须属于生成产物、登记双语对或登记单语三类之一。
 /// 生成文件的内容一致性由 `generated_docs_match_their_sources` 负责；这里额外要求
-/// docsgen 自报的每个路径在磁盘上真实存在，避免路径改名后旧文件仍满足归属表、
+/// docsgen 自报的每个路径在磁盘上真实存在，避免路径改名后原路径上的残留文件仍满足归属表、
 /// 而新路径只存在于 `--dump` 输出里。
 #[test]
 fn root_docs_belong_to_a_registered_class() {
-    reject_legacy_write_env();
+    reject_env_write_override();
     let root = root();
     let docs = root.join("docs");
 
@@ -223,7 +223,7 @@ fn root_docs_belong_to_a_registered_class() {
 /// 任何把 JSON/其他产物塞进 `docs/en`、`docs/zh` 的行为都会被这条挡下。
 #[test]
 fn bilingual_docs_hold_only_markdown() {
-    reject_legacy_write_env();
+    reject_env_write_override();
     for language in ["docs/en", "docs/zh"] {
         let directory = root().join(language);
         let entries = support::top_level_entries(&directory);
@@ -494,16 +494,16 @@ fn reference_shows_value_domains_variant_rows_and_recovery_semantics() {
     }
 }
 
-/// 夹具：旧写盘哨兵只在取值逐字为 `1` 时红出；其余取值与未设置都不拦。
+/// 夹具：写盘环境变量哨兵只在取值逐字为 `1` 时红出；其余取值与未设置都不拦。
 #[test]
-fn legacy_write_env_sentinel_panics_only_on_one() {
+fn env_write_override_sentinel_panics_only_on_one() {
     let one = std::ffi::OsStr::new("1");
     assert!(
-        std::panic::catch_unwind(|| reject_legacy_write_env_value(Some(one))).is_err(),
+        std::panic::catch_unwind(|| reject_env_write_override_value(Some(one))).is_err(),
         "DISKEDIT_WRITE_DOCS=1 必须红出"
     );
     for other in ["0", "", "true", "yes"] {
-        reject_legacy_write_env_value(Some(std::ffi::OsStr::new(other)));
+        reject_env_write_override_value(Some(std::ffi::OsStr::new(other)));
     }
-    reject_legacy_write_env_value(None);
+    reject_env_write_override_value(None);
 }

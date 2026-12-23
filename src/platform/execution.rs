@@ -28,8 +28,8 @@ pub fn write_range_end(
 
 /// 卸载成功（退出码 0）才允许回收挂载点临时目录。
 ///
-/// 卸载失败、被信号终止或结局不可知（超时、等待失败）都保留目录：文件系统还
-/// 挂着时删掉挂载点会留下残留挂载点，故删除必须排在成功卸载之后。
+/// 卸载失败、被信号终止或结局不可知（`ToolOutcome::Indeterminate`）都保留目录：
+/// 文件系统还挂着时删掉挂载点会留下残留挂载点，故删除必须排在成功卸载之后。
 pub fn may_remove_after_umount(run: &ToolRun) -> bool {
     run.succeeded()
 }

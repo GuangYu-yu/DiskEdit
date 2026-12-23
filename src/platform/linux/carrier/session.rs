@@ -11,8 +11,8 @@ use serde_json::Value;
 use diskedit_core::fingerprint::Fingerprint;
 
 use crate::platform::{
-    DiskWriteRequest, OnlineReport, OnlineRequest, PlatformError, PlatformResult, TargetHandle,
-    TargetIo,
+    DiskWriteRequest, Launched, OnlineReport, OnlineRequest, PlatformError, PlatformResult,
+    TargetHandle, TargetIo,
 };
 
 use super::manifest::Bundle;
@@ -100,6 +100,32 @@ pub struct Session {
     request: RequestSlot,
 }
 
+/// 来宾已启动后的握手：任何失败都发生在 spawn 之后，只能按已启动处理。
+fn handshake(
+    guest: &mut Guest,
+    worker_digest: [u8; 32],
+    disk_len: u64,
+    sector: u64,
+    token: &str,
+    boot_deadline: Instant,
+) -> PlatformResult<String> {
+    expect_until(guest, "boot", boot_deadline)?;
+    write_before(
+        guest,
+        &protocol::hello(token, crate::version::VERSION, disk_len, sector),
+        boot_deadline,
+        Instant::now(),
+    )?;
+    let ready = until_until(guest, "ready", boot_deadline)?;
+    match verify_ready(&ready, worker_digest, disk_len, sector) {
+        Ok(sid) => Ok(sid),
+        Err(error) => {
+            guest.terminate();
+            Err(error)
+        }
+    }
+}
+
 /// 一个会话只接受一次请求：第二次请求（并发或串行复用）在发送任何帧之前拒绝。
 #[derive(Default)]
 struct RequestSlot {
@@ -123,35 +149,58 @@ impl Session {
     ///
     /// 会话只借用 `Disk` 已打开的句柄；调用方必须让 `Disk` 活过整个会话。
     /// 宿主句柄报告的逻辑扇区与声明不符时在启动 QEMU 之前拒绝。
-    pub fn open(bundle: &Bundle, disk: &Disk, sector: u64, token: String) -> PlatformResult<Self> {
-        confirm_declared_sector(disk.sector_size(), sector)?;
-        let fd = disk.raw_fd().ok_or_else(|| {
-            PlatformError::not_supported(
+    ///
+    /// 启动前的拒绝返回 `Launched::Unstarted`；来宾一旦 spawn 成功，握手、摘要与
+    /// 管道失败都返回 `Launched::Started(Err(..))`，绝不退回 `Unstarted`。
+    pub fn open(
+        bundle: &Bundle,
+        disk: &Disk,
+        sector: u64,
+        token: String,
+    ) -> Launched<PlatformResult<Self>> {
+        if let Err(error) = confirm_declared_sector(disk.sector_size(), sector) {
+            return Launched::Unstarted(error);
+        }
+        let Some(fd) = disk.raw_fd() else {
+            return Launched::Unstarted(PlatformError::not_supported(
                 "this host's target handle exposes no descriptor for the VM carrier",
-            )
-        })?;
-        let mut guest = Guest::start(&bundle.kernel, &bundle.initramfs, fd, sector, &token)?;
+            ));
+        };
+        let guest = match Guest::start(&bundle.kernel, &bundle.initramfs, fd, sector, &token) {
+            Launched::Unstarted(error) => return Launched::Unstarted(error),
+            Launched::Started(Err(error)) => return Launched::Started(Err(error)),
+            Launched::Started(Ok(guest)) => guest,
+        };
+        Self::from_spawned_guest(guest, bundle.worker.digest, disk.len, sector, &token)
+    }
+
+    /// 在已建立的 QEMU 子进程上完成握手并包装为已启动阶段结果；测试可直接注入子进程。
+    pub(in crate::platform::linux::carrier) fn from_spawned_guest(
+        mut guest: Guest,
+        worker_digest: [u8; 32],
+        disk_len: u64,
+        sector: u64,
+        token: &str,
+    ) -> Launched<PlatformResult<Self>> {
         let boot_deadline = Instant::now() + BOOT_TIMEOUT;
-        expect_until(&mut guest, "boot", boot_deadline)?;
-        write_before(
+        match handshake(
             &mut guest,
-            &protocol::hello(&token, crate::version::VERSION, disk.len, sector),
+            worker_digest,
+            disk_len,
+            sector,
+            token,
             boot_deadline,
-            Instant::now(),
-        )?;
-        let ready = until_until(&mut guest, "ready", boot_deadline)?;
-        let sid = match verify_ready(&ready, bundle.worker.digest, disk.len, sector) {
-            Ok(sid) => sid,
+        ) {
+            Ok(sid) => Launched::Started(Ok(Self {
+                guest,
+                sid,
+                request: RequestSlot::default(),
+            })),
             Err(error) => {
                 guest.terminate();
-                return Err(error);
+                Launched::Started(Err(error))
             }
-        };
-        Ok(Self {
-            guest,
-            sid,
-            request: RequestSlot::default(),
-        })
+        }
     }
 
     /// 下发在线扩容并等待结果。
@@ -382,6 +431,43 @@ mod tests {
         slot.begin().expect("首次请求可进入");
         let error = slot.begin().expect_err("同一会话的第二个请求必须拒绝");
         assert!(error.to_string().contains("only one request"), "{error}");
+    }
+
+    #[test]
+    fn pre_spawn_rejections_are_unstarted_and_preserve_error_kind() {
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let artifact = || crate::platform::linux::carrier::manifest::Artifact {
+            path: std::path::PathBuf::from("/dev/null"),
+            file: file.try_clone().expect("clone fd"),
+            digest: [0u8; 32],
+        };
+        let bundle = crate::platform::linux::carrier::manifest::Bundle {
+            kernel: artifact(),
+            initramfs: artifact(),
+            worker: artifact(),
+        };
+        let disk = Disk {
+            handle: Box::new(ReopenedHandle {
+                identity: None,
+                len: 4096,
+                writes: AtomicUsize::new(0),
+            }),
+            len: 4096,
+        };
+        let sector_mismatch = Session::open(&bundle, &disk, 4096, "tok".to_owned());
+        let Launched::Unstarted(error) = sector_mismatch else {
+            panic!("扇区不符发生在启动前，必须是 Unstarted");
+        };
+        assert!(
+            matches!(error, PlatformError::NotApplicable(_)),
+            "{error:?}"
+        );
+
+        let no_fd = Session::open(&bundle, &disk, 512, "tok".to_owned());
+        let Launched::Unstarted(error) = no_fd else {
+            panic!("句柄无描述符发生在启动前，必须是 Unstarted");
+        };
+        assert!(matches!(error, PlatformError::NotSupported(_)), "{error:?}");
     }
 
     struct ReopenedHandle {

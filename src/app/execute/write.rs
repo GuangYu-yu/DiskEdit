@@ -12,6 +12,7 @@ use diskedit_core::region::{Region, RegionSet};
 use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 
 use super::ExecError;
+use super::attempt::ExecutionAttempt;
 use super::digest::{Digest, Hasher, digest};
 use super::preflight::GatePass;
 use super::token::{Recorded, RegionDigest, SessionId};
@@ -43,9 +44,41 @@ struct ExpectedChanges {
     remainders: Vec<ExpectedWrite>,
 }
 
+/// 一步写入的授权事实：令牌、会话、绑定身份、步骤号与声明区间。
+///
+/// 这些事实在通道构造时逐项对账；收成一个结构让调用方一次交齐，避免把同一组
+/// 核对拆成散落的参数。
+pub(crate) struct WriteGrant<'a> {
+    session: SessionId,
+    bound: Fingerprint,
+    token: Recorded,
+    step: u64,
+    declared: &'a [Region],
+}
+
+impl<'a> WriteGrant<'a> {
+    pub(crate) fn new(
+        session: SessionId,
+        bound: Fingerprint,
+        token: Recorded,
+        step: u64,
+        declared: &'a [Region],
+    ) -> Self {
+        Self {
+            session,
+            bound,
+            token,
+            step,
+            declared,
+        }
+    }
+}
+
 /// 受声明区间约束的写通道。
 pub struct WriteChannel<'a> {
     target: &'a mut dyn TargetHandle,
+    /// 本次执行的尝试现场：目标写入发出与结果不确定在这里记账。
+    attempt: &'a mut ExecutionAttempt,
     declared: RegionSet,
     /// 构造时按值收下的令牌；通道持有它，调用方无法再用同一枚令牌开第二个通道。
     _token: Option<Recorded>,
@@ -65,15 +98,19 @@ impl<'a> WriteChannel<'a> {
     ///
     /// 令牌按值交入并留在通道里：会话、步骤号、区间摘要三者都要与本次构造一致。
     /// 任何一项不符都说明令牌不属于这一步，通道不会建立。
-    pub fn new(
+    pub(crate) fn new(
         target: &'a mut dyn TargetHandle,
+        attempt: &'a mut ExecutionAttempt,
         pass: &'a GatePass,
-        session: SessionId,
-        bound: Fingerprint,
-        token: Recorded,
-        step: u64,
-        declared: &[Region],
+        grant: WriteGrant<'a>,
     ) -> Result<Self, ExecError> {
+        let WriteGrant {
+            session,
+            bound,
+            token,
+            step,
+            declared,
+        } = grant;
         if !pass.identity().matches(bound) {
             return Err(ExecError::InvalidPlan(
                 "the gate pass does not match the record session's bound identity".to_owned(),
@@ -97,6 +134,7 @@ impl<'a> WriteChannel<'a> {
         }
         Ok(Self {
             target,
+            attempt,
             declared: RegionSet::from_regions(declared.iter().copied()),
             _token: Some(token),
             _pass: Some(pass),
@@ -139,6 +177,7 @@ impl<'a> WriteChannel<'a> {
     /// 具体字节和区间，因此 `_token` 为 `None`。逐条内容准入由恢复执行器负责。
     pub(crate) fn for_recovery(
         target: &'a mut dyn TargetHandle,
+        attempt: &'a mut ExecutionAttempt,
         pass: &'a GatePass,
         bound: Fingerprint,
         declared: &[Region],
@@ -150,6 +189,7 @@ impl<'a> WriteChannel<'a> {
         }
         Ok(Self {
             target,
+            attempt,
             declared: RegionSet::from_regions(declared.iter().copied()),
             // 恢复令牌是记录里的原像帧；`pass` 证明身份与占用已在写前复核。
             _token: None,
@@ -207,16 +247,22 @@ impl<'a> WriteChannel<'a> {
         let changes = self.expected_changes(&*self.target, region)?;
         let mut offset = request.offset();
         let mut written_bytes = 0;
+        // 底层写原语即将发出：此后目标可能已被改动。
+        self.attempt.note_write_issued();
         while written_bytes < bytes.len() {
             let written = match self.target.write_at(offset, &bytes[written_bytes..]) {
                 Ok(written) => written,
                 // 一旦调用底层写原语，Err 就不能证明本次调用没有产生副作用；
                 // 已确认的短写进度同样无法界定后续错误影响了哪些字节。
-                Err(error) => return Err(ExecError::WriteUncertain(error.to_string())),
+                Err(error) => {
+                    self.attempt.note_write_uncertain();
+                    return Err(ExecError::WriteUncertain(error.to_string()));
+                }
             };
             // 零进展本身就是异常；即使本区段尚未写出字节，也无法确认磁盘状态，
             // 按不可确认处理。
             if written == 0 {
+                self.attempt.note_write_uncertain();
                 return Err(ExecError::WriteUncertain(format!(
                     "zero progress writing at {}",
                     offset
@@ -304,6 +350,11 @@ impl<'a> WriteChannel<'a> {
         verify_digests(&*self.target, &expected)?;
         self.pending.clear();
         Ok(durable)
+    }
+
+    /// 在写通道存活期间把执行尝试可变地重借给同一次执行的记录会话推进。
+    pub(crate) fn attempt(&mut self) -> &mut ExecutionAttempt {
+        self.attempt
     }
 
     /// 已写入的分段及其摘要，保留每次写入供审计与恢复使用。
@@ -480,6 +531,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::app::execute::attempt::Exposure;
     use crate::app::execute::transaction::Mint;
     use crate::platform::{PlatformResult, TargetKind};
 
@@ -602,30 +654,42 @@ mod tests {
     fn channel<'a>(
         target: &'a mut MemoryTarget,
         pass: &'a GatePass,
+        attempt: &'a mut ExecutionAttempt,
         session: SessionId,
         step: u64,
-        declared: &[Region],
+        declared: &'a [Region],
     ) -> Result<WriteChannel<'a>, ExecError> {
         WriteChannel::new(
             target,
+            attempt,
             pass,
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, step, declared),
-            step,
-            declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, step, declared),
+                step,
+                declared,
+            ),
         )
     }
 
     #[test]
     fn a_write_outside_the_declared_regions_is_rejected() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 512).expect("区间")];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         let region = Region::sized(512, 512).expect("区间");
         let error = channel
             .write(region, &[0u8; 512])
@@ -638,13 +702,21 @@ mod tests {
 
     #[test]
     fn a_write_past_the_target_length_is_rejected() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 8192).expect("区间")];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         let region = Region::sized(4096, 512).expect("区间");
         let error = channel
             .write(region, &[0u8; 512])
@@ -657,13 +729,21 @@ mod tests {
 
     #[test]
     fn a_declared_in_bounds_write_reads_back_identically() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 1024).expect("区间")];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         let region = Region::sized(0, 512).expect("区间");
         channel
             .write(region, &[0x5au8; 512])
@@ -673,14 +753,22 @@ mod tests {
 
     #[test]
     fn repeated_writes_to_one_region_read_back_the_final_bytes() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
         let region = Region::sized(0, 512).expect("区间");
         let declared = [region];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         for byte in [0xAA, 0xBB, 0xCC] {
             channel
                 .write(region, &[byte; 512])
@@ -694,6 +782,7 @@ mod tests {
 
     #[test]
     fn final_verification_rechecks_checkpointed_regions_with_the_current_image_digest() {
+        let mut attempt = ExecutionAttempt::for_test();
         let first = Region::sized(0, 512).expect("第一区间");
         let second = Region::sized(512, 512).expect("第二区间");
         let declared = [first, second];
@@ -701,8 +790,15 @@ mod tests {
             bytes: vec![0u8; 4096],
         };
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
 
         channel.write(first, &[0x11; 512]).expect("首块写入");
         channel.finish().expect("首块 checkpoint");
@@ -743,14 +839,22 @@ mod tests {
 
     #[test]
     fn confirmed_prefixes_stay_out_of_checkpoint_pending_and_need_declared_regions() {
+        let mut attempt = ExecutionAttempt::for_test();
         let region = Region::sized(0, 512).expect("首块区间");
         let bytes = vec![0x11; 512];
         let digest = digest(&bytes);
         let mut target = MemoryTarget { bytes };
         let declared = [region];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
 
         let outside = Region::sized(512, 512).expect("未声明区间");
         let error = channel
@@ -776,6 +880,7 @@ mod tests {
 
     #[test]
     fn read_back_covers_adjacent_and_disjoint_regions() {
+        let mut attempt = ExecutionAttempt::for_test();
         let first = Region::sized(0, 512).expect("区间");
         for second_start in [512, 1024] {
             let second = Region::sized(second_start, 512).expect("区间");
@@ -785,8 +890,15 @@ mod tests {
                 };
                 let declared = [first, second];
                 let pass = GatePass::for_test();
-                let mut channel =
-                    channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+                let mut channel = channel(
+                    &mut target,
+                    &pass,
+                    &mut attempt,
+                    SessionId::next(),
+                    0,
+                    &declared,
+                )
+                .expect("通道");
                 channel.write(first, &[0x11; 512]).expect("第一段写入");
                 channel.write(second, &[0x22; 512]).expect("第二段写入");
                 channel
@@ -805,14 +917,22 @@ mod tests {
 
     #[test]
     fn an_external_change_to_the_final_image_is_reported_after_repeated_writes() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
         let region = Region::sized(0, 512).expect("区间");
         let declared = [region];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         for byte in [0xAA, 0xBB, 0xCC] {
             channel.write(region, &[byte; 512]).expect("写入");
         }
@@ -826,6 +946,7 @@ mod tests {
 
     #[test]
     fn partially_overlapping_writes_keep_the_uncovered_bytes_in_the_image() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -833,8 +954,15 @@ mod tests {
         let replacement = Region::sized(256, 512).expect("区间");
         let declared = [whole];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         channel.write(whole, &[0xAA; 1024]).expect("首次写入");
         channel
             .write(replacement, &[0xBB; 512])
@@ -853,6 +981,7 @@ mod tests {
 
     #[test]
     fn a_partial_overlap_does_not_adopt_a_change_made_after_checkpoint() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -860,8 +989,15 @@ mod tests {
         let replacement = Region::sized(256, 512).expect("区间");
         let declared = [whole];
         let pass = GatePass::for_test();
-        let mut channel =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut channel = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         channel.write(whole, &[0xAA; 1024]).expect("首次写入");
         channel.finish().expect("首次 checkpoint 应成功");
         channel
@@ -877,6 +1013,7 @@ mod tests {
 
     #[test]
     fn a_pass_for_a_different_identity_is_rejected() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -885,12 +1022,9 @@ mod tests {
         let other = Fingerprint::strong([0x55; 32]);
         let error = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &GatePass::for_test(),
-            session,
-            other,
-            token(session, 0, &declared),
-            0,
-            &declared,
+            WriteGrant::new(session, other, token(session, 0, &declared), 0, &declared),
         )
         .err()
         .expect("身份不符的闸凭据必须被拒绝");
@@ -899,6 +1033,7 @@ mod tests {
 
     #[test]
     fn a_token_from_another_session_is_rejected() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -906,12 +1041,15 @@ mod tests {
         let foreign = token(SessionId::next(), 0, &declared);
         let error = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &GatePass::for_test(),
-            SessionId::next(),
-            Fingerprint::strong([0x42; 32]),
-            foreign,
-            0,
-            &declared,
+            WriteGrant::new(
+                SessionId::next(),
+                Fingerprint::strong([0x42; 32]),
+                foreign,
+                0,
+                &declared,
+            ),
         )
         .err()
         .expect("别的会话的令牌必须被拒绝");
@@ -923,6 +1061,7 @@ mod tests {
 
     #[test]
     fn a_token_for_another_step_is_rejected() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -930,12 +1069,15 @@ mod tests {
         let session = SessionId::next();
         let error = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &GatePass::for_test(),
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, 2, &declared),
-            3,
-            &declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, 2, &declared),
+                3,
+                &declared,
+            ),
         )
         .err()
         .expect("别的步骤的令牌必须被拒绝");
@@ -947,6 +1089,7 @@ mod tests {
 
     #[test]
     fn a_token_for_another_region_set_is_rejected() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -955,12 +1098,15 @@ mod tests {
         let session = SessionId::next();
         let error = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &GatePass::for_test(),
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, 0, &other),
-            0,
-            &declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, 0, &other),
+                0,
+                &declared,
+            ),
         )
         .err()
         .expect("区间摘要不符的令牌必须被拒绝");
@@ -972,6 +1118,7 @@ mod tests {
 
     #[test]
     fn the_channel_checks_the_target_length_at_write_time() {
+        let mut attempt = ExecutionAttempt::for_test();
         let len = Arc::new(AtomicU64::new(4096));
         let mut target = ResizableTarget {
             bytes: vec![0u8; 4096],
@@ -982,12 +1129,15 @@ mod tests {
         let pass = GatePass::for_test();
         let mut channel = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &pass,
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, 0, &declared),
-            0,
-            &declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, 0, &declared),
+                0,
+                &declared,
+            ),
         )
         .expect("通道");
         assert_eq!(channel.target_len(), 4096);
@@ -1006,6 +1156,7 @@ mod tests {
 
     #[test]
     fn a_read_back_that_differs_from_the_written_bytes_is_reported() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
@@ -1013,8 +1164,15 @@ mod tests {
         let region = Region::sized(0, 512).expect("区间");
         {
             let pass = GatePass::for_test();
-            let mut channel =
-                channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+            let mut channel = channel(
+                &mut target,
+                &pass,
+                &mut attempt,
+                SessionId::next(),
+                0,
+                &declared,
+            )
+            .expect("通道");
             channel.write(region, &[0x5au8; 512]).expect("写入");
         }
         // 期望摘要取另一段字节：读回来的内容与之不符，必须报错。
@@ -1027,6 +1185,7 @@ mod tests {
 
     #[test]
     fn a_read_back_past_the_current_length_ends_early() {
+        let mut attempt = ExecutionAttempt::for_test();
         let len = Arc::new(AtomicU64::new(4096));
         let mut target = ResizableTarget {
             bytes: vec![0u8; 4096],
@@ -1038,12 +1197,15 @@ mod tests {
         let pass = GatePass::for_test();
         let mut channel = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &pass,
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, 0, &declared),
-            0,
-            &declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, 0, &declared),
+                0,
+                &declared,
+            ),
         )
         .expect("通道");
         channel.write(region, &[0x5au8; 2048]).expect("写入");
@@ -1101,31 +1263,54 @@ mod tests {
     }
 
     #[test]
-    fn pre_write_rejections_do_not_claim_an_uncertain_target_write() {
+    fn pre_write_rejections_keep_the_attempt_before_any_write_was_issued() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = MemoryTarget {
             bytes: vec![0u8; 4096],
         };
         let declared = [Region::sized(0, 512).expect("区间")];
         let pass = GatePass::for_test();
-        let mut failing = channel(&mut target, &pass, SessionId::next(), 0, &declared)
-            .expect("通道")
-            .with_fail_after(Some(0));
+        let mut failing = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道")
+        .with_fail_after(Some(0));
         let region = declared[0];
         let injected = failing
             .write(region, &[0u8; 512])
             .expect_err("fail_after 在底层调用前注入");
         assert!(matches!(injected, ExecError::Injected(_)));
-        assert!(!injected.may_have_written());
         drop(failing);
+        assert_eq!(
+            attempt.exposure(),
+            Exposure::BeforeWrite,
+            "底层写调用前被拒绝不得记账为已发出写入"
+        );
 
-        let mut checked =
-            channel(&mut target, &pass, SessionId::next(), 0, &declared).expect("通道");
+        let mut checked = channel(
+            &mut target,
+            &pass,
+            &mut attempt,
+            SessionId::next(),
+            0,
+            &declared,
+        )
+        .expect("通道");
         let outside = Region::sized(512, 512).expect("未声明区间");
         let refused = checked
             .write(outside, &[0u8; 512])
             .expect_err("声明检查必须先于底层写");
         assert!(matches!(refused, ExecError::InvalidPlan(_)));
-        assert!(!refused.may_have_written());
+        assert_eq!(
+            attempt.exposure(),
+            Exposure::BeforeWrite,
+            "声明检查拒绝不得记账为已发出写入"
+        );
         assert_eq!(target.bytes, vec![0u8; 4096]);
     }
 
@@ -1172,6 +1357,7 @@ mod tests {
 
     #[test]
     fn a_first_write_error_after_a_target_side_effect_is_uncertain() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = FirstWriteErrorAfterSideEffect {
             bytes: vec![0u8; 4096],
         };
@@ -1180,25 +1366,33 @@ mod tests {
         let session = SessionId::next();
         let mut channel = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &pass,
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, 0, &declared),
-            0,
-            &declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, 0, &declared),
+                0,
+                &declared,
+            ),
         )
         .expect("通道");
         let error = channel
             .write(declared[0], &[0x5a; 512])
             .expect_err("底层写原语返回 Err");
-        assert!(error.may_have_written(), "实际分类：{error:?}");
         assert!(matches!(error, ExecError::WriteUncertain(_)));
         drop(channel);
+        assert_eq!(
+            attempt.exposure(),
+            Exposure::WriteUncertain,
+            "底层写原语返回 Err 必须按写入结果不确定记账"
+        );
         assert!(target.bytes[..512].iter().all(|byte| *byte == 0x5a));
     }
 
     #[test]
     fn a_write_that_makes_no_progress_is_rejected_without_looping() {
+        let mut attempt = ExecutionAttempt::for_test();
         let mut target = ZeroProgressTarget;
         let declared = [Region::sized(0, 512).expect("区间")];
         let region = Region::sized(0, 512).expect("区间");
@@ -1206,12 +1400,15 @@ mod tests {
         let pass = GatePass::for_test();
         let mut channel = WriteChannel::new(
             &mut target,
+            &mut attempt,
             &pass,
-            session,
-            Fingerprint::strong([0x42; 32]),
-            token(session, 0, &declared),
-            0,
-            &declared,
+            WriteGrant::new(
+                session,
+                Fingerprint::strong([0x42; 32]),
+                token(session, 0, &declared),
+                0,
+                &declared,
+            ),
         )
         .expect("通道");
         let error = channel

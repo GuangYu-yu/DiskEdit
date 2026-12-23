@@ -13,19 +13,17 @@
 
 use std::path::Path;
 
+use super::attempt::ExecutionAttempt;
 use super::{ExecError, Outcome};
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::platform::Platform;
 
 /// 执行一份含文件系统步骤与表写步骤的 `resize` 计划。
 pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outcome {
-    let mut table_committed = false;
-    match execute(platform, target, plan, &mut table_committed) {
-        Ok(Some(why)) => Outcome::committed_unsynced(why),
-        Ok(None) => Outcome::completed(),
-        Err((error, touched)) => {
-            super::failure_with_committed_table(error, touched, table_committed)
-        }
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute(platform, target, plan, &mut attempt) {
+        Ok(unsynced) => attempt.completed(unsynced),
+        Err(error) => attempt.fail(error),
     }
 }
 
@@ -36,13 +34,10 @@ pub fn run(platform: &dyn Platform, target: &Path, plan: &ConfirmedPlan) -> Outc
 /// 后用 `BLKPG_RESIZE_PARTITION` 按分区同步内核视图（整盘重读在分区被占用时返回
 /// `EBUSY`）；最后在用户已有的挂载上扩文件系统。
 pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
-    let mut table_committed = false;
-    match execute_online(platform, plan, &mut table_committed) {
-        Ok(None) => Outcome::completed(),
-        Ok(Some(why)) => Outcome::committed_unsynced(why),
-        Err((error, touched)) => {
-            super::failure_with_committed_table(error, touched, table_committed)
-        }
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute_online(platform, plan, &mut attempt) {
+        Ok(unsynced) => attempt.completed(unsynced),
+        Err(error) => attempt.fail(error),
     }
 }
 
@@ -55,8 +50,8 @@ pub fn run_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
 fn execute_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
-    table_committed: &mut bool,
-) -> Result<Option<String>, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<Option<String>, ExecError> {
     let refresh_index = super::single_step_index(plan, "kernel view", |kind| {
         matches!(kind, StepKind::RefreshKernelView { .. })
     })?;
@@ -83,10 +78,8 @@ fn execute_online(
         // 收缩：先让文件系统让出尾部（写前重验闸在 `execute_online_step` 内、记录
         // 会话之后才过），再写表并同步内核视图。
         let step = online_step(plan)?;
-        super::filesystem::execute_online_step(platform, plan, step)?;
-        super::table::execute_plan(platform, &disk, plan, false, None)
-            .map_err(|(error, _)| (error, true))?;
-        *table_committed = true;
+        super::filesystem::execute_online_step(platform, plan, step, attempt)?;
+        super::table::execute_plan(platform, &disk, plan, false, None, attempt)?;
         if let Err(error) =
             platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
         {
@@ -100,8 +93,7 @@ fn execute_online(
             partition,
             start_bytes,
             bytes,
-        )
-        .map_err(|error| (error, true))?;
+        )?;
         return Ok(None);
     }
     // 表阶段：提交记录，但不重读整盘（在线路径随后按分区增量同步）；挂载点仍指向
@@ -112,8 +104,8 @@ fn execute_online(
         plan,
         false,
         Some(&|handle| super::filesystem::verify_online(platform, plan, handle)),
+        attempt,
     )?;
-    *table_committed = true;
     if let Err(error) =
         platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
     {
@@ -121,13 +113,12 @@ fn execute_online(
             "partition table written but kernel sync failed: {error}; no filesystem/PV tool was started"
         )));
     }
-    super::preflight::verify_kernel_partition_now(platform, &disk, partition, start_bytes, bytes)
-        .map_err(|error| (error, true))?;
+    super::preflight::verify_kernel_partition_now(platform, &disk, partition, start_bytes, bytes)?;
     let step = online_step(plan)?;
-    match super::filesystem::execute_online_step(platform, plan, step) {
+    match super::filesystem::execute_online_step(platform, plan, step, attempt) {
         Ok(()) => Ok(None),
         // 表已提交；文件系统步的任何失败都只能按"已写、待恢复"报告。
-        Err((error, _started)) => Err((error, true)),
+        Err(error) => Err(error),
     }
 }
 
@@ -137,21 +128,18 @@ fn execute_online(
 /// 内核视图未同步时不动 PV，避免"PV 比内核分区还大"的中间态。PV 链在表与内核视图
 /// 都就位后才跑，任一失败都按持久状态归档。
 pub fn run_pv_online(platform: &dyn Platform, plan: &ConfirmedPlan) -> Outcome {
-    let mut table_committed = false;
-    match execute_pv_online(platform, plan, &mut table_committed) {
-        Ok(None) => Outcome::completed(),
-        Ok(Some(why)) => Outcome::committed_unsynced(why),
-        Err((error, touched)) => {
-            super::failure_with_committed_table(error, touched, table_committed)
-        }
+    let mut attempt = ExecutionAttempt::begin(plan);
+    match execute_pv_online(platform, plan, &mut attempt) {
+        Ok(unsynced) => attempt.completed(unsynced),
+        Err(error) => attempt.fail(error),
     }
 }
 
 fn execute_pv_online(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
-    table_committed: &mut bool,
-) -> Result<Option<String>, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<Option<String>, ExecError> {
     let refresh_index = super::single_step_index(plan, "kernel view", |kind| {
         matches!(kind, StepKind::RefreshKernelView { .. })
     })?;
@@ -167,8 +155,7 @@ fn execute_pv_online(
     };
     let (disk, partition, start_bytes, bytes) = (disk.clone(), *partition, *start_bytes, *bytes);
     // 表阶段：提交记录，但不整盘重读（PV 被占用，整盘 `BLKRRPART` 只会 `EBUSY`）。
-    super::table::execute_plan(platform, &disk, plan, false, None)?;
-    *table_committed = true;
+    super::table::execute_plan(platform, &disk, plan, false, None, attempt)?;
     if let Err(error) =
         platform.resize_partition_live(&disk, partition, start_bytes, bytes, plan.identity())
     {
@@ -176,23 +163,21 @@ fn execute_pv_online(
             "partition table written but kernel sync failed: {error}; no filesystem/PV tool was started"
         )));
     }
-    super::preflight::verify_kernel_partition_now(platform, &disk, partition, start_bytes, bytes)
-        .map_err(|error| (error, true))?;
+    super::preflight::verify_kernel_partition_now(platform, &disk, partition, start_bytes, bytes)?;
     // 表与内核视图都就位后再扩 PV。表已提交、阶段交接记录仍在，此后 LVM 即使在
     // 自身内容步骤开始前因占用、身份或设备解析失败，也不能把整个操作归为“未写”。
-    super::lvm::execute_plan(platform, &disk, plan).map_err(|(error, _)| (error, true))?;
+    super::lvm::execute_plan(platform, &disk, plan, attempt)?;
     Ok(None)
 }
 
 /// 计划里的在线文件系统步骤；必须恰好一个。
-fn online_step(plan: &ConfirmedPlan) -> Result<&crate::app::decide::Step, (ExecError, bool)> {
+fn online_step(plan: &ConfirmedPlan) -> Result<&crate::app::decide::Step, ExecError> {
     let index = super::single_step_index(plan, "online filesystem", |kind| {
         matches!(
             kind,
             StepKind::GrowFilesystemOnline { .. } | StepKind::ShrinkFilesystemOnline { .. }
         )
-    })
-    .map_err(|(error, _)| (error, true))?;
+    })?;
     Ok(&plan.steps()[index])
 }
 
@@ -200,8 +185,8 @@ fn execute(
     platform: &dyn Platform,
     target: &Path,
     plan: &ConfirmedPlan,
-    table_committed: &mut bool,
-) -> Result<Option<String>, (ExecError, bool)> {
+    attempt: &mut ExecutionAttempt,
+) -> Result<Option<String>, ExecError> {
     let has_fs = super::at_most_one_step(plan, "filesystem/content action", |kind| {
         matches!(
             kind,
@@ -227,9 +212,7 @@ fn execute(
     let mut new_bound_content = false;
     for step in plan.steps() {
         if let Some(geometry) = step.content_geometry() {
-            new_bound_content |= geometry
-                .map_err(|why| (ExecError::InvalidPlan(why), false))?
-                .grows_into_table;
+            new_bound_content |= geometry.map_err(ExecError::InvalidPlan)?.grows_into_table;
         }
     }
     let shrink = fs_shrink || lvm_shrink;
@@ -243,30 +226,20 @@ fn execute(
     // 搬迁只在扩容里成立：它先搬数据再提交表，而收缩必须先把文件系统缩到新边界。
     // 两种动作同现的计划自相矛盾，拒绝而不是按任一种顺序执行。
     if relocated && shrink {
-        return Err((
-            ExecError::InvalidPlan(
-                "the plan both relocates data and shrinks the filesystem; relocation is only \
-                 valid together with a grow"
-                    .to_owned(),
-            ),
-            false,
+        return Err(ExecError::InvalidPlan(
+            "the plan both relocates data and shrinks the filesystem; relocation is only \
+             valid together with a grow"
+                .to_owned(),
         ));
     }
     // swap 重建依赖旧首部身份；读取失败必须发生在任何搬迁或表提交之前。
     if has_fs {
-        super::filesystem::preflight_swap(platform, target, plan)
-            .map_err(|error| (error, false))?;
+        super::filesystem::preflight_swap(platform, target, plan)?;
     }
-    let mut touched = false;
     let relocation_sync = if relocated {
-        let note = Some(stage(
-            super::relocate::run_plan(platform, target, plan),
-            &mut touched,
-        )?);
         // relocate 成功返回前已提交表；有待完成内容阶段时把交接记录留给后续
         // 内容阶段，由内容阶段完成后提交删除。
-        *table_committed = true;
-        note
+        Some(super::relocate::run_plan(platform, target, plan, attempt)?)
     } else {
         None
     };
@@ -274,39 +247,19 @@ fn execute(
         // 收缩：PV / 文件系统先缩，成功后才改表。前一段成功即已在盘上留下不可逆
         // 改动，后一段的失败必须按"已写"报告，不能把手势退回"未写"。
         if has_lvm {
-            stage(
-                super::lvm::execute_plan(platform, target, plan),
-                &mut touched,
-            )?;
+            super::lvm::execute_plan(platform, target, plan, attempt)?;
         }
         if has_fs {
-            stage(
-                super::filesystem::execute_plan(platform, target, plan),
-                &mut touched,
-            )?;
+            super::filesystem::execute_plan(platform, target, plan, attempt)?;
         }
-        let result = stage(
-            super::table::execute_plan(platform, target, plan, true, None),
-            &mut touched,
-        );
-        if result.is_ok() {
-            *table_committed = true;
-        }
-        result
+        super::table::execute_plan(platform, target, plan, true, None, attempt)
     } else {
         // 扩容：先提交分区表，再扩 PV / 文件系统。整盘 refresh 的 note 不是
         // “可忽略警告”：后面的扩容内容必须看到新内核几何，因此带内容阶段时
         // 在此停止，绝不能保存 note 后继续运行 FS/PV 工具。
         let unsynced = match relocation_sync {
             Some(note) => note,
-            None => {
-                let note = stage(
-                    super::table::execute_plan(platform, target, plan, true, None),
-                    &mut touched,
-                )?;
-                *table_committed = true;
-                note
-            }
+            None => super::table::execute_plan(platform, target, plan, true, None, attempt)?,
         };
         if let Some(note) = unsynced.as_ref().filter(|_| new_bound_content) {
             return Ok(Some(format!(
@@ -315,34 +268,11 @@ fn execute(
             )));
         }
         if has_fs {
-            stage(
-                super::filesystem::execute_plan(platform, target, plan),
-                &mut touched,
-            )?;
+            super::filesystem::execute_plan(platform, target, plan, attempt)?;
         }
         if has_lvm {
-            stage(
-                super::lvm::execute_plan(platform, target, plan),
-                &mut touched,
-            )?;
+            super::lvm::execute_plan(platform, target, plan, attempt)?;
         }
         Ok(unsynced)
-    }
-}
-
-/// 串联一个写阶段：成功后把"已写"记为真，失败时把本阶段的"已写"与前序阶段合并。
-///
-/// 阶段返回值里的布尔只描述该阶段自己写过没有；串联处必须累计，否则后一阶段在
-/// 写任何字节之前失败时，前一阶段已落盘的不可逆改动会被报成"未写"。
-fn stage<T>(
-    result: Result<T, (ExecError, bool)>,
-    touched: &mut bool,
-) -> Result<T, (ExecError, bool)> {
-    match result {
-        Ok(value) => {
-            *touched = true;
-            Ok(value)
-        }
-        Err((error, wrote)) => Err((error, *touched || wrote)),
     }
 }

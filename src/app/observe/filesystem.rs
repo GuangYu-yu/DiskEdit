@@ -126,10 +126,8 @@ fn capture_mounted<
     path: &std::path::Path,
 ) -> Result<FilesystemSnapshot, CaptureError> {
     let facts = platform.mount_facts(path)?;
-    let (disk, number) = match &facts {
-        MountFacts::Mounted {
-            disk, partition, ..
-        } => (disk.clone(), *partition),
+    let mounted = match &facts {
+        MountFacts::Mounted(mounted) => mounted,
         MountFacts::NotMounted => {
             return Err(CaptureError::Unreadable {
                 why: format!("{} is not a mount point", path.display()),
@@ -154,11 +152,13 @@ fn capture_mounted<
             });
         }
     };
+    let disk = mounted.disk().to_path_buf();
+    let number = mounted.partition();
     let target = open_disk(platform, &disk, request)?;
     let handle = platform.open_target_read_only(&target.path)?;
     if handle.kind() == TargetKind::BlockDevice {
         platform
-            .verify_online_mount_device(&facts, handle.block_device_number())
+            .verify_online_mount_device(mounted, handle.block_device_number())
             .map_err(|error| CaptureError::Unreadable {
                 why: error.to_string(),
             })?;

@@ -192,9 +192,9 @@ impl diskedit::platform::ToolRunner for Memory {
         program: Program,
         _args: &[String],
         _deadline: std::time::Duration,
-    ) -> PlatformResult<ToolRun> {
+    ) -> diskedit::platform::Launched<ToolRun> {
         self.calls.lock().unwrap().push(program);
-        Ok(ToolRun {
+        diskedit::platform::Launched::Started(ToolRun {
             outcome: if self.exit_code == 0 {
                 ToolOutcome::Succeeded
             } else {
@@ -326,7 +326,7 @@ impl diskedit::platform::MountControl for Memory {
 
     fn verify_online_mount_device(
         &self,
-        _facts: &diskedit::platform::MountFacts,
+        _facts: &diskedit::platform::MountedFacts,
         _disk_rdev: Option<u64>,
     ) -> diskedit::platform::PlatformResult<()> {
         Ok(())
@@ -381,8 +381,15 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
-    fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> PlatformResult<LoopBinding> {
-        Err(PlatformError::not_supported("no loop device in this test"))
+    fn bind_loop(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _len: u64,
+    ) -> diskedit::platform::Launched<diskedit::platform::LoopBindOutcome> {
+        diskedit::platform::Launched::Unstarted(PlatformError::not_supported(
+            "no loop device in this test",
+        ))
     }
 
     fn verify_loop_binding(

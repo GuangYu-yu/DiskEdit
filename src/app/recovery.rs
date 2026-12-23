@@ -15,8 +15,8 @@ pub(crate) const ONLINE_FS_INTENT_PREFIX: &str = "online-filesystem-resize\n";
 
 /// 阶段请求摘要附件的域名前缀。
 ///
-/// 附件直接编码在既有 intent 字节里，不改变记录帧布局。旧记录只有裸标签或在线
-/// 文本，解析不到固定的后缀结构，因此不能跨阶段自动续跑。
+/// 附件直接编码在 intent 字节里，不改变记录帧布局。不带绑定附件的意图只有裸标签
+/// 或在线文本，解析不到固定的后缀结构，因此不能跨阶段自动续跑。
 const STAGE_BINDING_PREFIX: &[u8] = b"stage-request-digest-v1:";
 /// 摘要字节数。
 const STAGE_DIGEST_BYTES: usize = 32;
@@ -66,8 +66,8 @@ pub fn bind_stage_intent_parts(
 
 /// 拆出阶段意图的基础标签与附件。
 ///
-/// 只接受长度、前缀和长度字段都严格自洽的后缀；裸旧标签返回 `None`，调用方按
-/// “旧记录缺少阶段绑定”拒绝自动续跑，而不是把前缀匹配当成授权。
+/// 只接受长度、前缀和长度字段都严格自洽的后缀；不带附件的基础标签返回 `None`，
+/// 调用方按“记录缺少阶段绑定”拒绝自动续跑，而不是把前缀匹配当成授权。
 pub(crate) fn split_stage_intent(intent: &[u8]) -> Option<(&[u8], StageBinding)> {
     let suffix_at = intent.len().checked_sub(STAGE_SUFFIX_BYTES)?;
     let prefix_at = suffix_at.checked_sub(STAGE_BINDING_PREFIX.len())?;
@@ -97,7 +97,7 @@ pub(crate) fn split_stage_intent(intent: &[u8]) -> Option<(&[u8], StageBinding)>
     ))
 }
 
-/// 记录中的阶段摘要；旧记录或结构不合法的附件返回 `None`。
+/// 记录中的阶段摘要；附件缺失或结构不合法时返回 `None`。
 pub(crate) fn recorded_stage_digest(intent: Option<&[u8]>) -> Option<[u8; 32]> {
     split_stage_intent(intent?).map(|(_, binding)| binding.digest)
 }
@@ -267,7 +267,7 @@ mod stage_binding_tests {
     use super::*;
 
     #[test]
-    fn stage_binding_round_trips_and_rejects_legacy_or_truncated_intent() {
+    fn stage_binding_round_trips_and_rejects_unbound_or_truncated_intent() {
         let digest = [0x5a; 32];
         let bound = bind_stage_intent(FS_INTENT, digest);
         let (base, binding) = split_stage_intent(&bound).expect("附件应可解析");
@@ -352,9 +352,10 @@ pub(crate) fn admit_release(
             // 原像，放弃它不会丢任何操作证据，无需显式 waiver。undo/replay
             // 仍按同一 Manual 结论拒绝——无可回放内容，见 undo 的回滚通路。
             ManualReason::NoIntentFrame => Ok(()),
-            // 载荷前缀可读、目标身份已核对；能回放的区间数无从枚举。
+            // 载荷固定部分可读、目标身份已核对；能回放的区间数无从枚举。
             ManualReason::PayloadCrc
             | ManualReason::ShortPayload { .. }
+            | ManualReason::TrailingBytes { .. }
             | ManualReason::OverlappingPreimages
             | ManualReason::Frames(_)
             | ManualReason::GenerationMismatch => {
@@ -405,5 +406,65 @@ mod tests {
             Err(ReleaseBlock::UnknownReplayableRanges)
         );
         assert_eq!(admit_release(disposition, true), Ok(()));
+    }
+
+    #[test]
+    fn a_non_current_magic_record_is_foreign_and_released_without_waiver() {
+        use diskedit_core::fingerprint::Fingerprint;
+        use diskedit_core::record::{
+            RecordBody, RecoveryExpectation, encode, length_generation, recover,
+        };
+        let target = Fingerprint::strong([0x42; 32]);
+        let body = RecordBody {
+            target,
+            length_generation: length_generation(1 << 20),
+            plan_digest: [0x11; 32],
+        };
+        let mut bytes = encode(&body, &[]).expect("记录可编码");
+        bytes[..4].copy_from_slice(b"ZZZZ");
+        let disposition = recover(&bytes, RecoveryExpectation::new(target, 1 << 20));
+        assert!(matches!(disposition, Disposition::Foreign { magic } if magic == *b"ZZZZ"));
+        assert_eq!(admit_release(disposition, false), Ok(()));
+    }
+
+    #[test]
+    fn short_payload_needs_a_waiver_for_release() {
+        let why = ManualReason::ShortPayload {
+            declared: 100,
+            actual: 80,
+        };
+        assert_eq!(
+            admit_release(Disposition::Manual { why: why.clone() }, false),
+            Err(ReleaseBlock::UnknownReplayableRanges)
+        );
+        assert_eq!(admit_release(Disposition::Manual { why }, true), Ok(()));
+    }
+
+    #[test]
+    fn trailing_bytes_beyond_declared_length_need_a_waiver_for_release() {
+        assert_eq!(
+            admit_release(
+                Disposition::Manual {
+                    why: ManualReason::TrailingBytes {
+                        declared: 100,
+                        actual: 120,
+                    },
+                },
+                false,
+            ),
+            Err(ReleaseBlock::UnknownReplayableRanges)
+        );
+        assert_eq!(
+            admit_release(
+                Disposition::Manual {
+                    why: ManualReason::TrailingBytes {
+                        declared: 100,
+                        actual: 120,
+                    },
+                },
+                true,
+            ),
+            Ok(())
+        );
     }
 }

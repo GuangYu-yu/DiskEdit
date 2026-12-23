@@ -23,7 +23,7 @@ const UDF_VRS_MAGIC: &[u8; 5] = b"BEA01";
 const REISERFS_MAGIC_OFFSET: u64 = 65536 + 52;
 const REISERFS_MAGICS: [&[u8]; 3] = [b"ReIsErFs", b"ReIsEr2Fs", b"ReIsEr3Fs"];
 const EXT_MAGIC: u16 = 0xEF53;
-const SWAP_MAGIC: &[u8; 10] = b"SWAPSPACE2";
+pub(crate) const SWAP_MAGIC: &[u8; 10] = b"SWAPSPACE2";
 /// 本机 swapon 能处理的页大小。
 const SWAPON_PAGES: [u64; 4] = [4096, 8192, 16384, 65536];
 /// 能认出 swap 元数据的页大小（libblkid 口径，含 32K）。
@@ -373,8 +373,8 @@ fn valid_bitlocker(bytes: &[u8]) -> bool {
     matches!(sector, 512 | 1024 | 2048 | 4096) && bytes[510..512] == [0x55, 0xaa]
 }
 
-/// swap 签名命中且头内自洽。
-fn swap_hit(reader: &Reader<'_>) -> PlatformResult<bool> {
+/// swap 魔数可能出现的候选页大小列表（去重且主机页大小优先）。
+fn swap_pages() -> Vec<u64> {
     let mut pages: Vec<u64> = Vec::with_capacity(SWAPON_PAGES.len() + 1);
     let host = host_page();
     if SWAPON_PAGES.contains(&host) {
@@ -387,11 +387,25 @@ fn swap_hit(reader: &Reader<'_>) -> PlatformResult<bool> {
             .copied()
             .filter(|page| !SWAPON_PAGES.contains(page)),
     );
-    for page in pages {
+    pages
+}
+
+fn swap_magic_offset(page: u64) -> u64 {
+    page - SWAP_MAGIC.len() as u64
+}
+
+/// swap 魔数相对分区起点的候选偏移列表，与类型探针读取位置共用同一来源。
+pub(crate) fn swap_magic_offsets() -> Vec<u64> {
+    swap_pages().into_iter().map(swap_magic_offset).collect()
+}
+
+/// swap 签名命中且头内自洽。
+fn swap_hit(reader: &Reader<'_>) -> PlatformResult<bool> {
+    for page in swap_pages() {
         if reader.len < page {
             continue;
         }
-        let Some(magic) = reader.read(page - 10, 10)? else {
+        let Some(magic) = reader.read(swap_magic_offset(page), SWAP_MAGIC.len())? else {
             continue;
         };
         if magic.as_slice() != SWAP_MAGIC {

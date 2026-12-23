@@ -139,25 +139,19 @@ impl RelocationSpec {
 
 /// 未终结的可续跑搬移意图所保存的块大小；其他记录不提供可继承值。
 ///
-/// 这是"记录能否从最后一个完整帧续跑"的唯一判据：终态帧之后无论还有什么字节都不
-/// 续跑（残尾可能掩盖一个已提交事务），首帧不是可续跑搬移意图的记录也不续跑。
-/// [`torn_tail_is_resumable`] 是它的布尔形态，恢复器、判定层与展示层都从这里取结论。
+/// 末帧为终态帧的记录已终结，不提供块大小。未终结记录按顺序在非不可逆的意图帧
+/// （与搬移会话匹配意图的判据一致）中找第一条可解码的 [`RelocationSpec`]，前置的
+/// 阶段绑定等非搬移意图帧不会屏蔽后续搬移意图；仅 `spec.resumable` 为真时继承块大小。
+/// 重跑判定从这里继承块大小，使重算计划的搬移摘要与记录一致。
 pub fn resumable_relocation_chunk(frames: &[Frame]) -> Option<u64> {
     if frames.last().is_some_and(|frame| frame.kind.is_terminal()) {
         return None;
     }
-    let first = frames.first()?;
-    if first.kind != FrameKind::Intent {
-        return None;
-    }
-    let spec = RelocationSpec::decode(&first.intent)?;
-    spec.resumable.then_some(spec.chunk)
-}
-
-/// 旧追加格式的残尾能否从最后一个完整帧续跑；
-/// [`resumable_relocation_chunk`] 的布尔形态。
-pub fn torn_tail_is_resumable(frames: &[Frame]) -> bool {
-    resumable_relocation_chunk(frames).is_some()
+    frames
+        .iter()
+        .filter(|frame| frame.kind == FrameKind::Intent && !frame.irreversible)
+        .find_map(|frame| RelocationSpec::decode(&frame.intent))
+        .and_then(|spec| spec.resumable.then_some(spec.chunk))
 }
 
 #[cfg(test)]
@@ -198,33 +192,23 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_does_not_begin_with_an_intent_frame_is_not_resumable() {
-        // 判据要求首帧是意图帧：即使首帧载荷与可续跑搬移意图相同，首帧不是 Intent
-        // 也不续跑——恢复器、判定层与展示层取到的是同一结论。
+    fn relocation_spec_bytes_on_non_intent_frames_expose_no_chunk() {
         let mut leading = intent(true);
         leading.kind = FrameKind::Progress;
         let frames = vec![leading, frame(1, FrameKind::Progress)];
-        assert!(!torn_tail_is_resumable(&frames));
         assert_eq!(resumable_relocation_chunk(&frames), None);
     }
 
     #[test]
-    fn a_torn_tail_on_a_resumable_relocation_record_is_resumable() {
-        // 首帧是可续跑搬移意图、末帧不是终态帧：残尾可以从最后一帧续跑。
+    fn an_unfinished_resumable_relocation_record_exposes_its_chunk() {
         let frames = vec![intent(true), frame(1, FrameKind::Progress)];
-        assert!(torn_tail_is_resumable(&frames));
         assert_eq!(resumable_relocation_chunk(&frames), Some(64 * 512));
     }
 
     #[test]
-    fn a_tail_after_a_terminal_frame_is_not_resumable() {
-        // 终态帧之后的残尾可能掩盖一个已提交事务：不能按前缀续跑。
+    fn a_terminal_frame_closes_chunk_inheritance() {
         for terminal in [FrameKind::Committed, FrameKind::Aborted] {
             let frames = vec![intent(true), frame(1, terminal)];
-            assert!(
-                !torn_tail_is_resumable(&frames),
-                "{terminal:?} 之后的残尾必须交人工"
-            );
             assert_eq!(resumable_relocation_chunk(&frames), None);
         }
     }
@@ -285,12 +269,52 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_on_a_record_that_is_not_a_resumable_relocation_is_not_resumable() {
-        // 非搬移记录，以及不可续跑的搬移记录：重做不幂等，残尾整条交人工。
+    fn a_relocation_intent_after_binding_frames_exposes_its_chunk() {
+        let mut binding_intent = intent(true);
+        binding_intent.irreversible = false;
+        binding_intent.intent = b"filesystemstage-request-digest-v1:".to_vec();
+        binding_intent.intent.extend_from_slice(&[7u8; 72]);
+
+        let mut binding_progress = binding_intent.clone();
+        binding_progress.kind = FrameKind::Progress;
+
+        let mut irreversible_spec = intent(true);
+        irreversible_spec.irreversible = true;
+        let mut irreversible_geometry =
+            RelocationSpec::decode(&irreversible_spec.intent).expect("relocation spec");
+        irreversible_geometry.chunk = 32 * 512;
+        irreversible_spec.intent = irreversible_geometry.encode();
+
+        for leading in [binding_intent.clone(), binding_progress.clone()] {
+            let mut move_intent = intent(true);
+            move_intent.seq = 2;
+            let mut geometry =
+                RelocationSpec::decode(&move_intent.intent).expect("relocation spec");
+            geometry.chunk = 128 * 512;
+            move_intent.intent = geometry.encode();
+            let frames = vec![
+                leading,
+                irreversible_spec.clone(),
+                move_intent,
+                frame(3, FrameKind::Progress),
+            ];
+            assert_eq!(resumable_relocation_chunk(&frames), Some(128 * 512));
+        }
+
+        let non_relocation = vec![
+            binding_intent,
+            binding_progress,
+            frame(2, FrameKind::Progress),
+        ];
+        assert_eq!(resumable_relocation_chunk(&non_relocation), None);
+    }
+
+    #[test]
+    fn non_resumable_intents_and_empty_records_expose_no_chunk() {
         let plain = vec![frame(0, FrameKind::Intent), frame(1, FrameKind::Progress)];
-        assert!(!torn_tail_is_resumable(&plain));
+        assert_eq!(resumable_relocation_chunk(&plain), None);
         let one_shot = vec![intent(false), frame(1, FrameKind::Progress)];
-        assert!(!torn_tail_is_resumable(&one_shot));
-        assert!(!torn_tail_is_resumable(&[]), "没有帧就没有可续跑的记录");
+        assert_eq!(resumable_relocation_chunk(&one_shot), None);
+        assert_eq!(resumable_relocation_chunk(&[]), None);
     }
 }

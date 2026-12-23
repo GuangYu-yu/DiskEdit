@@ -5,9 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use syn::visit::Visit as _;
 
 mod support;
 
+use support::process_command::{command_new_calls, process_command_imports};
 use support::{WalkOptions, code_only, comments_only, non_test_code, relative_path, rust_sources};
 
 /// 允许出现的 `allow` 属性：文件、属性文本与理由。
@@ -49,15 +51,6 @@ fn write_exempt(relative: &str) -> bool {
     relative.starts_with("src/platform/") || relative.starts_with("src/bin/")
 }
 
-const WRITE_PRIMITIVES: &[&str] = &[
-    "fs::write(",
-    "fs::rename(",
-    "fs::remove_file(",
-    "fs::remove_dir_all(",
-    ".set_len(",
-    "create_new(true)",
-];
-
 fn base() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -70,6 +63,24 @@ fn production_sources() -> Vec<(String, String)> {
         .into_iter()
         .map(|(path, text)| (relative_path(&base(), &path), text))
         .collect()
+}
+
+/// 生产 AST 全集：纯 AST 剔除测试项，并跳过外部 `#[cfg(test)]` 子模块文件。
+fn production_ast_sources() -> Vec<(String, syn::File)> {
+    let base = base();
+    let mut out = Vec::new();
+    for (relative, text) in production_sources() {
+        if support::is_cfg_test_module(&base.join(&relative)) {
+            continue;
+        }
+        out.push((relative, support::production_ast::production_ast(&text)));
+    }
+    assert!(
+        out.len() >= 90,
+        "生产 AST 文件数不得异常缩水（检查路径或过滤条件失效）：{}",
+        out.len()
+    );
+    out
 }
 
 /// 从属性的 token 流里收集直接 `allow(...)` 与 `cfg_attr(..., allow(...))`。
@@ -318,25 +329,66 @@ fn cfg_attr_allows_join_registration_and_missing_existence_checks() {
     );
 }
 
-#[test]
-fn a_module_level_allow_stays_inside_the_platform_boundary() {
-    for (relative, text) in production_sources() {
-        for line in non_test_code(&text).lines() {
-            if line.trim().starts_with("#![allow(") {
-                assert!(
-                    relative.starts_with("src/platform/"),
-                    "{relative} 在平台之外使用模块级 allow：{line}"
-                );
+fn inner_allow_count(file: &syn::File) -> usize {
+    struct InnerAllows {
+        count: usize,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for InnerAllows {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            if matches!(attr.style, syn::AttrStyle::Inner(_)) && attr.path().is_ident("allow") {
+                self.count += 1;
             }
+            syn::visit::visit_attribute(self, attr);
         }
     }
+    let mut visitor = InnerAllows { count: 0 };
+    syn::visit::Visit::visit_file(&mut visitor, file);
+    visitor.count
+}
+
+#[test]
+fn a_module_level_allow_stays_inside_the_platform_boundary() {
+    let mut inner_in_platform = 0usize;
+    for (relative, file) in production_ast_sources() {
+        let count = inner_allow_count(&file);
+        if count > 0 {
+            assert!(
+                relative.starts_with("src/platform/"),
+                "{relative} 在平台之外使用模块级内层 allow 属性"
+            );
+        }
+        if relative.starts_with("src/platform/") {
+            inner_in_platform += count;
+        }
+    }
+    assert!(
+        inner_in_platform >= 1,
+        "平台内层 allow 扫描必须命中非零锚点"
+    );
+}
+
+fn has_transmute_call(file: &syn::File) -> bool {
+    struct TransmutePath {
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for TransmutePath {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            if path.segments.iter().any(|seg| seg.ident == "transmute") {
+                self.found = true;
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut visitor = TransmutePath { found: false };
+    syn::visit::Visit::visit_file(&mut visitor, file);
+    visitor.found
 }
 
 #[test]
 fn production_code_does_not_transmute() {
     let mut offenders = Vec::new();
-    for (relative, text) in production_sources() {
-        if code_only(&non_test_code(&text)).contains("transmute") {
+    for (relative, file) in production_ast_sources() {
+        if has_transmute_call(&file) {
             offenders.push(relative);
         }
     }
@@ -346,51 +398,111 @@ fn production_code_does_not_transmute() {
     );
 }
 
+/// 按 AST 调用形态识别持久写原语；不受空白、注释或字符串字面量干扰。
+fn write_primitive_calls(file: &syn::File) -> usize {
+    const FS_METHODS: &[&str] = &["write", "rename", "remove_file", "remove_dir_all"];
+    struct Writes {
+        count: usize,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Writes {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = &*call.func {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|seg| seg.ident.to_string())
+                    .collect();
+                if segments.len() >= 2
+                    && segments[segments.len() - 2] == "fs"
+                    && segments
+                        .last()
+                        .is_some_and(|last| FS_METHODS.contains(&last.as_str()))
+                {
+                    self.count += 1;
+                }
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            let is_create_new_true = call.method == "create_new"
+                && call.args.len() == 1
+                && matches!(
+                    call.args.first(),
+                    Some(syn::Expr::Lit(lit)) if matches!(&lit.lit, syn::Lit::Bool(b) if b.value)
+                );
+            if call.method == "set_len" || is_create_new_true {
+                self.count += 1;
+            }
+            syn::visit::visit_expr_method_call(self, call);
+        }
+    }
+    let mut visitor = Writes { count: 0 };
+    syn::visit::Visit::visit_file(&mut visitor, file);
+    visitor.count
+}
+
 #[test]
 fn persistent_write_primitives_stay_in_the_platform() {
     let mut offenders = Vec::new();
-    for (relative, text) in production_sources() {
+    let mut exempt_hits = 0usize;
+    for (relative, file) in production_ast_sources() {
+        let hits = write_primitive_calls(&file);
         if write_exempt(&relative) {
+            exempt_hits += hits;
             continue;
         }
-        let code = code_only(&non_test_code(&text));
-        for primitive in WRITE_PRIMITIVES {
-            if code.contains(primitive) {
-                offenders.push(format!("{relative} 使用 {primitive}"));
-            }
+        if hits > 0 {
+            offenders.push(format!("{relative} 有 {hits} 处持久写原语调用"));
         }
     }
     assert!(
         offenders.is_empty(),
         "持久化写原语越出平台层：{offenders:?}"
     );
+    assert!(
+        exempt_hits >= 10,
+        "平台层写原语 AST 扫描必须命中足够的真实调用（命中数 {exempt_hits}）"
+    );
 }
 
 /// 只允许在 `tests/support` 定义的扫描原语。
 ///
-/// 名单按名字判，只覆盖同名重写；换名重写不在本检查范围内。
+/// 名单按函数名判（AST `ItemFn` 签名，覆盖 `pub`/`unsafe`/`const`/任意空白），
+/// 只覆盖同名重写；换名重写不在本检查范围内。
 const SCANNER_PRIMITIVES: &[&str] = &[
-    "fn code_only(",
-    "fn non_test_code(",
-    "fn rust_sources(",
-    "fn relative_path(",
+    "code_only",
+    "non_test_code",
+    "rust_sources",
+    "relative_path",
 ];
 
 /// `files` 的元素是（仓库相对路径，源码）。抽成纯函数让拒绝分支能用合成文件集自测，
 /// 不必在真实 tests/ 下留下会被其他守卫扫到的假定义。
 fn scanner_redeclarations(files: &[(String, String)]) -> Vec<String> {
+    struct Decls {
+        hits: Vec<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Decls {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if SCANNER_PRIMITIVES.contains(&item.sig.ident.to_string().as_str()) {
+                self.hits.push(format!("{}(...)", item.sig.ident));
+            }
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
     let mut offenders = Vec::new();
     for (relative, text) in files {
         if relative.starts_with("tests/support/") {
             continue;
         }
-        for line in non_test_code(text).lines() {
-            let trimmed = line.trim_start();
-            for primitive in SCANNER_PRIMITIVES {
-                if trimmed.starts_with(primitive) {
-                    offenders.push(format!("{relative} 重新定义了 {primitive}"));
-                }
-            }
+        let syntax = syn::parse_file(text).expect("测试目标源码应可解析");
+        let mut decls = Decls { hits: Vec::new() };
+        syn::visit::Visit::visit_file(&mut decls, &syntax);
+        for name in decls.hits {
+            offenders.push(format!("{relative} 重新定义了 fn {name}"));
         }
     }
     offenders
@@ -411,20 +523,24 @@ fn scanner_primitives_are_not_redeclared_in_test_targets() {
         .into_iter()
         .map(|(path, text)| (relative_path(&base(), &path), text))
         .collect();
+    assert!(
+        files.len() >= 50,
+        "tests/ 下测试目标文件扫描下限：{}",
+        files.len()
+    );
     let offenders = scanner_redeclarations(&files);
     assert!(
         offenders.is_empty(),
         "扫描原语只允许定义在 tests/support：{offenders:?}"
     );
 
-    // 同一 oracle 的拒绝侧：禁用重复判定时必须在这里失败，而不能因真实树干净而假绿。
     let synthetic = vec![(
         "tests/synthetic_replay.rs".to_owned(),
-        "fn code_only(source: &str) -> String { source.to_owned() }".to_owned(),
+        "pub unsafe fn  code_only (source: &str) -> String { source.to_owned() }".to_owned(),
     )];
     assert_eq!(
         scanner_redeclarations(&synthetic),
-        vec!["tests/synthetic_replay.rs 重新定义了 fn code_only("]
+        vec!["tests/synthetic_replay.rs 重新定义了 fn code_only(...)"]
     );
 }
 
@@ -448,339 +564,8 @@ fn the_scanner_redeclaration_guard_rejects_a_synthetic_second_definition() {
     let offenders = scanner_redeclarations(&files);
     assert_eq!(
         offenders,
-        vec!["tests/synthetic_replay.rs 重新定义了 fn code_only("]
+        vec!["tests/synthetic_replay.rs 重新定义了 fn code_only(...)"]
     );
-}
-
-fn is_std_process(prefix: &[String]) -> bool {
-    prefix.len() == 2 && prefix[0] == "std" && prefix[1] == "process"
-}
-
-/// `use` 树是否从 `std::process` 导入 `Command`，包括分组、嵌套、`as` 别名与通配导入。
-///
-/// `prefix` 是 `use` 根到当前节点的段序列；前导 `::` 不改变标准库路径的段序列。
-fn use_tree_takes_process_command(prefix: &[String], tree: &syn::UseTree) -> bool {
-    match tree {
-        syn::UseTree::Path(path) => {
-            let mut next = prefix.to_vec();
-            next.push(path.ident.to_string());
-            use_tree_takes_process_command(&next, &path.tree)
-        }
-        syn::UseTree::Group(group) => group
-            .items
-            .iter()
-            .any(|item| use_tree_takes_process_command(prefix, item)),
-        syn::UseTree::Name(name) => is_std_process(prefix) && name.ident == "Command",
-        syn::UseTree::Rename(rename) => is_std_process(prefix) && rename.ident == "Command",
-        syn::UseTree::Glob(_) => is_std_process(prefix),
-    }
-}
-
-/// 源码里从 `std::process` 导入 `Command` 的 `use` 条目数。
-fn process_command_imports(source: &str) -> usize {
-    struct Imports {
-        count: usize,
-    }
-
-    impl<'ast> syn::visit::Visit<'ast> for Imports {
-        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-            if use_tree_takes_process_command(&[], &item.tree) {
-                self.count += 1;
-            }
-            syn::visit::visit_item_use(self, item);
-        }
-    }
-
-    let syntax = syn::parse_file(source).expect("测试源码应可解析");
-    let mut visitor = Imports { count: 0 };
-    syn::visit::Visit::visit_file(&mut visitor, &syntax);
-    visitor.count
-}
-
-/// 导入绑定指向的名字类别：`std::process::Command`、`std::process` 模块或其他。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Binding {
-    Command,
-    Process,
-    Other,
-}
-
-fn classify_use_target(target: &[String]) -> Binding {
-    if is_std_process(target) {
-        Binding::Process
-    } else if target.len() == 3
-        && target[0] == "std"
-        && target[1] == "process"
-        && target[2] == "Command"
-    {
-        Binding::Command
-    } else {
-        Binding::Other
-    }
-}
-
-/// 把一段 `use` 树登记到当前作用域；非目标路径也登记为 `Other`，用于遮蔽外层同名绑定。
-fn collect_use_bindings(
-    prefix: &[String],
-    tree: &syn::UseTree,
-    bindings: &mut BTreeMap<String, Binding>,
-) {
-    match tree {
-        syn::UseTree::Path(path) => {
-            let mut next = prefix.to_vec();
-            next.push(path.ident.to_string());
-            collect_use_bindings(&next, &path.tree, bindings);
-        }
-        syn::UseTree::Group(group) => {
-            for item in &group.items {
-                collect_use_bindings(prefix, item, bindings);
-            }
-        }
-        syn::UseTree::Name(name) => {
-            let ident = name.ident.to_string();
-            let (bound, target) = if ident == "self" {
-                match prefix.last() {
-                    Some(last) => (last.clone(), prefix.to_vec()),
-                    None => return,
-                }
-            } else {
-                let mut target = prefix.to_vec();
-                target.push(ident.clone());
-                (ident, target)
-            };
-            bindings.insert(bound, classify_use_target(&target));
-        }
-        syn::UseTree::Rename(rename) => {
-            let ident = rename.ident.to_string();
-            let target = if ident == "self" {
-                prefix.to_vec()
-            } else {
-                let mut target = prefix.to_vec();
-                target.push(ident);
-                target
-            };
-            bindings.insert(rename.rename.to_string(), classify_use_target(&target));
-        }
-        syn::UseTree::Glob(_) => {
-            if is_std_process(prefix) {
-                bindings.insert("Command".to_owned(), Binding::Command);
-            }
-        }
-    }
-}
-
-/// 路径在给定作用域里指向的绑定类别。
-fn resolve_type_path(
-    segments: &[&syn::PathSegment],
-    bindings: &BTreeMap<String, Binding>,
-) -> Binding {
-    match segments {
-        [only] => {
-            let name = only.ident.to_string();
-            if name == "Command" {
-                Binding::Command
-            } else {
-                bindings.get(&name).copied().unwrap_or(Binding::Other)
-            }
-        }
-        [first, second] => {
-            let head = first.ident.to_string();
-            let tail = second.ident.to_string();
-            if tail == "Command" && bindings.get(&head) == Some(&Binding::Process) {
-                Binding::Command
-            } else if head == "std" && tail == "process" {
-                Binding::Process
-            } else {
-                Binding::Other
-            }
-        }
-        [first, second, third] => {
-            if first.ident == "std" && second.ident == "process" && third.ident == "Command" {
-                Binding::Command
-            } else {
-                Binding::Other
-            }
-        }
-        _ => Binding::Other,
-    }
-}
-
-/// 在当前作用域收集直接声明的 `use` 与 `type` 别名，内层起始于外层绑定。
-///
-/// 同一作用域内的条目与调用位置无关；类型别名迭代解析，直到不再指向新的绑定。
-fn scope_bindings(
-    parent: &BTreeMap<String, Binding>,
-    items: &[&syn::Item],
-) -> BTreeMap<String, Binding> {
-    let mut bindings = parent.clone();
-    for item in items {
-        if let syn::Item::Use(item) = item {
-            collect_use_bindings(&[], &item.tree, &mut bindings);
-        }
-    }
-    let aliases: Vec<&syn::ItemType> = items
-        .iter()
-        .filter_map(|item| {
-            if let syn::Item::Type(item) = item {
-                Some(item)
-            } else {
-                None
-            }
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for alias in &aliases {
-            let resolved = if let syn::Type::Path(type_path) = &*alias.ty
-                && alias.generics.params.is_empty()
-                && alias.generics.where_clause.is_none()
-                && type_path.qself.is_none()
-            {
-                let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
-                resolve_type_path(&segments, &bindings)
-            } else {
-                Binding::Other
-            };
-            let name = alias.ident.to_string();
-            if bindings.insert(name, resolved) != Some(resolved) {
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    bindings
-}
-
-/// 路径是否指向 `std::process::Command`、未限定名称 `Command` 或当前作用域的绑定。
-fn segments_name_process_command(
-    segments: &[&syn::PathSegment],
-    bindings: &BTreeMap<String, Binding>,
-) -> bool {
-    match segments {
-        [only] => {
-            let name = only.ident.to_string();
-            name == "Command" || bindings.get(&name) == Some(&Binding::Command)
-        }
-        [first, second] => {
-            second.ident == "Command"
-                && bindings.get(&first.ident.to_string()) == Some(&Binding::Process)
-        }
-        [first, second, third] => {
-            first.ident == "std" && second.ident == "process" && third.ident == "Command"
-        }
-        _ => false,
-    }
-}
-
-fn type_names_process_command(ty: &syn::Type, bindings: &BTreeMap<String, Binding>) -> bool {
-    let syn::Type::Path(type_path) = ty else {
-        return false;
-    };
-    if type_path.qself.is_some() {
-        return false;
-    }
-    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
-    segments_name_process_command(&segments, bindings)
-}
-
-/// 返回 `Command::new`、其完整路径或当前作用域别名/类型别名下的调用数。
-///
-/// 文件、内联模块与块各自成作用域，收集直接声明的 `use` 与 `type` 后再检查调用；
-/// 内层继承外层，兄弟作用域互不影响，同一作用域内声明位于调用之后也生效。
-/// 只检查调用表达式，因此 `Command` 类型标注以及 `output`、`status`、`spawn`
-/// 等方法不会误报。先把 `Scenario::binary()` 或 `PathBuf` 存起来也不能绕过。
-fn command_new_calls(source: &str) -> usize {
-    struct Constructors {
-        bindings: BTreeMap<String, Binding>,
-        count: usize,
-    }
-
-    impl Constructors {
-        fn enter_scope(&mut self, items: &[&syn::Item]) -> BTreeMap<String, Binding> {
-            let parent = std::mem::take(&mut self.bindings);
-            self.bindings = scope_bindings(&parent, items);
-            parent
-        }
-
-        fn leave_scope(&mut self, parent: BTreeMap<String, Binding>) {
-            self.bindings = parent;
-        }
-    }
-
-    impl<'ast> syn::visit::Visit<'ast> for Constructors {
-        fn visit_file(&mut self, file: &'ast syn::File) {
-            let items: Vec<&syn::Item> = file.items.iter().collect();
-            let parent = self.enter_scope(&items);
-            for item in &file.items {
-                self.visit_item(item);
-            }
-            self.leave_scope(parent);
-        }
-
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            let Some((_, items)) = &item.content else {
-                return;
-            };
-            let refs: Vec<&syn::Item> = items.iter().collect();
-            let parent = self.enter_scope(&refs);
-            for child in items {
-                self.visit_item(child);
-            }
-            self.leave_scope(parent);
-        }
-
-        fn visit_block(&mut self, block: &'ast syn::Block) {
-            let items: Vec<&syn::Item> = block
-                .stmts
-                .iter()
-                .filter_map(|stmt| {
-                    if let syn::Stmt::Item(item) = stmt {
-                        Some(item)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let parent = self.enter_scope(&items);
-            for stmt in &block.stmts {
-                self.visit_stmt(stmt);
-            }
-            self.leave_scope(parent);
-        }
-
-        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-            if let syn::Expr::Path(function) = &*call.func {
-                let segments: Vec<&syn::PathSegment> = function.path.segments.iter().collect();
-                let is_new = segments
-                    .last()
-                    .is_some_and(|segment| segment.ident == "new");
-                let owner = &segments[..segments.len().saturating_sub(1)];
-                let names_command = if !is_new {
-                    false
-                } else if let Some(qself) = &function.qself {
-                    qself.as_token.is_none()
-                        && owner.is_empty()
-                        && type_names_process_command(&qself.ty, &self.bindings)
-                } else {
-                    segments_name_process_command(owner, &self.bindings)
-                };
-                if names_command {
-                    self.count += 1;
-                }
-            }
-            syn::visit::visit_expr_call(self, call);
-        }
-    }
-
-    let syntax = syn::parse_file(source).expect("测试源码应可解析");
-    let mut visitor = Constructors {
-        bindings: BTreeMap::new(),
-        count: 0,
-    };
-    syn::visit::Visit::visit_file(&mut visitor, &syntax);
-    visitor.count
 }
 
 /// 返回直接读取 `CARGO_BIN_EXE_DiskEdit` 的 `env!` 调用数。
@@ -1174,17 +959,40 @@ const TRUE_DEFAULTS: &[(&str, &str)] = &[
         "记录没有任何帧时按未收尾处理：缺帧不能证明写入尚未开始。",
     ),
     (
-        "src/app/execute/transaction.rs",
-        "清理前的不变量检查无法读出结论时按“需要处理”继续，不能折成“已完成”。",
+        "src/app/execute/transaction/session.rs",
+        "记录帧列表为空时按未终结处理：缺帧不能证明记录已收尾或被清理。",
     ),
 ];
+
+fn bool_unwrap_calls(file: &syn::File, want: bool) -> usize {
+    struct Defaults {
+        want: bool,
+        count: usize,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Defaults {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            if call.method == "unwrap_or"
+                && call.args.len() == 1
+                && matches!(
+                    call.args.first(),
+                    Some(syn::Expr::Lit(lit)) if matches!(&lit.lit, syn::Lit::Bool(b) if b.value == self.want)
+                )
+            {
+                self.count += 1;
+            }
+            syn::visit::visit_expr_method_call(self, call);
+        }
+    }
+    let mut visitor = Defaults { want, count: 0 };
+    syn::visit::Visit::visit_file(&mut visitor, file);
+    visitor.count
+}
 
 #[test]
 fn conservative_true_defaults_are_registered() {
     let mut found = Vec::new();
-    for (relative, text) in production_sources() {
-        let code = code_only(&non_test_code(&text));
-        if code.contains("unwrap_or(true)") {
+    for (relative, file) in production_ast_sources() {
+        if bool_unwrap_calls(&file, true) > 0 {
             found.push(relative);
         }
     }
@@ -1208,62 +1016,208 @@ fn conservative_true_defaults_are_registered() {
 #[test]
 fn a_missing_file_type_is_never_flattened_to_false() {
     let mut offenders = Vec::new();
-    for (relative, text) in production_sources() {
-        if code_only(&non_test_code(&text)).contains("unwrap_or(false)") {
+    for (relative, file) in production_ast_sources() {
+        if bool_unwrap_calls(&file, false) > 0 {
             offenders.push(relative);
         }
     }
     assert!(offenders.is_empty(), "缺证据不得折成“不是”：{offenders:?}");
 }
 
-/// `join("partition")` 是字符串字面量，因此这里只去注释、不能清空字面量。
-/// 返回从 1 开始的违规行号；窗口覆盖读取后的 match/解析分支。
-fn lossy_sysfs_partition_casts(source: &str) -> Vec<usize> {
-    let code = comments_only(&non_test_code(source));
-    let lines: Vec<&str> = code.lines().collect();
-    let mut flagged = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        if !line.contains("join(\"partition\")") {
-            continue;
+#[test]
+fn ast_gates_ignore_literals_comments_and_test_items_but_catch_spacing() {
+    let source = concat!(
+        "fn f(x: Option<bool>) -> bool { x.unwrap_or(\n true\n) }\n",
+        "fn g(p: &std::path::Path) { std::fs /*c*/ :: write(p, b\"\"); let _ = p.set_len(\n 1 \n); }\n",
+        "fn h() { unsafe { std::mem :: transmute::<u8, i8>(0) } }\n",
+    );
+    let ast = support::production_ast::production_ast(source);
+    assert_eq!(
+        bool_unwrap_calls(&ast, true),
+        1,
+        "跨行 unwrap_or(true) 必须按 AST 命中"
+    );
+    assert_eq!(
+        write_primitive_calls(&ast),
+        2,
+        "fs::write 带注释与跨行 set_len 都应命中"
+    );
+    assert!(
+        has_transmute_call(&ast),
+        "带空白的 std::mem :: transmute 必须命中"
+    );
+
+    let decoy = concat!(
+        "fn clean(x: Option<bool>) -> bool {\n",
+        "    // x.unwrap_or(true) 与注释里的 transmute 不算代码\n",
+        "    let _s = \"fs::write(\";\n",
+        "    x.unwrap_or(\n false \n)\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn t(p: &std::path::Path) { std::fs::write(p, b\"\"); }\n",
+        "}\n",
+    );
+    let clean_ast = support::production_ast::production_ast(decoy);
+    assert_eq!(bool_unwrap_calls(&clean_ast, false), 1);
+    assert_eq!(bool_unwrap_calls(&clean_ast, true), 0);
+    assert_eq!(
+        write_primitive_calls(&clean_ast),
+        0,
+        "测试模块内写原语不算生产代码"
+    );
+    assert!(!has_transmute_call(&clean_ast));
+}
+
+#[test]
+fn production_ast_test_cfg_polarity_keeps_production_items() {
+    let source = concat!(
+        "#[cfg(not(test))]\n",
+        "fn prod_write(p: &std::path::Path) { std::fs::write(p, b\"a\"); }\n",
+        "#[cfg(any(test, feature = \"x\"))]\n",
+        "fn mixed_transmute() { let _ = unsafe { std::mem::transmute::<u8, i8>(0) }; }\n",
+        "#[cfg(all(test, feature = \"x\"))]\n",
+        "fn test_all_write(p: &std::path::Path) { std::fs::write(p, b\"b\"); }\n",
+        "#[cfg(any(test, test))]\n",
+        "fn test_any_write(p: &std::path::Path) { std::fs::write(p, b\"c\"); }\n",
+        "#[cfg_attr(test, allow(dead_code))]\n",
+        "fn cfg_attr_kept() {}\n",
+    );
+    let ast = support::production_ast::production_ast(source);
+    assert_eq!(
+        write_primitive_calls(&ast),
+        1,
+        "cfg(not(test)) 生产写原语必须被门抓到，纯测试分支才剔除"
+    );
+    assert!(
+        has_transmute_call(&ast),
+        "cfg(any(test, feature)) 内 transmute 在特性开启的生产构建可编译，必须保留扫描"
+    );
+    assert!(
+        ast.items.iter().any(|item| matches!(
+            item,
+            syn::Item::Fn(f) if f.sig.ident == "cfg_attr_kept"
+        )),
+        "cfg_attr 不使 item 成为仅测试 item"
+    );
+
+    for (attr, expected) in [
+        ("cfg(test)", true),
+        ("test", true),
+        ("cfg(all(test, feature = \"x\"))", true),
+        ("cfg(all(feature = \"x\", test))", true),
+        ("cfg(any(test, test))", true),
+        ("cfg(not(test))", false),
+        ("cfg(any(test, feature = \"x\"))", false),
+        ("cfg(all(feature = \"x\", feature = \"y\"))", false),
+        ("cfg_attr(test, allow(dead_code))", false),
+    ] {
+        let item: syn::ItemFn =
+            syn::parse_str(&format!("#[{attr}] fn f() {{}}")).expect("解析属性");
+        assert_eq!(
+            support::production_ast::is_test_only(&item.attrs),
+            expected,
+            "属性 {attr} 的 test-only 极性判定"
+        );
+    }
+}
+
+/// 返回（`join("partition")` 锚点函数数，这些函数内针对 `u32` 的 `as` 强转次数）。
+///
+/// 只统计非测试 AST 中直接读取 `partition` 属性的函数，嵌套函数体各自独立判定，
+/// 按 AST 节点计数。
+fn partition_attr_cast_counts(file: &syn::File) -> (usize, usize) {
+    fn block_counts(block: &syn::Block) -> (usize, usize) {
+        struct Counters {
+            anchor: usize,
+            casts: usize,
         }
-        let window = lines[index..(index + 6).min(lines.len())].join("\n");
-        if window.contains("as u32") {
-            flagged.push(index + 1);
+        impl<'ast> syn::visit::Visit<'ast> for Counters {
+            fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+            fn visit_impl_item_fn(&mut self, _: &'ast syn::ImplItemFn) {}
+
+            fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+                if call.method == "join"
+                    && call.args.first().is_some_and(|arg| matches!(
+                        arg,
+                        syn::Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Str(s) if s.value() == "partition")
+                    ))
+                {
+                    self.anchor += 1;
+                }
+                syn::visit::visit_expr_method_call(self, call);
+            }
+
+            fn visit_expr_cast(&mut self, cast: &'ast syn::ExprCast) {
+                if let syn::Type::Path(ty) = &*cast.ty
+                    && ty.path.segments.len() == 1
+                    && ty.path.segments[0].ident == "u32"
+                {
+                    self.casts += 1;
+                }
+                syn::visit::visit_expr_cast(self, cast);
+            }
+        }
+        let mut counters = Counters {
+            anchor: 0,
+            casts: 0,
+        };
+        counters.visit_block(block);
+        (counters.anchor, counters.casts)
+    }
+
+    fn collect_from_items(items: &[syn::Item], anchors: &mut usize, casts: &mut usize) {
+        for item in items {
+            if let syn::Item::Fn(f) = item {
+                let (a, c) = block_counts(&f.block);
+                if a > 0 {
+                    *anchors += 1;
+                    *casts += c;
+                }
+            } else if let syn::Item::Impl(imp) = item {
+                for member in &imp.items {
+                    if let syn::ImplItem::Fn(f) = member {
+                        let (a, c) = block_counts(&f.block);
+                        if a > 0 {
+                            *anchors += 1;
+                            *casts += c;
+                        }
+                    }
+                }
+            } else if let syn::Item::Mod(m) = item
+                && let Some((_, children)) = &m.content
+            {
+                collect_from_items(children, anchors, casts);
+            }
         }
     }
-    flagged
+
+    let mut anchors = 0;
+    let mut casts = 0;
+    collect_from_items(&file.items, &mut anchors, &mut casts);
+    (anchors, casts)
 }
 
 #[test]
 fn the_sysfs_partition_attribute_is_parsed_losslessly() {
+    let mut anchors = 0usize;
     let mut offenders = Vec::new();
-    for (relative, text) in production_sources() {
-        for line in lossy_sysfs_partition_casts(&text) {
-            offenders.push(format!("{relative}:{line}"));
+    for (relative, file) in production_ast_sources() {
+        let (a, c) = partition_attr_cast_counts(&file);
+        anchors += a;
+        if c > 0 {
+            offenders.push(format!("{relative}: {c} 处 as u32"));
         }
     }
+    assert!(
+        anchors >= 2,
+        "读取 sysfs partition 属性的生产函数扫描锚点不得为 0 或意外减少：{anchors}"
+    );
     assert!(
         offenders.is_empty(),
         "sysfs 分区号不得用 as u32 截断：{offenders:?}"
     );
 
-    // 拒绝侧与真实扫描共用同一判定；删掉 join("partition") 锚点或 as u32 判定
-    // 都会使本测试失败，而不是只留下一个永不触发的正向扫描。
-    let cast = concat!(
-        "fn partition_number(node: &Path) -> Result<u32, Error> {\n",
-        "    let text = std::fs::read_to_string(node.join(\"partition\"))?;\n",
-        "    let number = match text.trim().parse::<u64>() {\n",
-        "        Ok(number) => number as u32,\n",
-        "        Err(_) => return Err(Error::Invalid),\n",
-        "    };\n",
-        "    Ok(number)\n",
-        "}\n",
-    );
-    assert_eq!(lossy_sysfs_partition_casts(cast), vec![2]);
-}
-
-#[test]
-fn the_sysfs_guard_catches_a_synthetic_cast_but_not_parse() {
     let cast = r#"
 fn partition_number(node: &Path) -> Result<u32, Error> {
     let text = std::fs::read_to_string(node.join("partition"))?;
@@ -1274,8 +1228,14 @@ fn partition_number(node: &Path) -> Result<u32, Error> {
     Ok(number)
 }
 "#;
-    assert_eq!(lossy_sysfs_partition_casts(cast), vec![3]);
+    assert_eq!(
+        partition_attr_cast_counts(&support::production_ast::production_ast(cast)),
+        (1, 1)
+    );
+}
 
+#[test]
+fn the_sysfs_guard_catches_a_synthetic_cast_but_not_parse() {
     let parsed = r#"
 fn partition_number(node: &Path) -> Result<u32, Error> {
     let text = std::fs::read_to_string(node.join("partition"))?;
@@ -1286,13 +1246,45 @@ fn partition_number(node: &Path) -> Result<u32, Error> {
     Ok(number)
 }
 "#;
-    assert!(
-        lossy_sysfs_partition_casts(parsed).is_empty(),
+    assert_eq!(
+        partition_attr_cast_counts(&support::production_ast::production_ast(parsed)),
+        (1, 0),
         "显式 parse 并处理失败不是 as 截断"
+    );
+
+    let no_anchor = r#"
+fn other(path: &Path) -> u32 {
+    let value: u64 = read_other(path);
+    value as u32
+}
+"#;
+    assert_eq!(
+        partition_attr_cast_counts(&support::production_ast::production_ast(no_anchor)),
+        (0, 0),
+        "没有 partition 读取锚点的 as u32 不触发本闸（由锚点下限防空转）"
+    );
+
+    let only_test = r#"
+fn real(node: &Path) -> u32 {
+    let t = std::fs::read_to_string(node.join("partition"));
+    1
+}
+#[cfg(test)]
+mod tests {
+    fn t(node: &Path) -> u32 {
+        let x: u64 = std::fs::read_to_string(node.join("partition")).unwrap().parse().unwrap();
+        x as u32
+    }
+}
+"#;
+    assert_eq!(
+        partition_attr_cast_counts(&support::production_ast::production_ast(only_test)),
+        (1, 0),
+        "测试模块内的 as u32 被纯 AST 过滤掉，生产函数仍保留"
     );
 }
 
-// `non_test_code` 的控制用例：三份闸共用这个切法，它退回旧行为时最先在这里红。
+// `non_test_code` 的控制用例：三份闸共用这一生产视图切法。
 
 /// 独立成行的 `#[cfg(test)] mod x;` 只跳自己那一行，后面的生产项必须还在。
 #[test]

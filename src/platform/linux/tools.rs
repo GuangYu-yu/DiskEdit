@@ -15,7 +15,8 @@ use diskedit_core::fs::{Program, ProgramKind};
 
 use super::LinuxPlatform;
 use crate::platform::{
-    IndeterminateReason, PlatformError, PlatformResult, ToolOutcome, ToolRun, ToolRunner, unix,
+    IndeterminateReason, Launched, PlatformError, PlatformResult, ToolOutcome, ToolRun, ToolRunner,
+    unix,
 };
 
 /// 身份到可执行名与只读检查固定前缀参数的唯一映射。
@@ -141,14 +142,10 @@ pub fn locate_failure(program: Program) -> String {
 }
 
 impl ToolRunner for LinuxPlatform {
-    fn run(
-        &self,
-        program: Program,
-        args: &[String],
-        deadline: Duration,
-    ) -> PlatformResult<ToolRun> {
-        let executable = locate(program)
-            .ok_or_else(|| PlatformError::not_applicable(locate_failure(program)))?;
+    fn run(&self, program: Program, args: &[String], deadline: Duration) -> Launched<ToolRun> {
+        let Some(executable) = locate(program) else {
+            return Launched::Unstarted(PlatformError::not_applicable(locate_failure(program)));
+        };
         run_executable(&executable, args, deadline)
     }
 
@@ -174,36 +171,82 @@ impl ToolRunner for LinuxPlatform {
     }
 }
 
+/// 平台层唯一的外部进程启动器。
+///
+/// 受信可执行文件、参数、进程组、环境锁定、捕获管道与期限等待都在这里；
+/// `ToolRunner::run`、mount 角色的 `losetup` 绑定/解绑与载体会话的来宾启动
+/// 共用同一条启动路径（来宾的 exec 前钩子由 [`ProcessLauncher::spawn_guest`]
+/// 单独配置）。
+pub(crate) struct ProcessLauncher;
+
+impl ProcessLauncher {
+    /// 启动来宾进程：受信可执行文件、完整命令行、三路管道、环境锁定与 exec 前
+    /// 钩子（进程组、继承描述符、父进程死亡信号）都在这里配置。
+    ///
+    /// `Ok` 表示子进程已经建立，之后任何失败都属于"已启动"；`Err` 只表示
+    /// spawn 没有建立子进程，调用方仍可按未启动处理。
+    pub(crate) fn spawn_guest<F>(
+        executable: &Path,
+        args: &[String],
+        pre_exec: F,
+    ) -> io::Result<Child>
+    where
+        F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+    {
+        let mut command = Command::new(executable);
+        command.args(args);
+        unix::process::lock_environment(&mut command);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: 调用方钩子只做 async-signal-safe 的进程属性设置
+        // （setpgid/fcntl/prctl/getppid/_exit），不在 fork 后分配内存或加锁。
+        unsafe {
+            command.pre_exec(pre_exec);
+        }
+        command.spawn()
+    }
+
+    /// 运行一次外部进程并等待其结束；启动后的失败仍归入 `Started`。
+    pub(crate) fn run<S: AsRef<std::ffi::OsStr>>(
+        executable: &Path,
+        args: &[S],
+        deadline: Duration,
+    ) -> Launched<ToolRun> {
+        let mut command = Command::new(executable);
+        command.args(args);
+        unix::process::lock_environment(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // 每个子进程独占一个进程组：超时、取消或正常结束后都能连同继承管道的后代一起清理。
+        command.process_group(0);
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return Launched::Unstarted(PlatformError::io(executable, error)),
+        };
+        Self::supervise(child, executable, deadline)
+    }
+
+    /// 接管已启动的子进程；无论成功还是失败都已是 `Started`。
+    fn supervise(child: Child, executable: &Path, deadline: Duration) -> Launched<ToolRun> {
+        Launched::Started(supervise_spawned(child, executable, deadline))
+    }
+}
+
 /// 在受信可执行文件上运行一次外部工具。
 ///
-/// `Err` 只表示"程序没启动"；启动之后等不到退出状态属于结局不可知，用
-/// `Indeterminate` 回答，不能让调用方以为目标一个字节都没动。
-fn run_executable(
-    executable: &Path,
-    args: &[String],
-    deadline: Duration,
-) -> PlatformResult<ToolRun> {
-    let mut command = Command::new(executable);
-    command.args(args);
-    unix::process::lock_environment(&mut command);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // 每个工具独占一个进程组：超时、取消或正常结束后都能连同继承管道的后代一起清理。
-    command.process_group(0);
-    let child = command
-        .spawn()
-        .map_err(|error| PlatformError::io(executable, error))?;
-    supervise_spawned(child, executable, deadline)
+/// `Launched::Unstarted` 只表示"程序没启动"；启动之后的输出捕获初始化失败或等不到
+/// 退出状态属于结局不可知，在 `Started` 内用 `Indeterminate` 回答，不能让调用方以为
+/// 目标一个字节都没动。
+fn run_executable(executable: &Path, args: &[String], deadline: Duration) -> Launched<ToolRun> {
+    ProcessLauncher::run(executable, args, deadline)
 }
 
 /// 接管已启动的子进程：先初始化两条捕获管道，任何一步失败都终止并回收整个进程组。
-fn supervise_spawned(
-    mut child: Child,
-    executable: &Path,
-    deadline: Duration,
-) -> PlatformResult<ToolRun> {
+fn supervise_spawned(mut child: Child, executable: &Path, deadline: Duration) -> ToolRun {
     let pid = child.id() as libc::pid_t;
     let pipes = (|| -> PlatformResult<(Capture, Capture)> {
         let stdout_pipe = child
@@ -225,7 +268,12 @@ fn supervise_spawned(
             drop(signal_process_group(pid, libc::SIGKILL));
             drop(child.kill());
             drop(child.wait());
-            return Err(error);
+            return indeterminate(
+                IndeterminateReason::OutputCaptureFailed(error.to_string()),
+                Vec::new(),
+                Vec::new(),
+                executable,
+            );
         }
     };
     let started = Instant::now();
@@ -286,20 +334,15 @@ fn supervise_spawned(
     let out = stdout.into_bytes();
     let err = stderr.into_bytes();
     if timed_out {
-        return Ok(indeterminate(
-            IndeterminateReason::TimedOut,
-            out,
-            err,
-            executable,
-        ));
+        return indeterminate(IndeterminateReason::TimedOut, out, err, executable);
     }
     if let Some(error) = wait_error {
-        return Ok(indeterminate(
+        return indeterminate(
             IndeterminateReason::WaitFailed(error.to_string()),
             out,
             err,
             executable,
-        ));
+        );
     }
     let status = status.expect("a missing wait status was recorded as a wait error");
     let outcome = match status.code() {
@@ -314,11 +357,11 @@ fn supervise_spawned(
         drop(terminal.write_all(&out));
         drop(terminal.write_all(&err));
     }
-    Ok(ToolRun {
+    ToolRun {
         outcome,
         stdout: String::from_utf8_lossy(&out).into_owned(),
         stderr: String::from_utf8_lossy(&err).into_owned(),
-    })
+    }
 }
 
 /// 外部工具单次运行最多保留的输出字节数；超出部分继续读走但不保留，防止管道阻塞。
@@ -540,10 +583,16 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("清理临时目录");
     }
 
+    fn started_run(executable: &Path, args: &[String], deadline: Duration) -> ToolRun {
+        match run_executable(executable, args, deadline) {
+            Launched::Started(run) => run,
+            Launched::Unstarted(error) => panic!("工具应已启动：{error}"),
+        }
+    }
+
     #[test]
     fn a_child_that_finishes_in_time_reports_its_status() {
-        let run = run_executable(Path::new("/bin/true"), &[], Duration::from_secs(5))
-            .expect("运行器应返回");
+        let run = started_run(Path::new("/bin/true"), &[], Duration::from_secs(5));
         assert!(
             matches!(run.outcome, ToolOutcome::Succeeded),
             "{:?}",
@@ -581,12 +630,11 @@ mod tests {
         let pid_file = root.join("descendant.pid");
         let script = write_script(&root, "hang.sh", "sleep 30 &\necho $! > \"$1\"\nsleep 30\n");
         let started = Instant::now();
-        let run = run_executable(
+        let run = started_run(
             &script,
             &[pid_file.to_string_lossy().into_owned()],
             Duration::from_millis(300),
-        )
-        .expect("运行器应给出结局");
+        );
         let elapsed = started.elapsed();
         assert!(
             matches!(
@@ -620,12 +668,11 @@ mod tests {
         let pid_file = root.join("descendant.pid");
         let script = write_script(&root, "clean.sh", "sleep 30 &\necho $! > \"$1\"\nexit 0\n");
         let started = Instant::now();
-        let run = run_executable(
+        let run = started_run(
             &script,
             &[pid_file.to_string_lossy().into_owned()],
             Duration::from_secs(2),
-        )
-        .expect("运行器应返回");
+        );
         assert!(
             matches!(run.outcome, ToolOutcome::Succeeded),
             "直接子进程正常退出应保留其状态：{:?}",
@@ -648,7 +695,7 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("清理临时目录");
     }
     #[test]
-    fn a_post_spawn_pipe_initialization_failure_terminates_the_spawned_group() {
+    fn a_post_spawn_pipe_failure_reports_started_indeterminate_and_cleans_the_group() {
         let root = std::env::temp_dir().join(format!("diskedit-tool-pipe-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&root));
         std::fs::create_dir_all(&root).expect("临时目录可建");
@@ -666,9 +713,26 @@ mod tests {
         while !pid_file.is_file() && started.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let error = supervise_spawned(child, &script, Duration::from_secs(2))
-            .expect_err("缺少 stdout 管道时必须在初始化阶段失败");
-        assert!(error.to_string().contains("stdout pipe"), "{error}");
+        let Launched::Started(run) =
+            ProcessLauncher::supervise(child, &script, Duration::from_secs(2))
+        else {
+            panic!("spawn 已建立子进程，管道初始化失败仍必须归为 Started");
+        };
+        assert!(
+            !matches!(
+                run.outcome,
+                ToolOutcome::Indeterminate(IndeterminateReason::WaitFailed(_))
+            ),
+            "管道初始化失败不得被标成等待失败：{:?}",
+            run.outcome
+        );
+        let ToolOutcome::Indeterminate(IndeterminateReason::OutputCaptureFailed(why)) =
+            &run.outcome
+        else {
+            panic!("缺失 stdout 管道必须归为输出捕获失败：{:?}", run.outcome);
+        };
+        assert!(why.contains("stdout pipe"), "{why}");
+        assert!(run.stderr.contains("stdout pipe"), "{}", run.stderr);
         let pid: i32 = std::fs::read_to_string(&pid_file)
             .expect("后代 pid 应已写出")
             .trim()

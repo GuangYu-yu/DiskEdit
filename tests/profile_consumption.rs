@@ -157,16 +157,17 @@ fn representative_steps(kind: ContentKind, verb: Verb) -> Vec<diskedit::app::dec
                 start_bytes: 0,
                 old_bytes: 0,
                 new_bytes: 0,
-                grow_lv: false,
-                lv: None,
+                lv_target: None,
             },
             StepKind::LvmGrowChain {
                 partition: 0,
                 start_bytes: 0,
                 old_bytes: 0,
                 new_bytes: 0,
-                grow_lv: true,
-                lv: Some("vg/data".to_owned()),
+                lv_target: Some(diskedit::app::decide::LvGrowTarget {
+                    path: "vg/data".to_owned(),
+                    target_bytes: 4 << 20,
+                }),
             },
         ],
         _ => Vec::new(),
@@ -264,8 +265,8 @@ fn every_verb_cell_agrees_with_its_step_program_declaration() {
             for step in &steps {
                 checked_steps += 1;
                 covered_tags.insert(step.tag());
-                if let StepKind::LvmGrowChain { grow_lv, .. } = step {
-                    lvm_grow_lv.insert(*grow_lv);
+                if let StepKind::LvmGrowChain { lv_target, .. } = step {
+                    lvm_grow_lv.insert(lv_target.is_some());
                 }
             }
             let cell = if kind == ContentKind::Lvm2Pv && verb == Verb::Grow {
@@ -281,7 +282,8 @@ fn every_verb_cell_agrees_with_its_step_program_declaration() {
                 })
                 .collect();
             for (step, programs) in &required {
-                if let StepKind::LvmGrowChain { grow_lv, .. } = step {
+                if let StepKind::LvmGrowChain { lv_target, .. } = step {
+                    let grow_lv = lv_target.is_some();
                     for program in [
                         catalog::LVM_PV_REPORT.program,
                         catalog::LVM_VG_REPORT.program,
@@ -294,12 +296,12 @@ fn every_verb_cell_agrees_with_its_step_program_declaration() {
                     }
                     assert_eq!(
                         programs.contains(&catalog::LVM_LV_REPORT.program),
-                        *grow_lv,
+                        grow_lv,
                         "LvmGrowChain(grow_lv={grow_lv}) 的 lvs 必需性不符"
                     );
                     assert_eq!(
                         programs.contains(&catalog::LVM_LV_EXTEND.program),
-                        *grow_lv,
+                        grow_lv,
                         "LvmGrowChain(grow_lv={grow_lv}) 的 lvextend 必需性不符"
                     );
                 }
@@ -340,8 +342,7 @@ fn every_verb_cell_agrees_with_its_step_program_declaration() {
             start_bytes: 0,
             old_bytes: 0,
             new_bytes: 0,
-            grow_lv: false,
-            lv: None,
+            lv_target: None,
         }
         .tag(),
     ] {

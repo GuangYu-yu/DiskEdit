@@ -150,9 +150,13 @@ fn the_carrier_grows_a_mounted_filesystem_without_the_host_capability() {
         planned_identity,
         known_len,
     };
-    let report = carrier
-        .online_grow(&request)
-        .unwrap_or_else(|error| panic!("the carrier failed: {error}"));
+    let report = match carrier.online_grow(&request) {
+        diskedit::platform::Launched::Started(Ok(report)) => report,
+        diskedit::platform::Launched::Started(Err(error)) => panic!("the carrier failed: {error}"),
+        diskedit::platform::Launched::Unstarted(error) => {
+            panic!("the carrier did not start: {error}")
+        }
+    };
     let after = ext_blocks(&image).expect("扩容后的 ext 文件系统可读");
     assert!(
         after > before,
@@ -212,9 +216,13 @@ fn the_carrier_writes_whole_disk_segments_without_the_host_capability() {
         planned_identity,
     )
     .expect("载体写请求合法");
-    carrier
-        .write_disk(&request)
-        .unwrap_or_else(|error| panic!("the carrier failed: {error}"));
+    match carrier.write_disk(&request) {
+        diskedit::platform::Launched::Started(Ok(())) => {}
+        diskedit::platform::Launched::Started(Err(error)) => panic!("the carrier failed: {error}"),
+        diskedit::platform::Launched::Unstarted(error) => {
+            panic!("the carrier did not start: {error}")
+        }
+    }
     let bytes = std::fs::read(&image).expect("镜像可读");
     assert_eq!(
         &bytes[offset as usize..offset as usize + payload.len()],

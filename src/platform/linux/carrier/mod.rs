@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use diskedit_core::fingerprint::Fingerprint;
 
 use crate::platform::{
-    Carrier, DiskWriteRequest, OnlineReport, OnlineRequest, PlatformError, PlatformResult,
+    Carrier, DiskWriteRequest, Launched, OnlineReport, OnlineRequest, PlatformError, PlatformResult,
 };
 
 /// 载体 bundle 的环境变量名。
@@ -80,48 +80,53 @@ fn acquire_carrier_slot(identity: Fingerprint) -> PlatformResult<CarrierGate> {
 }
 
 impl Carrier for VmCarrier {
-    fn online_grow(&self, request: &OnlineRequest) -> PlatformResult<OnlineReport> {
-        let _request = acquire_carrier_slot(request.planned_identity)?;
-        let disk = session::Disk::open_verified(
+    fn online_grow(&self, request: &OnlineRequest) -> Launched<PlatformResult<OnlineReport>> {
+        let _request = match acquire_carrier_slot(request.planned_identity) {
+            Ok(slot) => slot,
+            Err(error) => return Launched::Unstarted(error),
+        };
+        let disk = match session::Disk::open_verified(
             &request.disk,
             request.planned_identity,
             request.known_len,
-        )
-        .map_err(before_guest_start)?;
+        ) {
+            Ok(disk) => disk,
+            Err(error) => return Launched::Unstarted(error),
+        };
         let mut guest =
-            session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())
-                .map_err(before_guest_start)?;
-        let report = guest.online_grow(request)?;
-        Ok(report)
+            match session::Session::open(&self.bundle, &disk, request.sector_size, carrier_token())
+            {
+                Launched::Unstarted(error) => return Launched::Unstarted(error),
+                Launched::Started(Err(error)) => return Launched::Started(Err(error)),
+                Launched::Started(Ok(guest)) => guest,
+            };
+        Launched::Started(guest.online_grow(request))
     }
 
-    fn write_disk(&self, request: &DiskWriteRequest) -> PlatformResult<()> {
-        let _request = acquire_carrier_slot(request.planned_identity())?;
-        let disk = session::Disk::open_verified(
+    fn write_disk(&self, request: &DiskWriteRequest) -> Launched<PlatformResult<()>> {
+        let _request = match acquire_carrier_slot(request.planned_identity()) {
+            Ok(slot) => slot,
+            Err(error) => return Launched::Unstarted(error),
+        };
+        let disk = match session::Disk::open_verified(
             request.disk(),
             request.planned_identity(),
             request.known_len(),
-        )
-        .map_err(before_guest_start)?;
-        let mut guest =
-            session::Session::open(&self.bundle, &disk, request.sector_size(), carrier_token())
-                .map_err(before_guest_start)?;
-        guest.write_disk(request)
-    }
-}
-
-/// 来宾接受任何请求之前的失败：保留不支持，其余按载体未启动报告，避免上层把
-/// 启动前失败误认为目标已被写过。
-fn before_guest_start(error: PlatformError) -> PlatformError {
-    match error {
-        PlatformError::NotSupported(_) => error,
-        other @ (PlatformError::Io { .. }
-        | PlatformError::RecordStateUncertain { .. }
-        | PlatformError::Parse(_)
-        | PlatformError::NotApplicable(_)
-        | PlatformError::CarrierNotStarted(_)) => {
-            PlatformError::carrier_not_started(other.to_string())
-        }
+        ) {
+            Ok(disk) => disk,
+            Err(error) => return Launched::Unstarted(error),
+        };
+        let mut guest = match session::Session::open(
+            &self.bundle,
+            &disk,
+            request.sector_size(),
+            carrier_token(),
+        ) {
+            Launched::Unstarted(error) => return Launched::Unstarted(error),
+            Launched::Started(Err(error)) => return Launched::Started(Err(error)),
+            Launched::Started(Ok(guest)) => guest,
+        };
+        Launched::Started(guest.write_disk(request))
     }
 }
 
@@ -180,20 +185,81 @@ mod tests {
         acquire_carrier_slot(identity).expect("释放后同一目标可再次占位");
     }
 
+    fn dummy_bundle() -> manifest::Bundle {
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let artifact = || manifest::Artifact {
+            path: std::path::PathBuf::from("/dev/null"),
+            file: file.try_clone().expect("clone fd"),
+            digest: [0u8; 32],
+        };
+        manifest::Bundle {
+            kernel: artifact(),
+            initramfs: artifact(),
+            worker: artifact(),
+        }
+    }
+
+    fn online_request(identity: Fingerprint) -> OnlineRequest {
+        OnlineRequest {
+            mount_point: std::path::PathBuf::from("/mnt"),
+            device: std::path::PathBuf::from("/dev/sda1"),
+            disk: std::path::PathBuf::from("/dev/sda"),
+            partition: 1,
+            filesystem: diskedit_core::fs::FsKind::Ext,
+            bytes: 4096,
+            sector_size: 512,
+            planned_identity: identity,
+            known_len: 8192,
+        }
+    }
+
     #[test]
-    fn pre_start_failures_become_carrier_not_started_but_unsupported_stays() {
-        let failed = before_guest_start(PlatformError::io(
-            std::path::Path::new("target"),
-            std::io::Error::from(std::io::ErrorKind::NotFound),
-        ));
+    fn slot_contention_before_spawn_is_reported_unstarted_with_original_reason() {
+        let identity = Fingerprint::strong([0x73; 32]);
+        let held = acquire_carrier_slot(identity).expect("首个占位应成功");
+        let carrier = VmCarrier {
+            bundle: dummy_bundle(),
+        };
+        let request = online_request(identity);
+        let outcome = carrier.online_grow(&request);
         assert!(
-            matches!(failed, PlatformError::CarrierNotStarted(_)),
-            "{failed:?}"
+            outcome.is_unstarted(),
+            "槽位并发占用发生在 spawn 前，必须归为 Unstarted：{outcome:?}"
         );
-        let unsupported = before_guest_start(PlatformError::not_supported("no descriptor"));
+        let Launched::Unstarted(error) = outcome else {
+            unreachable!()
+        };
+        assert!(error.to_string().contains("already in progress"), "{error}");
+
+        let writes = diskedit_core::write::WriteRequest::new(0, vec![1u8; 512]).expect("写请求");
+        let disk_write = DiskWriteRequest::new(
+            std::path::PathBuf::from("/dev/sda"),
+            512,
+            vec![writes],
+            8192,
+            identity,
+        )
+        .expect("整盘写请求");
+        assert!(carrier.write_disk(&disk_write).is_unstarted());
+        drop(held);
+    }
+
+    #[test]
+    fn post_spawn_handshake_failure_never_classifies_as_unstarted() {
+        use crate::platform::linux::tools::ProcessLauncher;
+
+        // 子进程立即退出并关闭输出管道：握手读帧立即遇到 EOF，不需要 QEMU 或 root。
+        let child = ProcessLauncher::spawn_guest(std::path::Path::new("/bin/true"), &[], || Ok(()))
+            .expect("spawn /bin/true");
+        let guest = crate::platform::linux::carrier::qemu::Guest::from_spawned(child);
+        let result = session::Session::from_spawned_guest(guest, [0u8; 32], 8192, 512, "tok");
         assert!(
-            matches!(unsupported, PlatformError::NotSupported(_)),
-            "{unsupported:?}"
+            result.is_started(),
+            "spawn 已成功后握手失败必须归为 Started"
         );
+        let Launched::Started(Err(error)) = result else {
+            panic!("握手失败应在 Started 内携带 Err");
+        };
+        assert!(matches!(error, PlatformError::Parse(_)));
     }
 }

@@ -112,7 +112,7 @@ fn negative_paths_keep_their_distinct_codes_and_never_write() {
 fn a_damaged_primary_header_uses_the_backup_and_both_bad_headers_are_refused() {
     let scene = scene("damaged", "gpt.img", fixtures::BASE);
     let mut bytes = bytes(&scene.image);
-    // 主 GPT 头的 CRC 字段（头部偏移 16）翻一位；完整备份仍可读取并用于修复。
+    // 主 GPT 头的 CRC 字段（头部偏移 16）翻一位；完整备份仍可供只读布局报告读取。
     bytes[512 + 16] ^= 0xFF;
     std::fs::write(&scene.image, &bytes).expect("镜像可写");
 
@@ -120,7 +120,10 @@ fn a_damaged_primary_header_uses_the_backup_and_both_bad_headers_are_refused() {
     assert_eq!(code, 0, "备份完整时只读布局必须可用：{stderr}");
     let report: serde_json::Value = serde_json::from_str(&stdout).expect("完整 JSON");
     assert_eq!(report["label"], "gpt");
-    assert_eq!(report["damaged"], true, "主副本待修复必须可见：{stdout}");
+    assert_eq!(
+        report["damaged"], true,
+        "主副本 damaged 标志必须可见：{stdout}"
+    );
     assert!(
         report["partitions"]
             .as_array()
