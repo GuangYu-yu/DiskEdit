@@ -1080,7 +1080,7 @@ fn records_show_refuses_a_damaged_or_foreign_record() {
         run_argv_env(&["records", "show", &image], &[("XDG_STATE_HOME", &state)]);
     assert_eq!(code, 3, "截断记录必须拒绝：{stderr}");
     assert!(
-        stderr.contains("shorter than its declared payload prefix"),
+        stderr.contains("byte length does not match its declared payload length"),
         "{stderr}"
     );
 
@@ -1094,12 +1094,15 @@ fn records_show_refuses_a_damaged_or_foreign_record() {
     assert_eq!(code, 3, "校验不符必须拒绝：{stderr}");
     assert!(stderr.contains("CRC does not match"), "{stderr}");
 
-    // 格式不认：长度足够但标识不是本实现的格式。
+    // 外来格式标识：长度足够但 magic 不是当前格式标识。
     std::fs::write(&record, vec![0u8; 200]).expect("记录可写");
     let (code, _stdout, stderr) =
         run_argv_env(&["records", "show", &image], &[("XDG_STATE_HOME", &state)]);
-    assert_eq!(code, 3, "格式不认必须拒绝：{stderr}");
-    assert!(stderr.contains("not recognized"), "{stderr}");
+    assert_eq!(code, 3, "非当前格式标识必须按外来记录拒绝：{stderr}");
+    assert!(
+        stderr.contains("magic is not the current record format"),
+        "{stderr}"
+    );
 
     // 外来：合法记录，但属于另一个目标。
     let foreign = diskedit_core::record::encode(
@@ -1459,6 +1462,7 @@ fn swap_present_record_guides_record_recovery_for_both_bare_grow_forms() {
     .expect("真实记录必须通过阶段准入，而不是被提前判成冲突");
     let image_before = std::fs::read(&scene.image).expect("读取拒绝前镜像");
 
+    // 夹具意图帧不带配对基线证据：执行器在任何内容写工具之前按待恢复停止。
     for grow_to_end in [false, true] {
         let selector = scene.selector();
         let argv: &[&str] = if grow_to_end {
@@ -1468,32 +1472,22 @@ fn swap_present_record_guides_record_recovery_for_both_bare_grow_forms() {
         };
         let (code, _, stderr) = scene.run(argv);
         assert_eq!(
-            code, 3,
-            "grow_to_end={grow_to_end} 的 pending swap 应退出 3：{stderr}"
+            code, 5,
+            "grow_to_end={grow_to_end} 的无配对基线不可逆 swap 意图应报待恢复并停止：{stderr}"
         );
         assert!(
-            stderr.contains("table geometry is satisfied")
-                && stderr.contains("remaining filesystem/PV stage cannot be proven")
-                && stderr.contains("no reliable read-only size")
-                && stderr.contains("swap"),
-            "必须走到表后内容不可验证的 Present 专属分支：{stderr}"
+            stderr.contains("without its paired baseline evidence"),
+            "必须命中写前基线证据缺失闸，而不是运行外部工具：{stderr}"
         );
         assert!(
             stderr.contains("diskedit records show")
-                && stderr.contains("diskedit replay")
-                && stderr.contains("diskedit release")
-                && stderr.contains("as applicable"),
-            "必须按 Present 现场给出查看记录及选择性 replay/release 指引：{stderr}"
+                && stderr.contains("diskedit undo")
+                && stderr.contains("diskedit release"),
+            "待恢复输出必须给出查看记录与恢复/释放指引：{stderr}"
         );
         assert!(
-            !stderr.contains("no recovery record")
-                && !stderr.contains("do not replay or release an absent record"),
-            "不得把在场记录说成缺席：{stderr}"
-        );
-        assert!(
-            !stderr.contains("different plan")
-                && !stderr.contains("the recovery record cannot be finished here"),
-            "合法阶段记录不得被当成计划冲突，也不得退化成内容未知的通用恢复拒绝：{stderr}"
+            !stderr.contains("different plan") && !stderr.contains("no recovery record"),
+            "不得把该记录误报成计划冲突或缺席记录：{stderr}"
         );
         assert_eq!(
             std::fs::read(&scene.image).expect("读取拒绝后镜像"),
@@ -1521,11 +1515,7 @@ fn swap_unreadable_record_keeps_the_record_site_guidance() {
     let truncated = valid[..valid.len() - 4].to_vec();
     for (kind, bytes, detail) in [
         ("header-crc", bad_header, "record header CRC does not match"),
-        (
-            "truncated",
-            truncated,
-            "record is shorter than its declared payload prefix",
-        ),
+        ("truncated", truncated, "record payload length mismatch"),
     ] {
         scene.write_record_bytes(&bytes);
         let (code, _, stderr) = scene.run(&["resize", &scene.selector(), "--grow-to-end", "--yes"]);
