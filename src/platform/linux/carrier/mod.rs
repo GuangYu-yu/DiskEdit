@@ -248,7 +248,7 @@ mod tests {
     fn post_spawn_handshake_failure_never_classifies_as_unstarted() {
         use crate::platform::linux::tools::ProcessLauncher;
 
-        // 子进程立即退出并关闭输出管道：握手读帧立即遇到 EOF，不需要 QEMU 或 root。
+        // 子进程立即退出并关闭输出管道：非阻塞握手读到 EOF 映射为通道 I/O 错误，不需要 QEMU 或 root。
         let child = ProcessLauncher::spawn_guest(std::path::Path::new("/bin/true"), &[], || Ok(()))
             .expect("spawn /bin/true");
         let guest = crate::platform::linux::carrier::qemu::Guest::from_spawned(child);
@@ -260,6 +260,9 @@ mod tests {
         let Launched::Started(Err(error)) = result else {
             panic!("握手失败应在 Started 内携带 Err");
         };
-        assert!(matches!(error, PlatformError::Parse(_)));
+        assert!(
+            matches!(error, PlatformError::Io { .. } | PlatformError::Parse(_)),
+            "握手通道失败应是 I/O 或协议解析错误，而非能力不支持错误：{error}"
+        );
     }
 }
