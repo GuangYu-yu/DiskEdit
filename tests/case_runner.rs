@@ -854,10 +854,15 @@ fn undo_refuses_a_target_without_a_record() {
     std::fs::create_dir_all(directory).expect("夹具目录可建");
     let image = "target/fixtures/s7/blank.img";
     copy_fixture("blank.img", image);
-    let state = "target/fixtures/s7/state";
-    drop(std::fs::remove_dir_all(state));
-    let (code, _stdout, stderr) =
-        run_argv_env(&["undo", image, "--yes"], &[("XDG_STATE_HOME", state)]);
+    let state = std::path::absolute("target/fixtures/s7/state")
+        .expect("状态根绝对路径")
+        .to_string_lossy()
+        .into_owned();
+    drop(std::fs::remove_dir_all(&state));
+    let (code, _stdout, stderr) = run_argv_env(
+        &["undo", image, "--yes"],
+        &[("XDG_STATE_HOME", state.as_str())],
+    );
     assert_eq!(code, 3, "没有记录应被拒绝：{stderr}");
     assert!(stderr.contains("no recovery record"), "{stderr}");
 }
@@ -1065,7 +1070,10 @@ fn records_show_refuses_a_damaged_or_foreign_record() {
     std::fs::create_dir_all(directory).expect("夹具目录可建");
     let image = format!("{directory}/gpt.img");
     std::fs::copy(Path::new(fixtures::BASE).join("gpt.img"), &image).expect("复制夹具");
-    let state = format!("{directory}/state");
+    let state = std::path::absolute(format!("{directory}/state"))
+        .expect("状态根绝对路径")
+        .to_string_lossy()
+        .into_owned();
     drop(std::fs::remove_dir_all(&state));
     let record_dir = record_state_dir(&state, &image);
     std::fs::create_dir_all(&record_dir).expect("记录目录可建");
@@ -1137,7 +1145,10 @@ fn a_write_refuses_when_the_record_cannot_be_decoded() {
     std::fs::create_dir_all(directory).expect("夹具目录可建");
     let image = format!("{directory}/gpt.img");
     std::fs::copy(Path::new(fixtures::BASE).join("gpt.img"), &image).expect("复制夹具");
-    let state = format!("{directory}/state");
+    let state = std::path::absolute(format!("{directory}/state"))
+        .expect("状态根绝对路径")
+        .to_string_lossy()
+        .into_owned();
     drop(std::fs::remove_dir_all(&state));
     let record_dir = record_state_dir(&state, &image);
     std::fs::create_dir_all(&record_dir).expect("记录目录可建");
@@ -1607,7 +1618,10 @@ fn a_gpt_boot_flag_preserves_type_and_leaves_the_protective_mbr_alone() {
     let directory = "target/fixtures/sa1-015";
     std::fs::create_dir_all(directory).expect("夹具目录可建");
     let image = format!("{directory}/gpt.img");
-    let state = format!("{directory}/boot-noop-state");
+    let state = std::path::absolute(format!("{directory}/boot-noop-state"))
+        .expect("状态根绝对路径")
+        .to_string_lossy()
+        .into_owned();
     drop(std::fs::remove_dir_all(&state));
     std::fs::create_dir_all(&state).expect("隔离状态目录可建");
     let env = [("XDG_STATE_HOME", state.as_str())];

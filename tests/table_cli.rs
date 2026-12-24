@@ -38,7 +38,7 @@ fn scene(name: &str, fixture_directory: &str, fixture: &str) -> Scene {
     std::fs::create_dir_all(&base).expect("用例目录可建");
     let image = base.join("disk.img");
     std::fs::copy(Path::new(fixture_directory).join(fixture), &image).expect("夹具可复制");
-    let state = base.join("state");
+    let state = std::path::absolute(base.join("state")).expect("状态根绝对路径");
     let record_dir = state
         .join("diskedit")
         .join("images")
@@ -57,7 +57,7 @@ fn custom_scene(name: &str, build: impl FnOnce(&Path)) -> Scene {
     std::fs::create_dir_all(&base).expect("用例目录可建");
     let image = base.join("disk.img");
     build(&image);
-    let state = base.join("state");
+    let state = std::path::absolute(base.join("state")).expect("状态根绝对路径");
     let record_dir = state
         .join("diskedit")
         .join("images")

@@ -32,7 +32,10 @@ fn scene(name: &str, fixture: &str, directory: &str) -> Scene {
     std::fs::copy(Path::new(directory).join(fixture), &image).expect("夹具可复制");
     Scene {
         image: image.to_string_lossy().into_owned(),
-        state: base.join("state").to_string_lossy().into_owned(),
+        state: std::path::absolute(base.join("state"))
+            .expect("状态根绝对路径")
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
