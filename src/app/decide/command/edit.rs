@@ -7,7 +7,8 @@
 //! 落成一条内容属性步骤交给文件系统执行路径；任何越界或形态不符都在写盘之前拒绝。
 
 use diskedit_core::fs::{
-    ContentKind, LabelReadback, MoveRepair, Support, catalog, label_problem, uuid_support,
+    ContentKind, FsLabel, LabelChannel, LabelReadback, MoveRepair, Support, catalog,
+    label_programs, uuid_programs, uuid_support,
 };
 use diskedit_core::table::Guid;
 use diskedit_core::table::create::Segment;
@@ -153,10 +154,7 @@ pub fn move_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         ));
     }
     steps.push(table_step);
-    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
-        Ok(stamp) => stamp,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let stamp = snapshot.pre_write_table_stamp();
     let occupancy = match occupancy_snapshot(snapshot, true) {
         Ok(occupancy) => occupancy,
         Err(refusal) => return Decision::Refuse(refusal),
@@ -306,10 +304,7 @@ pub fn copy_partition(snapshot: &EditSnapshot, request: &Request) -> Decision {
         vec![data_region],
     );
     let table_step = table_step(TableFormat::Gpt, *sector_size, segments, snapshot.stamp);
-    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
-        Ok(stamp) => stamp,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let stamp = snapshot.pre_write_table_stamp();
     let occupancy = match occupancy_snapshot(snapshot, true) {
         Ok(occupancy) => occupancy,
         Err(refusal) => return Decision::Refuse(refusal),
@@ -710,14 +705,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
             conclude_add(
                 snapshot,
                 add.dry_run,
-                table_plan(
-                    snapshot,
-                    TableFormat::Gpt,
-                    *sector_size,
-                    segments,
-                    snapshot.stamp,
-                    identity,
-                ),
+                table_plan(snapshot, TableFormat::Gpt, *sector_size, segments, identity),
                 AddPreview::new(number, placed, *sector_size),
                 format!(
                     "added partition #{number} (verify with: diskedit layout {})",
@@ -803,14 +791,7 @@ pub fn add(snapshot: &EditSnapshot, request: &Request) -> Decision {
             conclude_add(
                 snapshot,
                 add.dry_run,
-                table_plan(
-                    snapshot,
-                    TableFormat::Mbr,
-                    sector_size,
-                    segments,
-                    snapshot.stamp,
-                    identity,
-                ),
+                table_plan(snapshot, TableFormat::Mbr, sector_size, segments, identity),
                 AddPreview::new(number, placed, sector_size),
                 format!(
                     "added partition #{number} (verify with: diskedit layout {})",
@@ -875,14 +856,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
             repair::append_protective(&mut segments, repaired.protective_mbr);
             finish(
                 snapshot,
-                table_plan(
-                    snapshot,
-                    TableFormat::Gpt,
-                    *sector_size,
-                    segments,
-                    snapshot.stamp,
-                    identity,
-                ),
+                table_plan(snapshot, TableFormat::Gpt, *sector_size, segments, identity),
                 format!(
                     "deleted partition #{number} (verify with: diskedit layout {})",
                     snapshot.target.display
@@ -908,14 +882,7 @@ pub fn delete(snapshot: &EditSnapshot, request: &Request) -> Decision {
             }];
             finish(
                 snapshot,
-                table_plan(
-                    snapshot,
-                    TableFormat::Mbr,
-                    sector_size,
-                    segments,
-                    snapshot.stamp,
-                    identity,
-                ),
+                table_plan(snapshot, TableFormat::Mbr, sector_size, segments, identity),
                 format!(
                     "deleted partition #{number} (verify with: diskedit layout {})",
                     snapshot.target.display
@@ -1139,7 +1106,6 @@ fn set_gpt(
             TableFormat::Gpt,
             table.sector_size,
             segments,
-            snapshot.stamp,
             identity,
         ),
         note,
@@ -1275,7 +1241,6 @@ fn set_mbr(
             TableFormat::Mbr,
             lba0.len() as u64,
             segments,
-            snapshot.stamp,
             identity,
         ),
         note,
@@ -1379,28 +1344,16 @@ fn parse_mbr_type(value: &str) -> Option<u8> {
 /// `set label` / `set uuid`：校验内容能力与参数，落成一条内容属性步骤。
 ///
 /// 判定顺序：先按内容类型判能力（uuid 的不支持一律是"拒绝"，label 的不支持是
-/// "不支持该内容"），LVM2 PV 单独按拒绝处理，然后确认工具可用，最后才判参数容量
-/// （卷标字段、UUID 形状）。两条命令的退出码由这一顺序决定。
+/// "不支持该内容"），LVM2 PV 单独按拒绝处理，然后确认工具可用，最后才判参数容量与
+/// 通道字符域（卷标字段、`FsLabel` 准入规则、UUID 形状）。两条命令的退出码由这一顺序决定。
 fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> Decision {
     let Some(partition) = snapshot.view.find(number) else {
         return Decision::Refuse(Refusal::FilesystemUnknown { number });
     };
     let content = partition.content;
-    let (property, value) = match set.key {
-        SetKey::Label => (
-            ContentProperty::Label,
-            PropertyValue::Text(set.value.clone()),
-        ),
-        SetKey::Uuid => {
-            if set.random || set.value == "random" {
-                (ContentProperty::Uuid, PropertyValue::Generate)
-            } else {
-                (
-                    ContentProperty::Uuid,
-                    PropertyValue::Text(set.value.clone()),
-                )
-            }
-        }
+    let property = match set.key {
+        SetKey::Label => ContentProperty::Label,
+        SetKey::Uuid => ContentProperty::Uuid,
         SetKey::Name | SetKey::Flag | SetKey::Type => {
             return refuse_edit("`set label`/`set uuid` reached with a table property");
         }
@@ -1437,7 +1390,7 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         }
         ContentProperty::Uuid => {
             let support = uuid_support(content);
-            let explicit = matches!(value, PropertyValue::Text(_));
+            let explicit = !(set.random || set.value == "random");
             if let Some(why) = support.reason() {
                 return Decision::Refuse(Refusal::PropertyRefused {
                     why: format!("cannot set uuid on {}: {why}", content.as_str()),
@@ -1464,37 +1417,48 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
         }
     }
 
-    let kind = StepKind::SetProperty {
-        partition: number,
-        property,
-        value: value.clone(),
-        content,
+    // 顺序：能力与工具存在性先判，参数容量与字符域后判。
+    // 工具集合与 `StepKind::SetProperty::required_programs` 同源，覆盖写程序与回读程序；
+    // 观察结果缺失某项也按不可用处理。
+    let generated = set.random || set.value == "random";
+    let required_programs = match property {
+        ContentProperty::Label => label_programs(content),
+        ContentProperty::Uuid => uuid_programs(content, generated),
     };
-    // 顺序：能力与工具存在性先判，参数容量（卷标字段、UUID 形状）后判。
-    // 工具集合覆盖写程序与写后回读程序；观察结果缺失某项也按不可用处理。
-    if let Some(program) = super::super::plan::step::missing_step_program(
-        &[Step::new(kind.clone(), Vec::new())],
-        &snapshot.tools,
-    ) {
+    if let Some(program) = required_programs.into_iter().find(|program| {
+        !snapshot
+            .tools
+            .iter()
+            .any(|(known, ok)| known == program && *ok)
+    }) {
         return Decision::Refuse(Refusal::ToolMissing { program });
     }
 
-    match property {
-        ContentProperty::Label => {
-            if let Some(why) = label_problem(content, &set.value) {
-                return Decision::Refuse(Refusal::PropertyRefused { why });
-            }
-        }
+    let value = match property {
+        ContentProperty::Label => match FsLabel::new(LabelChannel::Set, content, &set.value) {
+            Ok(label) => PropertyValue::Label(label),
+            Err(why) => return Decision::Refuse(Refusal::PropertyRefused { why }),
+        },
         ContentProperty::Uuid => {
-            if let PropertyValue::Text(uuid) = &value
-                && !is_uuid(uuid)
-            {
-                return Decision::Refuse(Refusal::ArgumentOutOfRange {
-                    what: format!("`set uuid` value {uuid:?} is not a UUID"),
-                });
+            if generated {
+                PropertyValue::Generate
+            } else {
+                if !is_uuid(&set.value) {
+                    let uuid = &set.value;
+                    return Decision::Refuse(Refusal::ArgumentOutOfRange {
+                        what: format!("`set uuid` value {uuid:?} is not a UUID"),
+                    });
+                }
+                PropertyValue::Text(set.value.clone())
             }
         }
-    }
+    };
+    let kind = StepKind::SetProperty {
+        partition: number,
+        property,
+        value,
+        content,
+    };
 
     if partition.number != 0 && partition.base_bytes == 0 {
         return Decision::Refuse(Refusal::GeometryUnknown {
@@ -1541,10 +1505,7 @@ fn content_property(snapshot: &EditSnapshot, number: u32, set: &SetRequest) -> D
             return Decision::Refuse(Refusal::PartitionMissing { number });
         }
     };
-    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
-        Ok(stamp) => stamp,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let stamp = snapshot.pre_write_table_stamp();
     // 内容属性步骤不重写分区表：只复核选中分区，不要求完整表外集合 Known。
     let occupancy = match occupancy_snapshot(snapshot, false) {
         Ok(occupancy) => occupancy,
@@ -1650,8 +1611,8 @@ fn refuse_edit(why: &str) -> Decision {
     })
 }
 
-/// `add` 的收尾：`--dry-run` 只给落位预览（同一条判定链，只换输出通道），
-/// 否则按执行计划收尾。
+/// `add` 的收尾：dry-run 与正式执行共用同一条准入（工具与记录准入都先跑完），
+/// 只有非拒绝的执行决策在 `--dry-run` 下替换为落位预览，拒绝原样返回。
 fn conclude_add(
     snapshot: &EditSnapshot,
     dry_run: bool,
@@ -1659,16 +1620,14 @@ fn conclude_add(
     preview: AddPreview,
     note: String,
 ) -> Decision {
-    if dry_run {
-        if let Err(refusal) = plan {
-            return Decision::Refuse(refusal);
-        }
+    let decision = finish(snapshot, plan, note);
+    if dry_run && let Decision::Execute { .. } = decision {
         return super::super::report_value::decision(
             Report::Add(preview),
             vec![Step::new(StepKind::Inspect, Vec::new())],
         );
     }
-    finish(snapshot, plan, note)
+    decision
 }
 
 /// 组装执行计划，并处理未收尾记录的同计划续跑/异计划冲突。
@@ -1744,31 +1703,14 @@ fn occupancy_snapshot(
     })
 }
 
-fn write_snapshot(
-    snapshot: &EditSnapshot,
-    digest: [u8; 32],
-) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
-    let regions = crate::app::observe::new::stamp_regions(
-        snapshot.target.bytes,
-        snapshot.target.sector_size(),
-        &snapshot.view,
-    )
-    .map_err(|error| Refusal::GeometryUnknown {
-        why: error.to_string(),
-    })?;
-    Ok(diskedit_core::table::TableSnapshot::from_digest(
-        digest, regions,
-    ))
-}
-
 fn table_plan(
     snapshot: &EditSnapshot,
     format: TableFormat,
     segment_size: u64,
     segments: Vec<Segment>,
-    stamp: [u8; 32],
     identity: diskedit_core::fingerprint::Fingerprint,
 ) -> Result<Plan, Refusal> {
+    let pre_write = snapshot.pre_write_table_stamp();
     let regions = segments.iter().map(|segment| segment.region).collect();
     let segments: Vec<TableSegment> = segments
         .into_iter()
@@ -1782,7 +1724,7 @@ fn table_plan(
             format,
             intent: crate::app::decide::TableWriteIntent::Edit,
             segment_size,
-            stamp,
+            stamp: pre_write.digest(),
             segments,
         },
         regions,
@@ -1808,11 +1750,7 @@ fn table_plan(
     } else {
         GeometryExpectation::Compare(sector_size, geometry)
     };
-    let context = WriteContext::new(
-        write_snapshot(snapshot, snapshot.stamp)?,
-        occupancy_snapshot(snapshot, true)?,
-        expectation,
-    );
+    let context = WriteContext::new(pre_write, occupancy_snapshot(snapshot, true)?, expectation);
     Plan::write(vec![step], super::super::write_identity(identity)?, context)
 }
 
@@ -1981,6 +1919,7 @@ mod tests {
             view,
             facts: Some(facts),
             stamp: [0; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
             is_partition_node: false,
             partition_usage: None,
             table_partitions: crate::app::observe::Probe::Known(Vec::new()),
@@ -2631,7 +2570,7 @@ mod tests {
         let content =
             diskedit_core::table::create::gpt_content(total_bytes, sector_size, Guid([0x77; 16]))
                 .expect("GPT content");
-        let last_lba = content.layout.last_lba;
+        let last_lba = content.layout.last_lba();
         let mut bytes = vec![0u8; total_bytes as usize];
         for segment in content.segments {
             let start = segment.region.start() as usize;
@@ -3038,7 +2977,7 @@ mod tests {
             let end = segment.region.end() as usize;
             bytes[start..end].copy_from_slice(&segment.bytes);
         }
-        let pmbr = protective_mbr_image(&[0u8; 512], layout.last_lba + 1);
+        let pmbr = protective_mbr_image(&[0u8; 512], layout.last_lba() + 1);
         bytes[..512].copy_from_slice(&pmbr);
         bytes
     }

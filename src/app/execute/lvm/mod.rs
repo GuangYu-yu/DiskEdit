@@ -174,7 +174,7 @@ pub(super) fn execute_plan(
         ));
     }
     let intent_digest = plan.request_digest();
-    let device = {
+    let mut device = {
         let mut declare_lvm_intent = |attempt: &mut ExecutionAttempt| {
             session.declare_intent_placeholder(attempt, intent_digest, &intent)
         };
@@ -194,102 +194,121 @@ pub(super) fn execute_plan(
         )?
     };
 
-    // 缩 PV 前在边界重核已分配 extent 的末端：计划与执行之间的窗口里分配区可能
-    // 长过新的 PV 尺寸，此前的计划结论不能替代这一次现场核对。
-    if let Action::Shrink { bytes, .. } = &action {
+    // 设备绑定之后的动作先在闭块内完成并汇总结果；解绑已证成功后才允许提交清理记录。
+    let body = (|| -> Result<_, ExecError> {
+        // 缩 PV 前在边界重核已分配 extent 的末端：计划与执行之间的窗口里分配区可能
+        // 长过新的 PV 尺寸，此前的计划结论不能替代这一次现场核对。
+        if let Action::Shrink { bytes, .. } = &action {
+            let dev = device.device().to_str().ok_or_else(|| {
+                ExecError::InvalidPlan("the partition device path is not valid UTF-8".to_owned())
+            })?;
+            let allocated = lvm::pv_allocated_end_bytes(platform, dev).map_err(lvm_exec_error)?;
+            shrink_allocated_check(allocated, *bytes)?;
+        }
+
         let dev = device.device().to_str().ok_or_else(|| {
             ExecError::InvalidPlan("the partition device path is not valid UTF-8".to_owned())
         })?;
-        let allocated = lvm::pv_allocated_end_bytes(platform, dev).map_err(lvm_exec_error)?;
-        shrink_allocated_check(allocated, *bytes)?;
-    }
-
-    let dev = device.device().to_str().ok_or_else(|| {
-        ExecError::InvalidPlan("the partition device path is not valid UTF-8".to_owned())
-    })?;
-    // 接手记录里该不可逆步骤已带完成帧：说明工具已做过且写后核对与 barrier 已过，
-    // 只做只读 verify 确认目标仍满足，然后走提交与清理收尾，绝不重跑写工具。
-    if session.completed_irreversible(&intent) {
-        verify_completed_lvm_action(platform, &action, dev, &session)?;
-        // begin_irreversible 对盘上已有同意图只在本会话标记 registered，不落新帧；
-        // 随后 commit 才能写入终态并删除记录文件。
-        session.begin_irreversible(attempt, plan.request_digest(), &intent)?;
-        let durable = super::write::sync_external_writer(platform, device.device())?;
-        session.commit(attempt, &durable).settle()?;
-        return Ok(());
-    }
-    // Grow 只有接手记录已带基线证据时才复用该基线续跑；非不可逆占位或首跑都先
-    // 只读 pvs 取当前写前基线，再一次 `begin_irreversible_with_evidence` 把不可逆
-    // 意图与基线证据帧放进同一次编码与落盘替换（原子同批，无两段窗口）。
-    let (recorded_baseline, observed_before) = match &action {
-        Action::Grow { .. } => match session.recorded_progress(PV_BASELINE_EVIDENCE_TAG) {
-            Some(payload) => {
-                let baseline = decode_pv_baseline(payload)?;
-                session.begin_irreversible(attempt, plan.request_digest(), &intent)?;
-                (Some(baseline), None)
-            }
-            None => {
-                let before = pv_size_report(platform, dev).map_err(lvm_exec_error)?;
-                let evidence = encode_pv_baseline(&before);
-                session.begin_irreversible_with_evidence(
-                    attempt,
-                    plan.request_digest(),
-                    &intent,
-                    &evidence,
-                )?;
-                (None, Some(before))
-            }
-        },
-        Action::Shrink { .. } => {
+        // 接手记录里该不可逆步骤已带完成帧：说明工具已做过且写后核对与 barrier 已过，
+        // 只做只读 verify 确认目标仍满足，然后走提交与清理收尾，绝不重跑写工具。
+        if session.completed_irreversible(&intent) {
+            verify_completed_lvm_action(platform, &action, dev, &session)?;
+            // begin_irreversible 对盘上已有同意图只在本会话标记 registered，不落新帧；
+            // 随后 commit 才能写入终态并删除记录文件。
             session.begin_irreversible(attempt, plan.request_digest(), &intent)?;
-            (None, None)
+            let durable = super::write::sync_external_writer(platform, device.device())?;
+            return Ok(durable);
         }
-    };
-
-    // 不可逆意图与基线证据已落盘、pvresize/lvextend 尚未启动：再核一次目标与占用事实。
-    super::preflight::recheck_content_step_before_spawn(
-        platform,
-        plan,
-        super::preflight::SpawnRecheck {
-            target,
-            step_index,
-            probe: probe.as_ref(),
-            device: &device,
-            region,
-            phase,
-        },
-        &mut session,
-        attempt,
-    )?;
-
-    let result = match &action {
-        Action::Shrink { bytes, .. } => shrink_pv(platform, attempt, device.device(), *bytes),
-        Action::Grow {
-            old_bytes,
-            new_bytes,
-            lv_target,
-            ..
-        } => grow_chain(
-            platform,
-            &GrowRequest {
-                part_dev: device.device(),
-                old_bytes: *old_bytes,
-                target_bytes: *new_bytes,
-                lv_target: lv_target.clone(),
-                resumed,
-                recorded_baseline,
-                observed_before,
+        // Grow 只有接手记录已带基线证据时才复用该基线续跑；非不可逆占位或首跑都先
+        // 只读 pvs 取当前写前基线，再一次 `begin_irreversible_with_evidence` 把不可逆
+        // 意图与基线证据帧放进同一次编码与落盘替换（原子同批，无两段窗口）。
+        let (recorded_baseline, observed_before) = match &action {
+            Action::Grow { .. } => match session.recorded_progress(PV_BASELINE_EVIDENCE_TAG) {
+                Some(payload) => {
+                    let baseline = decode_pv_baseline(payload)?;
+                    session.begin_irreversible(attempt, plan.request_digest(), &intent)?;
+                    (Some(baseline), None)
+                }
+                None => {
+                    let before = pv_size_report(platform, dev).map_err(lvm_exec_error)?;
+                    let evidence = encode_pv_baseline(&before);
+                    session.begin_irreversible_with_evidence(
+                        attempt,
+                        plan.request_digest(),
+                        &intent,
+                        &evidence,
+                    )?;
+                    (None, Some(before))
+                }
             },
+            Action::Shrink { .. } => {
+                session.begin_irreversible(attempt, plan.request_digest(), &intent)?;
+                (None, None)
+            }
+        };
+
+        // 不可逆意图与基线证据已落盘、pvresize/lvextend 尚未启动：再核一次目标与占用事实。
+        super::preflight::recheck_content_step_before_spawn(
+            platform,
+            plan,
+            super::preflight::SpawnRecheck {
+                target,
+                step_index,
+                probe: probe.as_ref(),
+                device: &device,
+                region,
+                phase,
+            },
+            &mut session,
             attempt,
-        ),
-    };
-    if let Err(error) = result {
-        return Err(lvm_exec_error(error));
+        )?;
+
+        let result = match &action {
+            Action::Shrink { bytes, .. } => shrink_pv(platform, attempt, device.device(), *bytes),
+            Action::Grow {
+                old_bytes,
+                new_bytes,
+                lv_target,
+                ..
+            } => grow_chain(
+                platform,
+                &GrowRequest {
+                    part_dev: device.device(),
+                    old_bytes: *old_bytes,
+                    target_bytes: *new_bytes,
+                    lv_target: lv_target.clone(),
+                    resumed,
+                    recorded_baseline,
+                    observed_before,
+                },
+                attempt,
+            ),
+        };
+        if let Err(error) = result {
+            return Err(lvm_exec_error(error));
+        }
+        let durable = super::write::sync_external_writer(platform, device.device())?;
+        session.complete_irreversible(attempt, &durable)?;
+        Ok(durable)
+    })();
+    match body {
+        Ok(durable) => {
+            if let Err(release) = device.release_loop(platform) {
+                return Err(ExecError::WriteUncertain(format!(
+                    "{release}; the LVM step finished on the target but the recovery record was \
+                     kept uncommitted"
+                )));
+            }
+            session.commit(attempt, &durable).settle()
+        }
+        Err(error) => match device.release_loop(platform) {
+            Ok(()) => Err(error),
+            Err(release) => Err(ExecError::WithContext {
+                primary: Box::new(ExecError::WriteUncertain(release)),
+                context: format!("the LVM step also failed before loop release: {error}"),
+            }),
+        },
     }
-    let durable = super::write::sync_external_writer(platform, device.device())?;
-    session.complete_irreversible(attempt, &durable)?;
-    session.commit(attempt, &durable).settle()?;
-    Ok(())
 }
 
 fn lvm_exec_error(error: LvmError) -> ExecError {
@@ -474,6 +493,10 @@ fn pv_usable_bounds(target_bytes: u64, pe_start: u64, extent: u64) -> Result<(u6
     Ok((min, max))
 }
 
+/// PV 未吸收时的补救指引：外部 loop 不属于本工具所有权，由操作者先停 VG 再分离后重跑。
+const PV_ABSORPTION_REMEDY: &str = "if the PV is mapped by another user-side loop and the VG has active LVs, deactivate the VG first, \
+     detach the user-side loop, and re-run the original command";
+
 /// 本次 `apply` 之后的 PV 吸收证明，也是续跑时"目标已达成"的唯一判据。
 ///
 /// 生产时序中表与内核可能已先把设备扩大到目标尺寸，PV resize 前的 `dev_size`
@@ -513,7 +536,7 @@ fn verify_pv_absorption(
         return Err(LvmError::Failed(format!(
             "{device} did not absorb the new partition size: pv_size {} bytes is below the \
              expected minimum {min_usable} for target {target_bytes} bytes (pe_start {}, extent \
-             {extent})",
+             {extent}); {PV_ABSORPTION_REMEDY}",
             after.pv_size, after.pe_start
         )));
     }
@@ -528,7 +551,7 @@ fn verify_pv_absorption(
     if after.pv_size < expected_min {
         return Err(LvmError::Failed(format!(
             "{device} did not absorb the grown partition: pv_size {} stayed at {} (needed \
-             +{required} for {growth} new bytes, extent {extent})",
+             +{required} for {growth} new bytes, extent {extent}); {PV_ABSORPTION_REMEDY}",
             after.pv_size, baseline.pv_size
         )));
     }
@@ -1926,6 +1949,67 @@ mod tests {
             short_device.to_string().contains("dev_size"),
             "{short_device}"
         );
+    }
+
+    #[test]
+    fn unabsorbed_pv_reports_loop_remedy_and_keeps_exit_five() {
+        let old_bytes = 33_554_432u64;
+        let target = 34_078_720u64;
+        let report = |dev_size: u64, pv_size: u64, pv_pe_count: u64| PvSizeReport {
+            dev_size,
+            pv_size,
+            pe_start: 1_048_576,
+            pv_pe_count,
+            pv_pe_alloc_count: 0,
+        };
+        let baseline = report(target, 31_457_280, 120);
+        let unabsorbed = verify_pv_absorption(
+            "/dev/fake-pv",
+            old_bytes,
+            target,
+            &report(target, 32_243_712, 123),
+            &report(target, 32_243_712, 123),
+        )
+        .expect_err("基线等于当前值且未净增长时必须判为未吸收");
+        let below = verify_pv_absorption(
+            "/dev/fake-pv",
+            old_bytes,
+            target,
+            &baseline,
+            &report(target, 31_719_424, 121),
+        )
+        .expect_err("低于目标下界必须判为未吸收");
+
+        for error in [unabsorbed, below] {
+            let text = error.to_string();
+            assert!(text.contains("did not absorb"), "{text}");
+            assert!(
+                text.contains("deactivate the VG") && text.contains("detach the user-side loop"),
+                "PV 未吸收失败必须给出停用 VG 与分离用户侧 loop 的补救提示：{text}"
+            );
+            assert!(
+                text.contains("re-run"),
+                "PV 未吸收失败必须提示补救后重跑：{text}"
+            );
+            let mut attempt = ExecutionAttempt::for_test();
+            attempt.note_write_issued();
+            let outcome = attempt.fail(lvm_exec_error(error));
+            assert_eq!(
+                outcome.state(),
+                crate::app::execute::ExecutionState::NeedsRecovery,
+                "已发出 PV 写后的未吸收失败必须归档为待恢复：{outcome:?}"
+            );
+            assert_eq!(
+                outcome.failure(),
+                Some(crate::app::execute::FailureKind::NeedsRecovery),
+                "待恢复失败类别必须保持 NeedsRecovery：{outcome:?}"
+            );
+            assert_eq!(
+                crate::app::report::exit::exit_of(&outcome),
+                crate::app::report::exit::PARTIAL,
+                "补救提示不得把待恢复退出码拉离 5：{outcome:?}"
+            );
+        }
     }
 
     #[test]

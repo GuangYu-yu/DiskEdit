@@ -109,47 +109,71 @@ pub fn check_capacity(
     }
 }
 
-/// GPT 的固定几何与各段的字节区间。
+/// GPT 的固定几何与各段的字节区间；区间在构造时一次算好并校验落在目标内。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GptLayout {
-    pub sector_size: u64,
-    pub total_lba: u64,
-    pub span: u64,
-    pub last_lba: u64,
-    pub first_usable_lba: u64,
-    pub last_usable_lba: u64,
-    pub backup_array_lba: u64,
+    sector_size: u64,
+    total_lba: u64,
+    span: u64,
+    last_lba: u64,
+    first_usable_lba: u64,
+    last_usable_lba: u64,
+    backup_array_lba: u64,
+    protective: Region,
+    primary_header: Region,
+    primary_array: Region,
+    backup_array: Region,
+    backup_header: Region,
 }
 
 impl GptLayout {
+    pub const fn sector_size(&self) -> u64 {
+        self.sector_size
+    }
+
+    pub const fn total_lba(&self) -> u64 {
+        self.total_lba
+    }
+
+    pub const fn span(&self) -> u64 {
+        self.span
+    }
+
+    pub const fn last_lba(&self) -> u64 {
+        self.last_lba
+    }
+
+    pub const fn first_usable_lba(&self) -> u64 {
+        self.first_usable_lba
+    }
+
+    pub const fn last_usable_lba(&self) -> u64 {
+        self.last_usable_lba
+    }
+
+    pub const fn backup_array_lba(&self) -> u64 {
+        self.backup_array_lba
+    }
+
     /// 保护 MBR。
     pub fn protective(&self) -> Region {
-        Region::sized(0, self.sector_size).expect("扇区区间自洽")
+        self.protective
     }
 
     pub fn primary_header(&self) -> Region {
-        Region::sized(PRIMARY_HEADER_LBA * self.sector_size, self.sector_size)
-            .expect("主头区间自洽")
+        self.primary_header
     }
 
     pub fn primary_array(&self) -> Region {
-        Region::sized(
-            PRIMARY_ARRAY_LBA * self.sector_size,
-            self.span * self.sector_size,
-        )
-        .expect("主数组区间自洽")
+        self.primary_array
     }
 
     pub fn backup_array(&self) -> Region {
-        Region::sized(
-            self.backup_array_lba * self.sector_size,
-            self.span * self.sector_size,
-        )
-        .expect("备份数组区间自洽")
+        self.backup_array
     }
 
     pub fn backup_header(&self) -> Region {
-        Region::sized(self.last_lba * self.sector_size, self.sector_size).expect("备份头区间自洽")
+        self.backup_header
     }
 
     /// 写前/写后需要比较的全部区间，按 LBA 升序。
@@ -164,7 +188,7 @@ impl GptLayout {
     }
 }
 
-/// 计算 GPT 几何；容量不足时返回几何错误（容量拒绝由 [`check_capacity`] 先行）。
+/// 计算 GPT 几何；容量不足或字节区间溢出/越界时返回几何错误（容量拒绝由 [`check_capacity`] 先行）。
 pub fn gpt_layout(total_bytes: u64, sector_size: u64) -> Result<GptLayout, TableError> {
     if sector_size == 0 {
         return Err(TableError::InvalidGeometry("sector size is zero"));
@@ -178,14 +202,34 @@ pub fn gpt_layout(total_bytes: u64, sector_size: u64) -> Result<GptLayout, Table
     if total_lba < min {
         return Err(TableError::InvalidGeometry("target is too small for a GPT"));
     }
-    let last_lba = total_lba - 1;
+    let last_lba = total_lba
+        .checked_sub(1)
+        .ok_or(TableError::InvalidGeometry("last LBA underflow"))?;
     let first_usable_lba = PRIMARY_ARRAY_LBA
         .checked_add(span)
         .ok_or(TableError::InvalidGeometry("usable start overflow"))?;
-    let backup_array_lba = last_lba - span;
+    let backup_array_lba = last_lba
+        .checked_sub(span)
+        .ok_or(TableError::InvalidGeometry("backup array start underflow"))?;
     let last_usable_lba = backup_array_lba
         .checked_sub(1)
         .ok_or(TableError::InvalidGeometry("usable end underflow"))?;
+
+    let region_at = |lba: u64, sectors: u64| -> Result<Region, TableError> {
+        let start = lba
+            .checked_mul(sector_size)
+            .ok_or(TableError::InvalidGeometry("GPT region start overflow"))?;
+        let len = sectors
+            .checked_mul(sector_size)
+            .ok_or(TableError::InvalidGeometry("GPT region length overflow"))?;
+        let region = Region::sized(start, len)
+            .map_err(|_| TableError::InvalidGeometry("GPT region end overflow"))?;
+        if region.is_empty() || region.end() > total_bytes {
+            return Err(TableError::InvalidGeometry("GPT region outside target"));
+        }
+        Ok(region)
+    };
+
     Ok(GptLayout {
         sector_size,
         total_lba,
@@ -194,6 +238,11 @@ pub fn gpt_layout(total_bytes: u64, sector_size: u64) -> Result<GptLayout, Table
         first_usable_lba,
         last_usable_lba,
         backup_array_lba,
+        protective: region_at(0, 1)?,
+        primary_header: region_at(PRIMARY_HEADER_LBA, 1)?,
+        primary_array: region_at(PRIMARY_ARRAY_LBA, span)?,
+        backup_array: region_at(backup_array_lba, span)?,
+        backup_header: region_at(last_lba, 1)?,
     })
 }
 
@@ -255,9 +304,9 @@ pub fn gpt_content(
     let base = GptHeader {
         revision: 0x0001_0000,
         primary_lba: PRIMARY_HEADER_LBA,
-        backup_lba: layout.last_lba,
-        first_usable_lba: layout.first_usable_lba,
-        last_usable_lba: layout.last_usable_lba,
+        backup_lba: layout.last_lba(),
+        first_usable_lba: layout.first_usable_lba(),
+        last_usable_lba: layout.last_usable_lba(),
         disk_guid,
         partition_entry_lba: PRIMARY_ARRAY_LBA,
         number_of_partition_entries: DEFAULT_ENTRY_COUNT,
@@ -269,9 +318,9 @@ pub fn gpt_content(
     let primary_header = base.serialize(sector_len, &array[..logical])?;
 
     let backup = GptHeader {
-        primary_lba: layout.last_lba,
+        primary_lba: layout.last_lba(),
         backup_lba: PRIMARY_HEADER_LBA,
-        partition_entry_lba: layout.backup_array_lba,
+        partition_entry_lba: layout.backup_array_lba(),
         ..base
     };
     let backup_header = backup.serialize(sector_len, &array[..logical])?;
@@ -598,18 +647,18 @@ mod tests {
         let content = gpt_content(TOTAL, SS, Guid([7; 16])).expect("应可构造");
         assert_eq!(content.segments.len(), 4);
         let layout = content.layout;
-        assert_eq!(layout.last_lba, TOTAL / SS - 1);
-        assert_eq!(layout.first_usable_lba, 34);
-        assert_eq!(layout.last_usable_lba, layout.last_lba - 33);
+        assert_eq!(layout.last_lba(), TOTAL / SS - 1);
+        assert_eq!(layout.first_usable_lba(), 34);
+        assert_eq!(layout.last_usable_lba(), layout.last_lba() - 33);
 
         let primary = &content.segments[3];
         let backup = &content.segments[1];
         let header = GptHeader::parse(&primary.bytes).expect("主头可解析");
         assert_eq!(header.primary_lba, 1);
-        assert_eq!(header.backup_lba, layout.last_lba);
+        assert_eq!(header.backup_lba, layout.last_lba());
         let backup_header = GptHeader::parse(&backup.bytes).expect("备份头可解析");
-        assert_eq!(backup_header.primary_lba, layout.last_lba);
-        assert_eq!(backup_header.partition_entry_lba, layout.backup_array_lba);
+        assert_eq!(backup_header.primary_lba, layout.last_lba());
+        assert_eq!(backup_header.partition_entry_lba, layout.backup_array_lba());
         assert_eq!(header.entry_array_crc32, backup_header.entry_array_crc32);
     }
 

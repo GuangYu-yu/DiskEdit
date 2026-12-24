@@ -266,4 +266,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn existing_empty_record_is_refused_while_missing_record_is_nothing_to_release() {
+        let empty = decide(
+            &snapshot(Some(Vec::new()), Occupancy::Idle),
+            &request(Command::Release {
+                discard_replay: false,
+            }),
+        );
+        assert!(
+            matches!(empty, Decision::Refuse(_)),
+            "现存空记录必须拒绝而非当成无记录：{empty:?}"
+        );
+        let missing = decide(
+            &snapshot(None, Occupancy::Idle),
+            &request(Command::Release {
+                discard_replay: false,
+            }),
+        );
+        assert!(
+            matches!(missing, Decision::Unchanged { .. }),
+            "确认无记录文件时 release 应为无事可做：{missing:?}"
+        );
+    }
 }

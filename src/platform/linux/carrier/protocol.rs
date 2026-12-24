@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use diskedit_core::fs::FsKind;
+use diskedit_core::text::escape_single_line;
 use diskedit_core::write::{DiskLength, WriteRequest, validate_batch};
 use serde_json::{Value, json};
 
@@ -27,8 +28,8 @@ const MAX_LOG_FIELD: usize = 2048;
 /// 某个磁盘的 I/O 错误。
 pub(super) const CHANNEL: &str = "<qemu protocol channel>";
 
-/// 把来宾提供的文本净化成单行可打印片段，避免控制字符、换行和超长内容进入
-/// 宿主日志、终端或记录文案。
+/// 把来宾提供的文本净化成单行可打印片段，避免控制、格式、换行字符和超长内容
+/// 进入宿主日志、终端或记录文案。转义规则来自 core，本层只按已转义字节数限长。
 pub fn sanitize_for_log(text: &str) -> String {
     let mut out = String::new();
     let mut truncated = false;
@@ -37,15 +38,8 @@ pub fn sanitize_for_log(text: &str) -> String {
             truncated = true;
             break;
         }
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other if other.is_control() => {
-                out.push_str(&format!("\\u{{{:x}}}", other as u32));
-            }
-            other => out.push(other),
-        }
+        let mut utf8 = [0_u8; 4];
+        out.push_str(&escape_single_line(ch.encode_utf8(&mut utf8)));
     }
     if truncated {
         out.push_str("... (truncated)");
@@ -802,5 +796,42 @@ mod tests {
         assert!(decode_write_disk(&past, "sid", 4096).is_err());
         let overflow = write_disk(1, "sid", &[request(u64::MAX, &[0x01])]);
         assert!(decode_write_disk(&overflow, "sid", 4096).is_err());
+    }
+
+    #[test]
+    fn sanitize_for_log_escapes_format_and_separator_characters() {
+        let input = "start\u{00ad}\u{200b}\u{2028}\u{2029}\u{202e}\u{2065}\u{e0001}\u{feff}结束";
+        let expected =
+            "start\\u{ad}\\u{200b}\\u{2028}\\u{2029}\\u{202e}\u{2065}\\u{e0001}\\u{feff}结束";
+        assert_eq!(sanitize_for_log(input), expected);
+    }
+
+    #[test]
+    fn decode_result_sanitizes_guest_cause_format_characters() {
+        let frame = result(
+            2,
+            "sid",
+            &Reply::Failed("bad\u{202e}name\u{2028}next\u{2066}\u{feff}".to_owned()),
+        );
+        let reply = decode_result(&frame, 2, "sid").expect("failed 帧应可解");
+        let Reply::Failed(cause) = reply else {
+            panic!("应解成 Failed");
+        };
+        assert_eq!(cause, "bad\\u{202e}name\\u{2028}next\\u{2066}\\u{feff}");
+    }
+
+    #[test]
+    fn sanitize_for_log_keeps_pre_character_byte_budget_truncation() {
+        let exact = "x".repeat(MAX_LOG_FIELD);
+        assert_eq!(sanitize_for_log(&exact), exact);
+
+        let over = format!("{exact}END");
+        assert_eq!(sanitize_for_log(&over), format!("{exact}... (truncated)"));
+
+        let crossing = format!("{}\nXYZ", "x".repeat(MAX_LOG_FIELD - 1));
+        assert_eq!(
+            sanitize_for_log(&crossing),
+            format!("{}\\n... (truncated)", "x".repeat(MAX_LOG_FIELD - 1))
+        );
     }
 }

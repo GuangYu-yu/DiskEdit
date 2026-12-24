@@ -3,7 +3,7 @@
 //! 建卷不写分区表，只改写分区内容；因此计划里只有一步 `MakeFilesystem`，
 //! 执行器负责把它翻成按家族挑选的工具调用与残留签名清理。
 
-use diskedit_core::fs::{Support, Verb, catalog, label_problem};
+use diskedit_core::fs::{FsLabel, LabelChannel, Support, Verb, catalog, mkfs_programs};
 
 use crate::app::observe::{Command, FilesystemSnapshot, Request};
 
@@ -68,24 +68,33 @@ fn decide_inner(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
             });
         }
     }
+    let label_admission = label
+        .as_deref()
+        .map(|text| FsLabel::new(LabelChannel::Mkfs, filesystem.content(), text))
+        .transpose();
+    // 工具存在性按 `MakeFilesystem::required_programs` 同一程序清单核对（含带标签时的
+    // 标签回读程序）；缺工具按 `ToolMissing` 优先于卷标拒绝返回。
+    if let Some(program) = mkfs_programs(*filesystem, label.is_some())
+        .into_iter()
+        .find(|program| {
+            !snapshot
+                .tools
+                .iter()
+                .any(|(known, ok)| known == program && *ok)
+        })
+    {
+        return Decision::Refuse(Refusal::ToolMissing { program });
+    }
+    // 卷标是建卷参数的一部分：准入判据必须在擦除第一个字节之前给出，未准入标签不进入计划。
+    let label = match label_admission {
+        Ok(label) => label,
+        Err(why) => return Decision::Refuse(Refusal::PropertyRefused { why }),
+    };
     let kind = StepKind::MakeFilesystem {
         partition: partition.number,
         filesystem: *filesystem,
-        label: label.clone(),
+        label,
     };
-    if let Some(program) = super::super::plan::step::missing_step_program(
-        &[Step::new(kind.clone(), Vec::new())],
-        &snapshot.tools,
-    ) {
-        return Decision::Refuse(Refusal::ToolMissing { program });
-    }
-    // 卷标是建卷参数的一部分：容量判据必须在擦除第一个字节之前给出，否则会出现
-    // "卷已建好、卷标却被截断或拒绝"的中间态。
-    if let Some(label) = label.as_deref()
-        && let Some(why) = label_problem(filesystem.content(), label)
-    {
-        return Decision::Refuse(Refusal::PropertyRefused { why });
-    }
     let region = match region(partition) {
         Ok(region) => region,
         Err(refusal) => return Decision::Refuse(refusal),
@@ -93,7 +102,7 @@ fn decide_inner(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     let step = Step::new(kind, vec![region]);
     finish(
         snapshot,
-        super::filesystem::write_plan(snapshot, vec![step], identity, snapshot.stamp),
+        super::filesystem::write_plan(snapshot, vec![step], identity),
         format!(
             "created {} on partition #{} (verify with: diskedit layout {})",
             filesystem.as_str(),

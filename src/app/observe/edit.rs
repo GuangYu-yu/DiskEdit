@@ -55,6 +55,9 @@ pub struct EditSnapshot {
     /// 表不可编辑时为 `None`；此时 `view` 说明原因。
     pub facts: Option<TableFacts>,
     pub stamp: [u8; 32],
+    /// 写前表区摘要（含采样区间）：无未结表原像时等于当前 `stamp`；有 pending 表
+    /// 原像时按记录原像还原摘要窗口后计算。
+    pub pre_write_stamp: diskedit_core::table::stamp::TableSnapshot,
     pub is_partition_node: bool,
     /// 命令直接指向的分区使用事实；不涉及单个分区时为 `None`。
     pub partition_usage: Option<PartitionUsageFacts>,
@@ -100,6 +103,13 @@ pub fn capture_edit<
     let (stamp, facts) =
         table_facts_and_stamp(handle.as_ref(), target.bytes, sector_size, &view, gpt)?;
     let prior = prior_state(&record);
+    let pre_write_stamp = super::new::pre_write_table_snapshot(
+        handle.as_ref(),
+        super::new::stamp_regions(target.bytes, sector_size, &view)?,
+        stamp,
+        &prior,
+        record.bytes.as_deref(),
+    )?;
     let partition_usage = affected_partition_usage(platform, &target, &view, request);
     let table_partitions = partition_facts_for_view(platform, &target, &view);
     let tools = match request.command() {
@@ -128,11 +138,19 @@ pub fn capture_edit<
         view,
         facts,
         stamp,
+        pre_write_stamp,
         is_partition_node,
         partition_usage,
         table_partitions,
         tools,
     })
+}
+
+impl EditSnapshot {
+    /// 写前表摘要（含采样区间）；表写构造器据此构造写前闸期望摘要。
+    pub fn pre_write_table_stamp(&self) -> diskedit_core::table::stamp::TableSnapshot {
+        self.pre_write_stamp.clone()
+    }
 }
 
 /// 采集受影响分区的使用事实：`move`/`copy`/`delete`/`set` 指向的那个分区。

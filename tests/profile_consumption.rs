@@ -118,11 +118,24 @@ fn representative_steps(kind: ContentKind, verb: Verb) -> Vec<diskedit::app::dec
             .into_iter()
             .find(|candidate| candidate.content() == kind)
             .map(|filesystem| {
-                vec![StepKind::MakeFilesystem {
-                    partition: 0,
-                    filesystem,
-                    label: None,
-                }]
+                let label = diskedit_core::fs::FsLabel::new(
+                    diskedit_core::fs::LabelChannel::Mkfs,
+                    kind,
+                    "DATA",
+                )
+                .expect("DATA is a valid mkfs label for this filesystem");
+                vec![
+                    StepKind::MakeFilesystem {
+                        partition: 0,
+                        filesystem,
+                        label: None,
+                    },
+                    StepKind::MakeFilesystem {
+                        partition: 0,
+                        filesystem,
+                        label: Some(label),
+                    },
+                ]
             })
             .unwrap_or_default(),
         (ContentKind::Filesystem(filesystem), Verb::Grow) => vec![
@@ -193,10 +206,15 @@ fn lvm_grow_cell() -> Vec<Program> {
 /// 该代表步骤在对应档案单元之外真正需要的程序。
 fn allowed_extra(kind: ContentKind, verb: Verb, program: Program) -> bool {
     if verb == Verb::Mkfs {
-        return catalog::profile(kind)
+        let row = catalog::profile(kind);
+        return row
             .type_readback
             .verified()
-            .is_some_and(|(probe, _)| probe == program);
+            .is_some_and(|(probe, _)| probe == program)
+            || row
+                .label_readback
+                .verified()
+                .is_some_and(|(reader, _, _)| reader == program);
     }
     if kind.filesystem().is_none() || !matches!(verb, Verb::Grow | Verb::Shrink) {
         return false;
@@ -232,7 +250,7 @@ fn agreement_errors(
             ));
         }
     }
-    for (_, programs) in steps {
+    for (step, programs) in steps {
         for program in programs {
             let extra = allowed_extra(kind, verb, *program);
             if !cell.contains(program) && !extra {
@@ -240,6 +258,20 @@ fn agreement_errors(
                     "{kind:?} 的 {verb:?} 步骤必需程序多出未登记来源的程序：{program:?}"
                 ));
             }
+        }
+        if let diskedit::app::decide::StepKind::MakeFilesystem {
+            filesystem,
+            label: Some(_),
+            ..
+        } = step
+            && let Some((reader, _, _)) = catalog::profile(filesystem.content())
+                .label_readback
+                .verified()
+            && !programs.contains(&reader)
+        {
+            errors.push(format!(
+                "{kind:?} 的 {verb:?} 带标签建卷步骤漏报标签回读程序：{reader:?}"
+            ));
         }
     }
     errors
@@ -445,6 +477,71 @@ fn deleting_grow_lv_chain_tools_turns_the_agreement_gate_red() {
             "从程序清单删掉 {tool:?} 必须判红：{errors:?}"
         );
     }
+}
+
+#[test]
+fn omitting_mkfs_label_readback_turns_agreement_gate_red() {
+    use diskedit::app::decide::StepKind;
+
+    let kind = ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext);
+    let cell = cell_programs(kind, Verb::Mkfs);
+    let reader = catalog::profile(kind)
+        .label_readback
+        .verified()
+        .map(|(program, _, _)| program)
+        .expect("ext registers a verified label read-back program");
+
+    let complete: Vec<(StepKind, Vec<Program>)> = representative_steps(kind, Verb::Mkfs)
+        .into_iter()
+        .map(|step| {
+            let mut programs = step.required_programs();
+            if matches!(step, StepKind::MakeFilesystem { label: Some(_), .. })
+                && !programs.contains(&reader)
+            {
+                programs.push(reader);
+            }
+            (step, programs)
+        })
+        .collect();
+    assert!(
+        agreement_errors(kind, Verb::Mkfs, &cell, &complete).is_empty(),
+        "complete mkfs programs including label read-back must pass: {:?}",
+        agreement_errors(kind, Verb::Mkfs, &cell, &complete)
+    );
+
+    let mut missing_reader = complete.clone();
+    for (_, programs) in &mut missing_reader {
+        programs.retain(|program| *program != reader);
+    }
+    let errors = agreement_errors(kind, Verb::Mkfs, &cell, &missing_reader);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains(&format!("{reader:?}"))),
+        "deleting the label read-back program from every labeled mkfs step must turn agreement_errors red: {errors:?}"
+    );
+
+    // 不带卷标的建卷步骤不需要标签回读程序：漏报它只在带卷标时判红。
+    let unlabeled: Vec<(StepKind, Vec<Program>)> = vec![(
+        StepKind::MakeFilesystem {
+            partition: 0,
+            filesystem: diskedit_core::fs::MkfsKind::Ext4,
+            label: None,
+        },
+        cell.clone()
+            .into_iter()
+            .chain([catalog::profile(kind)
+                .type_readback
+                .verified()
+                .expect("ext type read-back")
+                .0])
+            .collect(),
+    )];
+    assert!(
+        agreement_errors(kind, Verb::Mkfs, &cell, &unlabeled).is_empty(),
+        "mkfs without a label must not be forced to declare the label read-back tool: {:?}",
+        agreement_errors(kind, Verb::Mkfs, &cell, &unlabeled)
+    );
 }
 
 #[test]

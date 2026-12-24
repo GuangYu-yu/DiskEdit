@@ -349,16 +349,39 @@ impl OnlineGrow {
     }
 }
 
-/// 回读输出里卷标的解析策略。
+/// 回读输出里卷标的语法格式。
 ///
-/// 策略只登记"从输出的哪里取卷标"；取值的裁剪、去引号与空标签归一见解释器，
-/// 解释器在 app 层唯一一处，纯核不解析外部工具输出。
+/// 变体只标识工具输出的精确语法形态并携带对应格式常量；取值解释器在 app 层唯一一处，
+/// 纯核不解析外部工具输出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelParse {
-    /// 取带指定前缀的一行，前缀之后的文本为卷标。
-    Labelled { prefix: &'static str },
-    /// 输出首行非空文本即卷标。
+    /// `tune2fs -l`：`Filesystem volume name:   <V>`，空标签为 `<none>`。
+    ExtVolumeName,
+    /// `xfs_admin -l`：`label = "<V>"`，外层一对双引号包裹，内部双引号不转义。
+    XfsLabelLine,
+    /// `btrfs filesystem show`：`Label: '<V>'  uuid: <uuid>`，空标签为 `Label: none  uuid: <uuid>`。
+    BtrfsLabelLine,
+    /// 裸行输出（`ntfslabel` 非 verbose、`fatlabel`）：首条非空行即卷标。
     RawLine,
+    /// `exfatlabel`：非空卷标打印 `label: <V>`；空标签 stdout 无该行且全为空白（横幅在 stderr）。
+    ExfatLabelLine,
+    /// `swaplabel`：非空卷标打印 `LABEL: <V>`；空标签不打 `LABEL:` 行但打 `UUID:` 行。
+    SwapLabelLine,
+}
+
+impl LabelParse {
+    /// `tune2fs -l` 卷标行前缀。
+    pub const EXT_VOLUME_NAME_PREFIX: &'static str = "Filesystem volume name:";
+    /// `xfs_admin -l` 卷标行前缀。
+    pub const XFS_LABEL_PREFIX: &'static str = "label =";
+    /// `btrfs filesystem show` 卷标行前缀。
+    pub const BTRFS_LABEL_PREFIX: &'static str = "Label:";
+    /// `exfatlabel` 卷标行前缀。
+    pub const EXFAT_LABEL_PREFIX: &'static str = "label:";
+    /// `swaplabel` 卷标行前缀。
+    pub const SWAP_LABEL_PREFIX: &'static str = "LABEL:";
+    /// `swaplabel` UUID 行前缀。
+    pub const SWAP_UUID_PREFIX: &'static str = "UUID:";
 }
 
 /// 卷标写后的回读核对方式。
@@ -1083,19 +1106,17 @@ pub fn mkfs_invocation(kind: MkfsKind, label: Option<&str>) -> Option<(Program, 
 const EXT_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Tune2fs,
     flags: &["-l"],
-    parse: LabelParse::Labelled {
-        prefix: "Filesystem volume name:",
-    },
+    parse: LabelParse::ExtVolumeName,
 };
 const XFS_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::XfsAdmin,
     flags: &["-l"],
-    parse: LabelParse::Labelled { prefix: "label =" },
+    parse: LabelParse::XfsLabelLine,
 };
 const BTRFS_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Btrfs,
     flags: &["filesystem", "show"],
-    parse: LabelParse::Labelled { prefix: "label:" },
+    parse: LabelParse::BtrfsLabelLine,
 };
 const NTFS_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Ntfslabel,
@@ -1110,13 +1131,12 @@ const VFAT_LABEL_READ: LabelReadback = LabelReadback::Verified {
 const EXFAT_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Exfatlabel,
     flags: &[],
-    // 该工具先打一行版本横幅，真正标签在 `label: ...` 行。
-    parse: LabelParse::Labelled { prefix: "label:" },
+    parse: LabelParse::ExfatLabelLine,
 };
 const SWAP_LABEL_READ: LabelReadback = LabelReadback::Verified {
     program: Program::Swaplabel,
     flags: &[],
-    parse: LabelParse::Labelled { prefix: "LABEL:" },
+    parse: LabelParse::SwapLabelLine,
 };
 
 /// 各族尺寸回读的探针、旗标、解析策略与读取对象。
@@ -1193,13 +1213,18 @@ fn push_size_readback(programs: &mut Vec<Program>, content: ContentKind) {
     }
 }
 
-/// 建卷步骤会调用的外部程序，包含写后内容类型回读探针。
-pub fn mkfs_programs(filesystem: MkfsKind) -> Vec<Program> {
+/// 建卷步骤会调用的外部程序：建卷步骤与写后内容类型回读探针；`with_label` 为真且该
+/// 内容登记了已验证的卷标回读出口时，还必须包含卷标回读程序（去重）。
+pub fn mkfs_programs(filesystem: MkfsKind, with_label: bool) -> Vec<Program> {
+    let row = profile(filesystem.content());
     let mut programs = Vec::new();
-    if let Some(steps) = profile(filesystem.content()).support(Verb::Mkfs).steps() {
+    if let Some(steps) = row.support(Verb::Mkfs).steps() {
         push_steps(&mut programs, steps);
     }
-    if let Some((program, _)) = profile(filesystem.content()).type_readback.verified() {
+    if let Some((program, _)) = row.type_readback.verified() {
+        push_program(&mut programs, program);
+    }
+    if with_label && let Some((program, _, _)) = row.label_readback.verified() {
         push_program(&mut programs, program);
     }
     programs
@@ -2032,10 +2057,14 @@ mod tests {
                 };
                 // 回读程序与写标签程序同族同身份；旗标与解析策略随档案登记。
                 assert!(flags.is_empty() || !flags[0].is_empty());
-                assert!(matches!(
-                    parse,
-                    LabelParse::Labelled { .. } | LabelParse::RawLine
-                ));
+                match parse {
+                    LabelParse::ExtVolumeName
+                    | LabelParse::XfsLabelLine
+                    | LabelParse::BtrfsLabelLine
+                    | LabelParse::RawLine
+                    | LabelParse::ExfatLabelLine
+                    | LabelParse::SwapLabelLine => {}
+                }
                 assert!(Program::ALL.contains(&program));
             } else {
                 assert!(
@@ -2157,9 +2186,7 @@ mod tests {
             LabelReadback::Verified {
                 program: Program::Tune2fs,
                 flags: &["-l"],
-                parse: LabelParse::Labelled {
-                    prefix: "Filesystem volume name:"
-                },
+                parse: LabelParse::ExtVolumeName,
             }
         );
         let swap = profile(ContentKind::Swap).label_readback;
@@ -2168,7 +2195,7 @@ mod tests {
             LabelReadback::Verified {
                 program: Program::Swaplabel,
                 flags: &[],
-                parse: LabelParse::Labelled { prefix: "LABEL:" },
+                parse: LabelParse::SwapLabelLine,
             }
         );
         let vfat = profile(ContentKind::Filesystem(FsKind::Vfat)).label_readback;
@@ -2282,10 +2309,26 @@ mod tests {
             MkfsKind::Lvm2Pv,
         ] {
             assert!(
-                mkfs_programs(kind).contains(&Program::Blkid),
+                mkfs_programs(kind, false).contains(&Program::Blkid),
                 "{} 的建卷预检缺少内容类型回读程序",
                 kind.as_str()
             );
+            assert!(mkfs_programs(kind, true).contains(&Program::Blkid));
+            match profile(kind.content()).label_readback.verified() {
+                Some((reader, _, _)) => {
+                    assert!(mkfs_programs(kind, true).contains(&reader));
+                    assert!(!mkfs_programs(kind, false).contains(&reader));
+                    let labeled = mkfs_programs(kind, true);
+                    assert_eq!(
+                        labeled.iter().filter(|program| **program == reader).count(),
+                        1,
+                        "label read-back program must be deduplicated"
+                    );
+                }
+                None => {
+                    assert_eq!(mkfs_programs(kind, true), mkfs_programs(kind, false));
+                }
+            }
         }
         assert!(lvm_grow_chain_programs(true).contains(&Program::Blkid));
         assert!(!lvm_grow_chain_programs(false).contains(&Program::Blkid));

@@ -20,7 +20,7 @@ use crate::app::readback::{self, ReadbackError};
 use crate::app::recovery::FS_INTENT;
 use crate::platform::{
     Launched, LoopBindOutcome, LoopBinding, MountControl, Platform, TargetHandle, TargetIo,
-    TargetKind,
+    TargetKind, ToolRunner,
 };
 
 /// 残留签名的擦除半径。
@@ -83,7 +83,7 @@ enum FsAction {
     Make {
         partition: u32,
         filesystem: MkfsKind,
-        label: Option<String>,
+        label: Option<diskedit_core::fs::FsLabel>,
     },
     Grow {
         partition: u32,
@@ -180,7 +180,7 @@ pub(super) fn execute_plan(
     let mut declare_fs_intent = |attempt: &mut ExecutionAttempt| {
         session.declare_intent_placeholder(attempt, intent_digest, &fs_intent)
     };
-    let device = resolve_device_with_probe(
+    let mut device = resolve_device_with_probe(
         platform,
         DeviceResolution {
             target,
@@ -195,350 +195,402 @@ pub(super) fn execute_plan(
         &mut declare_fs_intent,
     )?;
 
-    path_operand(device.device()).map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
-    // UUID 生成以首次写前的 UUID 为基线：没有记录基线时（首跑或非不可逆占位接手）
-    // 只读回读当前 UUID 并与不可逆意图同批写入证据帧；已有记录基线时直接消费记录
-    // 基线，不拿后续读回的新 UUID 替换基线。
-    let recorded_generate_baseline: Option<String> = session
-        .recorded_progress(GENERATED_UUID_BEFORE_TAG)
-        .map(decode_initial_uuid)
-        .transpose()?;
-    let before = match &action {
-        FsAction::Set {
-            property: ContentProperty::Uuid,
-            value: PropertyValue::Generate,
-            content,
-            ..
-        } => {
-            let has_read = uuid_read_invocation(*content, device.device())
-                .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
-                .is_some();
-            if !has_read {
-                None
-            } else if recorded_generate_baseline.is_some() {
-                recorded_generate_baseline.clone()
-            } else {
-                Some(read_uuid(platform, *content, device.device())?)
+    // 设备绑定之后的所有结果先由闭块汇总，统一在交回前显式释放 loop；只有解绑
+    // 已证成功才允许 session.commit 清理记录。
+    let body = (|| -> Result<_, ExecError> {
+        path_operand(device.device()).map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+        // UUID 生成以首次写前的 UUID 为基线：没有记录基线时（首跑或非不可逆占位接手）
+        // 只读回读当前 UUID 并与不可逆意图同批写入证据帧；已有记录基线时直接消费记录
+        // 基线，不拿后续读回的新 UUID 替换基线。
+        let recorded_generate_baseline: Option<String> = session
+            .recorded_progress(GENERATED_UUID_BEFORE_TAG)
+            .map(decode_initial_uuid)
+            .transpose()?;
+        let before = match &action {
+            FsAction::Set {
+                property: ContentProperty::Uuid,
+                value: PropertyValue::Generate,
+                content,
+                ..
+            } => {
+                let has_read = uuid_read_invocation(*content, device.device())
+                    .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
+                    .is_some();
+                if !has_read {
+                    None
+                } else if recorded_generate_baseline.is_some() {
+                    recorded_generate_baseline.clone()
+                } else {
+                    Some(read_uuid(platform, *content, device.device())?)
+                }
             }
-        }
-        FsAction::Make { .. }
-        | FsAction::Grow { .. }
-        | FsAction::Shrink { .. }
-        | FsAction::RebuildSwap { .. }
-        | FsAction::Set { .. } => None,
-    };
+            FsAction::Make { .. }
+            | FsAction::Grow { .. }
+            | FsAction::Shrink { .. }
+            | FsAction::RebuildSwap { .. }
+            | FsAction::Set { .. } => None,
+        };
 
-    // 属性写入的读回出口与完整命令行必须在落不可逆记录之前确定：缺读回出口或
-    // 命令不成立都在这里拒绝，既不调用写工具，也不留下一条需要恢复的记录。
-    let set_invocation = match &action {
-        FsAction::Set {
-            property,
-            value,
-            content,
-            ..
-        } => Some(prepare_property(
-            *property,
-            value,
-            *content,
-            device.device(),
-        )?),
-        FsAction::Make { .. }
-        | FsAction::Grow { .. }
-        | FsAction::Shrink { .. }
-        | FsAction::RebuildSwap { .. } => None,
-    };
+        // 属性写入的读回出口与完整命令行必须在落不可逆记录之前确定：缺读回出口或
+        // 命令不成立都在这里拒绝，既不调用写工具，也不留下一条需要恢复的记录。
+        let set_invocation = match &action {
+            FsAction::Set {
+                property,
+                value,
+                content,
+                ..
+            } => Some(prepare_property(
+                *property,
+                value,
+                *content,
+                device.device(),
+            )?),
+            FsAction::Make { .. }
+            | FsAction::Grow { .. }
+            | FsAction::Shrink { .. }
+            | FsAction::RebuildSwap { .. } => None,
+        };
 
-    let make_invocation = match &action {
-        FsAction::Make {
-            filesystem, label, ..
-        } => {
-            let (program, mut args) =
-                mkfs_invocation(*filesystem, label.as_deref()).ok_or_else(|| {
-                    ExecError::InvalidPlan("this content kind has no volume to create".to_owned())
+        let make_invocation = match &action {
+            FsAction::Make {
+                filesystem, label, ..
+            } => {
+                let (program, mut args) =
+                    mkfs_invocation(*filesystem, label.as_ref().map(|label| label.text()))
+                        .ok_or_else(|| {
+                            ExecError::InvalidPlan(
+                                "this content kind has no volume to create".to_owned(),
+                            )
+                        })?;
+                let target = path_operand(device.device())
+                    .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
+                args.push(target);
+                let sector_size = super::preflight::planned_sector_size(plan)?;
+                let ranges =
+                    erase_ranges(region.len(), sector_size).map_err(ExecError::InvalidPlan)?;
+                Some(((program, args), ranges))
+            }
+            FsAction::Grow { .. }
+            | FsAction::Shrink { .. }
+            | FsAction::RebuildSwap { .. }
+            | FsAction::Set { .. } => None,
+        };
+
+        // 建卷的内容类型回读命令也必须在写前准备：缺探针或操作数不成立时不擦除、
+        // 不调用建卷工具，也不落不可逆记录。
+        let make_type_probe = match &action {
+            FsAction::Make { filesystem, .. } => {
+                let (probe_program, probe_args) = readback::prepare(
+                    catalog::profile(filesystem.content()).type_readback,
+                    device.device(),
+                )
+                .map_err(|error| match error {
+                    ReadbackError::NoProbe(reason) => ExecError::Unsupported(format!(
+                        "{} has no content-type read-back probe: {reason}",
+                        filesystem.as_str()
+                    )),
+                    ReadbackError::Operand(reason) => ExecError::InvalidPlan(reason),
+                    ReadbackError::ToolMissing { name, .. } => ExecError::Unsupported(format!(
+                        "content-type read-back probe {name} is not available"
+                    )),
+                    ReadbackError::Failed(reason) => ExecError::InvalidPlan(reason),
                 })?;
-            let target = path_operand(device.device())
-                .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
-            args.push(target);
-            let sector_size = super::preflight::planned_sector_size(plan)?;
-            let ranges = erase_ranges(region.len(), sector_size).map_err(ExecError::InvalidPlan)?;
-            Some(((program, args), ranges))
-        }
-        FsAction::Grow { .. }
-        | FsAction::Shrink { .. }
-        | FsAction::RebuildSwap { .. }
-        | FsAction::Set { .. } => None,
-    };
+                if !platform.tool_available(probe_program) {
+                    return Err(ExecError::Unsupported(format!(
+                        "{} content-type read-back probe {} is not available; refusing filesystem creation before erasing",
+                        filesystem.as_str(),
+                        platform.tool_name(probe_program)
+                    )));
+                }
+                Some((probe_program, probe_args))
+            }
+            FsAction::Grow { .. }
+            | FsAction::Shrink { .. }
+            | FsAction::RebuildSwap { .. }
+            | FsAction::Set { .. } => None,
+        };
 
-    // 建卷的内容类型回读命令也必须在写前准备：缺探针或操作数不成立时不擦除、
-    // 不调用建卷工具，也不落不可逆记录。
-    let make_type_probe = match &action {
-        FsAction::Make { filesystem, .. } => {
-            let (probe_program, probe_args) = readback::prepare(
-                catalog::profile(filesystem.content()).type_readback,
+        // 带卷标建卷且该内容有已验证的卷标回读出口时，标签回读程序与上面的类型探针同属
+        // 写前工具预检：必须在擦写与 begin_irreversible 之前检查可用性，缺工具写前拒绝。
+        if let FsAction::Make {
+            filesystem,
+            label: Some(_),
+            ..
+        } = &action
+            && readback_available(
+                ContentProperty::Label,
+                filesystem.content(),
                 device.device(),
             )
-            .map_err(|error| match error {
-                ReadbackError::NoProbe(reason) => ExecError::Unsupported(format!(
-                    "{} has no content-type read-back probe: {reason}",
-                    filesystem.as_str()
-                )),
-                ReadbackError::Operand(reason) => ExecError::InvalidPlan(reason),
-                ReadbackError::ToolMissing { name, .. } => ExecError::Unsupported(format!(
-                    "content-type read-back probe {name} is not available"
-                )),
-                ReadbackError::Failed(reason) => ExecError::InvalidPlan(reason),
-            })?;
-            if !platform.tool_available(probe_program) {
-                return Err(ExecError::Unsupported(format!(
-                    "{} content-type read-back probe {} is not available; refusing filesystem creation before erasing",
-                    filesystem.as_str(),
-                    platform.tool_name(probe_program)
-                )));
-            }
-            Some((probe_program, probe_args))
+            && let Some((read_program, _, _)) =
+                property::label_read_invocation(filesystem.content(), device.device())
+                    .map_err(|error| ExecError::InvalidPlan(error.to_string()))?
+            && !platform.tool_available(read_program)
+        {
+            return Err(ExecError::Unsupported(format!(
+                "{} label read-back tool {} is not available; refusing filesystem creation before erasing",
+                filesystem.as_str(),
+                platform.tool_name(read_program)
+            )));
         }
-        FsAction::Grow { .. }
-        | FsAction::Shrink { .. }
-        | FsAction::RebuildSwap { .. }
-        | FsAction::Set { .. } => None,
-    };
 
-    // swap 绑定身份与 Generate 的首次写前基线在没有记录基线证据时随不可逆意图
-    // 原子写入证据帧；已有记录基线证据时直接消费，不事后补写或改写。
-    let mut intent_evidence: Option<Vec<u8>> = None;
-    let mut swap_identity: Option<swap::SwapIdentity> = None;
-    match &action {
-        FsAction::RebuildSwap { start_bytes, .. } => {
-            match session.recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG) {
-                Some(payload) => {
-                    swap_identity = Some(swap::decode_identity_evidence(payload)?);
-                }
-                None => {
-                    // 只解析首部位字段；标签安全性在不可逆意图与证据落盘后的
-                    // rebuild 里校验（preflight_swap 在写表前已提前校验一次），
-                    // 使直接调用 filesystem::run 的坏标签失败仍因意图已落盘而归入待恢复。
-                    let id = swap::read_swap_identity(platform, target, *start_bytes)?;
-                    intent_evidence = Some(swap::encode_identity_evidence(&id));
-                    swap_identity = Some(id);
+        // swap 绑定身份与 Generate 的首次写前基线在没有记录基线证据时随不可逆意图
+        // 原子写入证据帧；已有记录基线证据时直接消费，不事后补写或改写。
+        let mut intent_evidence: Option<Vec<u8>> = None;
+        let mut swap_identity: Option<swap::SwapIdentity> = None;
+        match &action {
+            FsAction::RebuildSwap { start_bytes, .. } => {
+                match session.recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG) {
+                    Some(payload) => {
+                        swap_identity = Some(swap::decode_identity_evidence(payload)?);
+                    }
+                    None => {
+                        // 只解析首部位字段；标签安全性在不可逆意图与证据落盘后的
+                        // rebuild 里校验（preflight_swap 在写表前已提前校验一次），
+                        // 使直接调用 filesystem::run 的坏标签失败仍因意图已落盘而归入待恢复。
+                        let id = swap::read_swap_identity(platform, target, *start_bytes)?;
+                        intent_evidence = Some(swap::encode_identity_evidence(&id));
+                        swap_identity = Some(id);
+                    }
                 }
             }
-        }
-        FsAction::Set {
-            property: ContentProperty::Uuid,
-            value: PropertyValue::Generate,
-            ..
-        } => {
-            if recorded_generate_baseline.is_none()
-                && let Some(initial) = before.as_deref()
-            {
-                intent_evidence = Some(encode_initial_uuid(initial));
+            FsAction::Set {
+                property: ContentProperty::Uuid,
+                value: PropertyValue::Generate,
+                ..
+            } => {
+                if recorded_generate_baseline.is_none()
+                    && let Some(initial) = before.as_deref()
+                {
+                    intent_evidence = Some(encode_initial_uuid(initial));
+                }
             }
+            FsAction::Make { .. }
+            | FsAction::Grow { .. }
+            | FsAction::Shrink { .. }
+            | FsAction::Set { .. } => {}
         }
-        FsAction::Make { .. }
-        | FsAction::Grow { .. }
-        | FsAction::Shrink { .. }
-        | FsAction::Set { .. } => {}
-    }
-    match &intent_evidence {
-        Some(evidence) => session.begin_irreversible_with_evidence(
-            attempt,
-            plan.request_digest(),
-            &fs_intent,
-            evidence,
-        )?,
-        None => session.begin_irreversible(attempt, plan.request_digest(), &fs_intent)?,
-    }
-    // 完成帧已在盘：动作与其写后核对已完成，只做只读 verify 确认目标仍满足，
-    // 然后走 RecordSession 提交/清理收尾，绝不重跑建卷、resize、swap 或属性写工具。
-    if session.irreversible_completed() {
-        verify_completed_fs_action(
+        match &intent_evidence {
+            Some(evidence) => session.begin_irreversible_with_evidence(
+                attempt,
+                plan.request_digest(),
+                &fs_intent,
+                evidence,
+            )?,
+            None => session.begin_irreversible(attempt, plan.request_digest(), &fs_intent)?,
+        }
+        // 完成帧已在盘：动作与其写后核对已完成，只做只读 verify 确认目标仍满足，
+        // 然后走 RecordSession 提交/清理收尾，绝不重跑建卷、resize、swap 或属性写工具。
+        if session.irreversible_completed() {
+            verify_completed_fs_action(
+                platform,
+                &action,
+                CompletedFacts {
+                    target,
+                    device: device.device(),
+                    session: &session,
+                    generate_before: recorded_generate_baseline.as_deref(),
+                    make_type_probe: make_type_probe.as_ref(),
+                },
+                attempt,
+            )?;
+            let durable = super::write::sync_external_writer(platform, device.device())?;
+            return Ok(durable);
+        }
+
+        // 不可逆意图已落盘、擦除与外部写工具均未启动：再核一次身份、占用、loop 绑定与表几何。
+        super::preflight::recheck_content_step_before_spawn(
             platform,
-            &action,
-            CompletedFacts {
+            plan,
+            super::preflight::SpawnRecheck {
                 target,
-                device: device.device(),
-                session: &session,
-                generate_before: recorded_generate_baseline.as_deref(),
-                make_type_probe: make_type_probe.as_ref(),
+                step_index,
+                probe: probe.as_ref(),
+                device: &device,
+                region,
+                phase,
             },
+            &mut session,
             attempt,
         )?;
-        let durable = super::write::sync_external_writer(platform, device.device())?;
-        session.commit(attempt, &durable).settle()?;
-        return Ok(());
-    }
 
-    // 不可逆意图已落盘、擦除与外部写工具均未启动：再核一次身份、占用、loop 绑定与表几何。
-    super::preflight::recheck_content_step_before_spawn(
-        platform,
-        plan,
-        super::preflight::SpawnRecheck {
-            target,
-            step_index,
-            probe: probe.as_ref(),
-            device: &device,
-            region,
-            phase,
-        },
-        &mut session,
-        attempt,
-    )?;
-
-    match &action {
-        FsAction::Make {
-            filesystem, label, ..
-        } => {
-            let ((program, args), ranges) = make_invocation.ok_or_else(|| {
-                ExecError::InvalidPlan("the mkfs action has no invocation".to_owned())
-            })?;
-            {
-                let mut handle = platform
-                    .open_target(device.device())
-                    .map_err(ExecError::from)?;
-                let content_pass = super::preflight::content_write_pass(
-                    platform,
-                    target,
-                    plan,
-                    &device,
-                    region,
-                    probe.block_device_number(),
-                    handle.as_ref(),
-                )?;
-                let declared = [Region::sized(0, region.len()).map_err(|_| {
-                    ExecError::InvalidPlan("the partition region is not constructible".to_owned())
-                })?];
-                let step_number = u64::try_from(step_index).expect("步骤号可表示");
-                let token = session.token(step_number, &declared)?;
-                let mut channel = WriteChannel::new(
-                    handle.as_mut(),
-                    attempt,
-                    &content_pass,
-                    WriteGrant::new(
-                        session.id(),
-                        session.bound_identity(),
-                        token,
-                        step_number,
-                        &declared,
-                    ),
-                )?;
-                wipe_bytes(&mut channel, &ranges)?;
-                channel.finish()?;
+        match &action {
+            FsAction::Make {
+                filesystem, label, ..
+            } => {
+                let ((program, args), ranges) = make_invocation.ok_or_else(|| {
+                    ExecError::InvalidPlan("the mkfs action has no invocation".to_owned())
+                })?;
+                {
+                    let mut handle = platform
+                        .open_target(device.device())
+                        .map_err(ExecError::from)?;
+                    let content_pass = super::preflight::content_write_pass(
+                        platform,
+                        target,
+                        plan,
+                        &device,
+                        region,
+                        probe.block_device_number(),
+                        handle.as_ref(),
+                    )?;
+                    let declared = [Region::sized(0, region.len()).map_err(|_| {
+                        ExecError::InvalidPlan(
+                            "the partition region is not constructible".to_owned(),
+                        )
+                    })?];
+                    let step_number = u64::try_from(step_index).expect("步骤号可表示");
+                    let token = session.token(step_number, &declared)?;
+                    let mut channel = WriteChannel::new(
+                        handle.as_mut(),
+                        attempt,
+                        &content_pass,
+                        WriteGrant::new(
+                            session.id(),
+                            session.bound_identity(),
+                            token,
+                            step_number,
+                            &declared,
+                        ),
+                    )?;
+                    wipe_bytes(&mut channel, &ranges)?;
+                    channel.finish()?;
+                }
+                run_checked(platform, program, &args, attempt).map(|_| ())?;
+                let (probe_program, probe_args) = make_type_probe.ok_or_else(|| {
+                    ExecError::InvalidPlan(
+                        "the mkfs action has no prepared content-type probe".to_owned(),
+                    )
+                })?;
+                let actual_type = readback::run(platform, probe_program, &probe_args)
+                    .map_err(|error| ExecError::Postcondition(error.to_string()))?;
+                let expected_type = filesystem.type_token();
+                if actual_type != expected_type {
+                    return Err(ExecError::Postcondition(format!(
+                        "filesystem creation reported success but the target identifies as {actual_type:?}, expected {expected_type:?} for {}",
+                        filesystem.as_str()
+                    )));
+                }
+                // 请求带卷标且该内容有已验证的回读出口时，工具退 0 之后还要从目标读回
+                // 卷标逐字比对，才算建卷成功；没有回读出口的族（如 F2fs）维持退出码判据。
+                if let Some(label) = label
+                    && readback_available(
+                        ContentProperty::Label,
+                        filesystem.content(),
+                        device.device(),
+                    )
+                {
+                    verify_label(
+                        platform,
+                        device.device(),
+                        filesystem.content(),
+                        &PropertyValue::Label(label.clone()),
+                    )?;
+                }
             }
-            run_checked(platform, program, &args, attempt).map(|_| ())?;
-            let (probe_program, probe_args) = make_type_probe.ok_or_else(|| {
-                ExecError::InvalidPlan(
-                    "the mkfs action has no prepared content-type probe".to_owned(),
-                )
-            })?;
-            let actual_type = readback::run(platform, probe_program, &probe_args)
-                .map_err(|error| ExecError::Postcondition(error.to_string()))?;
-            let expected_type = filesystem.type_token();
-            if actual_type != expected_type {
-                return Err(ExecError::Postcondition(format!(
-                    "filesystem creation reported success but the target identifies as {actual_type:?}, expected {expected_type:?} for {}",
-                    filesystem.as_str()
+            // 工具没启动只说明本次没动目标字节；不可逆意图帧已经落盘，续跑记录说明上一次
+            // 运行也可能已经动过它，两种情形都不能再报"目标字节未改变"。
+            FsAction::Grow {
+                filesystem, bytes, ..
+            } => {
+                grow(platform, *filesystem, device.device(), *bytes, attempt)?;
+            }
+            FsAction::Shrink {
+                filesystem, bytes, ..
+            } => {
+                shrink(platform, *filesystem, device.device(), *bytes, attempt)?;
+            }
+            FsAction::RebuildSwap { start_bytes, .. } => {
+                let Some(identity) = swap_identity.as_ref() else {
+                    return Err(ExecError::InvalidPlan(
+                        "the swap rebuild identity was not prepared before write".to_owned(),
+                    ));
+                };
+                // 有身份证据的续跑：当前首部 UUID/label 与绑定身份一致且 swap 魔数仍在
+                // 才说明重建已生效并跳过工具；身份不符或魔数缺失都按绑定身份重新下发。
+                let already_rebuilt = if session
+                    .recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG)
+                    .is_some()
+                {
+                    let current = swap::read_swap_identity(platform, target, *start_bytes)?;
+                    swap::identity_matches(identity, &current)
+                        && swap::signature_present(platform, target, *start_bytes)?
+                } else {
+                    false
+                };
+                if !already_rebuilt {
+                    rebuild_swap(
+                        platform,
+                        target,
+                        *start_bytes,
+                        device.device(),
+                        identity,
+                        attempt,
+                    )?;
+                }
+            }
+            FsAction::Set {
+                property,
+                value,
+                content,
+                ..
+            } => {
+                let invocation = set_invocation.ok_or_else(|| {
+                    ExecError::InvalidPlan(
+                        "the property action has no prepared invocation".to_owned(),
+                    )
+                })?;
+                // Generate UUID 接手续跑且带首次写前基线证据时：当前 UUID 已不同于首次
+                // 基线即视为上一轮已生效，跳过工具直接收尾；否则以记录基线做写后比对。
+                let skip_generated = *property == ContentProperty::Uuid
+                    && matches!(value, PropertyValue::Generate)
+                    && recorded_generate_baseline.is_some()
+                    && match before.as_deref() {
+                        Some(initial) => {
+                            let current = read_uuid(platform, *content, device.device())?;
+                            property::normalize_uuid(&current) != property::normalize_uuid(initial)
+                        }
+                        None => false,
+                    };
+                if !skip_generated {
+                    execute_property(
+                        platform,
+                        device.device(),
+                        property::PropertyWrite {
+                            property: *property,
+                            value,
+                            content: *content,
+                            before: before.as_deref(),
+                        },
+                        invocation,
+                        attempt,
+                    )?;
+                }
+            }
+        }
+
+        let durable = super::write::sync_external_writer(platform, device.device())?;
+        session.complete_irreversible(attempt, &durable)?;
+        Ok(durable)
+    })();
+    match body {
+        Ok(durable) => {
+            if let Err(release) = device.release_loop(platform) {
+                return Err(ExecError::WriteUncertain(format!(
+                    "{release}; the filesystem step finished on the target but the recovery record \
+                     was kept uncommitted"
                 )));
             }
-            // 请求带卷标且该内容有已验证的回读出口时，工具退 0 之后还要从目标读回
-            // 卷标逐字比对，才算建卷成功；没有回读出口的族（如 F2fs）维持退出码判据。
-            if let Some(label) = label
-                && readback_available(
-                    ContentProperty::Label,
-                    filesystem.content(),
-                    device.device(),
-                )
-            {
-                verify_label(
-                    platform,
-                    device.device(),
-                    filesystem.content(),
-                    &PropertyValue::Text(label.clone()),
-                )?;
-            }
+            session.commit(attempt, &durable).settle()
         }
-        // 工具没启动只说明本次没动目标字节；不可逆意图帧已经落盘，续跑记录说明上一次
-        // 运行也可能已经动过它，两种情形都不能再报"目标字节未改变"。
-        FsAction::Grow {
-            filesystem, bytes, ..
-        } => {
-            grow(platform, *filesystem, device.device(), *bytes, attempt)?;
-        }
-        FsAction::Shrink {
-            filesystem, bytes, ..
-        } => {
-            shrink(platform, *filesystem, device.device(), *bytes, attempt)?;
-        }
-        FsAction::RebuildSwap { start_bytes, .. } => {
-            let Some(identity) = swap_identity.as_ref() else {
-                return Err(ExecError::InvalidPlan(
-                    "the swap rebuild identity was not prepared before write".to_owned(),
-                ));
-            };
-            // 有身份证据的续跑：当前首部 UUID/label 与绑定身份一致且 swap 魔数仍在
-            // 才说明重建已生效并跳过工具；身份不符或魔数缺失都按绑定身份重新下发。
-            let already_rebuilt = if session
-                .recorded_progress(swap::SWAP_IDENTITY_EVIDENCE_TAG)
-                .is_some()
-            {
-                let current = swap::read_swap_identity(platform, target, *start_bytes)?;
-                swap::identity_matches(identity, &current)
-                    && swap::signature_present(platform, target, *start_bytes)?
-            } else {
-                false
-            };
-            if !already_rebuilt {
-                rebuild_swap(
-                    platform,
-                    target,
-                    *start_bytes,
-                    device.device(),
-                    identity,
-                    attempt,
-                )?;
-            }
-        }
-        FsAction::Set {
-            property,
-            value,
-            content,
-            ..
-        } => {
-            let invocation = set_invocation.ok_or_else(|| {
-                ExecError::InvalidPlan("the property action has no prepared invocation".to_owned())
-            })?;
-            // Generate UUID 接手续跑且带首次写前基线证据时：当前 UUID 已不同于首次
-            // 基线即视为上一轮已生效，跳过工具直接收尾；否则以记录基线做写后比对。
-            let skip_generated = *property == ContentProperty::Uuid
-                && matches!(value, PropertyValue::Generate)
-                && recorded_generate_baseline.is_some()
-                && match before.as_deref() {
-                    Some(initial) => {
-                        let current = read_uuid(platform, *content, device.device())?;
-                        property::normalize_uuid(&current) != property::normalize_uuid(initial)
-                    }
-                    None => false,
-                };
-            if !skip_generated {
-                execute_property(
-                    platform,
-                    device.device(),
-                    property::PropertyWrite {
-                        property: *property,
-                        value,
-                        content: *content,
-                        before: before.as_deref(),
-                    },
-                    invocation,
-                    attempt,
-                )?;
-            }
-        }
+        Err(error) => match device.release_loop(platform) {
+            Ok(()) => Err(error),
+            Err(release) => Err(ExecError::WithContext {
+                primary: Box::new(ExecError::WriteUncertain(release)),
+                context: format!("the filesystem step also failed before loop release: {error}"),
+            }),
+        },
     }
-
-    let durable = super::write::sync_external_writer(platform, device.device())?;
-    session.complete_irreversible(attempt, &durable)?;
-    session.commit(attempt, &durable).settle()?;
-    Ok(())
 }
 
 const GENERATED_UUID_BEFORE_TAG: &[u8] = b"uuid-generate-before-v1:";
@@ -619,7 +671,7 @@ fn verify_completed_fs_action(
                     platform,
                     device,
                     filesystem.content(),
-                    &PropertyValue::Text(label.clone()),
+                    &PropertyValue::Label(label.clone()),
                 )?;
             }
             Ok(())
@@ -873,6 +925,54 @@ impl Device {
     pub(super) fn partition(&self) -> u32 {
         self.partition
     }
+
+    /// 取走临时 loop 绑定并显式释放一次；没有绑定或释放成功返回 `Ok(())`。
+    ///
+    /// 释放未证成功时返回带 loop 节点与人工分离指引的说明；绑定已被消耗，
+    /// 后续析构不会再重复解绑。
+    pub(super) fn release_loop(&mut self, platform: &dyn Platform) -> Result<(), String> {
+        let Some(binding) = self.binding.take() else {
+            return Ok(());
+        };
+        let node = binding.device().to_path_buf();
+        platform
+            .release_loop(binding)
+            .map_err(|error| loop_detach_failure_text(platform, &node, &error))
+    }
+}
+
+/// 组装未证成功的 loop 解绑说明；工具名取自端口目录，不在应用层硬编码可执行名。
+pub(super) fn loop_detach_failure_text<P: ToolRunner + ?Sized>(
+    platform: &P,
+    node: &Path,
+    error: &crate::platform::PlatformError,
+) -> String {
+    let tool = platform.tool_name(diskedit_core::fs::LOSETUP_STEP.program);
+    format!(
+        "loop detach for {} was not confirmed ({error}); a loop mapping may remain attached; inspect \
+         loop mappings and, after confirming it belongs to this operation, detach it manually with \
+         {tool} -d {} and verify it is gone before retrying or recovering",
+        node.display(),
+        node.display(),
+    )
+}
+
+/// 设备解析中途失败时先显式释放已建立的 loop；释放成功保留原错误，释放失败转待恢复主错误。
+fn release_loop_after_resolve_error<P: MountControl + ToolRunner + ?Sized>(
+    platform: &P,
+    binding: LoopBinding,
+    primary: ExecError,
+) -> ExecError {
+    let node = binding.device().to_path_buf();
+    match platform.release_loop(binding) {
+        Ok(()) => primary,
+        Err(error) => ExecError::WithContext {
+            primary: Box::new(ExecError::WriteUncertain(loop_detach_failure_text(
+                platform, &node, &error,
+            ))),
+            context: format!("the loop binding also failed during step preparation: {primary}"),
+        },
+    }
 }
 
 /// 解析一步内容动作设备所需的目标身份、授权区间与可选整盘探针。
@@ -887,7 +987,7 @@ pub(super) struct DeviceResolution<'a> {
 }
 
 #[cfg(test)]
-pub(super) fn resolve_device<P: TargetIo + MountControl + ?Sized>(
+pub(super) fn resolve_device<P: TargetIo + MountControl + ToolRunner + ?Sized>(
     platform: &P,
     target: &Path,
     expected_target: diskedit_core::fingerprint::Fingerprint,
@@ -919,7 +1019,7 @@ pub(super) fn resolve_device<P: TargetIo + MountControl + ?Sized>(
 /// `bind_loop` 已启动但失败或结局不明时，先按已发出副作用把 `attempt` 推进到写已发出
 /// 或写不确定，再经 `declare_intent` 尝试写入非不可逆占位意图记录（内容写工具尚未启动）；
 /// 记录写入失败时同时保留 loop 残留映射警告与记录错误。`Unstarted` 不推写发出也不建记录。
-pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
+pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ToolRunner + ?Sized>(
     platform: &P,
     resolution: DeviceResolution<'_>,
     attempt: &mut ExecutionAttempt,
@@ -1034,13 +1134,25 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
                     });
                 }
             };
-            platform
-                .verify_loop_binding(&binding, target, expected_target, base, len)
-                .map_err(ExecError::from)?;
-            let verified_rdev = platform
-                .open_target_read_only(binding.device())
-                .map_err(ExecError::from)?
-                .block_device_number();
+            if let Err(error) =
+                platform.verify_loop_binding(&binding, target, expected_target, base, len)
+            {
+                return Err(release_loop_after_resolve_error(
+                    platform,
+                    binding,
+                    ExecError::from(error),
+                ));
+            }
+            let verified_rdev = match platform.open_target_read_only(binding.device()) {
+                Ok(handle) => handle.block_device_number(),
+                Err(error) => {
+                    return Err(release_loop_after_resolve_error(
+                        platform,
+                        binding,
+                        ExecError::from(error),
+                    ));
+                }
+            };
             Ok(Device {
                 binding: Some(binding),
                 path: None,
@@ -2600,6 +2712,399 @@ mod tests {
         assert!(
             !no_write_tools_called(&platform),
             "mkfs must run when only DiskEdit's own loop exists"
+        );
+    }
+
+    struct MissingToolPlatform {
+        inner: FakePlatform,
+        missing: diskedit_core::fs::Program,
+    }
+
+    impl crate::platform::RecordStore for MissingToolPlatform {
+        fn state_root(&self) -> Option<PathBuf> {
+            self.inner.state_root()
+        }
+
+        fn is_directory(&self, path: &Path) -> bool {
+            crate::platform::RecordStore::is_directory(&self.inner, path)
+        }
+
+        fn list_record_entries(
+            &self,
+            root: &Path,
+            name: &str,
+        ) -> crate::platform::PlatformResult<crate::platform::RecordListing> {
+            self.inner.list_record_entries(root, name)
+        }
+
+        fn read_record(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::RecordEntry> {
+            self.inner.read_record(path)
+        }
+
+        fn write_record(&self, path: &Path, bytes: &[u8]) -> crate::platform::PlatformResult<()> {
+            self.inner.write_record(path, bytes)
+        }
+
+        fn create_record(&self, path: &Path, bytes: &[u8]) -> crate::platform::PlatformResult<()> {
+            self.inner.create_record(path, bytes)
+        }
+
+        fn remove_record(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.remove_record(path)
+        }
+
+        fn rename_record(&self, from: &Path, to: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.rename_record(from, to)
+        }
+
+        fn lock_state(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::StateLock>> {
+            self.inner.lock_state(path)
+        }
+    }
+
+    impl crate::platform::ToolRunner for MissingToolPlatform {
+        fn check_arguments(&self, program: diskedit_core::fs::Program) -> &'static [&'static str] {
+            self.inner.check_arguments(program)
+        }
+
+        fn run(
+            &self,
+            program: diskedit_core::fs::Program,
+            args: &[String],
+            deadline: std::time::Duration,
+        ) -> crate::platform::Launched<crate::platform::ToolRun> {
+            if program == self.missing {
+                return crate::platform::Launched::Unstarted(
+                    crate::platform::PlatformError::not_supported(
+                        "label read-back tool is not installed",
+                    ),
+                );
+            }
+            crate::platform::ToolRunner::run(&self.inner, program, args, deadline)
+        }
+
+        fn tool_available(&self, program: diskedit_core::fs::Program) -> bool {
+            program != self.missing
+                && crate::platform::ToolRunner::tool_available(&self.inner, program)
+        }
+
+        fn tool_name(&self, program: diskedit_core::fs::Program) -> &'static str {
+            crate::platform::ToolRunner::tool_name(&self.inner, program)
+        }
+
+        fn entropy(&self, len: usize) -> crate::platform::PlatformResult<Vec<u8>> {
+            self.inner.entropy(len)
+        }
+    }
+
+    impl crate::platform::TargetIo for MissingToolPlatform {
+        fn open_target(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.inner.open_target(path)
+        }
+
+        fn open_target_read_only(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.inner.open_target_read_only(path)
+        }
+
+        fn open_target_direct(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Box<dyn crate::platform::TargetHandle>> {
+            self.inner.open_target_direct(path)
+        }
+
+        fn path_kind(&self, path: &Path) -> crate::platform::TargetKind {
+            self.inner.path_kind(path)
+        }
+
+        fn partition_node_probe(&self, path: &Path) -> crate::platform::PlatformResult<bool> {
+            self.inner.partition_node_probe(path)
+        }
+
+        fn partition_node_probe_handle(
+            &self,
+            handle: &dyn crate::platform::TargetHandle,
+        ) -> crate::platform::PlatformResult<bool> {
+            self.inner.partition_node_probe_handle(handle)
+        }
+
+        fn identity(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<diskedit_core::fingerprint::Fingerprint> {
+            self.inner.identity(path)
+        }
+
+        fn compare_devices(&self, target: &Path, reported: &Path) -> crate::platform::DeviceMatch {
+            self.inner.compare_devices(target, reported)
+        }
+    }
+
+    impl crate::platform::OccupancyProbe for MissingToolPlatform {
+        fn occupancy(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.occupancy(path)
+        }
+
+        fn occupancy_for_lvm(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.occupancy_for_lvm(path)
+        }
+
+        fn occupancy_attached_to(
+            &self,
+            path: &Path,
+            handle: &dyn crate::platform::TargetHandle,
+            request: crate::platform::OccupancyRequest,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.occupancy_attached_to(path, handle, request)
+        }
+
+        fn partition_occupancy(
+            &self,
+            disk: &Path,
+            number: u32,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.partition_occupancy(disk, number)
+        }
+
+        fn minimum_content_bytes(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<Option<u64>> {
+            self.inner.minimum_content_bytes(path)
+        }
+
+        fn content_occupancy_at(
+            &self,
+            path: &Path,
+            offset: u64,
+        ) -> crate::platform::PlatformResult<crate::platform::Occupancy> {
+            self.inner.content_occupancy_at(path, offset)
+        }
+    }
+
+    impl crate::platform::MountControl for MissingToolPlatform {
+        fn filesystem_ready(&self, path: &Path) -> bool {
+            crate::platform::MountControl::filesystem_ready(&self.inner, path)
+        }
+
+        fn mount_facts(
+            &self,
+            path: &Path,
+        ) -> crate::platform::PlatformResult<crate::platform::MountFacts> {
+            self.inner.mount_facts(path)
+        }
+
+        fn device_mount_point(
+            &self,
+            device: &Path,
+        ) -> crate::platform::PlatformResult<Option<std::path::PathBuf>> {
+            self.inner.device_mount_point(device)
+        }
+
+        fn verify_online_mount_device(
+            &self,
+            facts: &crate::platform::MountedFacts,
+            disk_rdev: Option<u64>,
+        ) -> crate::platform::PlatformResult<()> {
+            self.inner.verify_online_mount_device(facts, disk_rdev)
+        }
+
+        fn partition_mount(
+            &self,
+            disk: &Path,
+            partition: u32,
+        ) -> crate::platform::PlatformResult<crate::platform::PartitionMount> {
+            self.inner.partition_mount(disk, partition)
+        }
+
+        fn swap_active(
+            &self,
+            disk: &Path,
+            partition: u32,
+        ) -> crate::platform::PlatformResult<bool> {
+            self.inner.swap_active(disk, partition)
+        }
+
+        fn resize_partition_live(
+            &self,
+            disk: &Path,
+            partition: u32,
+            start_bytes: u64,
+            len_bytes: u64,
+            expected: diskedit_core::fingerprint::Fingerprint,
+        ) -> crate::platform::PlatformResult<()> {
+            self.inner
+                .resize_partition_live(disk, partition, start_bytes, len_bytes, expected)
+        }
+
+        fn kernel_partition(
+            &self,
+            disk: &Path,
+            partition: u32,
+        ) -> crate::platform::PlatformResult<Option<(u64, u64)>> {
+            self.inner.kernel_partition(disk, partition)
+        }
+
+        fn kernel_partitions(&self, disk: &Path) -> crate::platform::PlatformResult<Vec<u32>> {
+            self.inner.kernel_partitions(disk)
+        }
+
+        fn bind_loop(
+            &self,
+            path: &Path,
+            offset: u64,
+            len: u64,
+        ) -> crate::platform::Launched<crate::platform::LoopBindOutcome> {
+            crate::platform::MountControl::bind_loop(&self.inner, path, offset, len)
+        }
+
+        fn release_loop(
+            &self,
+            binding: crate::platform::LoopBinding,
+        ) -> crate::platform::PlatformResult<()> {
+            crate::platform::MountControl::release_loop(&self.inner, binding)
+        }
+
+        fn verify_loop_binding(
+            &self,
+            binding: &crate::platform::LoopBinding,
+            target: &Path,
+            expected_target: diskedit_core::fingerprint::Fingerprint,
+            offset: u64,
+            len: u64,
+        ) -> crate::platform::PlatformResult<()> {
+            self.inner
+                .verify_loop_binding(binding, target, expected_target, offset, len)
+        }
+
+        fn open_verified_partition(
+            &self,
+            disk: &Path,
+            expected_disk_rdev: Option<u64>,
+            partition: u32,
+            start: u64,
+            len: u64,
+        ) -> crate::platform::PlatformResult<PathBuf> {
+            self.inner
+                .open_verified_partition(disk, expected_disk_rdev, partition, start, len)
+        }
+
+        fn partition_device(
+            &self,
+            disk: &Path,
+            number: u32,
+        ) -> crate::platform::PlatformResult<PathBuf> {
+            self.inner.partition_device(disk, number)
+        }
+    }
+
+    impl crate::platform::HostEnvironment for MissingToolPlatform {
+        fn carrier(
+            &self,
+        ) -> crate::platform::PlatformResult<Option<Box<dyn crate::platform::Carrier>>> {
+            self.inner.carrier()
+        }
+
+        fn create_directory_all(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.create_directory_all(path)
+        }
+
+        fn remove_directory(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.remove_directory(path)
+        }
+
+        fn remove_directory_tree(&self, path: &Path) -> crate::platform::PlatformResult<()> {
+            self.inner.remove_directory_tree(path)
+        }
+
+        fn temporary_directory(&self, tag: &str) -> crate::platform::PlatformResult<PathBuf> {
+            self.inner.temporary_directory(tag)
+        }
+    }
+
+    impl crate::platform::PlatformRole for MissingToolPlatform {}
+    impl crate::platform::Platform for MissingToolPlatform {}
+
+    #[test]
+    fn mkfs_with_label_refuses_before_erasing_when_label_reader_is_missing() {
+        use diskedit_core::fs::{Program, ProgramKind};
+
+        let probe_program = Program::from_kind(ProgramKind::Blkid);
+        let (inner, _old_plan, _loop_occ) = loop_mkfs_fixture();
+        let original_bytes = vec![0x11u8; 16 * 1024];
+        let filesystem = MkfsKind::Ext4;
+        let content = ContentKind::Filesystem(FsKind::Ext);
+        let mkfs_program = mkfs_invocation(filesystem, Some("DATA"))
+            .expect("ext4 mkfs invocation")
+            .0;
+        let (read_program, _, _) = catalog::profile(content)
+            .label_readback
+            .verified()
+            .expect("ext label read-back registered");
+        assert_ne!(read_program, mkfs_program);
+        assert_ne!(read_program, probe_program);
+
+        let label =
+            diskedit_core::fs::FsLabel::new(diskedit_core::fs::LabelChannel::Mkfs, content, "DATA")
+                .expect("DATA is a valid ext4 mkfs label");
+        let plan = watch_fs_plan(
+            StepKind::MakeFilesystem {
+                partition: 1,
+                filesystem,
+                label: Some(label),
+            },
+            Region::sized(4096, 8192).expect("partition region"),
+            &original_bytes,
+            IDENTITY,
+        );
+        let platform = MissingToolPlatform {
+            inner,
+            missing: read_program,
+        };
+        assert!(crate::platform::ToolRunner::tool_available(
+            &platform,
+            mkfs_program
+        ));
+        assert!(crate::platform::ToolRunner::tool_available(
+            &platform,
+            probe_program
+        ));
+        assert!(!crate::platform::ToolRunner::tool_available(
+            &platform,
+            read_program
+        ));
+
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = execute_plan(&platform, Path::new("disk.img"), &plan, &mut attempt);
+        let bytes_after = platform.inner.target_bytes();
+        let calls = platform.inner.calls();
+        let records_left = platform.inner.files.lock().unwrap().len();
+        assert!(
+            result.is_err()
+                && bytes_after == original_bytes
+                && calls.iter().all(|(program, _)| *program != mkfs_program)
+                && records_left == 0,
+            "missing label read-back tool must be refused before erasing and before irreversible intent: \
+             result={result:?}, bytes_changed={}, calls={calls:?}, records_left={records_left}",
+            bytes_after != original_bytes
         );
     }
 

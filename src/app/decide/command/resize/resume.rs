@@ -345,18 +345,62 @@ pub(super) fn grow_remaining(
     {
         return Decision::Refuse(refusal);
     }
-    let pending = matches!(snapshot.prior, PriorState::Present(_));
-    if matches!(snapshot.prior, PriorState::Absent)
-        && let Some(refusal) = super::table::unconsumed_flags(resize)
-    {
+    // 非绑定原 argv（含无记录）时剩余步骤不消费 --allow-move/--chunk 等旗标，统一在此收口。
+    let bound_argv = super::bound_resize_argv_matches(
+        snapshot,
+        resize,
+        geometry.number,
+        geometry.start_lba,
+        geometry.sector,
+    );
+    if !bound_argv && let Some(refusal) = super::table::unconsumed_flags(resize) {
         return Decision::Refuse(refusal);
     }
-    if resize.no_fs {
-        // `--no-fs` 不会产生内容步骤：只要记录存在，就在任何可能改变拒绝分类的
-        // 内核/内容探测之前收口。只有 Absent 才允许最终的 Unchanged。
-        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-            return decision;
+
+    // ① 未结表原像必须先经 replay 结清，不进入内容阶段，也不报异计划冲突。
+    if table_preimage_needs_replay(&snapshot.prior) {
+        return Decision::Refuse(super::table_preimage_replay_refusal());
+    }
+
+    if resize.grow_lv || resize.lv.is_some() {
+        return Decision::Refuse(Refusal::RecoveryRefused {
+            why: "--grow-lv/--lv: an adopted pending record cannot reconstruct the remaining LV \
+                  target as a fresh extent increment; inspect the PV/LV and existing record with \
+                  diskedit records show, then extend it explicitly or release the record"
+                .to_owned(),
+        });
+    }
+
+    let pending = matches!(snapshot.prior, PriorState::Present(_));
+
+    // ② 完成帧前置分派：剩余单步已带匹配完成帧且授权一致时直接进执行器只读核对与提交。
+    if pending && !resize.no_fs {
+        match completed_remaining_steps(snapshot, resize, identity.inner(), &geometry) {
+            Ok(Some(steps)) => {
+                let preview = remaining_preview(snapshot, &geometry);
+                let note = format!(
+                    "{note_prefix}partition table already at requested geometry; verifying and \
+                     committing the completed remaining filesystem/PV stage for partition #{}",
+                    geometry.number
+                );
+                return match super::write_content_resume_plan(snapshot, steps, identity) {
+                    Ok(plan) => super::finish(snapshot, resize, plan, preview, note),
+                    Err(refusal) => Decision::Refuse(refusal),
+                };
+            }
+            Ok(None) => {}
+            Err(refusal) => return Decision::Refuse(refusal),
         }
+    }
+
+    if resize.no_fs
+        && let Some(decision) = present_no_completion_refusal(
+            snapshot,
+            &geometry,
+            "--no-fs leaves no remaining content step to execute for this pending record",
+        )
+    {
+        return decision;
     }
     if snapshot.target.kind.is_block_device()
         || snapshot.online.is_some()
@@ -391,7 +435,12 @@ pub(super) fn grow_remaining(
     match stage {
         ContentStage::Complete => {
             let _outcome = ResumeOutcome::VerifiedComplete;
-            if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+            // ③ 无完成帧的 Present 不返回 RecordConflict("different plan")，给准确恢复指引。
+            if let Some(decision) = present_no_completion_refusal(
+                snapshot,
+                &geometry,
+                "the content size already reaches the target geometry, but the pending record holds no matching completion frame",
+            ) {
                 return decision;
             }
             if resize.no_fs {
@@ -411,9 +460,6 @@ pub(super) fn grow_remaining(
         }
         ContentStage::Unverifiable => {
             if resize.no_fs {
-                if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-                    return decision;
-                }
                 return Decision::Unchanged {
                     note: "partition table already at requested geometry; --no-fs leaves no \
                            content stage to complete"
@@ -428,9 +474,6 @@ pub(super) fn grow_remaining(
                     partition.content == diskedit_core::fs::ContentKind::Swap
                 });
             if !verifiable_swap {
-                if !pending && let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-                    return decision;
-                }
                 let detail = match snapshot.content_size.as_ref() {
                     Some(Err(why)) => why.clone(),
                     Some(Ok(ContentSize::Unverifiable)) => {
@@ -449,19 +492,7 @@ pub(super) fn grow_remaining(
         ContentStage::Missing => {}
     }
 
-    if resize.grow_lv || resize.lv.is_some() {
-        return Decision::Refuse(Refusal::RecoveryRefused {
-            why: "the PV still has unabsorbed space, but an LV growth target from the \
-                  interrupted plan cannot be reconstructed as a new extent increment; inspect \
-                  the PV/LV and existing record, then extend it explicitly or release the record"
-                .to_owned(),
-        });
-    }
-
     if resize.no_fs {
-        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-            return decision;
-        }
         return Decision::Unchanged {
             note: "partition table already at requested geometry; --no-fs leaves no content \
                    stage to complete"
@@ -471,7 +502,11 @@ pub(super) fn grow_remaining(
     let step = match build_remaining_step(snapshot, resize, &geometry) {
         Ok(Some(step)) => step,
         Ok(None) => {
-            if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
+            if let Some(decision) = present_no_completion_refusal(
+                snapshot,
+                &geometry,
+                "no remaining content step can be rebuilt for this pending record",
+            ) {
                 return decision;
             }
             return Decision::Unchanged {
@@ -489,7 +524,7 @@ pub(super) fn grow_remaining(
         vec![step]
     };
     let preview = remaining_preview(snapshot, &geometry);
-    let plan = match super::write_content_resume_plan(snapshot, steps, identity, snapshot.stamp) {
+    let plan = match super::write_content_resume_plan(snapshot, steps, identity) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -504,6 +539,161 @@ pub(super) fn grow_remaining(
         note
     };
     super::finish(snapshot, resize, plan, preview, note)
+}
+
+/// ③ 已完成但无完成帧证据的 Present 记录：给准确的 `RecoveryRefused` 并指引 `records show`；
+/// `Absent` 返回 `None` 交回正常 `Unchanged` 分支。
+fn present_no_completion_refusal(
+    snapshot: &ResizeSnapshot,
+    geometry: &FsGeometry,
+    detail: &str,
+) -> Option<Decision> {
+    let PriorState::Present(record) = &snapshot.prior else {
+        return None;
+    };
+    if !prior_target_matches(record, snapshot.target.identity) {
+        return Some(Decision::Refuse(Refusal::RecoveryRefused {
+            why: format!(
+                "partition #{} table geometry is satisfied, but the pending recovery record \
+                 names a different target identity; inspect it with `diskedit records show` and \
+                 follow its recovery guidance instead of reusing it here",
+                geometry.number
+            ),
+        }));
+    }
+    Some(Decision::Refuse(Refusal::RecoveryRefused {
+        why: format!(
+            "partition #{} table geometry is satisfied, but {detail}; inspect the record and \
+             target with `diskedit records show` and follow its recovery guidance before retrying",
+            geometry.number
+        ),
+    }))
+}
+
+/// 执行器完成帧分支的只读核对是否总能失败关闭（不凭“完成帧存在”盲提交）：
+/// 在线尺寸核对与有探针的离线尺寸核对总会运行探针，LVM 核对总会重读 `pvs` 并校验
+/// `dev_size` 与 `pv_size` 区间。无探针离线文件系统与无标签证据可见性的 swap 不在这里直派。
+fn completion_verify_is_fail_closed(step: &Step) -> bool {
+    match &step.kind {
+        StepKind::GrowFilesystemOnline { .. } => true,
+        StepKind::GrowFilesystem { filesystem, .. } => diskedit_core::fs::catalog::profile(
+            diskedit_core::fs::ContentKind::Filesystem(*filesystem),
+        )
+        .size_readback
+        .probe()
+        .is_some(),
+        StepKind::LvmGrowChain { .. } => true,
+        StepKind::Inspect
+        | StepKind::Check { .. }
+        | StepKind::ListRecords
+        | StepKind::VerifyRecord { .. }
+        | StepKind::ScanRecords
+        | StepKind::WriteTable { .. }
+        | StepKind::SetProperty { .. }
+        | StepKind::MakeFilesystem { .. }
+        | StepKind::ShrinkFilesystem { .. }
+        | StepKind::RebuildSwap { .. }
+        | StepKind::ShrinkFilesystemOnline { .. }
+        | StepKind::LvmPvShrink { .. }
+        | StepKind::CopyPartition { .. }
+        | StepKind::MovePartition { .. }
+        | StepKind::RefreshKernelView { .. }
+        | StepKind::RecoverRecords { .. } => false,
+    }
+}
+
+/// 判定剩余单步是否已带完成帧且可安全交执行器完成帧分支。
+///
+/// 只有执行端意图与记录意图能对齐（离线 FS/LVM 直接重建完整意图；在线由执行器在
+/// `begin_irreversible` 比对不一致时于 spawn 前失败关闭）且 `prior_content_authorization`
+/// 仍授权时才直派；授权不匹配时 fail-closed 返回 `RecoveryRefused`，不谎称异计划。
+fn completed_remaining_steps(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    identity: diskedit_core::fingerprint::Fingerprint,
+    geometry: &FsGeometry,
+) -> Result<Option<Vec<Step>>, Refusal> {
+    let PriorState::Present(record) = &snapshot.prior else {
+        return Ok(None);
+    };
+    if !record.pending {
+        return Ok(None);
+    }
+    let step = match build_remaining_step(snapshot, resize, geometry) {
+        Ok(Some(step)) => step,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let steps = if snapshot.online.is_some() {
+        match online_content_step(snapshot, &step, geometry) {
+            Ok(step) => vec![step],
+            Err(_) => return Ok(None),
+        }
+    } else {
+        vec![step]
+    };
+    let stage_digest = crate::app::decide::plan::digest::stage_request_digest(identity, &steps);
+    let only = &steps[0];
+    let is_online = matches!(only.kind, StepKind::GrowFilesystemOnline { .. });
+    let candidate_intent: Vec<u8> = if is_online {
+        let Some(record_intent) = record.intent.clone() else {
+            return Ok(None);
+        };
+        record_intent
+    } else {
+        let (base, old_bytes) = match &only.kind {
+            StepKind::GrowFilesystem { .. } | StepKind::RebuildSwap { .. } => (FS_INTENT, 0u64),
+            StepKind::LvmGrowChain { old_bytes, .. } => (LVM_INTENT, *old_bytes),
+            StepKind::Inspect
+            | StepKind::Check { .. }
+            | StepKind::ListRecords
+            | StepKind::VerifyRecord { .. }
+            | StepKind::ScanRecords
+            | StepKind::WriteTable { .. }
+            | StepKind::SetProperty { .. }
+            | StepKind::MakeFilesystem { .. }
+            | StepKind::ShrinkFilesystem { .. }
+            | StepKind::GrowFilesystemOnline { .. }
+            | StepKind::ShrinkFilesystemOnline { .. }
+            | StepKind::LvmPvShrink { .. }
+            | StepKind::CopyPartition { .. }
+            | StepKind::MovePartition { .. }
+            | StepKind::RefreshKernelView { .. }
+            | StepKind::RecoverRecords { .. } => return Ok(None),
+        };
+        crate::app::recovery::bind_stage_intent_parts(
+            base,
+            stage_digest,
+            record.plan_digest,
+            old_bytes,
+        )
+    };
+
+    if !record.content_completed(snapshot.record.bytes.as_deref(), &candidate_intent) {
+        return Ok(None);
+    }
+    if !completion_verify_is_fail_closed(only) {
+        return Ok(None);
+    }
+
+    let authorized =
+        prior_content_authorization(&snapshot.prior, &steps, identity, stage_digest).is_some();
+    let intent_reusable = if is_online {
+        remaining_intent_matches(record, &steps, stage_digest)
+            && record.intent.as_deref().is_some_and(|intent| {
+                split_stage_intent(intent).is_some_and(|(_, binding)| binding.old_bytes == 0)
+            })
+    } else {
+        record.intent.as_deref() == Some(candidate_intent.as_slice())
+    };
+    if !authorized || !intent_reusable {
+        return Err(Refusal::RecoveryRefused {
+            why: "the recovery record holds a completion frame for the remaining content stage, \
+                  but the rebuilt remaining step does not match the recorded stage authorization; \
+                  inspect the record with `diskedit records show` and follow its recovery guidance"
+                .to_owned(),
+        });
+    }
+    Ok(Some(steps))
 }
 
 fn recorded_old_bytes(snapshot: &ResizeSnapshot) -> Option<u64> {
@@ -754,6 +944,7 @@ mod tests {
             facts: None,
             whole_content: None,
             stamp: [0; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
             is_partition_node: false,
             selector: None,
             selected: None,
@@ -1003,5 +1194,341 @@ mod tests {
             None,
             "没有阶段附件的记录不能自动接管剩余内容写入"
         );
+    }
+}
+
+#[cfg(test)]
+mod resize_completion_dispatch_tests {
+    use super::*;
+    use crate::app::observe::resize::{LvmCurrent, LvmFacts};
+    use diskedit_core::fs::{ContentKind, Program};
+    use diskedit_core::record::{self, Frame, FrameKind, RecordBody, length_generation};
+    use diskedit_core::region::Region;
+
+    fn geom(target_bytes: u64) -> super::FsGeometry {
+        super::FsGeometry {
+            number: 1,
+            start_lba: 2048,
+            old_bytes: target_bytes,
+            new_bytes: target_bytes,
+            sector: 512,
+        }
+    }
+
+    fn req(end: u64) -> ResizeRequest {
+        ResizeRequest {
+            partition: Some(crate::app::observe::PartitionSelector::Number(1)),
+            size: None,
+            end: Some(end),
+            grow_to_end: false,
+            align: None,
+            allow_move: false,
+            chunk: None,
+            grow_lv: false,
+            lv: None,
+            no_fs: false,
+            fs_only: false,
+            dry_run: false,
+        }
+    }
+
+    fn mk_snap(
+        content: ContentKind,
+        cs: Option<Result<ContentSize, String>>,
+        target_bytes: u64,
+    ) -> ResizeSnapshot {
+        let part = crate::app::observe::table::PartitionView {
+            number: 1,
+            first_lba: 2048,
+            last_lba: 4095,
+            type_text: "t".to_owned(),
+            name: String::new(),
+            base_bytes: 2048 * 512,
+            bytes: target_bytes,
+            content,
+        };
+        ResizeSnapshot {
+            target: crate::app::observe::TargetFacts {
+                display: "disk.img".to_owned(),
+                path: std::path::PathBuf::from("disk.img"),
+                bytes: 4096 * 512,
+                kind: crate::platform::TargetKind::File,
+                geometry: crate::app::observe::GeometryContext::fixed(
+                    512,
+                    crate::app::observe::SectorSource::ImageDefault,
+                )
+                .unwrap(),
+                identity: Some(diskedit_core::fingerprint::Fingerprint::strong([7; 32])),
+                is_partition_node: Some(false),
+            },
+            occupancy: crate::platform::Occupancy::Idle,
+            record: crate::app::observe::records::RecordState {
+                directory: None,
+                directory_exists: false,
+                file: Some("/state/images/pending/record".into()),
+                bytes: None,
+                unavailable: None,
+            },
+            prior: PriorState::Absent,
+            view: crate::app::observe::table::TableView::Mbr(crate::app::observe::table::MbrView {
+                sector_size: 512,
+                partitions: vec![part.clone()],
+                damage: None,
+                stamp_regions: vec![Region::sized(0, 512).unwrap()],
+            }),
+            facts: None,
+            whole_content: None,
+            stamp: [0; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
+            is_partition_node: false,
+            selector: Some(crate::app::observe::PartitionSelector::Number(1)),
+            selected: Some(part),
+            tools: Program::ALL.iter().map(|p| (*p, true)).collect(),
+            lvm: None,
+            online: None,
+            kernel_partition: None,
+            content_size: cs,
+            partition_usage: None,
+            table_partitions: crate::app::observe::Probe::Known(Vec::new()),
+            relocation_usage: Vec::new(),
+            min_bytes: None,
+            carrier: crate::app::observe::CarrierStatus::Absent,
+        }
+    }
+
+    fn set_prior(
+        snapshot: &mut ResizeSnapshot,
+        original: [u8; 32],
+        intent: Vec<u8>,
+        frames: Vec<Frame>,
+    ) {
+        let body = RecordBody {
+            target: diskedit_core::fingerprint::Fingerprint::strong([7; 32]),
+            length_generation: length_generation(4096 * 512),
+            plan_digest: original,
+        };
+        snapshot.record.bytes = Some(record::encode(&body, &frames).unwrap());
+        snapshot.prior = PriorState::Present(PriorRecord {
+            target: diskedit_core::fingerprint::Fingerprint::strong([7; 32]),
+            plan_digest: original,
+            pending: true,
+            intent: Some(intent),
+            table_preimage: false,
+            create_intent: false,
+            relocation_chunk: None,
+        });
+    }
+
+    #[test]
+    fn lvm_completion_frame_dispatches_complete_and_unverifiable() {
+        let fp = diskedit_core::fingerprint::Fingerprint::strong([7; 32]);
+        let target_bytes = 2048u64 * 512;
+        let old_bytes = 1024u64 * 512;
+        let mut snapshot = mk_snap(
+            ContentKind::Lvm2Pv,
+            Some(Ok(ContentSize::Pv(LvmCurrent {
+                dev_size: target_bytes,
+                pv_size: target_bytes - 4096,
+                pv_pe_count: 16,
+            }))),
+            target_bytes,
+        );
+        snapshot.lvm = Some(LvmFacts {
+            selection: None,
+            allocated_end: Ok(target_bytes),
+            current: Some(Ok(LvmCurrent {
+                dev_size: target_bytes,
+                pv_size: target_bytes - 4096,
+                pv_pe_count: 16,
+            })),
+        });
+        let lvm_step = Step::new(
+            StepKind::LvmGrowChain {
+                partition: 1,
+                start_bytes: 2048 * 512,
+                old_bytes,
+                new_bytes: target_bytes,
+                lv_target: None,
+            },
+            vec![Region::sized(2048 * 512, target_bytes).unwrap()],
+        );
+        let stage = crate::app::decide::plan::digest::stage_request_digest(
+            fp,
+            std::slice::from_ref(&lvm_step),
+        );
+        let original = [9u8; 32];
+        let intent =
+            crate::app::recovery::bind_stage_intent_parts(b"lvm-pv", stage, original, old_bytes);
+        set_prior(
+            &mut snapshot,
+            original,
+            intent.clone(),
+            vec![
+                Frame {
+                    seq: 0,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: true,
+                    intent: intent.clone(),
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 1,
+                    kind: FrameKind::Progress,
+                    completed: false,
+                    irreversible: true,
+                    intent: b"lvm-pv-baseline-v1:evidence".to_vec(),
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 2,
+                    kind: FrameKind::Progress,
+                    completed: true,
+                    irreversible: true,
+                    intent: Vec::new(),
+                    regions: Vec::new(),
+                },
+            ],
+        );
+        let identity =
+            crate::app::decide::WriteIdentity::Attested(fp.try_strong().expect("strong"));
+        let decision = grow_remaining(&snapshot, &req(4095), identity, geom(target_bytes), "");
+        assert!(
+            matches!(decision, Decision::Execute { .. }),
+            "LVM completion frame with stage Complete must dispatch to executor, got {decision:?}"
+        );
+        if let Decision::Execute { plan, .. } = decision {
+            assert_eq!(plan.steps().len(), 1);
+            assert!(matches!(
+                plan.steps()[0].kind,
+                StepKind::LvmGrowChain { .. }
+            ));
+            assert_eq!(plan.request_digest(), stage);
+        }
+
+        // Unverifiable 只读 PV 探针但记录带完成帧时同样交执行器失败关闭地核对收尾。
+        let mut unverifiable_done = snapshot.clone();
+        unverifiable_done.content_size = Some(Err("pvs failed".to_owned()));
+        let dec_done_unverifiable = grow_remaining(
+            &unverifiable_done,
+            &req(4095),
+            identity,
+            geom(target_bytes),
+            "",
+        );
+        assert!(
+            matches!(dec_done_unverifiable, Decision::Execute { .. }),
+            "completed LVM intent on Unverifiable probe must dispatch to executor: {dec_done_unverifiable:?}"
+        );
+
+        // 未完成意图在 Unverifiable PV 探针上必须拒绝。
+        let mut unfinished_snap = snapshot.clone();
+        unfinished_snap.content_size = Some(Err("pvs failed".to_owned()));
+        set_prior(
+            &mut unfinished_snap,
+            original,
+            intent.clone(),
+            vec![
+                Frame {
+                    seq: 0,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: true,
+                    intent: intent.clone(),
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 1,
+                    kind: FrameKind::Progress,
+                    completed: false,
+                    irreversible: true,
+                    intent: b"lvm-pv-baseline-v1:evidence".to_vec(),
+                    regions: Vec::new(),
+                },
+            ],
+        );
+        let dec_unfin = grow_remaining(
+            &unfinished_snap,
+            &req(4095),
+            identity,
+            geom(target_bytes),
+            "",
+        );
+        assert!(
+            matches!(dec_unfin, Decision::Refuse(_)),
+            "unfinished LVM intent on Unverifiable probe must refuse, got {dec_unfin:?}"
+        );
+    }
+
+    #[test]
+    fn swap_completion_with_identity_evidence_avoids_conflict_loop() {
+        let fp = diskedit_core::fingerprint::Fingerprint::strong([7; 32]);
+        let target_bytes = 2048u64 * 512;
+        let mut snapshot = mk_snap(
+            ContentKind::Swap,
+            Some(Ok(ContentSize::Unverifiable)),
+            target_bytes,
+        );
+        let swap_step = Step::new(
+            StepKind::RebuildSwap {
+                partition: 1,
+                start_bytes: 2048 * 512,
+                bytes: target_bytes,
+            },
+            vec![Region::sized(2048 * 512, target_bytes).unwrap()],
+        );
+        let stage = crate::app::decide::plan::digest::stage_request_digest(
+            fp,
+            std::slice::from_ref(&swap_step),
+        );
+        let original = [9u8; 32];
+        let intent = crate::app::recovery::bind_stage_intent_parts(
+            crate::app::recovery::FS_INTENT,
+            stage,
+            original,
+            0,
+        );
+        set_prior(
+            &mut snapshot,
+            original,
+            intent.clone(),
+            vec![
+                Frame {
+                    seq: 0,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: true,
+                    intent: intent.clone(),
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 1,
+                    kind: FrameKind::Progress,
+                    completed: false,
+                    irreversible: true,
+                    intent: b"swap-id-evidence".to_vec(),
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 2,
+                    kind: FrameKind::Progress,
+                    completed: true,
+                    irreversible: true,
+                    intent: Vec::new(),
+                    regions: Vec::new(),
+                },
+            ],
+        );
+        let identity =
+            crate::app::decide::WriteIdentity::Attested(fp.try_strong().expect("strong"));
+        let decision = grow_remaining(&snapshot, &req(4095), identity, geom(target_bytes), "");
+        assert!(
+            matches!(decision, Decision::Execute { .. }),
+            "RebuildSwap completion frame must not loop in RecordConflict/RecoveryRefused, got {decision:?}"
+        );
+        if let Decision::Execute { plan, .. } = decision {
+            assert_eq!(plan.steps().len(), 1);
+            assert!(matches!(plan.steps()[0].kind, StepKind::RebuildSwap { .. }));
+        }
     }
 }

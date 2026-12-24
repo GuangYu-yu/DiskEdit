@@ -175,8 +175,8 @@ fn a_noncanonical_primary_array_is_read_and_written_back_canonically() {
     let primary = read_header(&bytes, 1);
     assert_eq!(primary.partition_entry_lba, 2);
     assert_eq!(primary.first_usable_lba, 72);
-    let backup = read_header(&bytes, layout.last_lba as usize);
-    assert_eq!(backup.partition_entry_lba, layout.backup_array_lba);
+    let backup = read_header(&bytes, layout.last_lba() as usize);
+    assert_eq!(backup.partition_entry_lba, layout.backup_array_lba());
     assert_eq!(backup.first_usable_lba, 72);
 }
 
@@ -210,7 +210,7 @@ fn a_noncanonical_backup_is_used_when_the_primary_header_is_missing() {
     }
 
     let source = layout.backup_array();
-    let observed_lba = layout.last_lba - layout.span - 1;
+    let observed_lba = layout.last_lba() - layout.span() - 1;
     let observed_start = observed_lba * SECTOR as u64;
     image.copy_within(
         source.start() as usize..source.end() as usize,
@@ -301,7 +301,7 @@ fn gpt_image_bytes() -> Vec<u8> {
         let end = segment.region.end() as usize;
         bytes[start..end].copy_from_slice(&segment.bytes);
     }
-    let pmbr = protective_mbr_image(&[0u8; 512], layout.last_lba + 1);
+    let pmbr = protective_mbr_image(&[0u8; 512], layout.last_lba() + 1);
     bytes[..512].copy_from_slice(&pmbr);
     bytes
 }

@@ -518,7 +518,7 @@ mod tests {
             let end = segment.region.end() as usize;
             bytes[start..end].copy_from_slice(&segment.bytes);
         }
-        let pmbr = crate::table::create::protective_mbr_image(&[0u8; 512], layout.last_lba + 1);
+        let pmbr = crate::table::create::protective_mbr_image(&[0u8; 512], layout.last_lba() + 1);
         bytes[..512].copy_from_slice(&pmbr);
         Image {
             bytes,
@@ -528,7 +528,7 @@ mod tests {
                 ..layout.backup_array().end() as usize,
             primary_header: layout.primary_header().start() as usize,
             backup_header: layout.backup_header().start() as usize,
-            last_lba: layout.last_lba,
+            last_lba: layout.last_lba(),
         }
     }
 

@@ -424,6 +424,16 @@ macro_rules! unsupported_platform {
                 )
             }
 
+            fn release_loop(
+                &self,
+                _binding: $crate::platform::LoopBinding,
+            ) -> $crate::platform::PlatformResult<()> {
+                Err($crate::platform::PlatformError::not_supported(concat!(
+                    $os,
+                    " has no loop devices to detach"
+                )))
+            }
+
             fn verify_loop_binding(
                 &self,
                 _binding: &$crate::platform::LoopBinding,
@@ -889,10 +899,11 @@ pub enum LoopBindOutcome {
     Indeterminate(IndeterminateReason, String),
 }
 
-/// 临时绑定到目标的块设备视图；销毁时解除绑定。
+/// 临时绑定到目标的块设备视图；只有后端实际建立的绑定才武装析构兜底。
 #[derive(Debug)]
 pub struct LoopBinding {
     device: PathBuf,
+    armed: bool,
 }
 
 impl LoopBinding {
@@ -900,10 +911,68 @@ impl LoopBinding {
         &self.device
     }
 
-    /// 后端建立绑定时使用；绑定的 backing 身份与区间由
-    /// [`MountControl::verify_loop_binding`] 在内容工具启动前核对。
+    /// 测试替身与事实核对使用的绑定描述；不武装析构兜底，销毁时不启动外部进程。
+    /// 绑定的 backing 身份与区间仍由 [`MountControl::verify_loop_binding`] 核对。
     pub fn new(device: PathBuf) -> Self {
-        Self { device }
+        Self {
+            device,
+            armed: false,
+        }
+    }
+
+    /// 仅供实际建立 loop 映射的后端构造：析构兜底只负责尽力清理。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bound(device: PathBuf) -> Self {
+        Self {
+            device,
+            armed: true,
+        }
+    }
+
+    /// 显式释放前撤下析构兜底，保证一次绑定只解绑一次。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LoopBinding {
+    fn drop(&mut self) {
+        if self.armed {
+            #[cfg(target_os = "linux")]
+            drop(linux::mount::detach_loop_device(&self.device));
+        }
+    }
+}
+
+/// 把一次解绑运行结局映射为解绑结论：纯映射，不执行命令也不回读内核状态。
+///
+/// 只有进程已启动且退出码为零才证明解绑请求已被内核接受（含 autoclear 延迟释放）；
+/// 未启动、非零退出与结局不明都不能证明映射已解除。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detach_outcome(launched: Launched<ToolRun>, node: &Path) -> PlatformResult<()> {
+    match launched {
+        Launched::Unstarted(error) => Err(error),
+        Launched::Started(run) => match run.outcome {
+            ToolOutcome::Succeeded => Ok(()),
+            ToolOutcome::Failed(code) => Err(PlatformError::not_applicable(format!(
+                "loop detach of {} exited with code {code}: {}",
+                node.display(),
+                run.stderr.trim()
+            ))),
+            ToolOutcome::Indeterminate(reason) => {
+                let detail = run.stderr.trim();
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                };
+                Err(PlatformError::not_applicable(format!(
+                    "loop detach of {} was not confirmed: {reason}{suffix}",
+                    node.display()
+                )))
+            }
+        },
     }
 }
 
@@ -1438,6 +1507,14 @@ pub trait MountControl: PlatformRole {
     /// 在 `Unstarted` 返回 `NotSupported`。
     fn bind_loop(&self, path: &Path, offset: u64, len: u64) -> Launched<LoopBindOutcome>;
 
+    /// 显式解除一次临时 loop 绑定并返回解绑是否已被确认。
+    ///
+    /// 实现必须先撤下 [`LoopBinding`] 的析构兜底再执行一次解绑，不得留下第二次
+    /// 析构解绑；只有解绑工具以退出码零结束才算成功（尊重内核 autoclear 语义），
+    /// 未启动、非零退出与结局不明一律返回 `Err`。不支持 loop 的后端显式返回
+    /// `NotSupported`，不得用默认成功冒充已解绑。
+    fn release_loop(&self, binding: LoopBinding) -> PlatformResult<()>;
+
     /// 核对 loop 节点仍绑定到给定文件对象与精确字节区间。
     ///
     /// 实现必须读取活动映射（Linux 的 `LOOP_GET_STATUS64`）并核对 loop 节点自身；
@@ -1596,5 +1673,58 @@ mod tests {
         )
         .expect_err("空批必须拒绝");
         assert_eq!(error, WriteError::EmptyBatch);
+    }
+
+    #[test]
+    fn detach_outcome_accepts_only_started_exit_zero() {
+        let node = Path::new("/fixture/loop-node");
+        let succeeded = ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(detach_outcome(Launched::Started(succeeded), node).is_ok());
+
+        for failed in [
+            ToolRun {
+                outcome: ToolOutcome::Failed(1),
+                stdout: String::new(),
+                stderr: "busy".to_owned(),
+            },
+            ToolRun {
+                outcome: ToolOutcome::Indeterminate(IndeterminateReason::TimedOut),
+                stdout: String::new(),
+                stderr: "stalled".to_owned(),
+            },
+        ] {
+            let error = detach_outcome(Launched::Started(failed), node)
+                .expect_err("非零退出与结局不明都不能证明已解绑");
+            assert!(
+                error.to_string().contains("/fixture/loop-node"),
+                "解绑失败必须指明节点：{error}"
+            );
+        }
+
+        let unstarted = PlatformError::not_supported("losetup missing");
+        let unstarted_text = unstarted.to_string();
+        let error =
+            detach_outcome(Launched::Unstarted(unstarted), node).expect_err("未启动不能证明已解绑");
+        assert_eq!(error.to_string(), unstarted_text);
+    }
+
+    #[test]
+    fn public_loop_binding_is_unarmed_and_drop_is_inert() {
+        let binding = LoopBinding::new(PathBuf::from("/fixture/unarmed-loop"));
+        assert!(!binding.armed, "公开构造器不得武装析构兜底");
+        drop(binding);
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut real_binding = LoopBinding::bound(PathBuf::from("/fixture/armed-loop"));
+            assert!(real_binding.armed, "后端构造器必须武装真实绑定");
+            real_binding.disarm();
+            assert!(!real_binding.armed, "disarm 必须撤下武装位");
+            drop(real_binding);
+        }
     }
 }

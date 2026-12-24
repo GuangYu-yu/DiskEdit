@@ -178,6 +178,29 @@ pub fn length_generation(total_bytes: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
+/// 配对不可逆意图帧与不可逆完成帧，返回 `(意图字节, 是否已完成)` 列表。
+///
+/// 非空不可逆 `Intent` 帧登记一条意图（`completed` 取该帧标志）；其余不可逆且
+/// `completed` 的帧按逆序标记最近一条未完成的意图。找不到前置未完成意图的完成帧
+/// 返回错误文案，由调用方包装为各自的记录错误类型。记录会话与判定/观察层共用这
+/// 一份配对规则。
+pub fn pair_irreversible_intents(frames: &[Frame]) -> Result<Vec<(Vec<u8>, bool)>, &'static str> {
+    let mut entries: Vec<(Vec<u8>, bool)> = Vec::new();
+    for frame in frames.iter().filter(|frame| frame.irreversible) {
+        if frame.kind == FrameKind::Intent && !frame.intent.is_empty() {
+            entries.push((frame.intent.clone(), frame.completed));
+        } else if frame.completed {
+            let Some(entry) = entries.iter_mut().rev().find(|entry| !entry.1) else {
+                return Err(
+                    "the existing record has an irreversible completion frame without a preceding step intent; inspect it manually",
+                );
+            };
+            entry.1 = true;
+        }
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

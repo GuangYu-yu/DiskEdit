@@ -466,6 +466,7 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
             ));
         }
         if relative == "src/app/decide/plan/model.rs" {
+            errors.extend(plan_write_constructor_errors(source));
             if !code.contains("pub fn write(") || !code.contains("context: WriteContext,") {
                 errors.push(
                     "src/app/decide/plan/model.rs 的 `Plan::write` 未把完整写前上下文作为必填参数"
@@ -501,6 +502,105 @@ fn write_plans_carry_the_table_stamp_or_use_the_record_chain_exemption() {
         errors.is_empty(),
         "写计划摘要凭据回潮：\n{}",
         errors.join("\n")
+    );
+}
+
+/// `Plan::write` 构造口本身不得被无上下文或记录链恢复 shape 旁路，也不得再出现
+/// 不带写前上下文的 `external` 写计划构造口。
+fn plan_write_constructor_errors(model_source: &str) -> Vec<String> {
+    let code = support::code_only(&support::non_test_code(model_source));
+    let mut errors = Vec::new();
+    if code.contains("fn external(") {
+        errors.push("model.rs 不得保留不带写前上下文的 `external` 构造口".to_owned());
+    }
+    let Some(sig_at) = code.find("pub fn write(") else {
+        errors.push("model.rs 缺少 `pub fn write(` 构造口".to_owned());
+        return errors;
+    };
+    let Some(open_rel) = code[sig_at..].find('{') else {
+        errors.push("`Plan::write` 签名后缺少函数体".to_owned());
+        return errors;
+    };
+    let open = sig_at + open_rel;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (index, byte) in code.bytes().enumerate().skip(open) {
+        if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(index);
+                break;
+            }
+        }
+    }
+    let Some(close) = close else {
+        errors.push("`Plan::write` 函数体括号未闭合".to_owned());
+        return errors;
+    };
+    let header = &code[sig_at..open];
+    let item = &code[sig_at..=close];
+    if !header.contains("context: WriteContext")
+        || header.contains("context: Option")
+        || header.contains("Option<WriteContext>")
+    {
+        errors.push("`Plan::write` 的 `context` 参数必须是非 Option 的 `WriteContext`".to_owned());
+    }
+    if !item.contains("ExecutionShape::Recovery(") || !item.contains("PlanIncompatibleSteps") {
+        errors
+            .push("`Plan::write` 必须在构造口拒绝 `ExecutionShape::Recovery` 步骤组合".to_owned());
+    }
+    errors
+}
+
+#[test]
+fn plan_write_gate_rejects_synthetic_bypasses() {
+    let clean = r#"
+        impl Plan {
+            pub fn write(steps: Vec<Step>, context: WriteContext) -> Result<Self, Refusal> {
+                let shape = check(steps, context)?;
+                if matches!(shape, ExecutionShape::Recovery(_)) {
+                    return Err(Refusal::PlanIncompatibleSteps { why: "x".to_owned() });
+                }
+                Ok(Plan)
+            }
+        }
+    "#;
+    assert!(
+        plan_write_constructor_errors(clean).is_empty(),
+        "干净样本应通过：{:?}",
+        plan_write_constructor_errors(clean)
+    );
+
+    let external = format!(
+        "{clean}\nimpl Plan {{ pub fn external(steps: Vec<Step>) -> Result<Plan, Refusal> {{ Ok(Plan) }} }}\n"
+    );
+    assert!(
+        plan_write_constructor_errors(&external)
+            .iter()
+            .any(|error| error.contains("external")),
+        "合成负例：重新引入 `Plan::external` 必须被闸拒绝"
+    );
+
+    let optional_context = clean.replace("context: WriteContext", "context: Option<WriteContext>");
+    assert!(
+        plan_write_constructor_errors(&optional_context)
+            .iter()
+            .any(|error| error.contains("WriteContext")),
+        "合成负例：`context` 退回 Option 必须被闸拒绝"
+    );
+
+    let no_recovery_guard = clean.replace(
+        "if matches!(shape, ExecutionShape::Recovery(_)) {\n                    return Err(Refusal::PlanIncompatibleSteps { why: \"x\".to_owned() });\n                }",
+        "",
+    );
+    assert_ne!(no_recovery_guard, clean, "负例替换必须命中恢复拒绝块");
+    assert!(
+        plan_write_constructor_errors(&no_recovery_guard)
+            .iter()
+            .any(|error| error.contains("Recovery")),
+        "合成负例：删掉 Recovery shape 拒绝必须被闸拒绝"
     );
 }
 

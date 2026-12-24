@@ -19,7 +19,7 @@ use super::procfs::{
 };
 use super::{LinuxPlatform, hex};
 use crate::platform::unix::occupancy::{
-    MountInfoHit, SwapSourceStat, backing_path_is_replaceable, match_swap_entry, mountinfo_hit,
+    MountInfoHit, SwapSourceStat, match_swap_entry, mountinfo_hit,
 };
 use crate::platform::{
     Occupancy, OccupancyProbe, OccupancyRequest, PlatformError, PlatformResult, TargetHandle,
@@ -425,7 +425,10 @@ pub(super) struct LoopInfo64 {
 const LOOP_GET_STATUS64: libc::Ioctl = 0x4c05;
 
 /// 读取已打开 loop 节点的完整活动映射；`ENXIO` 表示尚未绑定。
-pub(super) fn loop_status64(file: &File, node: &Path) -> io::Result<Result<LoopInfo64, ()>> {
+///
+/// 非 `ENXIO` 的 ioctl 失败直接透传原 `io::Error`，保留 `raw_os_error()` 供调用方
+/// 区分错误来源；节点路径上下文由调用方补上。
+pub(super) fn loop_status64(file: &File, _node: &Path) -> io::Result<Result<LoopInfo64, ()>> {
     let mut info: LoopInfo64 = unsafe { std::mem::zeroed() };
     // SAFETY: info 是完整的 loop_info64 UAPI 结构，指针在 ioctl 期间有效，fd 来自已打开节点。
     let result = unsafe {
@@ -442,38 +445,42 @@ pub(super) fn loop_status64(file: &File, node: &Path) -> io::Result<Result<LoopI
     if error.raw_os_error() == Some(libc::ENXIO) {
         Ok(Err(()))
     } else {
-        Err(io::Error::new(
-            error.kind(),
-            format!("{}: {error}", node.display()),
-        ))
+        Err(error)
     }
 }
 
+/// 内核已确认的 loop 绑定状态：未绑定或已绑定文件的身份。
 #[derive(Debug, PartialEq, Eq)]
 enum LoopBacking {
     Unbound,
     Identity(u64, u64),
 }
 
-fn loop_backing_identity(name: &str) -> io::Result<LoopBacking> {
+/// loop backing 查询失败的两类来源，决定能否回退到 sysfs。
+///
+/// 只有打开 `/dev/loopN` 节点失败允许参考 sysfs；节点已打开但状态 ioctl 失败时，
+/// sysfs 的当前文本不能替代内核映射状态，禁止回退。
+#[derive(Debug)]
+enum LoopBackingError {
+    NodeUnopenable(io::Error),
+    Status(io::Error),
+}
+
+fn loop_backing_identity(name: &str) -> Result<LoopBacking, LoopBackingError> {
     let node = Path::new("/dev").join(name);
-    let file = File::open(&node)?;
-    match loop_status64(&file, &node)? {
-        Ok(info) => Ok(LoopBacking::Identity(info.lo_device, info.lo_inode)),
-        Err(()) => Ok(LoopBacking::Unbound),
+    let file = File::open(&node).map_err(LoopBackingError::NodeUnopenable)?;
+    match loop_status64(&file, &node) {
+        Ok(Ok(info)) => Ok(LoopBacking::Identity(info.lo_device, info.lo_inode)),
+        Ok(Err(())) => Ok(LoopBacking::Unbound),
+        Err(error) => Err(LoopBackingError::Status(error)),
     }
 }
 
-/// 内核 loop 属性里的 `backing_file` 是当前绑定文件的实时路径（`file_path`）；
-/// 空串说明未绑定，非空路径可再取文件身份与目标比较。
+/// 读取 sysfs 的 `loop/backing_file`，判断它是否为空（证明未绑定）。
 ///
-/// 只在 loop 节点不可打开时使用；读取失败、路径带删除后缀或取不到身份都返回错误，
-/// 由调用方按未知处理，不把解析不出的路径判为空闲。
-fn loop_sysfs_backing_identity(
-    sysfs: &std::path::Path,
-    name: &str,
-    target_identity: (u64, u64),
-) -> io::Result<Option<(u64, u64)>> {
+/// 只在 loop 节点不可打开时调用；非空 `backing_file` 只是一条当前路径文本，
+/// 不作为绑定身份依据，调用方对非空与读取失败都返回 `Unknown`。
+fn loop_sysfs_backing_is_empty(sysfs: &std::path::Path, name: &str) -> io::Result<bool> {
     let backing = std::fs::read_to_string(
         sysfs
             .join("block")
@@ -481,25 +488,7 @@ fn loop_sysfs_backing_identity(
             .join("loop")
             .join("backing_file"),
     )?;
-    let backing = backing.trim_end_matches('\n');
-    if backing.is_empty() {
-        return Ok(None);
-    }
-    let backing_path = std::path::Path::new(backing);
-    let metadata = std::fs::metadata(backing_path)?;
-    let identity = (metadata.dev(), metadata.ino());
-    if identity == target_identity {
-        return Ok(Some(identity));
-    }
-    // 身份不同只说明此刻指向另一个文件；若当前用户可以替换该路径上的目录项，
-    // 目标文件仍可能在检查期间被换到这里，按未知处理，不判为空闲。
-    if backing_path_is_replaceable(backing_path)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the sysfs backing path is replaceable by this user",
-        ));
-    }
-    Ok(Some(identity))
+    Ok(backing.trim_end_matches('\n').is_empty())
 }
 
 /// 镜像的占用判定：活动 swap、任何 loop 绑定、任何多设备 btrfs 成员都算占用。
@@ -508,9 +497,9 @@ fn loop_sysfs_backing_identity(
 /// `/proc/swaps` 只列出本进程可见命名空间；其他命名空间里不可见的文件 swap
 /// 不在此来源的覆盖范围内，不能据此声称所有命名空间都已排除。
 ///
-/// loop 节点自身打开失败时，以 sysfs 的 `backing_file` 作为当前绑定路径：
-/// 空串跳过，非空路径解析出的 dev+ino 参与同一身份比较；读不到或解析不出按
-/// `Unknown` 处理，不凭路径名文本直接判为无关。
+/// loop 状态 ioctl 返回 `ENXIO`（未绑定）直接跳过，非 `ENXIO` 失败立即返回 `Unknown`，
+/// 不查 sysfs 也不跳过。只有 loop 节点打不开时才读 sysfs `backing_file`：为空才按
+/// 内核已证未绑定跳过，非空或读不出一律返回 `Unknown`。
 #[cfg(test)]
 fn image_occupancy_with(
     sysfs: &std::path::Path,
@@ -518,7 +507,7 @@ fn image_occupancy_with(
     path: &std::path::Path,
     target_identity: (u64, u64),
     allow_dm: bool,
-    read_loop_identity: impl Fn(&str) -> io::Result<LoopBacking>,
+    read_loop_identity: impl Fn(&str) -> Result<LoopBacking, LoopBackingError>,
 ) -> PlatformResult<Occupancy> {
     image_occupancy_source(
         sysfs,
@@ -536,7 +525,7 @@ fn image_occupancy_source(
     source: OccupancySource<'_>,
     target_identity: (u64, u64),
     allow_dm: bool,
-    read_loop_identity: impl Fn(&str) -> io::Result<LoopBacking>,
+    read_loop_identity: impl Fn(&str) -> Result<LoopBacking, LoopBackingError>,
 ) -> PlatformResult<Occupancy> {
     let path = source.label();
     let target = TargetObject::file(target_identity);
@@ -601,35 +590,51 @@ fn image_occupancy_source(
                 });
             }
         }
-        let backing_identity = match read_loop_identity(&name) {
-            Ok(identity) => identity,
-            Err(error) => {
-                // loop 节点不可打开时，sysfs 的 `backing_file` 给出当前绑定文件路径：
-                // 空串表示未绑定，非空路径解析出的 dev+ino 与目标比较；解析失败按未知处理。
-                match loop_sysfs_backing_identity(sysfs, &name, target_identity) {
-                    Ok(Some(identity)) => LoopBacking::Identity(identity.0, identity.1),
-                    Ok(None) => continue,
+        match read_loop_identity(&name) {
+            Ok(LoopBacking::Unbound) => continue,
+            Ok(LoopBacking::Identity(dev, ino)) => {
+                if !same_file_identity(target_identity, (dev, ino)) {
+                    // 已打开 loop 节点的内核映射身份是活动绑定的直接事实；只有不相等才能
+                    // 证明该 loop 与目标不是同一个文件。
+                    continue;
+                }
+            }
+            Err(LoopBackingError::Status(error)) => {
+                return Ok(Occupancy::Unknown {
+                    why: format!(
+                        "cannot read loop status of {name} (LOOP_GET_STATUS64 failed: {error}); \
+                         the loop mapping cannot be proven unrelated to {}",
+                        path.display()
+                    ),
+                });
+            }
+            Err(LoopBackingError::NodeUnopenable(error)) => {
+                // 仅节点打不开时参考 sysfs，且只有空 backing_file 能证明未绑定；
+                // 非空 backing_file 只是路径文本，不作为身份依据。
+                match loop_sysfs_backing_is_empty(sysfs, &name) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        return Ok(Occupancy::Unknown {
+                            why: format!(
+                                "loop {name} cannot be opened ({error}) and its sysfs backing_file \
+                                 is non-empty; a non-empty backing_file path is not used as \
+                                 identity, so occupancy of {} cannot be ruled out",
+                                path.display()
+                            ),
+                        });
+                    }
                     Err(fallback) => {
                         return Ok(Occupancy::Unknown {
                             why: format!(
-                                "cannot read the backing identity of loop {name}: {error}; \
-                                 sysfs backing_file is unusable: {fallback}; \
-                                 the loop node cannot be proven unrelated to {}",
+                                "loop {name} cannot be opened ({error}) and sysfs backing_file \
+                                 cannot prove it unbound ({fallback}); occupancy of {} cannot \
+                                 be ruled out",
                                 path.display()
                             ),
                         });
                     }
                 }
             }
-        };
-        let backing_identity = match backing_identity {
-            LoopBacking::Unbound => continue,
-            LoopBacking::Identity(dev, ino) => (dev, ino),
-        };
-        if !same_file_identity(target_identity, backing_identity) {
-            // 已打开 loop 节点的内核映射身份是活动绑定的直接事实；只有不相等才能
-            // 证明该 loop 与目标不是同一个文件。
-            continue;
         }
         for swap in &swaps {
             let source_path = unescape_mount(&swap.source);
@@ -1145,10 +1150,10 @@ mod tests {
         allow_dm: bool,
     ) -> PlatformResult<Occupancy> {
         image_occupancy_with(sysfs, swaps_path, path, target_identity, allow_dm, |_| {
-            Err(io::Error::new(
+            Err(LoopBackingError::NodeUnopenable(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "cannot open the loop node",
-            ))
+            )))
         })
     }
 
@@ -1158,6 +1163,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LoopInfo64, lo_device), 0);
         assert_eq!(std::mem::offset_of!(LoopInfo64, lo_inode), 8);
         assert_eq!(std::mem::offset_of!(LoopInfo64, lo_file_name), 56);
+    }
+
+    #[test]
+    fn loop_status64_preserves_the_raw_ioctl_errno() {
+        let root = temporary_root("loop-status-errno");
+        let path = root.join("ordinary-file");
+        std::fs::write(&path, b"not a loop node").expect("普通文件可写");
+        let file = File::open(&path).expect("普通文件可打开");
+        let Err(error) = loop_status64(&file, &path) else {
+            panic!("普通文件不支持 LOOP_GET_STATUS64，必须报 ioctl 错误");
+        };
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ENOTTY),
+            "非 ENXIO 的 ioctl 失败必须保留内核原始 errno：{error}"
+        );
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 
     #[test]
@@ -1475,7 +1497,7 @@ mod tests {
                     .expect("可判定"),
                 Occupancy::Unknown { .. }
             ),
-            "backing 已给出但无法 stat 时不能静默跳过"
+            "backing_file 非空且 loop 节点打不开时不能静默跳过"
         );
 
         // holders 来源存在却读不出来（同样用目录占位）：未知，不是空闲。
@@ -1519,8 +1541,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unopenable_loop_with_a_replaced_backing_path_is_unknown_not_idle() {
-        let root = temporary_root("loop-replaced-backing");
+    fn an_unopenable_loop_with_a_non_empty_backing_path_is_unknown_not_idle() {
+        let root = temporary_root("loop-non-empty-backing");
         let sysfs = root.join("sysfs");
         let loop_node = sysfs.join("block/loop4");
         std::fs::create_dir_all(loop_node.join("loop")).expect("loop sysfs 可建立");
@@ -1537,15 +1559,15 @@ mod tests {
         std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
         let occupancy =
             image_occupancy_with(&sysfs, &swaps, &image, file_identity(&image), false, |_| {
-                Err(io::Error::new(
+                Err(LoopBackingError::NodeUnopenable(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "cannot open the loop node",
-                ))
+                )))
             })
             .expect("占用结论以 Unknown 返回");
         assert!(
             matches!(occupancy, Occupancy::Unknown { .. }),
-            "loop 节点打不开时不得按可替换的 backing 路径把目标判成空闲：{occupancy:?}"
+            "非空 backing_file 不是身份依据，loop 节点打不开时必须判 Unknown：{occupancy:?}"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
@@ -1615,15 +1637,17 @@ mod tests {
         assert!(matches!(
             image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| Ok(
                 LoopBacking::Identity(identity.0 ^ 1, identity.1)
-            ),)
+            ))
             .expect("可判定"),
             Occupancy::Idle
         ));
 
         assert!(matches!(
-            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| Err(
-                io::Error::other("injected ioctl failure")
-            ),)
+            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Err(LoopBackingError::Status(io::Error::from_raw_os_error(
+                    libc::EPERM,
+                )))
+            })
             .expect("可判定"),
             Occupancy::Unknown { .. }
         ));
@@ -1631,68 +1655,122 @@ mod tests {
     }
 
     #[test]
-    fn an_unopenable_loop_is_unknown_even_with_a_backing_path() {
-        let root = temporary_root("loop-backing-required");
+    fn loop_status_errors_return_unknown_without_consulting_sysfs() {
+        let root = temporary_root("loop-status-error-no-fallback");
         let sysfs = root.join("sysfs");
-        let loop_node = sysfs.join("block/loop3");
-        std::fs::create_dir_all(loop_node.join("loop")).expect("loop sysfs 可建立");
+        let loop_dir = sysfs.join("block/loop0/loop");
+        std::fs::create_dir_all(&loop_dir).expect("loop sysfs 可建立");
         let image = root.join("image.img");
         std::fs::write(&image, vec![0u8; 4096]).expect("镜像可写");
         let swaps = root.join("swaps");
         std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
         let identity = file_identity(&image);
-        let probe = |kind: io::ErrorKind| {
-            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
-                Err(io::Error::new(kind, "cannot open the loop node"))
+        let backing_path = loop_dir.join("backing_file");
+
+        // backing_file 缺失：若错误进入 sysfs 回退，报错原因会带 backing_file。
+        for errno in [libc::EPERM, libc::ENOTTY, libc::EIO] {
+            let occupancy = image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Err(LoopBackingError::Status(io::Error::from_raw_os_error(
+                    errno,
+                )))
             })
-            .expect("占用结论以 Unknown 返回")
+            .expect("占用查询本身返回 Ok");
+            let Occupancy::Unknown { why } = occupancy else {
+                panic!("状态 ioctl errno={errno} 失败必须返回 Unknown，不能跳过或回退");
+            };
+            assert!(why.contains("loop0"), "{why}");
+            assert!(
+                !why.contains("backing_file"),
+                "状态错误不得读取 sysfs backing_file：{why}"
+            );
+        }
+
+        // sysfs 明确为空也不能把状态查询失败洗成空闲。
+        std::fs::write(&backing_path, b"\n").expect("空 backing_file 可写");
+        assert!(matches!(
+            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Err(LoopBackingError::Status(io::Error::from_raw_os_error(
+                    libc::EPERM,
+                )))
+            })
+            .expect("可判定"),
+            Occupancy::Unknown { .. }
+        ));
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn only_node_unopenable_with_empty_backing_file_can_fall_back_to_unbound() {
+        let root = temporary_root("loop-node-unopenable-fallback");
+        let sysfs = root.join("sysfs");
+        let loop_dir = sysfs.join("block/loop3/loop");
+        std::fs::create_dir_all(&loop_dir).expect("loop sysfs 可建立");
+        let image = root.join("image.img");
+        std::fs::write(&image, vec![0u8; 4096]).expect("镜像可写");
+        let swaps = root.join("swaps");
+        std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
+        let identity = file_identity(&image);
+        let backing_path = loop_dir.join("backing_file");
+        let probe_unopenable = |kind: io::ErrorKind| {
+            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Err(LoopBackingError::NodeUnopenable(io::Error::new(
+                    kind,
+                    "cannot open the loop node",
+                )))
+            })
+            .expect("占用结论以 Occupancy 返回")
         };
 
         assert!(
-            matches!(probe(io::ErrorKind::NotFound), Occupancy::Unknown { .. }),
-            "loop 节点不存在不能当成未绑定"
-        );
-        std::fs::write(loop_node.join("loop/backing_file"), b"\n").expect("空 backing_file 可写");
-        assert!(
-            matches!(probe(io::ErrorKind::PermissionDenied), Occupancy::Idle),
-            "内核 sysfs 明确显示未绑定时，无权限打开节点不应让无关目标被阻断"
-        );
-        std::fs::write(
-            loop_node.join("loop/backing_file"),
-            root.join("deleted.img").to_string_lossy().as_bytes(),
-        )
-        .expect("失效 backing 路径可写");
-        assert!(
             matches!(
-                probe(io::ErrorKind::PermissionDenied),
+                probe_unopenable(io::ErrorKind::PermissionDenied),
                 Occupancy::Unknown { .. }
             ),
-            "解析不出身份的 backing path 必须按未知关闭"
+            "backing_file 读不到时节点打不开必须判 Unknown"
         );
-        std::fs::write(
-            loop_node.join("loop/backing_file"),
-            format!("{}\n", image.display()),
-        )
-        .expect("目标 backing 路径可写");
-        assert!(
-            matches!(
-                probe(io::ErrorKind::PermissionDenied),
-                Occupancy::Used { .. }
-            ),
-            "sysfs 解析出的身份与目标一致时必须判为占用"
-        );
+        std::fs::write(&backing_path, b"\n").expect("空 backing_file 可写");
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert!(
+                matches!(probe_unopenable(kind), Occupancy::Idle),
+                "节点打不开且 sysfs backing_file 为空时按已证未绑定跳过：{kind:?}"
+            );
+        }
+
         let other = root.join("other.img");
         std::fs::write(&other, vec![0u8; 4096]).expect("另一文件可写");
-        assert!(
-            backing_path_is_replaceable(&other).expect("可判定"),
-            "当前用户可替换的目录项不能证明无关"
-        );
+        for non_empty in [
+            format!("{}\n", image.display()),
+            format!("{}\n", other.display()),
+            root.join("deleted.img").to_string_lossy().into_owned(),
+        ] {
+            std::fs::write(&backing_path, non_empty.as_bytes()).expect("非空 backing_file 可写");
+            assert!(
+                matches!(
+                    probe_unopenable(io::ErrorKind::PermissionDenied),
+                    Occupancy::Unknown { .. }
+                ),
+                "非空 backing_file 一律不作身份、不得放行也不得按路径判 Used：{non_empty}"
+            );
+        }
 
-        let unbound = image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
-            Ok(LoopBacking::Unbound)
-        })
-        .expect("ENXIO 是明确的未绑定");
-        assert!(matches!(unbound, Occupancy::Idle));
+        // ENXIO 已由内核证明未绑定：即使 backing_file 缺失或非空也不查 sysfs。
+        std::fs::remove_file(&backing_path).expect("删除 backing_file");
+        assert!(matches!(
+            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Ok(LoopBacking::Unbound)
+            })
+            .expect("ENXIO 可判定"),
+            Occupancy::Idle
+        ));
+        std::fs::write(&backing_path, other.to_string_lossy().as_bytes())
+            .expect("非空 backing_file 可写");
+        assert!(matches!(
+            image_occupancy_with(&sysfs, &swaps, &image, identity, false, |_| {
+                Ok(LoopBacking::Unbound)
+            })
+            .expect("ENXIO 可判定"),
+            Occupancy::Idle
+        ));
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 

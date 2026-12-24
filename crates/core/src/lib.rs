@@ -13,4 +13,5 @@ pub mod policy;
 pub mod record;
 pub mod region;
 pub mod table;
+pub mod text;
 pub mod write;

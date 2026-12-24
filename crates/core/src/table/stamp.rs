@@ -5,6 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::record::Preimage;
 use crate::region::Region;
 
 /// 一次观察确定的表区取样范围及其摘要。
@@ -35,6 +36,47 @@ impl TableSnapshot {
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
+}
+
+/// 用记录里的写前原像字节替换摘要窗口中被原像覆盖的部分，其余字节保持当前盘面。
+///
+/// 观察层在写前计算计划摘要与执行端在写前闸复核共用这一份区间映射：只有与原像
+/// 重叠的窗口切片被 `preimage.data` 替换，窗口其余字节保留原样。
+pub fn reconstruct_stamp_parts(
+    regions: &[Region],
+    current: &[Vec<u8>],
+    preimages: &[Preimage],
+) -> Vec<Vec<u8>> {
+    let mut restored = current.to_vec();
+    for (window, bytes) in regions.iter().zip(restored.iter_mut()) {
+        for preimage in preimages {
+            let Ok(region) = Region::sized(preimage.offset, preimage.len) else {
+                continue;
+            };
+            if window.end() <= region.start() || region.end() <= window.start() {
+                continue;
+            }
+            let start = window.start().max(region.start());
+            let end = window.end().min(region.end());
+            let Ok(from) = usize::try_from(start - window.start()) else {
+                continue;
+            };
+            let Ok(to) = usize::try_from(end - window.start()) else {
+                continue;
+            };
+            let Some(source) = usize::try_from(start - region.start()).ok() else {
+                continue;
+            };
+            let Some(source_end) = source.checked_add(to - from) else {
+                continue;
+            };
+            if to > bytes.len() || source_end > preimage.data.len() {
+                continue;
+            }
+            bytes[from..to].copy_from_slice(&preimage.data[source..source_end]);
+        }
+    }
+    restored
 }
 
 /// 计算多段字节的 SHA-256 摘要；段边界参与编码（不同切分得到不同结果）。

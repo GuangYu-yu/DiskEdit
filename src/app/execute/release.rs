@@ -599,6 +599,13 @@ mod tests {
             crate::platform::MountControl::bind_loop(&self.inner, path, offset, len)
         }
 
+        fn release_loop(
+            &self,
+            binding: crate::platform::LoopBinding,
+        ) -> crate::platform::PlatformResult<()> {
+            crate::platform::MountControl::release_loop(&self.inner, binding)
+        }
+
         fn verify_loop_binding(
             &self,
             binding: &crate::platform::LoopBinding,

@@ -299,6 +299,10 @@ impl diskedit::platform::MountControl for ReadOnlyHost {
         diskedit::platform::Launched::Unstarted(unwired())
     }
 
+    fn release_loop(&self, _binding: diskedit::platform::LoopBinding) -> PlatformResult<()> {
+        Err(unwired())
+    }
+
     fn verify_loop_binding(
         &self,
         _binding: &LoopBinding,

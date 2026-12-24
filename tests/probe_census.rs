@@ -133,6 +133,12 @@ const SITES: &[Site] = &[
         form: Form::NegatedErr,
         anchor: "!platform.tool_available(probe_program)",
     },
+    Site {
+        path: "src/app/execute/filesystem/mod.rs",
+        probe: Probe::ToolAvailable,
+        form: Form::NegatedErr,
+        anchor: "!platform.tool_available(read_program)",
+    },
     // filesystem_ready —— 只作 capability_refusal 入参
     Site {
         path: "src/app/execute/filesystem/mod.rs",

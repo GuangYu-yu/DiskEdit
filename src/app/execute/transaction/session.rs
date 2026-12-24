@@ -389,28 +389,12 @@ impl<'a> RecordSession<'a> {
                 .flat_map(|frame| frame.regions.iter().cloned())
                 .collect();
             let resumed_preimages = pending_has_preimage.then_some(preimages);
-            let mut pending_irreversible: Vec<IrreversibleIntent> = Vec::new();
-            for frame in decoded.frames.iter().filter(|frame| frame.irreversible) {
-                if frame.kind == FrameKind::Intent && !frame.intent.is_empty() {
-                    pending_irreversible.push(IrreversibleIntent {
-                        intent: frame.intent.clone(),
-                        completed: frame.completed,
-                    });
-                } else if frame.completed {
-                    let Some(entry) = pending_irreversible
-                        .iter_mut()
-                        .rev()
-                        .find(|entry| !entry.completed)
-                    else {
-                        return Err(ExecError::Record(
-                            "the existing record has an irreversible completion frame without a \
-                             preceding step intent; inspect it manually"
-                                .to_owned(),
-                        ));
-                    };
-                    entry.completed = true;
-                }
-            }
+            let pending_irreversible: Vec<IrreversibleIntent> =
+                diskedit_core::record::pair_irreversible_intents(&decoded.frames)
+                    .map_err(|why| ExecError::Record(why.to_owned()))?
+                    .into_iter()
+                    .map(|(intent, completed)| IrreversibleIntent { intent, completed })
+                    .collect();
             if let Some(plan_binding) = binding.confirmed() {
                 if !pending_digest_allowed(
                     Some(&plan_binding.accepted),

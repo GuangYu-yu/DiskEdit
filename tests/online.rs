@@ -481,6 +481,10 @@ impl diskedit::platform::MountControl for Fake {
         ))
     }
 
+    fn release_loop(&self, _binding: diskedit::platform::LoopBinding) -> PlatformResult<()> {
+        Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
     fn verify_loop_binding(
         &self,
         _binding: &LoopBinding,
@@ -824,7 +828,11 @@ fn an_online_filesystem_step_without_declared_regions_is_refused() {
         Vec::new(),
     );
     assert!(matches!(
-        Plan::external(vec![step.clone()], IDENTITY.try_strong().expect("强身份")),
+        Plan::write(
+            vec![step.clone()],
+            IDENTITY.try_strong().expect("强身份"),
+            support::write_context::for_stamp([0; 32]),
+        ),
         Err(Refusal::PlanWriteStepWithoutRegion)
     ));
     assert!(matches!(
@@ -1208,6 +1216,7 @@ fn online_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
         }),
         whole_content: None,
         stamp: [0u8; 32],
+        pre_write_stamp: TableSnapshot::from_digest([0; 32], Vec::new()),
         is_partition_node: false,
         selector: Some(PartitionSelector::Number(1)),
         selected: Some(partition),
@@ -1656,24 +1665,34 @@ fn a_record_without_stage_binding_is_refused() {
 }
 
 #[test]
-fn no_fs_with_a_pending_missing_content_record_is_a_conflict() {
+fn no_fs_with_a_pending_missing_content_record_refuses_with_recovery_guidance() {
     let original_digest = [0xD; 32];
     let mut snapshot = satisfied_ext_snapshot(1024 * 512);
     snapshot.prior = pending_content_record(IDENTITY, original_digest, b"filesystem");
     let mut request = resize_command(None, Some(4095));
     request.no_fs = true;
     let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request_for(request));
+    let Decision::Refuse(refusal) = decision else {
+        panic!("pending + 内容 Missing + --no-fs 不得报 Unchanged：{decision:?}");
+    };
     assert!(
-        matches!(
-            decision,
-            diskedit::app::decide::Decision::Refuse(Refusal::RecordConflict { .. })
-        ),
-        "pending + 内容 Missing + --no-fs 不得报 Unchanged：{decision:?}"
+        matches!(refusal, Refusal::RecoveryRefused { .. }),
+        "无完成帧的 pending --no-fs 应给 RecoveryRefused 而不是谎称异计划：{refusal:?}"
+    );
+    assert_eq!(
+        exit::exit_of_refusal(&refusal),
+        exit::REFUSED,
+        "{refusal:?}"
+    );
+    let text = refusal.describe();
+    assert!(
+        text.contains("records show") && !text.contains("different plan"),
+        "拒绝须指引 records show 且不出现 different plan：{text}"
     );
 }
 
 #[test]
-fn no_fs_with_a_different_target_pending_record_is_a_conflict() {
+fn no_fs_with_a_different_target_pending_record_refuses_with_recovery_guidance() {
     let other = Fingerprint::strong([0x99; 32]);
     let original_digest = [0xD; 32];
     let mut snapshot = satisfied_ext_snapshot(1024 * 512);
@@ -1681,12 +1700,22 @@ fn no_fs_with_a_different_target_pending_record_is_a_conflict() {
     let mut request = resize_command(None, Some(4095));
     request.no_fs = true;
     let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request_for(request));
+    let Decision::Refuse(refusal) = decision else {
+        panic!("异目标 pending + --no-fs 不得被 no-op 掩盖：{decision:?}");
+    };
     assert!(
-        matches!(
-            decision,
-            diskedit::app::decide::Decision::Refuse(Refusal::RecordConflict { .. })
-        ),
-        "异目标 pending + --no-fs 不得被 no-op 掩盖：{decision:?}"
+        matches!(refusal, Refusal::RecoveryRefused { .. }),
+        "异目标 pending --no-fs 应给准确恢复拒绝：{refusal:?}"
+    );
+    assert_eq!(
+        exit::exit_of_refusal(&refusal),
+        exit::REFUSED,
+        "{refusal:?}"
+    );
+    let text = refusal.describe();
+    assert!(
+        text.contains("different target identity") && text.contains("records show"),
+        "拒绝须点明记录属于另一目标并指引 records show：{text}"
     );
 }
 
@@ -3490,6 +3519,10 @@ impl diskedit::platform::MountControl for LivePlatform {
         ))
     }
 
+    fn release_loop(&self, _binding: diskedit::platform::LoopBinding) -> PlatformResult<()> {
+        Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
     fn verify_loop_binding(
         &self,
         _binding: &LoopBinding,
@@ -3806,15 +3839,15 @@ fn online_block_btrfs_shrink_rejects_an_unauthorized_partition_before_tool_start
 
         assert_eq!(
             outcome.state(),
-            ExecutionState::NeedsRecovery,
-            "{name}: 已落不可逆意图后的绑定失败须按待恢复归档：{outcome:?}"
+            ExecutionState::Unwritten,
+            "{name}: 在线工具未启动且 pre-spawn 复核拒绝时 Fresh 意图撤回，退回未写：{outcome:?}"
         );
         assert_eq!(
             outcome.failure(),
-            Some(FailureKind::NeedsRecovery),
-            "{name}"
+            Some(FailureKind::FailedBeforeWrite),
+            "{name}: 设备绑定几何错误的 Platform 类失败撤回后按环境失败归类：{outcome:?}"
         );
-        assert_eq!(exit::exit_of(&outcome), exit::PARTIAL, "{name}");
+        assert_eq!(exit::exit_of(&outcome), exit::ENVIRONMENT, "{name}");
         assert!(
             outcome.reason().is_some_and(|reason| {
                 reason.contains("does not match") && reason.contains("1048576+524288")
@@ -3824,8 +3857,13 @@ fn online_block_btrfs_shrink_rejects_an_unauthorized_partition_before_tool_start
         assert!(platform.calls().is_empty(), "{name}: 工具不得启动");
         assert!(platform.live_calls().is_empty(), "{name}: 不得写表或 BLKPG");
         assert!(
-            platform.files.lock().unwrap().contains_key(&record_path()),
-            "{name}: 已落盘的不可逆意图必须保留"
+            !platform.files.lock().unwrap().contains_key(&record_path()),
+            "{name}: Fresh 未启动意图撤回后盘上记录文件必须删除"
+        );
+        assert_eq!(
+            *platform.image.lock().unwrap(),
+            bytes,
+            "{name}: 撤回后目标字节必须逐字节未变"
         );
     }
 }
@@ -6206,5 +6244,712 @@ fn an_unpaired_irreversible_pv_intent_is_refused_without_tools_or_fake_commit() 
             Some(&unpaired),
             "损坏记录逐字节保留"
         );
+    }
+}
+
+fn completion_record_bytes(plan_digest: [u8; 32], intent: &[u8]) -> Vec<u8> {
+    use diskedit_core::record::{self, Frame, FrameKind, RecordBody, length_generation};
+
+    record::encode(
+        &RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(DISK_BYTES),
+            plan_digest,
+        },
+        &[
+            Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: true,
+                intent: intent.to_vec(),
+                regions: Vec::new(),
+            },
+            Frame {
+                seq: 1,
+                kind: FrameKind::Progress,
+                completed: true,
+                irreversible: true,
+                intent: Vec::new(),
+                regions: Vec::new(),
+            },
+        ],
+    )
+    .expect("带完成帧的交接记录可编码")
+}
+
+fn attach_completion_prior(
+    snapshot: &mut ResizeSnapshot,
+    original_digest: [u8; 32],
+    intent: &[u8],
+) {
+    let bytes = completion_record_bytes(original_digest, intent);
+    snapshot.prior = pending_content_record(IDENTITY, original_digest, intent);
+    snapshot.record.file = Some(record_path());
+    snapshot.record.bytes = Some(bytes);
+}
+
+#[test]
+fn resize_complete_with_completion_frame_plans_single_remaining_step() {
+    let target_bytes = 2048 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let intent = bound_fs_intent_for_original(&step, original_digest);
+    let mut snapshot = satisfied_ext_snapshot(target_bytes);
+    attach_completion_prior(&mut snapshot, original_digest, &intent);
+
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(4095)),
+    );
+
+    let Decision::Execute { plan, .. } = decision else {
+        panic!("记录已带剩余内容完成帧时应进入执行器只读核对与提交，而不是拒绝：{decision:?}");
+    };
+    assert_eq!(plan.steps().len(), 1, "{:?}", plan.steps());
+    assert!(
+        matches!(plan.steps()[0].kind, StepKind::GrowFilesystem { .. }),
+        "{:?}",
+        plan.steps()[0].kind
+    );
+}
+
+#[test]
+fn resize_unverifiable_with_completion_frame_plans_completion_step() {
+    let target_bytes = 2048 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let intent = bound_fs_intent_for_original(&step, original_digest);
+    let mut snapshot = offline_ext_snapshot(2048, 2048);
+    snapshot.content_size = Some(Ok(ContentSize::Unverifiable));
+    attach_completion_prior(&mut snapshot, original_digest, &intent);
+
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(4095)),
+    );
+
+    let Decision::Execute { plan, .. } = decision else {
+        panic!(
+            "带完成帧时只读探针不可验证应交执行器完成帧核对收敛，而不是在判定层误拒：{decision:?}"
+        );
+    };
+    assert_eq!(plan.steps().len(), 1, "{:?}", plan.steps());
+}
+
+#[test]
+fn resize_completion_frame_record_commits_without_rerunning_write_tool() {
+    let target_bytes = 2048 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let intent = bound_fs_intent_for_original(&step, original_digest);
+
+    let mut image = vec![0u8; DISK_BYTES as usize];
+    image[..512].copy_from_slice(&mbr_lba0(2048, 2048));
+    let platform = LivePlatform::new_block(
+        image,
+        vec![Call::Exits(Some(0), geometry(target_bytes / 1024, 1024))],
+    );
+    platform.permit_partition(1, 2048 * 512, target_bytes);
+
+    let mut snapshot = offline_ext_snapshot(2048, 2048);
+    snapshot.content_size = Some(Ok(ContentSize::Filesystem {
+        bytes: target_bytes,
+        unit: 4096,
+    }));
+    snapshot.target.kind = TargetKind::BlockDevice;
+    snapshot.target.path = PathBuf::from("/dev/sda");
+    snapshot.partition_usage = Some(PartitionUsageFacts::Device {
+        number: 1,
+        mount: Probe::Known(PartitionMount::NotMounted),
+        swap_active: Probe::Known(false),
+        occupancy: Probe::Known(Occupancy::Idle),
+    });
+    snapshot.kernel_partition = Some(Ok(Some((2048 * 512, target_bytes))));
+    attach_completion_prior(&mut snapshot, original_digest, &intent);
+    let record_bytes = snapshot.record.bytes.clone().expect("记录字节已附上");
+    platform
+        .files
+        .lock()
+        .unwrap()
+        .insert(record_path(), record_bytes);
+
+    let decision = diskedit::app::decide::command::resize::decide(
+        &snapshot,
+        &resize_request(None, Some(4095)),
+    );
+    let Decision::Execute { plan, .. } = decision else {
+        panic!("带完成帧的重跑必须进入执行：{decision:?}");
+    };
+    let confirmed = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("续跑计划可确认");
+    let outcome = diskedit::app::execute::run(&platform, Path::new("/dev/sda"), &confirmed);
+
+    assert_eq!(outcome.state(), ExecutionState::Committed, "{outcome:?}");
+    assert_eq!(exit::exit_of(&outcome), exit::SUCCESS, "{outcome:?}");
+    assert!(
+        !platform.files.lock().unwrap().contains_key(&record_path()),
+        "完成帧核对提交后记录文件必须清理"
+    );
+    assert!(
+        !platform
+            .calls()
+            .contains(&Program::from_kind(ProgramKind::Resize2fs)),
+        "完成帧已在记录里时绝不得重跑 resize2fs 写工具：{:?}",
+        platform.calls()
+    );
+    assert!(
+        platform.target_writes().is_empty(),
+        "完成帧只读核对不得改写目标内容字节：{:?}",
+        platform.target_writes()
+    );
+}
+
+#[test]
+fn resize_table_preimage_pending_points_to_replay_instead_of_conflict() {
+    let target_bytes = 2048 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let intent = bound_fs_intent_for_original(&step, original_digest);
+
+    for no_fs in [false, true] {
+        let mut snapshot = offline_ext_snapshot(2048, 2048);
+        snapshot.content_size = Some(Ok(ContentSize::Filesystem {
+            bytes: target_bytes,
+            unit: 4096,
+        }));
+        snapshot.prior = PriorState::Present(PriorRecord {
+            target: IDENTITY,
+            plan_digest: original_digest,
+            pending: true,
+            intent: Some(intent.clone()),
+            table_preimage: true,
+            create_intent: false,
+            relocation_chunk: None,
+        });
+        snapshot.record.file = Some(record_path());
+        snapshot.record.bytes = Some(completion_record_bytes(original_digest, &intent));
+        let mut resize = resize_command(None, Some(4095));
+        resize.no_fs = no_fs;
+
+        let decision =
+            diskedit::app::decide::command::resize::decide(&snapshot, &request_for(resize));
+
+        let Decision::Refuse(refusal) = decision else {
+            panic!("未结表原像不得进入内容执行或 no-op（no_fs={no_fs}）：{decision:?}");
+        };
+        assert_eq!(
+            exit::exit_of_refusal(&refusal),
+            exit::REFUSED,
+            "指引 replay 的拒绝退出码契约为 3（实际 refusal={refusal:?}）"
+        );
+        let text = refusal.describe();
+        assert!(
+            text.contains("diskedit replay") && !text.contains("different plan"),
+            "no_fs={no_fs}: 未结表原像必须指引 `diskedit replay` 而不是谎称异计划：{text}"
+        );
+    }
+}
+
+#[test]
+fn resize_pending_without_completion_frame_gives_recovery_guidance_not_conflict() {
+    let target_bytes = 2048 * 512;
+    let original_digest = [0xD; 32];
+
+    for (no_fs, content) in [
+        (
+            false,
+            ContentSize::Filesystem {
+                bytes: target_bytes,
+                unit: 4096,
+            },
+        ),
+        (true, ContentSize::Unverifiable),
+    ] {
+        let mut snapshot = offline_ext_snapshot(2048, 2048);
+        snapshot.content_size = Some(Ok(content));
+        let intent = b"unrelated-unbound-intent".to_vec();
+        snapshot.prior = pending_content_record(IDENTITY, original_digest, &intent);
+        snapshot.record.file = Some(record_path());
+        snapshot.record.bytes = Some(completion_record_bytes_without_frame(
+            &intent,
+            original_digest,
+        ));
+        let mut resize = resize_command(None, Some(4095));
+        resize.no_fs = no_fs;
+
+        let decision =
+            diskedit::app::decide::command::resize::decide(&snapshot, &request_for(resize));
+
+        let Decision::Refuse(refusal) = decision else {
+            panic!(
+                "无完成帧的 pending 记录不得进入执行或 Unchanged（no_fs={no_fs}）：{decision:?}"
+            );
+        };
+        assert_eq!(
+            exit::exit_of_refusal(&refusal),
+            exit::REFUSED,
+            "{refusal:?}"
+        );
+        assert!(
+            matches!(refusal, Refusal::RecoveryRefused { .. }),
+            "无完成帧的 pending {no_fs} 不得谎称 RecordConflict 异计划，应给 RecoveryRefused：{refusal:?}"
+        );
+        let text = refusal.describe();
+        assert!(
+            !text.contains("different plan") && text.contains("records show"),
+            "拒绝文案须指引 `diskedit records show` 且不出现 different plan：{text}"
+        );
+    }
+}
+
+fn completion_record_bytes_without_frame(intent: &[u8], plan_digest: [u8; 32]) -> Vec<u8> {
+    use diskedit_core::record::{self, Frame, FrameKind, RecordBody, length_generation};
+
+    record::encode(
+        &RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(DISK_BYTES),
+            plan_digest,
+        },
+        &[Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: true,
+            intent: intent.to_vec(),
+            regions: Vec::new(),
+        }],
+    )
+    .expect("pending 意图记录可编码")
+}
+
+#[test]
+fn resize_unbound_flags_on_remaining_stage_refuse_flag() {
+    let target_bytes = 2048 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let intent = bound_fs_intent_for_original(&step, original_digest);
+
+    for (allow_move, chunk, flag) in [
+        (true, None, "--allow-move"),
+        (false, Some(64 * 512), "--chunk"),
+    ] {
+        let mut snapshot = gpt_remaining_snapshot(2048, 2048);
+        snapshot.content_size = Some(Ok(ContentSize::Filesystem {
+            bytes: 1024 * 512,
+            unit: 4096,
+        }));
+        snapshot.prior = pending_content_record(IDENTITY, original_digest, &intent);
+        snapshot.record.file = Some(record_path());
+        snapshot.record.bytes = Some(completion_record_bytes_without_frame(
+            &intent,
+            original_digest,
+        ));
+        let mut resize = resize_command(None, Some(4095));
+        resize.allow_move = allow_move;
+        resize.chunk = chunk;
+
+        let decision =
+            diskedit::app::decide::command::resize::decide(&snapshot, &request_for(resize));
+
+        let Decision::Refuse(refusal) = decision else {
+            panic!("非绑定原 argv 续跑不得静默丢弃 {flag}：{decision:?}");
+        };
+        assert_eq!(
+            exit::exit_of_refusal(&refusal),
+            exit::REFUSED,
+            "{refusal:?}"
+        );
+        let text = refusal.describe();
+        assert!(
+            text.contains(flag),
+            "拒绝文案必须点名未消费旗标 {flag}：{text}"
+        );
+    }
+}
+
+fn resize_raw_request_digest_for_test(
+    resize: &ResizeRequest,
+    partition: u32,
+    sector_size: u64,
+) -> [u8; 32] {
+    use diskedit_core::record::seal;
+
+    seal::digest(b"diskedit/resize-request/v1", |encoder| {
+        encoder.u32(partition);
+        encoder.u64(sector_size);
+        match &resize.partition {
+            None => encoder.u8(0),
+            Some(PartitionSelector::Number(number)) => {
+                encoder.u8(1);
+                encoder.u32(*number);
+            }
+            Some(PartitionSelector::Last) => encoder.u8(2),
+        }
+        match &resize.size {
+            None => encoder.u8(0),
+            Some(SizeSpec::Grow) => encoder.u8(1),
+            Some(SizeSpec::Absolute(bytes)) => {
+                encoder.u8(2);
+                encoder.u64(*bytes);
+            }
+            Some(SizeSpec::Delta { grow, bytes }) => {
+                encoder.u8(3);
+                encoder.u8(u8::from(*grow));
+                encoder.u64(*bytes);
+            }
+            Some(SizeSpec::Percent { grow, num, denom }) => {
+                encoder.u8(4);
+                encoder.u8(u8::from(*grow));
+                encoder.u64(*num);
+                encoder.u64(*denom);
+            }
+        }
+        match resize.end {
+            Some(end) => {
+                encoder.u8(1);
+                encoder.u64(end);
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.grow_to_end));
+        match resize.align {
+            Some(align) => {
+                encoder.u8(1);
+                encoder.u64(align);
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.allow_move));
+        match resize.chunk {
+            Some(chunk) => {
+                encoder.u8(1);
+                encoder.u64(chunk);
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.grow_lv));
+        match &resize.lv {
+            Some(lv) => {
+                encoder.u8(1);
+                encoder.field(lv.as_bytes());
+            }
+            None => encoder.u8(0),
+        }
+        encoder.u8(u8::from(resize.no_fs));
+        encoder.u8(u8::from(resize.fs_only));
+    })
+}
+
+#[test]
+fn bound_allow_move_argv_still_resumes_remaining_stage() {
+    use diskedit_core::record::{self, Frame, FrameKind, RecordBody, length_generation};
+
+    let target_bytes = 2048 * 512;
+    let old_bytes = 1024 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let stage_intent = bound_fs_intent_for_original(&step, original_digest);
+
+    let mut resize = resize_command(
+        Some(SizeSpec::Delta {
+            grow: true,
+            bytes: old_bytes,
+        }),
+        None,
+    );
+    resize.allow_move = true;
+    let request = resize_raw_request_digest_for_test(&resize, 1, 512);
+
+    let mut binding = b"resize-stage-binding-v1:".to_vec();
+    binding.extend_from_slice(&request);
+    binding.extend_from_slice(&original_digest);
+    binding.extend_from_slice(&1u32.to_be_bytes());
+    binding.extend_from_slice(&512u64.to_be_bytes());
+    binding.extend_from_slice(&2048u64.to_be_bytes());
+    binding.extend_from_slice(&3071u64.to_be_bytes());
+    binding.extend_from_slice(&old_bytes.to_be_bytes());
+    binding.extend_from_slice(&4095u64.to_be_bytes());
+    binding.extend_from_slice(&target_bytes.to_be_bytes());
+    binding.push(1u8);
+
+    let record_bytes = record::encode(
+        &RecordBody {
+            target: IDENTITY,
+            length_generation: length_generation(DISK_BYTES),
+            plan_digest: original_digest,
+        },
+        &[
+            Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: binding,
+                regions: Vec::new(),
+            },
+            Frame {
+                seq: 1,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: true,
+                intent: stage_intent.clone(),
+                regions: Vec::new(),
+            },
+        ],
+    )
+    .expect("带阶段绑定的记录可编码");
+
+    let mut snapshot = gpt_remaining_snapshot(2048, 2048);
+    snapshot.content_size = Some(Ok(ContentSize::Filesystem {
+        bytes: 1024 * 512,
+        unit: 4096,
+    }));
+    snapshot.prior = pending_content_record(IDENTITY, original_digest, &stage_intent);
+    snapshot.record.file = Some(record_path());
+    snapshot.record.bytes = Some(record_bytes);
+
+    let decision = diskedit::app::decide::command::resize::decide(&snapshot, &request_for(resize));
+
+    assert!(
+        matches!(decision, Decision::Execute { .. }),
+        "命中原 --allow-move 绑定 argv 的合法同参续跑不得被当成未消费旗标拒绝：{decision:?}"
+    );
+}
+
+#[test]
+fn resize_nonbound_flags_refuse_even_with_mismatched_binding_record() {
+    use diskedit_core::record::{self, Frame, FrameKind, RecordBody, length_generation};
+
+    let target_bytes = 2048 * 512;
+    let old_bytes = 1024 * 512;
+    let original_digest = [0xD; 32];
+    let step = fs_remaining_step(1, 2048 * 512, target_bytes);
+    let stage_intent = bound_fs_intent_for_original(&step, original_digest);
+
+    for mismatch_operation in [false, true] {
+        let mut original_resize = resize_command(
+            Some(SizeSpec::Delta {
+                grow: true,
+                bytes: old_bytes,
+            }),
+            None,
+        );
+        original_resize.allow_move = true;
+
+        let mut current_resize = resize_command(None, Some(4095));
+        current_resize.allow_move = true;
+        if mismatch_operation {
+            // current request equals binding.request, but binding.operation differs from plan_digest
+        }
+
+        let recorded_request = if mismatch_operation {
+            resize_raw_request_digest_for_test(&current_resize, 1, 512)
+        } else {
+            resize_raw_request_digest_for_test(&original_resize, 1, 512)
+        };
+        let recorded_operation = if mismatch_operation {
+            [0xEE; 32]
+        } else {
+            original_digest
+        };
+
+        let mut binding = b"resize-stage-binding-v1:".to_vec();
+        binding.extend_from_slice(&recorded_request);
+        binding.extend_from_slice(&recorded_operation);
+        binding.extend_from_slice(&1u32.to_be_bytes());
+        binding.extend_from_slice(&512u64.to_be_bytes());
+        binding.extend_from_slice(&2048u64.to_be_bytes());
+        binding.extend_from_slice(&3071u64.to_be_bytes());
+        binding.extend_from_slice(&old_bytes.to_be_bytes());
+        binding.extend_from_slice(&4095u64.to_be_bytes());
+        binding.extend_from_slice(&target_bytes.to_be_bytes());
+        binding.push(1u8);
+
+        let record_bytes = record::encode(
+            &RecordBody {
+                target: IDENTITY,
+                length_generation: length_generation(DISK_BYTES),
+                plan_digest: original_digest,
+            },
+            &[
+                Frame {
+                    seq: 0,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: false,
+                    intent: binding,
+                    regions: Vec::new(),
+                },
+                Frame {
+                    seq: 1,
+                    kind: FrameKind::Intent,
+                    completed: false,
+                    irreversible: true,
+                    intent: stage_intent.clone(),
+                    regions: Vec::new(),
+                },
+            ],
+        )
+        .expect("含阶段绑定帧的记录可编码");
+
+        let mut snapshot = gpt_remaining_snapshot(2048, 2048);
+        snapshot.content_size = Some(Ok(ContentSize::Filesystem {
+            bytes: old_bytes,
+            unit: 4096,
+        }));
+        snapshot.prior = pending_content_record(IDENTITY, original_digest, &stage_intent);
+        snapshot.record.file = Some(record_path());
+        snapshot.record.bytes = Some(record_bytes);
+
+        let decision =
+            diskedit::app::decide::command::resize::decide(&snapshot, &request_for(current_resize));
+
+        let Decision::Refuse(refusal) = decision else {
+            panic!(
+                "含绑定帧但绑定关系不匹配（operation_mismatch={mismatch_operation}）时不得静默丢弃 --allow-move：{decision:?}"
+            );
+        };
+        assert_eq!(exit::exit_of_refusal(&refusal), exit::REFUSED);
+        if !mismatch_operation {
+            assert!(refusal.describe().contains("--allow-move"), "{refusal:?}");
+        }
+    }
+}
+
+fn gpt_remaining_snapshot(start: u64, sectors: u64) -> ResizeSnapshot {
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::gpt_content;
+    use diskedit_core::table::edit::{GptTable, new_entry};
+    use diskedit_core::table::gpt::entries::PartitionEntry;
+    use diskedit_core::table::gpt::header::GptHeader;
+
+    struct Handle(Vec<u8>);
+    impl TargetHandle for Handle {
+        fn path(&self) -> &Path {
+            Path::new("memory")
+        }
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn kind(&self) -> TargetKind {
+            TargetKind::File
+        }
+        fn raw_fd(&self) -> Option<i32> {
+            None
+        }
+        fn sector_size(&self) -> Option<u64> {
+            Some(512)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+            let start = offset as usize;
+            if start >= self.0.len() {
+                return Ok(0);
+            }
+            let len = buf.len().min(self.0.len() - start);
+            buf[..len].copy_from_slice(&self.0[start..start + len]);
+            Ok(len)
+        }
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> PlatformResult<usize> {
+            Err(PlatformError::not_supported("read-only"))
+        }
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    let content = gpt_content(DISK_BYTES, 512, Guid([7; 16])).expect("GPT 内容可生成");
+    let mut bytes = vec![0u8; DISK_BYTES as usize];
+    for segment in &content.segments {
+        let a = segment.region.start() as usize;
+        let b = segment.region.end() as usize;
+        bytes[a..b].copy_from_slice(&segment.bytes);
+    }
+    let header = GptHeader::parse(&bytes[512..1024]).expect("主头可解析");
+    let mut all = vec![PartitionEntry::EMPTY; header.number_of_partition_entries as usize];
+    all[0] = new_entry(
+        start,
+        start + sectors - 1,
+        Guid([0x83; 16]),
+        Guid([1; 16]),
+        "",
+    );
+    let table = GptTable {
+        header,
+        entries: all.clone(),
+        sector_size: 512,
+        total_bytes: DISK_BYTES,
+    };
+    for segment in table.segments(&all).expect("GPT 段可生成") {
+        let a = segment.region.start() as usize;
+        let b = segment.region.end() as usize;
+        bytes[a..b].copy_from_slice(&segment.bytes);
+    }
+    let handle = Handle(bytes);
+    let geometry = diskedit::app::observe::GeometryContext::fixed(
+        512,
+        diskedit::app::observe::SectorSource::ExplicitRequest,
+    )
+    .expect("几何合法");
+    let observed =
+        diskedit::app::observe::table::observe(&handle, &geometry).expect("GPT 观察成功");
+    let gpt = observed.gpt.expect("GPT 单次事实");
+    let mut selected = observed
+        .view
+        .partitions()
+        .iter()
+        .find(|p| p.number == 1)
+        .cloned()
+        .expect("分区 1 存在");
+    selected.content = ContentKind::Filesystem(FsKind::Ext);
+    ResizeSnapshot {
+        target: TargetFacts {
+            display: "memory".to_owned(),
+            path: PathBuf::from("memory"),
+            bytes: DISK_BYTES,
+            kind: TargetKind::File,
+            geometry: observed.geometry,
+            identity: Some(IDENTITY),
+            is_partition_node: Some(false),
+        },
+        occupancy: Occupancy::Idle,
+        record: absent_record(),
+        prior: PriorState::Absent,
+        view: observed.view,
+        facts: Some(TableFacts::Gpt {
+            header: gpt.header,
+            entries: gpt.entries,
+            sector_size: 512,
+            total_bytes: DISK_BYTES,
+            readiness: gpt.readiness,
+        }),
+        whole_content: None,
+        stamp: gpt.stamp,
+        pre_write_stamp: TableSnapshot::from_digest(gpt.stamp, Vec::new()),
+        is_partition_node: false,
+        selector: Some(PartitionSelector::Number(1)),
+        selected: Some(selected),
+        tools: vec![
+            (Program::from_kind(ProgramKind::E2fsck), true),
+            (Program::from_kind(ProgramKind::Resize2fs), true),
+            (Program::from_kind(ProgramKind::Dumpe2fs), true),
+        ],
+        lvm: None,
+        online: None,
+        kernel_partition: None,
+        content_size: None,
+        partition_usage: None,
+        table_partitions: Probe::Known(Vec::new()),
+        relocation_usage: Vec::new(),
+        min_bytes: None,
+        carrier: diskedit::app::observe::CarrierStatus::Absent,
     }
 }

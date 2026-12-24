@@ -65,9 +65,6 @@ fn table_admission(snapshot: &ResizeSnapshot) -> Option<Refusal> {
             target: snapshot.target.display.clone(),
         });
     }
-    if matches!(snapshot.view, TableView::None) {
-        return None;
-    }
     crate::app::decide::admission::table::admit_table_write(
         &snapshot.view,
         &snapshot.table_partitions,
@@ -154,31 +151,13 @@ pub(super) fn admit_plan(snapshot: &ResizeSnapshot, plan: Plan) -> Result<Plan, 
     Ok(plan)
 }
 
-fn write_snapshot(
-    snapshot: &ResizeSnapshot,
-    digest: [u8; 32],
-) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
-    let regions = crate::app::observe::new::stamp_regions(
-        snapshot.target.bytes,
-        snapshot.target.sector_size(),
-        &snapshot.view,
-    )
-    .map_err(|error| Refusal::GeometryUnknown {
-        why: error.to_string(),
-    })?;
-    Ok(diskedit_core::table::TableSnapshot::from_digest(
-        digest, regions,
-    ))
-}
-
 /// 把完整现场快照绑定到 resize 写计划；必须在计划构造时调用。
 pub(super) fn write_plan(
     snapshot: &ResizeSnapshot,
     steps: Vec<Step>,
     identity: crate::app::decide::WriteIdentity,
-    stamp: [u8; 32],
 ) -> Result<Plan, Refusal> {
-    write_plan_with_geometry(snapshot, steps, identity, stamp, false)
+    write_plan_with_geometry(snapshot, steps, identity, false)
 }
 
 /// `table_satisfied` 只用于内容步骤续跑：当前表本身就是请求目标，
@@ -187,16 +166,14 @@ fn write_content_resume_plan(
     snapshot: &ResizeSnapshot,
     steps: Vec<Step>,
     identity: crate::app::decide::WriteIdentity,
-    stamp: [u8; 32],
 ) -> Result<Plan, Refusal> {
-    write_plan_with_geometry(snapshot, steps, identity, stamp, true)
+    write_plan_with_geometry(snapshot, steps, identity, true)
 }
 
 fn write_plan_with_geometry(
     snapshot: &ResizeSnapshot,
     steps: Vec<Step>,
     identity: crate::app::decide::WriteIdentity,
-    stamp: [u8; 32],
     table_satisfied: bool,
 ) -> Result<Plan, Refusal> {
     let geometry = geometry_snapshot_for_steps(snapshot, &steps)?;
@@ -209,7 +186,7 @@ fn write_plan_with_geometry(
         GeometryExpectation::Compare(planned_sector, geometry)
     };
     let context = WriteContext::new(
-        write_snapshot(snapshot, stamp)?,
+        snapshot.pre_write_table_stamp(),
         occupancy_snapshot(snapshot, &steps)?,
         geometry,
     );
@@ -221,12 +198,7 @@ fn write_plan_with_geometry(
         && matches!(snapshot.prior, crate::app::observe::PriorState::Present(_))
     {
         if resume::table_preimage_needs_replay(&snapshot.prior) {
-            return Err(Refusal::RecoveryRefused {
-                why: "the table write still has an uncommitted preimage; run `diskedit replay` \
-                      to finish and clear the table transaction, then rerun this resize to \
-                      continue the filesystem or PV stage"
-                    .to_owned(),
-            });
+            return Err(table_preimage_replay_refusal());
         }
         // `grow_remaining` 已先把终态与不可读记录交给 `prior_admission`；走到
         // 这里的 Present 是 pending。缺少附件、附件不符或目标不符的记录都不得回退到
@@ -465,6 +437,42 @@ pub(super) fn existing_record_blocks_noop(snapshot: &ResizeSnapshot) -> Option<D
         snapshot.target.identity,
         || record_path(snapshot),
     )
+}
+
+/// 表写仍持有未结原像时的统一拒绝：指引先 `diskedit replay` 结清表事务再重跑 resize。
+pub(super) fn table_preimage_replay_refusal() -> Refusal {
+    Refusal::RecoveryRefused {
+        why: "the table write still has an uncommitted preimage; run `diskedit replay` \
+              to finish and clear the table transaction, then rerun this resize to \
+              continue the filesystem or PV stage"
+            .to_owned(),
+    }
+}
+
+/// 当前请求是否命中记录里绑定的原 `resize` 请求（阶段意图绑定帧与原 argv 摘要一致）。
+pub(super) fn bound_resize_argv_matches(
+    snapshot: &ResizeSnapshot,
+    resize: &ResizeRequest,
+    partition: u32,
+    start_lba: u64,
+    sector: u64,
+) -> bool {
+    let crate::app::observe::PriorState::Present(record) = &snapshot.prior else {
+        return false;
+    };
+    if !record.pending {
+        return false;
+    }
+    let Some(binding) =
+        crate::app::recovery::recorded_resize_stage_binding(snapshot.record.bytes.as_deref())
+    else {
+        return false;
+    };
+    binding.operation == record.plan_digest
+        && binding.request == request_digest(resize, partition, sector)
+        && binding.partition == partition
+        && binding.sector_size == sector
+        && binding.start_lba == start_lba
 }
 
 /// 本次观察得到的占用现场。

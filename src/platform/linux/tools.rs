@@ -277,6 +277,9 @@ fn supervise_spawned(mut child: Child, executable: &Path, deadline: Duration) ->
         // 直接子进程已退出；同组里若还有后代，正常完成前同样清掉，避免残留。
         drop(signal_process_group(pid, libc::SIGKILL));
     }
+    // SIGKILL 不能唤醒处于不可中断内核 I/O 的子进程。阻塞回收确保本函数返回时子进程
+    // 已终止并被回收，不会在仍有在途写的情况下进入后续恢复或并发写步骤，也不留僵尸。
+    // accepted-residual: D-WAIT-DSTATE
     let status = match child.wait() {
         Ok(status) => Some(status),
         Err(error) => {

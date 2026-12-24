@@ -284,10 +284,25 @@ impl TargetHandle for LinuxHandle {
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> PlatformResult<usize> {
-        // 普通文件的长度会随外部截断而变：每次写入前取此刻长度；块设备用打开时记下的
-        // 长度。两个分支共用同一条区间判据，越界即拒，不静默稀疏扩展目标。
+        // 写入前查询此刻容量：普通文件取实时元数据长度，块设备用 lseek(SEEK_END) 查询
+        // 实时容量（整盘或分区容量可能已被外部调整）；查询失败立即上抛，不用打开时
+        // 记下的值兜底。两个分支共用同一条区间判据，越界即拒，不静默稀疏扩展目标。
         let target_len = match self.kind {
-            TargetKind::BlockDevice => Some(self.len),
+            TargetKind::BlockDevice => {
+                let end = retry_eintr(|| {
+                    // SAFETY: fd 属于已打开句柄；lseek 只返回末尾偏移、不读写目标字节，
+                    // 本模块读写均走 pread/pwrite，不依赖 fd 的当前偏移。
+                    let end = unsafe { libc::lseek(self.file.as_raw_fd(), 0, libc::SEEK_END) };
+                    if end < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        u64::try_from(end)
+                            .map_err(|_| io::Error::other("block device length does not fit u64"))
+                    }
+                })
+                .map_err(|error| PlatformError::io(&self.path, error))?;
+                Some(end)
+            }
             TargetKind::File => Some(
                 self.file
                     .metadata()
@@ -478,10 +493,10 @@ mod tests {
     }
 
     #[test]
-    fn a_block_device_write_past_the_open_length_is_refused() {
-        let directory = temporary_root("write-past-open-length");
+    fn block_device_writes_check_the_capacity_at_write_time() {
+        let directory = temporary_root("write-live-capacity");
         let path = directory.join("stub.img");
-        std::fs::write(&path, vec![0u8; 4096]).expect("临时文件可写");
+        std::fs::write(&path, vec![0x11u8; 4096]).expect("临时文件可写");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -494,15 +509,38 @@ mod tests {
             kind: TargetKind::BlockDevice,
             sector_size: Some(512),
         };
+
+        // 打开后收缩到 2048：越过实时容量的写即使首段落在打开长度内也整体拒绝、零字节落盘。
+        handle.file.set_len(2048).expect("模拟容量收缩");
         let error = handle
-            .write_at(4094, &[0xde, 0xad, 0xbe])
-            .expect_err("越过块设备打开长度的写必须被拒绝");
+            .write_at(1024, &[0xAA; 2048])
+            .expect_err("收缩后越过实时长度的写必须被拒绝");
         assert!(error.to_string().contains("extends past"), "{error}");
-        // 区间内写入成立，且能被读回。
-        handle.write_at(0, &[0x01]).expect("区间内写入成立");
-        let mut buffer = [0u8; 1];
-        assert_eq!(handle.read_at(0, &mut buffer).expect("可读回"), 1);
-        assert_eq!(buffer, [0x01]);
+        let shrunk = std::fs::read(&path).expect("读回收缩后的内容");
+        assert_eq!(shrunk.len(), 2048);
+        assert!(
+            shrunk[1024..2048].iter().all(|&byte| byte == 0x11),
+            "被拒绝的写不得改动任何字节"
+        );
+
+        // 扩容到 8192 后，越过打开时长度 self.len=4096 但在实时长度内的写必须成功。
+        handle.file.set_len(8192).expect("模拟容量扩容");
+        assert_eq!(
+            handle
+                .write_at(4096, &[0xBB; 1024])
+                .expect("扩容后区间内写入成立"),
+            1024
+        );
+        let grown = std::fs::read(&path).expect("读回扩容后的内容");
+        assert_eq!(grown[4096..5120], [0xBB; 1024]);
+        assert_eq!(
+            handle.len, 4096,
+            "句柄缓存字段保持不变，证明区间判定来自实时查询"
+        );
+        assert!(
+            handle.write_at(u64::MAX - 1, &[0u8; 4]).is_err(),
+            "区间加法溢出必须拒绝"
+        );
         std::fs::remove_dir_all(&directory).expect("清理临时根");
     }
 

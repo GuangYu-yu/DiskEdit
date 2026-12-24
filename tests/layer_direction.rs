@@ -99,6 +99,11 @@ const PLATFORM_ASSUMPTION_OWNERS: &[(&str, &[&str], &str)] = &[
         "平台选择是中立端口模块的唯一条件编译；宿主事实仍在各后端子树",
     ),
     (
+        "crates/core/src/policy/procfs.rs",
+        &["/proc/"],
+        "procfs 权限与命名空间纯判据模块：错误提示指明无法打开的 procfs 命名空间文件，自身不做文件或系统调用",
+    ),
+    (
         "src/platform/unix/",
         &[
             "libc",

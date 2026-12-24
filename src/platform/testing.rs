@@ -61,6 +61,10 @@ pub(crate) struct FakePlatform {
     pub loop_replies: Mutex<VecDeque<Launched<LoopBindOutcome>>>,
     /// `verify_loop_binding` 是否放行已绑定的 loop。
     pub loop_verify_ok: bool,
+    /// `release_loop` 的调用次数。
+    pub loop_release_calls: AtomicUsize,
+    /// 置位后 `release_loop` 返回解绑失败错误。
+    pub fail_loop_release: bool,
     /// 外部工具调用记录。
     pub calls: Mutex<Vec<(Program, Vec<String>)>>,
     /// 模拟外部工具对目标的写入副作用；参数为程序身份与调用参数。
@@ -158,6 +162,8 @@ impl Default for FakePlatform {
             tool_spawn_errors: Mutex::new(VecDeque::new()),
             loop_replies: Mutex::new(VecDeque::new()),
             loop_verify_ok: false,
+            loop_release_calls: AtomicUsize::new(0),
+            fail_loop_release: false,
             calls: Mutex::new(Vec::new()),
             tool_effect: Mutex::new(None),
             run_hook: None,
@@ -683,6 +689,17 @@ impl crate::platform::MountControl for FakePlatform {
         match self.loop_replies.lock().unwrap().pop_front() {
             Some(reply) => reply,
             None => Launched::Unstarted(PlatformError::not_supported("no loop")),
+        }
+    }
+
+    fn release_loop(&self, _binding: LoopBinding) -> PlatformResult<()> {
+        self.loop_release_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_loop_release {
+            Err(PlatformError::not_applicable(
+                "injected loop detach failure",
+            ))
+        } else {
+            Ok(())
         }
     }
 

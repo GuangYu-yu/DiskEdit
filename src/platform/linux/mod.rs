@@ -11,7 +11,7 @@
 
 mod blkdev;
 mod host;
-mod mount;
+pub(super) mod mount;
 mod occupancy;
 mod procfs;
 mod record;

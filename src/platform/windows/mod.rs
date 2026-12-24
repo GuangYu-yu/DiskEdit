@@ -325,6 +325,12 @@ impl crate::platform::MountControl for WindowsPlatform {
         ))
     }
 
+    fn release_loop(&self, _binding: LoopBinding) -> crate::platform::PlatformResult<()> {
+        Err(PlatformError::not_supported(
+            "Windows has no loop devices to detach",
+        ))
+    }
+
     fn verify_loop_binding(
         &self,
         _binding: &LoopBinding,

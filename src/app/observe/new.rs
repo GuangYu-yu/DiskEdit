@@ -52,6 +52,29 @@ pub struct PriorRecord {
     pub relocation_chunk: Option<u64>,
 }
 
+impl PriorRecord {
+    /// 记录中是否已有与 `intent` 完全匹配且带完成帧的不可逆意图。
+    ///
+    /// 不可逆帧配对与执行端 `RecordSession` 共用 core 同一份规则；记录未落盘、
+    /// 不可解码或非 pending 时不证明完成。
+    pub fn content_completed(&self, record_bytes: Option<&[u8]>, intent: &[u8]) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let Some(bytes) = record_bytes else {
+            return false;
+        };
+        let Ok(decoded) = record::decode(bytes) else {
+            return false;
+        };
+        diskedit_core::record::pair_irreversible_intents(&decoded.frames).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|(entry, completed)| *completed && entry.as_slice() == intent)
+        })
+    }
+}
+
 /// 记录无法采用的原因；`foreign` 由 core 的 `record::has_foreign_magic` 判定：前缀不少于 4 字节且非 `DREC`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriorReadError {
@@ -96,8 +119,11 @@ pub struct NewSnapshot {
     pub is_partition_node: bool,
     /// 覆盖探测与冲突判定共享的比较区间，按起点升序。
     pub captured: Vec<CapturedRegion>,
-    /// 写前表区摘要；区间由同一份表视图与本次采集区域在构造写上下文时取出。
+    /// 当前表区摘要；区间由同一份表视图与本次采集区域在构造写上下文时取出。
     pub stamp: [u8; 32],
+    /// 写前表区摘要（含采样区间）：无未结表原像时等于当前 `stamp`；有 pending 表
+    /// 原像时按记录原像还原摘要窗口后计算，供表写计划写前闸复核。
+    pub pre_write_stamp: TableSnapshot,
     /// 未收尾建表记录里的写后表段；续跑必须沿用这些字节。
     pub resume_segments: Option<Vec<CapturedRegion>>,
     /// 本次建表需要清掉的旧 GPT 头签名绝对偏移（按全部允许扇区布局枚举）。
@@ -192,6 +218,13 @@ pub fn capture_new<
     } else {
         random_guid(platform)?
     };
+    let pre_write_stamp = pre_write_table_snapshot(
+        handle.as_ref(),
+        new_stamp_regions(target.bytes, sector_size, &table_view, &captured)?,
+        stamp,
+        &prior,
+        record.bytes.as_deref(),
+    )?;
     Ok(NewSnapshot {
         target,
         occupancy,
@@ -202,6 +235,7 @@ pub fn capture_new<
         is_partition_node,
         captured,
         stamp,
+        pre_write_stamp,
         resume_segments,
         signature_sites,
         disk_guid,
@@ -261,7 +295,7 @@ fn capture_gpt(
         let region = Region::sized(offset, len).expect("旧 GPT 签名站点区间自洽");
         let bytes = read_region(handle, region)?;
         captured.push(CapturedRegion {
-            label: "the GPT header bytes this table clears",
+            label: "candidate GPT signature site",
             region,
             bytes,
         });
@@ -300,7 +334,7 @@ fn capture_mbr(
         sites.push(offset);
         let len = 8u64.min(total_bytes.saturating_sub(offset));
         let region = Region::sized(offset, len).expect("区间自洽");
-        regions.push(("the GPT header bytes this msdos table clears", region));
+        regions.push(("candidate GPT signature site", region));
     }
     regions.sort_by_key(|(_, region)| region.start());
     let captured = regions
@@ -315,6 +349,51 @@ fn capture_mbr(
         })
         .collect::<Result<Vec<_>, CaptureError>>()?;
     Ok((captured, sites))
+}
+
+/// 写前表摘要：pending 记录带可回滚表原像时，把记录原像字节叠回当前 `regions`
+/// 字节后重算 `TableSnapshot`；无原像时直接以 `current_digest` 与 `regions` 构造，
+/// 不向句柄发起额外读取。执行端写前闸对相同 `regions` 重读并叠同一组原像后比对。
+pub fn pre_write_table_snapshot(
+    handle: &dyn TargetHandle,
+    regions: Vec<Region>,
+    current_digest: [u8; 32],
+    prior: &PriorState,
+    record_bytes: Option<&[u8]>,
+) -> Result<TableSnapshot, CaptureError> {
+    let preimages: Vec<diskedit_core::record::Preimage> = match prior {
+        PriorState::Present(record) if record.pending => record_bytes
+            .and_then(|bytes| record::decode(bytes).ok())
+            .map(|decoded| {
+                decoded
+                    .frames
+                    .iter()
+                    .filter(|frame| frame.is_restorable_preimage())
+                    .flat_map(|frame| frame.regions.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        PriorState::Present(_) | PriorState::Absent | PriorState::Unreadable { .. } => Vec::new(),
+    };
+    if preimages.is_empty() {
+        return Ok(TableSnapshot::from_digest(current_digest, regions));
+    }
+    let current = regions
+        .iter()
+        .copied()
+        .map(|region| read_region(handle, region))
+        .collect::<Result<Vec<_>, CaptureError>>()?;
+    let restored =
+        diskedit_core::table::stamp::reconstruct_stamp_parts(&regions, &current, &preimages);
+    let parts: Vec<&[u8]> = restored.iter().map(Vec::as_slice).collect();
+    Ok(TableSnapshot::from_parts(regions, &parts))
+}
+
+impl NewSnapshot {
+    /// 写前表摘要（含采样区间）；表写构造器据此构造写前闸期望摘要。
+    pub fn pre_write_table_stamp(&self) -> TableSnapshot {
+        self.pre_write_stamp.clone()
+    }
 }
 
 fn new_stamp_of(

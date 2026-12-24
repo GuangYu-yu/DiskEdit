@@ -62,7 +62,7 @@ mod tests {
         let total_bytes: u64 = 4096 * 512;
         let sector: u64 = 512;
         let content = gpt_content(total_bytes, sector, Guid([3; 16])).expect("GPT content");
-        let last_lba = content.layout.last_lba;
+        let last_lba = content.layout.last_lba();
         let mut bytes = vec![0u8; total_bytes as usize];
         for segment in content.segments {
             let start = segment.region.start() as usize;

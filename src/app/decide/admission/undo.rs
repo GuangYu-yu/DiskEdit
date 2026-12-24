@@ -784,4 +784,25 @@ mod tests {
             "a record with table preimages must keep table replay admission: {replay:?}"
         );
     }
+
+    #[test]
+    fn existing_empty_record_never_enters_undo_execution() {
+        let empty = decide(
+            &snapshot(Some(Vec::new()), Occupancy::Idle),
+            &request(Command::Undo),
+        );
+        assert!(
+            matches!(empty, Decision::Refuse(_)),
+            "空记录不能回放出目标字节或进入执行：{empty:?}"
+        );
+        let missing = decide(&snapshot(None, Occupancy::Idle), &request(Command::Undo));
+        let reason_of = |d: &Decision| match d {
+            Decision::Refuse(r) => Some(r.describe()),
+            Decision::Report { .. } | Decision::Execute { .. } | Decision::Unchanged { .. } => None,
+        };
+        assert!(
+            reason_of(&empty).is_some() && reason_of(&empty) != reason_of(&missing),
+            "现存空文件与确认无记录文件不得落入同一无记录提示分支"
+        );
+    }
 }

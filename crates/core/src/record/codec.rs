@@ -406,6 +406,26 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_flags_three_are_refused_even_with_valid_crcs() {
+        for flags in [3u8, 0x83, 0xff] {
+            let mut payload = Vec::new();
+            encode_body(&body(), &mut payload);
+            payload[32] = flags;
+            let crc_at = BODY_LEN - 4;
+            let body_crc = crc32(&payload[..crc_at]);
+            payload[crc_at..crc_at + 4].copy_from_slice(&body_crc.to_le_bytes());
+            let bytes = wrap_payload(&payload);
+            assert!(
+                matches!(
+                    decode(&bytes),
+                    Err(RecordError::ReservedFingerprintFlags(got)) if got == flags
+                ),
+                "flags {flags:#04x} 组合未定义，重算 CRC 后仍须拒绝"
+            );
+        }
+    }
+
+    #[test]
     fn payload_crc_detects_payload_change() {
         let mut bytes = encode(&body(), &[frame(0)]).expect("编码应成立");
         let last = bytes.len() - 1;

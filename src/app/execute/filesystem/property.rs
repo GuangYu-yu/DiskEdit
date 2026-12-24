@@ -176,11 +176,12 @@ pub(super) fn verify_label<P: ToolRunner + ?Sized>(
     content: ContentKind,
     value: &PropertyValue,
 ) -> Result<(), ExecError> {
-    let PropertyValue::Text(want) = value else {
+    let PropertyValue::Label(label) = value else {
         return Err(ExecError::InvalidPlan(
-            "a label cannot be generated".to_owned(),
+            "a label value is required to verify a label".to_owned(),
         ));
     };
+    let want = label.text();
     let read_invocation = label_read_invocation(content, device)
         .map_err(|error| ExecError::InvalidPlan(error.to_string()))?;
     let Some((read_program, read_args, parse)) = read_invocation else {
@@ -226,54 +227,120 @@ pub(super) fn label_read_invocation(
     profile(content).label_readback.expand(device)
 }
 
-/// 回读输出的唯一解释处：按登记的解析策略取卷标；取不回为 `None`。
-///
-/// 只剥掉工具自身的行格式（前缀、等号后的填充空白与引号），不裁掉卷标本身的首尾
-/// 空格；首尾空白在写入前已被拒绝，回读值必须与请求值逐字相同。
-pub(super) fn label_from_output(parse: LabelParse, text: &str) -> Option<String> {
-    match parse {
-        LabelParse::Labelled { prefix } => {
-            let prefix_lower = prefix.to_ascii_lowercase();
-            let line = text
-                .lines()
-                .map(|line| line.trim_end_matches('\r'))
-                .find(|line| {
-                    line.trim_start()
-                        .to_ascii_lowercase()
-                        .starts_with(&prefix_lower)
-                })?;
-            let rest = line
-                .trim_start()
-                .get(prefix.len()..)
-                .unwrap_or("")
-                .trim_start();
-            Some(label_text(rest))
-        }
-        LabelParse::RawLine => {
-            let first = text.lines().find_map(|line| {
-                let line = line.trim_end_matches('\r');
-                (!line.trim().is_empty()).then(|| label_text(line))
-            });
-            // 原始行工具空标签就是空白输出；找不到非空行按空标签交回，比对阶段再判一致与否。
-            Some(first.unwrap_or_default())
-        }
-    }
+/// 36 字符连字符十六进制 UUID 形态（8-4-4-4-12）。
+fn is_hyphenated_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text
+            .match_indices('-')
+            .map(|(index, _)| index)
+            .eq([8, 13, 18, 23])
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
-/// 去掉工具输出里的成对引号（引号闭合后多出的字段如同行的 uuid 不属于卷标）；
-/// `<none>`/`none` 归一为空标签。卷标本身的字符逐字保留。
-pub(super) fn label_text(value: &str) -> String {
-    let stripped = if let Some(inner) = value.strip_prefix('"') {
-        inner.split_once('"').map_or(inner, |(label, _)| label)
-    } else if let Some(inner) = value.strip_prefix('\'') {
-        inner.split_once('\'').map_or(inner, |(label, _)| label)
-    } else {
-        value
-    };
-    if stripped == "<none>" || stripped.eq_ignore_ascii_case("none") {
-        String::new()
-    } else {
-        stripped.to_owned()
+/// 找首条（忽略行前空白与 ASCII 大小写后）以 `prefix` 开头的行，返回前缀之后的切片。
+fn prefixed_rest<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    text.lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .find_map(|line| {
+            let line = line.trim_start();
+            line.to_ascii_lowercase()
+                .starts_with(&prefix_lower)
+                .then(|| line.get(prefix.len()..).unwrap_or(""))
+        })
+}
+
+/// 回读输出的唯一解释处：按登记的语法格式精确解码卷标；格式不符或缺正向证据为 `None`。
+///
+/// 只剥该格式自身的包装符；值中的引号与字面 `none` 是否属于标签由各格式的真实输出
+/// 语法决定。
+pub(super) fn label_from_output(parse: LabelParse, text: &str) -> Option<String> {
+    match parse {
+        LabelParse::ExtVolumeName => {
+            // e2p `ls.c`：`Filesystem volume name:   %.*s` 或 `<none>`。格式冒号后有固定列填充，
+            // 跳过填充空白后原值不再 trim；空标签只认精确的 `<none>` 标记。
+            let rest = prefixed_rest(text, LabelParse::EXT_VOLUME_NAME_PREFIX)?.trim_start();
+            if rest == "<none>" {
+                Some(String::new())
+            } else {
+                Some(rest.to_owned())
+            }
+        }
+        LabelParse::XfsLabelLine => {
+            // xfs_db 与 xfs_io 都打印 `label = "<V>"`，内部 `"` 不转义：必须外层以 `"` 起、
+            // 以 `"` 收尾且包裹长度至少 2 字节，只剥最外一对 `"`。
+            let rest = prefixed_rest(text, LabelParse::XFS_LABEL_PREFIX)?.trim_start();
+            if rest.len() < 2 {
+                return None;
+            }
+            let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+            Some(inner.to_owned())
+        }
+        LabelParse::BtrfsLabelLine => {
+            // btrfs-progs `filesystem show`：`Label: '<V>' ` 或 `Label: none ` 后接 ` uuid: %s`，
+            // 故标签后有尾锚 `'  uuid: <uuid>`，空编码为 `none  uuid: <uuid>`。用 `rfind` 取
+            // 最后尾锚以保留标签内部可能出现的单引号与 `'  uuid: ` 片段。
+            let rest = prefixed_rest(text, LabelParse::BTRFS_LABEL_PREFIX)?.trim_start();
+            const UUID_ANCHOR: &str = "'  uuid: ";
+            if let Some(at) = rest.rfind(UUID_ANCHOR) {
+                let uuid = &rest[at + UUID_ANCHOR.len()..];
+                if !is_hyphenated_uuid(uuid) {
+                    return None;
+                }
+                let inner = rest.get(..at)?.strip_prefix('\'')?;
+                return Some(inner.to_owned());
+            }
+            let uuid = rest.strip_prefix("none  uuid: ")?;
+            if is_hyphenated_uuid(uuid) {
+                Some(String::new())
+            } else {
+                None
+            }
+        }
+        LabelParse::RawLine => {
+            // 原始行工具直接打印裸值行，不剥引号、不归一 `none`。
+            // 取首条非空行，行内文本不裁改；空标签时输出空白，空串交回比对阶段核对。
+            let first = text.lines().find_map(|line| {
+                let line = line.trim_end_matches('\r');
+                (!line.trim().is_empty()).then(|| line.to_owned())
+            });
+            Some(first.unwrap_or_default())
+        }
+        LabelParse::ExfatLabelLine => {
+            // exfatprogs `exfat_info("label: %s\n")` 在 `label:` 后放一个格式空格；空标签时
+            // `exfat_read_volume_label` 直接退出且不打该行，版本横幅写 stderr，故 stdout 全空白。
+            // `verify_label` 只在读回工具以 `ToolOutcome::Succeeded` 退出后调用本函数；
+            // 其它非空但无 `label:` 行的 stdout 不能证明空标签，返回 `None`。
+            if let Some(rest) = prefixed_rest(text, LabelParse::EXFAT_LABEL_PREFIX) {
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                return Some(value.to_owned());
+            }
+            if text.trim().is_empty() {
+                Some(String::new())
+            } else {
+                None
+            }
+        }
+        LabelParse::SwapLabelLine => {
+            // util-linux `swaplabel` 有标签时打 `LABEL: %s\n`，空标签不打印 `LABEL:` 行；
+            // 只有同时存在形态合法的 `UUID: <uuid>` 行才正向证明空标签，避免探测失败或
+            // 异常输出被当成空标签。值本身剥掉 `LABEL:` 后单个格式空格，其余原样保留。
+            if let Some(rest) = prefixed_rest(text, LabelParse::SWAP_LABEL_PREFIX) {
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                return Some(value.to_owned());
+            }
+            for line in text.lines() {
+                let line = line.trim_end_matches('\r').trim();
+                if let Some(rest) = line.strip_prefix(LabelParse::SWAP_UUID_PREFIX)
+                    && is_hyphenated_uuid(rest.trim())
+                {
+                    return Some(String::new());
+                }
+            }
+            None
+        }
     }
 }
 
@@ -290,14 +357,14 @@ pub(super) fn attr_invocation(
     };
     match property {
         ContentProperty::Label => {
-            let PropertyValue::Text(label) = value else {
+            let PropertyValue::Label(label) = value else {
                 return Ok(None);
             };
             let write: Option<PropertyTemplate> = profile(content).label_write;
             let Some(write) = write else {
                 return Ok(None);
             };
-            Ok(Some((write.program, write.expand(device, label)?)))
+            Ok(Some((write.program, write.expand(device, label.text())?)))
         }
         ContentProperty::Uuid => {
             let write: Option<UuidWrite> = profile(content).uuid_write;
@@ -307,6 +374,7 @@ pub(super) fn attr_invocation(
             let args = match value {
                 PropertyValue::Text(uuid) => write.expand_explicit(device, uuid)?,
                 PropertyValue::Generate => write.expand_generated(device)?,
+                PropertyValue::Label(_) => return Ok(None),
             };
             Ok(args.map(|args| (write.program, args)))
         }
@@ -425,6 +493,7 @@ pub(super) fn uuid_verdict(
                 Ok(())
             }
         }
+        PropertyValue::Label(_) => Err("a label value is not a UUID".to_owned()),
     }
 }
 
@@ -432,7 +501,9 @@ pub(super) fn uuid_verdict(
 mod tests {
     use std::path::Path;
 
-    use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind, uuid_program};
+    use diskedit_core::fs::{
+        ContentKind, FsKind, FsLabel, LabelChannel, Program, ProgramKind, uuid_program,
+    };
 
     use super::super::testing::{Probe, tool_run};
     use super::*;
@@ -441,10 +512,19 @@ mod tests {
     use crate::app::observe::ContentProperty;
     use crate::platform::{ToolOutcome, ToolRun};
 
+    fn ext_label_value(text: &str) -> PropertyValue {
+        let label = FsLabel::new(
+            LabelChannel::Set,
+            ContentKind::Filesystem(FsKind::Ext),
+            text,
+        )
+        .expect("valid ext test label");
+        PropertyValue::Label(label)
+    }
+
     #[test]
     fn label_commands_follow_each_family() {
         let device = Path::new("fake1");
-        let label = PropertyValue::Text("LABEL".to_owned());
         for (kind, program, args) in [
             (
                 ContentKind::Filesystem(FsKind::Ext),
@@ -482,6 +562,9 @@ mod tests {
                 vec!["-L", "LABEL", "fake1"],
             ),
         ] {
+            let label = PropertyValue::Label(
+                FsLabel::new(LabelChannel::Set, kind, "LABEL").expect("valid label"),
+            );
             let (got_program, got_args) =
                 attr_invocation(ContentProperty::Label, &label, kind, device)
                     .expect("操作数安全")
@@ -571,7 +654,7 @@ mod tests {
             ),
             (
                 ContentKind::Filesystem(FsKind::Btrfs),
-                "Label: \"DATA\"  uuid: 12345678-0000-4000-8000-000000000000\n",
+                "Label: 'DATA'  uuid: 12345678-0000-4000-8000-000000000000\n",
                 "DATA",
             ),
             (ContentKind::Filesystem(FsKind::Ntfs), "DATA\n", "DATA"),
@@ -610,6 +693,186 @@ mod tests {
         assert_eq!(label_from_output(ext_parse, "noise\n"), None);
     }
 
+    fn parsed_label(kind: ContentKind, stdout: &str) -> Option<String> {
+        let (_, _, parse) = label_read_invocation(kind, Path::new("fake1"))
+            .expect("safe operand")
+            .expect("label readback registered");
+        label_from_output(parse, stdout)
+    }
+
+    const TEST_UUID: &str = "4d4f4e4b-0000-4000-8000-000000000000";
+
+    #[test]
+    fn ext_label_readback_decodes_volume_name_field_exactly() {
+        let ext = ContentKind::Filesystem(FsKind::Ext);
+        assert_eq!(
+            parsed_label(
+                ext,
+                "Filesystem volume name:   MY DATA\nFilesystem UUID: 4d4f4e4b-0000-4000-8000-000000000000\n"
+            ),
+            Some("MY DATA".to_owned())
+        );
+        assert_eq!(
+            parsed_label(ext, "Filesystem volume name:   <none>\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parsed_label(ext, "Filesystem volume name:   none\n"),
+            Some("none".to_owned()),
+            "only the exact <none> token denotes an empty ext label"
+        );
+        assert_eq!(
+            parsed_label(ext, "Filesystem volume name:   'QUOTED\n"),
+            Some("'QUOTED".to_owned()),
+            "a leading quote in the value is part of the label"
+        );
+        assert_eq!(
+            parsed_label(ext, "Filesystem volume name:   \"Q\"UOTE\n"),
+            Some("\"Q\"UOTE".to_owned())
+        );
+        assert_eq!(parsed_label(ext, "noise\n"), None);
+    }
+
+    #[test]
+    fn xfs_label_readback_unwraps_outer_quotes_only() {
+        let xfs = ContentKind::Filesystem(FsKind::Xfs);
+        assert_eq!(
+            parsed_label(xfs, "label = \"DATA\"\n"),
+            Some("DATA".to_owned())
+        );
+        assert_eq!(
+            parsed_label(xfs, "label = \"AB\"CD\"\n"),
+            Some("AB\"CD".to_owned()),
+            "xfs_db does not escape inner double quotes; strip only the outer pair"
+        );
+        assert_eq!(parsed_label(xfs, "label = \"\"\n"), Some(String::new()));
+        assert_eq!(
+            parsed_label(xfs, "label = \"AB\"CD\"\r\n"),
+            Some("AB\"CD".to_owned())
+        );
+        assert_eq!(
+            parsed_label(xfs, "label = \"unclosed\n"),
+            None,
+            "unterminated quote is malformed"
+        );
+        assert_eq!(parsed_label(xfs, "label = unquoted\n"), None);
+        assert_eq!(parsed_label(xfs, "label = \"\n"), None);
+        assert_eq!(parsed_label(xfs, "noise\n"), None);
+    }
+
+    #[test]
+    fn btrfs_label_readback_uses_uuid_tail_anchor() {
+        let btrfs = ContentKind::Filesystem(FsKind::Btrfs);
+        let uuid_line = format!("uuid: {TEST_UUID}");
+        assert_eq!(
+            parsed_label(
+                btrfs,
+                &format!("Label: 'DATA'  {uuid_line}\n\tTotal devices 1 FS bytes used 10MiB\n")
+            ),
+            Some("DATA".to_owned())
+        );
+        assert_eq!(
+            parsed_label(btrfs, &format!("Label: 'ab'cd'  {uuid_line}\n")),
+            Some("ab'cd".to_owned()),
+            "inner single quotes are not escaped by btrfs-progs"
+        );
+        assert_eq!(
+            parsed_label(btrfs, &format!("Label: 'a  uuid: b'  {uuid_line}\n")),
+            Some("a  uuid: b".to_owned()),
+            "the trailing uuid anchor must match the last occurrence"
+        );
+        assert_eq!(
+            parsed_label(btrfs, &format!("Label: none  {uuid_line}\n")),
+            Some(String::new()),
+            "upstream empty label form is `Label: none  uuid: ...`"
+        );
+        assert_eq!(parsed_label(btrfs, "Label: 'DATA'\n"), None);
+        assert_eq!(
+            parsed_label(btrfs, "Label: 'DATA'  uuid: not-a-uuid\n"),
+            None
+        );
+        assert_eq!(
+            parsed_label(btrfs, &format!("Label: none  {uuid_line}x\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn raw_line_label_readback_keeps_value_without_unquoting_or_none_mapping() {
+        for kind in [
+            ContentKind::Filesystem(FsKind::Ntfs),
+            ContentKind::Filesystem(FsKind::Vfat),
+        ] {
+            assert_eq!(
+                parsed_label(kind, "\"QUOTED\"\n"),
+                Some("\"QUOTED\"".to_owned()),
+                "{kind:?} raw line must not strip quotes"
+            );
+            assert_eq!(
+                parsed_label(kind, "none\n"),
+                Some("none".to_owned()),
+                "{kind:?} raw line must not normalize literal none"
+            );
+            assert_eq!(
+                parsed_label(kind, "'SINGLE'\n"),
+                Some("'SINGLE'".to_owned())
+            );
+            assert_eq!(parsed_label(kind, "MY DATA\n"), Some("MY DATA".to_owned()));
+            assert_eq!(parsed_label(kind, ""), Some(String::new()));
+            assert_eq!(parsed_label(kind, "\n"), Some(String::new()));
+        }
+    }
+
+    #[test]
+    fn exfat_label_readback_distinguishes_empty_stdout_from_unrecognized_output() {
+        let exfat = ContentKind::Filesystem(FsKind::Exfat);
+        assert_eq!(
+            parsed_label(exfat, "label: MY DATA\n"),
+            Some("MY DATA".to_owned())
+        );
+        assert_eq!(parsed_label(exfat, "label: 'Q\n"), Some("'Q".to_owned()));
+        assert_eq!(parsed_label(exfat, ""), Some(String::new()));
+        assert_eq!(parsed_label(exfat, "\r\n  \r\n"), Some(String::new()));
+        assert_eq!(
+            parsed_label(exfat, "exfatprogs version : 1.4.4\n"),
+            None,
+            "non-empty stdout without a label line is unrecognized, not an empty label"
+        );
+        assert_eq!(parsed_label(exfat, "unexpected line\n"), None);
+    }
+
+    #[test]
+    fn swap_label_readback_uses_label_line_or_uuid_presence_as_evidence() {
+        let swap = ContentKind::Swap;
+        assert_eq!(
+            parsed_label(swap, &format!("LABEL: SWAP\nUUID:  {TEST_UUID}\n")),
+            Some("SWAP".to_owned())
+        );
+        assert_eq!(
+            parsed_label(swap, &format!("UUID:  {TEST_UUID}\n")),
+            Some(String::new()),
+            "swaplabel omits LABEL for an empty label but prints a valid UUID"
+        );
+        assert_eq!(
+            parsed_label(swap, "LABEL: 'SW'\n"),
+            Some("'SW'".to_owned()),
+            "value after LABEL: is taken verbatim without quote stripping"
+        );
+        assert_eq!(
+            parsed_label(swap, "LABEL: 'SW\n"),
+            Some("'SW".to_owned()),
+            "an unclosed leading quote is also kept verbatim"
+        );
+        assert_eq!(
+            parsed_label(swap, "LABEL: none\n"),
+            Some("none".to_owned()),
+            "value after LABEL: is not normalized"
+        );
+        assert_eq!(parsed_label(swap, ""), None);
+        assert_eq!(parsed_label(swap, "UUID: not-a-uuid\n"), None);
+        assert_eq!(parsed_label(swap, "unrecognized banner\n"), None);
+    }
+
     fn label_probe(replies: Vec<ToolRun>) -> Probe {
         Probe::with_replies(replies)
     }
@@ -624,7 +887,7 @@ mod tests {
             &probe,
             Path::new("fake1"),
             ContentProperty::Label,
-            &PropertyValue::Text("DATA".to_owned()),
+            &ext_label_value("DATA"),
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
@@ -647,7 +910,7 @@ mod tests {
             &probe,
             Path::new("fake1"),
             ContentProperty::Label,
-            &PropertyValue::Text("DATA".to_owned()),
+            &ext_label_value("DATA"),
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
@@ -665,13 +928,13 @@ mod tests {
             &probe,
             Path::new("fake1"),
             ContentProperty::Label,
-            &PropertyValue::Text("DATA ".to_owned()),
+            &ext_label_value("'DATA"),
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
         assert!(
             matches!(result, Err(ExecError::Postcondition(_))),
-            "read-back must not trim away a whitespace mismatch: {result:?}"
+            "read-back must not trim or unquote away a mismatch with the requested value: {result:?}"
         );
     }
 
@@ -685,7 +948,7 @@ mod tests {
             &probe,
             Path::new("fake1"),
             ContentProperty::Label,
-            &PropertyValue::Text("DATA".to_owned()),
+            &ext_label_value("DATA"),
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );
@@ -702,7 +965,7 @@ mod tests {
             &probe,
             Path::new("fake1"),
             ContentProperty::Label,
-            &PropertyValue::Text("DATA".to_owned()),
+            &ext_label_value("DATA"),
             ContentKind::Filesystem(FsKind::Ext),
             None,
         );

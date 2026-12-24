@@ -267,45 +267,6 @@ pub(super) struct TablePreimageCheck<'a> {
     pub data_regions: &'a [diskedit_core::region::Region],
 }
 
-/// 用记录里的写前字节替换摘要窗口中被原像覆盖的部分，其余字节保持当前盘面。
-fn reconstruct_stamp_bytes(
-    expected: &diskedit_core::table::TableSnapshot,
-    current: &[Vec<u8>],
-    preimages: &[Preimage],
-) -> Vec<Vec<u8>> {
-    let mut restored = current.to_vec();
-    for (window, bytes) in expected.regions().iter().zip(restored.iter_mut()) {
-        for preimage in preimages {
-            let Ok(region) = diskedit_core::region::Region::sized(preimage.offset, preimage.len)
-            else {
-                continue;
-            };
-            if window.end() <= region.start() || region.end() <= window.start() {
-                continue;
-            }
-            let start = window.start().max(region.start());
-            let end = window.end().min(region.end());
-            let Ok(from) = usize::try_from(start - window.start()) else {
-                continue;
-            };
-            let Ok(to) = usize::try_from(end - window.start()) else {
-                continue;
-            };
-            let Some(source) = usize::try_from(start - region.start()).ok() else {
-                continue;
-            };
-            let Some(source_end) = source.checked_add(to - from) else {
-                continue;
-            };
-            if to > bytes.len() || source_end > preimage.data.len() {
-                continue;
-            }
-            bytes[from..to].copy_from_slice(&preimage.data[source..source_end]);
-        }
-    }
-    restored
-}
-
 /// 读表区当前字节作为原像之前的表阶段闸。
 ///
 /// 新事务核对计划旧 stamp 与几何。接手已有表原像时，当前表可能是完整后像或撕裂
@@ -435,7 +396,11 @@ fn check_table_expectation(
             let holes = stamp_holes(plan, check.data_regions);
             let current = read_stamp_bytes(handle, expected.regions())?;
             if check.resumed_preimage {
-                let restored = reconstruct_stamp_bytes(expected, &current, check.preimages);
+                let restored = diskedit_core::table::stamp::reconstruct_stamp_parts(
+                    expected.regions(),
+                    &current,
+                    check.preimages,
+                );
                 let (full, masked) = stamp_digests(expected.regions(), &restored, &holes);
                 let holes_overlap_stamp = holes.iter().any(|hole| {
                     expected
@@ -647,22 +612,32 @@ pub(super) fn recheck_content_step_before_spawn(
     session: &mut RecordSession<'_>,
     attempt: &mut ExecutionAttempt,
 ) -> Result<(), ExecError> {
-    let Err(error) = recheck_content_step_inner(platform, plan, &subject) else {
-        return Ok(());
-    };
+    match recheck_content_step_inner(platform, plan, &subject) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(withdraw_unstarted_on_error(error, session, attempt)),
+    }
+}
+
+/// pre-spawn 复核拒绝后的统一撤回：本会话新建的未启动记录经持久删除后退回写前暴露，
+/// 接手记录或未落盘记录原样保留，随后把原复核错误交回调用方按具体类别归档。
+pub(super) fn withdraw_unstarted_on_error(
+    error: ExecError,
+    session: &mut RecordSession<'_>,
+    attempt: &mut ExecutionAttempt,
+) -> ExecError {
     match session.discard_unstarted() {
         Ok(DiscardOutcome::Withdrawn(witness)) => attempt.note_withdrawn(witness),
         Ok(DiscardOutcome::KeptExisting | DiscardOutcome::NotPersisted) => {}
         Err(cleanup) => {
-            return Err(ExecError::WithContext {
+            return ExecError::WithContext {
                 primary: Box::new(error),
                 context: format!(
                     "the intent record could not be withdrawn after the pre-spawn recheck refused: {cleanup}"
                 ),
-            });
+            };
         }
     }
-    Err(error)
+    error
 }
 
 fn recheck_content_step_inner(

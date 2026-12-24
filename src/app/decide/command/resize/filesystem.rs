@@ -303,9 +303,6 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
                         .to_owned(),
             });
         }
-        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-            return decision;
-        }
         return Decision::Unchanged {
             note: format!("partition #{number} is already {current} bytes — nothing to do"),
         };
@@ -434,7 +431,7 @@ pub(super) fn online(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> Decis
     } else {
         vec![table_step, refresh, filesystem_step]
     };
-    let plan = match super::write_plan(snapshot, steps, identity, snapshot.stamp) {
+    let plan = match super::write_plan(snapshot, steps, identity) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -620,7 +617,7 @@ pub(super) fn fs_offline(snapshot: &FilesystemSnapshot) -> Decision {
     );
     command_fs::finish(
         snapshot,
-        command_fs::write_plan(snapshot, vec![step], identity, snapshot.stamp),
+        command_fs::write_plan(snapshot, vec![step], identity),
         format!(
             "resized the filesystem on partition #{} (verify with: diskedit layout {})",
             partition.number, snapshot.target.display
@@ -725,7 +722,7 @@ pub(super) fn filesystem_online(
     let step = Step::new(kind, vec![region]);
     command_fs::finish(
         snapshot,
-        command_fs::write_plan(snapshot, vec![step], identity, snapshot.stamp),
+        command_fs::write_plan(snapshot, vec![step], identity),
         format!("resized the filesystem on partition #{number} through its mounted volume"),
     )
 }

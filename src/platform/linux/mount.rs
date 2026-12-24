@@ -37,7 +37,7 @@ use crate::platform::{
 
 /// `losetup --find --show` 建立绑定视图的期限；超时按未完成绑定拒绝并清理进程组。
 const BIND_DEADLINE: Duration = Duration::from_secs(10);
-/// 解绑（`losetup --detach`）的期限；销毁路径尽力而为，不把失败升级成新的结果。
+/// 解绑（`losetup --detach`）的期限；显式释放核对退出码，析构兜底尽力忽略结果。
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
 impl MountControl for LinuxPlatform {
@@ -132,6 +132,11 @@ impl MountControl for LinuxPlatform {
         }
     }
 
+    fn release_loop(&self, mut binding: LoopBinding) -> PlatformResult<()> {
+        binding.disarm();
+        detach_loop_device(binding.device())
+    }
+
     fn verify_loop_binding(
         &self,
         binding: &LoopBinding,
@@ -214,7 +219,7 @@ fn classify_loop_bind_run(
                 );
             }
             match unix::process::validate_loop_device(reported) {
-                Some(device) => LoopBindOutcome::Bound(LoopBinding::new(device)),
+                Some(device) => LoopBindOutcome::Bound(LoopBinding::bound(device)),
                 None => LoopBindOutcome::Indeterminate(
                     IndeterminateReason::WaitFailed(
                         "losetup reported an unexpected loop device path".to_owned(),
@@ -319,10 +324,30 @@ fn verify_loop_range(
     if observed_offset == offset && observed_len == len {
         return Ok(());
     }
-    Err(PlatformError::parse(format!(
-        "{} maps offset {observed_offset} size {observed_len}, not the authorized offset {offset} size {len}",
-        node.display()
+    Err(PlatformError::parse(loop_range_mismatch_message(
+        node,
+        observed_offset,
+        observed_len,
+        offset,
+        len,
     )))
+}
+
+/// loop 区间不符说明：附从拥有该映射的层分离并重新挂载的补救指引。
+fn loop_range_mismatch_message(
+    node: &Path,
+    observed_offset: u64,
+    observed_len: u64,
+    offset: u64,
+    len: u64,
+) -> String {
+    format!(
+        "{} maps offset {observed_offset} size {observed_len}, not the authorized offset {offset} size {len}; \
+         if another layer owns this loop mapping, detach it from that layer with losetup -d {} and let \
+         that layer re-attach it before retrying",
+        node.display(),
+        node.display()
+    )
 }
 
 /// 打开实际分区节点，以 fd rdev 和 sysfs 几何证明它属于授权 disk/partition。
@@ -403,16 +428,21 @@ fn open_verified_partition(
     Ok(candidate)
 }
 
-impl Drop for LoopBinding {
-    fn drop(&mut self) {
-        let executable = tools::locate(LOSETUP_STEP.program)
-            .unwrap_or_else(|| PathBuf::from(tools::executable(LOSETUP_STEP.program)));
-        let args = [
-            OsString::from("--detach"),
-            self.device.as_os_str().to_owned(),
-        ];
-        drop(ProcessLauncher::run(&executable, &args, DETACH_DEADLINE));
-    }
+/// 经受信目录定位解绑工具并执行一次解绑；绝不回退到裸程序名搜索 PATH。
+///
+/// 退出码为零即算解绑已被内核接受（autoclear 下延迟释放），不立刻回读 loop 状态；
+/// 显式释放返回该结果，析构兜底调用同一函数并忽略返回值。
+pub(crate) fn detach_loop_device(device: &Path) -> PlatformResult<()> {
+    let executable = tools::locate(LOSETUP_STEP.program).ok_or_else(|| {
+        PlatformError::not_applicable(format!(
+            "cannot detach loop device {}: {}",
+            device.display(),
+            tools::locate_failure(LOSETUP_STEP.program)
+        ))
+    })?;
+    let args = [OsString::from("--detach"), device.as_os_str().to_owned()];
+    let launched = ProcessLauncher::run(&executable, &args, DETACH_DEADLINE);
+    crate::platform::detach_outcome(launched, device)
 }
 
 /// 块设备挂载与 swap 探测依赖可见的进程与挂载命名空间全集；非初始 PID namespace
@@ -1603,6 +1633,19 @@ mod tests {
         assert!(verify_loop_range(node, 4096, 0, 4096, 8192).is_err());
         assert!(verify_loop_range(node, 0, 8192, 4096, 8192).is_err());
         assert!(verify_loop_range(node, 4096, 4096, 4096, 8192).is_err());
+    }
+
+    #[test]
+    fn loop_range_mismatch_message_points_to_detach_and_reattach() {
+        let error = verify_loop_range(Path::new("/dev/loop0"), 0, 0, 4096, 8192)
+            .expect_err("区间不符必须报错");
+        let text = error.to_string();
+        assert!(text.contains("losetup -d /dev/loop0"), "{text}");
+        assert!(text.contains("re-attach"), "{text}");
+        assert!(
+            text.contains("authorized offset 4096 size 8192"),
+            "必须保留原区间事实：{text}"
+        );
     }
 
     #[test]

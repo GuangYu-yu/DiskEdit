@@ -82,6 +82,7 @@ const RESIDUALS: &[(&str, &[&str])] = &[
     ("D-ENV-ROOT", &["src/platform/mod.rs"]),
     ("D-ENV-QEMU", &["src/platform/mod.rs"]),
     ("D-GUEST-SCOPE", &["src/platform/linux/carrier/mod.rs"]),
+    ("D-WAIT-DSTATE", &["src/platform/linux/tools.rs"]),
 ];
 
 #[test]

@@ -392,6 +392,10 @@ impl diskedit::platform::MountControl for Memory {
         ))
     }
 
+    fn release_loop(&self, _binding: diskedit::platform::LoopBinding) -> PlatformResult<()> {
+        Err(PlatformError::not_supported("no loop device in this test"))
+    }
+
     fn verify_loop_binding(
         &self,
         _binding: &LoopBinding,

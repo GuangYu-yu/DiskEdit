@@ -499,8 +499,8 @@ fn content_geometry_is_checked_after_step_order_for_every_write_constructor() {
             && refusal.describe().contains("invalid content geometry")
     );
 
-    let refusal = Plan::external(vec![online_grow], identity())
-        .expect_err("external 写构造口也必须执行同一几何不变量");
+    let refusal = Plan::write(vec![online_grow], identity(), context())
+        .expect_err("Plan::write 也必须执行同一几何不变量");
     assert!(
         matches!(refusal, Refusal::PlanIncompatibleSteps { .. })
             && refusal.describe().contains("invalid content geometry")
@@ -624,5 +624,34 @@ fn table_segment_outside_declared_regions_is_refused_before_execution() {
     assert!(
         matches!(refusal, Refusal::PlanInvalidTableSegments { .. }),
         "实际拒绝：{refusal:?}"
+    );
+}
+
+#[test]
+fn plan_write_refuses_recovery_shape_steps() {
+    use diskedit::app::observe::RecoverMode;
+
+    let recovery = Step::new(
+        StepKind::RecoverRecords {
+            mode: RecoverMode::Undo,
+        },
+        Vec::new(),
+    );
+    let refusal = Plan::write(vec![recovery.clone()], identity(), context())
+        .expect_err("Plan::write 不得构造带 Recovery 执行形态的计划，恢复必须走记录链构造口");
+    assert!(
+        matches!(refusal, Refusal::PlanIncompatibleSteps { .. }),
+        "Recovery shape 组合应报 PlanIncompatibleSteps：{refusal:?}"
+    );
+
+    let recover = Plan::recover_write(
+        vec![recovery],
+        identity(),
+        RecordBinding::new(identity().inner(), b"record", Vec::new()),
+    );
+    assert!(
+        recover.is_ok(),
+        "记录链恢复构造口自身仍应能构造 Recovery 计划：{:?}",
+        recover.err()
     );
 }

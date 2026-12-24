@@ -2,14 +2,14 @@
 
 use super::LayoutField;
 use crate::app::decide::report_value::{
-    AddPreview, LayoutPartition, LayoutReport, RecordEntry, RecordSiteReport, RecordVerdict,
-    ResizePreview,
+    AddPreview, LayoutPartition, LayoutReport, RecordSiteReport, RecordVerdict, ResizePreview,
 };
 use crate::app::decide::{ConfirmedPlan, StepKind};
 use crate::app::execute::RecoveryResult;
 use crate::app::execute::diagnose::DiagnoseResult;
 use crate::platform::Occupancy;
 use diskedit_core::fs::{ContentKind, profile};
+use diskedit_core::text::escape_single_line;
 
 /// `layout` 的固定文本行；`--json` 的结构化明细走 `json::layout`。
 pub fn layout(report: &LayoutReport) -> String {
@@ -30,8 +30,9 @@ pub fn layout(report: &LayoutReport) -> String {
     }
     for issue in &report.coexisting_issues {
         lines.push(format!(
-            "{} {issue}",
-            LayoutField::CoexistingIssues.text_prefix()
+            "{} {}",
+            LayoutField::CoexistingIssues.text_prefix(),
+            escape_single_line(&issue.to_string())
         ));
     }
     lines.join("\n")
@@ -45,7 +46,7 @@ fn partition_line(partition: &LayoutPartition) -> String {
     let name = if partition.name.is_empty() {
         "-".to_owned()
     } else {
-        partition.name.clone()
+        escape_single_line(&partition.name)
     };
     format!(
         "{}{}: LBA {}..{} ({} bytes) type {} name {} fs {}",
@@ -57,23 +58,6 @@ fn partition_line(partition: &LayoutPartition) -> String {
         partition.type_text,
         name,
         partition.content.as_str()
-    )
-}
-
-/// 记录列表的一行；损坏与不可读记录保留路径并显式标记。
-pub fn record_entry(entry: &RecordEntry) -> String {
-    let id = entry.id.as_deref().unwrap_or("-");
-    let bytes = entry
-        .bytes
-        .map(|bytes| bytes.to_string())
-        .unwrap_or_else(|| "unknown".to_owned());
-    format!(
-        "{id} {} bytes={} state={} damaged={} {}",
-        entry.path.display(),
-        bytes,
-        entry.state.as_str(),
-        entry.damaged,
-        entry.decoded
     )
 }
 
@@ -96,17 +80,19 @@ pub fn check(result: &DiagnoseResult) -> String {
     }
 }
 
-/// `records show` 的固定文本行。
+/// `records show` 的固定文本行；外部文本与路径转义为单行，避免伪造固定行。
 pub fn show(report: &RecordSiteReport) -> String {
     let evidence = match &report.evidence {
-        Some(path) => path.display().to_string(),
+        Some(path) => escape_single_line(&path.to_string_lossy()),
         None => "(none)".to_owned(),
     };
     let record = match &report.record {
-        RecordVerdict::Unresolved { why } => format!("unresolved: {why}"),
+        RecordVerdict::Unresolved { why } => {
+            format!("unresolved: {}", escape_single_line(why))
+        }
         RecordVerdict::Absent => "absent".to_owned(),
         RecordVerdict::Present { bytes, decoded, .. } => {
-            format!("present ({bytes} bytes; {decoded})")
+            format!("present ({bytes} bytes; {})", escape_single_line(decoded))
         }
     };
     let occupancy = match &report.occupancy {
@@ -114,12 +100,13 @@ pub fn show(report: &RecordSiteReport) -> String {
         Occupancy::Used { evidence }
         | Occupancy::Mounted { evidence }
         | Occupancy::UsedByDeviceMapper { evidence } => {
-            format!("used: {evidence}")
+            format!("used: {}", escape_single_line(evidence))
         }
-        Occupancy::MultiDeviceBtrfsMember { evidence } => {
-            format!("multi-device btrfs member (cannot be written alone): {evidence}")
-        }
-        Occupancy::Unknown { why } => format!("undecidable: {why}"),
+        Occupancy::MultiDeviceBtrfsMember { evidence } => format!(
+            "multi-device btrfs member (cannot be written alone): {}",
+            escape_single_line(evidence)
+        ),
+        Occupancy::Unknown { why } => format!("undecidable: {}", escape_single_line(why)),
     };
     format!(
         "evidence: {evidence}\nrecord: {record}\nverdict: {}\noccupancy: {occupancy}",
@@ -423,5 +410,234 @@ mod tests {
             },
         );
         assert!(mounted.contains("target is in use"), "{mounted}");
+    }
+
+    #[test]
+    fn layout_escapes_partition_names_and_coexisting_issues_on_render_only() {
+        use crate::app::decide::report_value::LayoutLabel;
+        use crate::app::observe::table::CoexistingTableIssue;
+
+        let raw_name = "ok\nlabel: mbr\n\x1b[2J\x1b]52;c;SGVsbG8=\x07\u{9b}31m\u{9d}0;title\u{9c}\u{202e}gnp\u{2028}tail"
+            .to_owned();
+        let raw_why = "crc\nlabel: forged\r\u{1b}]0;x\u{7}\u{9b}2J\u{2028}end".to_owned();
+        let report = LayoutReport {
+            label: LayoutLabel::Gpt,
+            damaged: false,
+            sector_size: 512,
+            size_bytes: 1_048_576,
+            disk_guid: Some("01234567-89ab-cdef-0123-456789abcdef".to_owned()),
+            last_part: Some(2),
+            partitions: vec![
+                LayoutPartition {
+                    number: 1,
+                    first_lba: 2048,
+                    last_lba: 4095,
+                    size_bytes: 1_048_576,
+                    type_text: "linux".to_owned(),
+                    content: ContentKind::Unknown,
+                    name: raw_name.clone(),
+                },
+                LayoutPartition {
+                    number: 2,
+                    first_lba: 4096,
+                    last_lba: 8191,
+                    size_bytes: 2_097_152,
+                    type_text: "linux".to_owned(),
+                    content: ContentKind::Unknown,
+                    name: "系统盘 root (1)".to_owned(),
+                },
+            ],
+            coexisting_issues: vec![CoexistingTableIssue::DamagedGpt {
+                sector_size: 512,
+                why: raw_why.clone(),
+            }],
+        };
+
+        let rendered = layout(&report);
+        assert!(
+            rendered.contains(
+                "name ok\\nlabel: mbr\\n\\u{1b}[2J\\u{1b}]52;c;SGVsbG8=\\u{7}\\u{9b}31m\\u{9d}0;title\\u{9c}\\u{202e}gnp\\u{2028}tail fs "
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("name 系统盘 root (1) fs "), "{rendered}");
+        assert!(
+            rendered.contains(
+                "coexisting_issues: damaged_gpt (sector_size=512): crc\\nlabel: forged\\r\\u{1b}]0;x\\u{7}\\u{9b}2J\\u{2028}end"
+            ),
+            "{rendered}"
+        );
+
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("label:"))
+                .count(),
+            1,
+            "label: 行必须唯一：{rendered}"
+        );
+        assert_eq!(lines[0], "label: gpt");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("partition "))
+                .count(),
+            2,
+            "分区行数必须等于分区数：{rendered}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("coexisting_issues:"))
+                .count(),
+            1,
+            "并存问题不得撑出额外行：{rendered}"
+        );
+        for line in &lines {
+            assert!(
+                !line.chars().any(char::is_control),
+                "行内不得含控制字符：{line:?}"
+            );
+            assert!(
+                !line.chars().any(
+                    |ch| matches!(ch as u32, 0x200e..=0x200f | 0x2028..=0x202e | 0x2066..=0x2069)
+                ),
+                "行内不得含行分隔或方向控制字符：{line:?}"
+            );
+        }
+
+        let json_text = crate::app::report::json::layout(&report);
+        let value: serde_json::Value =
+            serde_json::from_str(&json_text).expect("layout JSON 可解析");
+        assert_eq!(value["partitions"][0]["name"], raw_name);
+        assert_eq!(value["partitions"][1]["name"], "系统盘 root (1)");
+        assert_eq!(value["coexisting_issues"][0]["detail"], raw_why);
+    }
+
+    #[test]
+    fn show_escapes_evidence_verdicts_and_all_occupancy_variants() {
+        const RAW_FIELD: &str = "why\nverdict: forged\r\x1b[2J\u{9b}\u{202e}\u{2028}";
+        const ESCAPED_FIELD: &str = "why\\nverdict: forged\\r\\u{1b}[2J\\u{9b}\\u{202e}\\u{2028}";
+
+        let expected_evidence_line =
+            "evidence: /tmp/rec\\nord\\u{1b}[2J\\u{9b}31m\\u{9d}0;t\\u{202e}dir\\u{2028}x";
+        let hostile_path =
+            std::path::PathBuf::from("/tmp/rec\nord\x1b[2J\u{9b}31m\u{9d}0;t\u{202e}dir\u{2028}x");
+        let cases = [
+            (
+                RecordVerdict::Unresolved {
+                    why: RAW_FIELD.to_owned(),
+                },
+                Occupancy::Idle,
+                format!("record: unresolved: {ESCAPED_FIELD}"),
+                "occupancy: idle".to_owned(),
+            ),
+            (
+                RecordVerdict::Unresolved {
+                    why: RAW_FIELD.to_owned(),
+                },
+                Occupancy::Used {
+                    evidence: RAW_FIELD.to_owned(),
+                },
+                format!("record: unresolved: {ESCAPED_FIELD}"),
+                format!("occupancy: used: {ESCAPED_FIELD}"),
+            ),
+            (
+                RecordVerdict::Absent,
+                Occupancy::Mounted {
+                    evidence: RAW_FIELD.to_owned(),
+                },
+                "record: absent".to_owned(),
+                format!("occupancy: used: {ESCAPED_FIELD}"),
+            ),
+            (
+                RecordVerdict::Absent,
+                Occupancy::UsedByDeviceMapper {
+                    evidence: RAW_FIELD.to_owned(),
+                },
+                "record: absent".to_owned(),
+                format!("occupancy: used: {ESCAPED_FIELD}"),
+            ),
+            (
+                RecordVerdict::Present {
+                    bytes: 128,
+                    decoded: RAW_FIELD.to_owned(),
+                    cursor_resumable: false,
+                },
+                Occupancy::MultiDeviceBtrfsMember {
+                    evidence: RAW_FIELD.to_owned(),
+                },
+                format!("record: present (128 bytes; {ESCAPED_FIELD})"),
+                format!(
+                    "occupancy: multi-device btrfs member (cannot be written alone): {ESCAPED_FIELD}"
+                ),
+            ),
+            (
+                RecordVerdict::Present {
+                    bytes: 128,
+                    decoded: RAW_FIELD.to_owned(),
+                    cursor_resumable: true,
+                },
+                Occupancy::Unknown {
+                    why: RAW_FIELD.to_owned(),
+                },
+                format!("record: present (128 bytes; {ESCAPED_FIELD})"),
+                format!("occupancy: undecidable: {ESCAPED_FIELD}"),
+            ),
+        ];
+
+        for (record, occupancy, expected_record, expected_occupancy) in &cases {
+            let report = RecordSiteReport {
+                evidence: Some(hostile_path.clone()),
+                record: record.clone(),
+                occupancy: occupancy.clone(),
+            };
+            let rendered = show(&report);
+            let lines: Vec<&str> = rendered.lines().collect();
+            assert_eq!(lines.len(), 4, "show 必须恰好四行：{rendered:?}");
+            for (index, prefix) in ["evidence:", "record:", "verdict:", "occupancy:"]
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    lines[index].starts_with(prefix),
+                    "第 {} 行应以 {prefix} 起首：{rendered:?}",
+                    index + 1
+                );
+                assert_eq!(
+                    lines.iter().filter(|line| line.starts_with(prefix)).count(),
+                    1,
+                    "前缀行 {prefix} 必须恰好一次：{rendered:?}"
+                );
+            }
+            assert_eq!(lines[0], expected_evidence_line);
+            assert_eq!(lines[1], expected_record);
+            assert_eq!(lines[3], expected_occupancy);
+            for line in &lines {
+                assert!(
+                    !line.chars().any(char::is_control),
+                    "行内不得含控制字符：{line:?}"
+                );
+                assert!(
+                    !line
+                        .chars()
+                        .any(|ch| matches!(ch as u32, 0x200e..=0x200f | 0x2028..=0x202e | 0x2066..=0x2069)),
+                    "行内不得含行分隔或方向控制字符：{line:?}"
+                );
+            }
+        }
+
+        let without_evidence = RecordSiteReport {
+            evidence: None,
+            record: RecordVerdict::Absent,
+            occupancy: Occupancy::Idle,
+        };
+        let rendered = show(&without_evidence);
+        assert_eq!(
+            rendered.lines().next(),
+            Some("evidence: (none)"),
+            "{rendered}"
+        );
     }
 }

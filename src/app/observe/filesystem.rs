@@ -260,7 +260,9 @@ fn selector_of(command: &Command) -> Option<PartitionSelector> {
 /// 该命令所选能力需要的程序；能力不支持时为空。
 fn required_programs(command: &Command, selected: Option<&PartitionFacts>) -> Vec<Program> {
     match command {
-        Command::Mkfs { filesystem, .. } => mkfs_programs(*filesystem),
+        Command::Mkfs {
+            filesystem, label, ..
+        } => mkfs_programs(*filesystem, label.is_some()),
         Command::Resize(resize) if resize.fs_only => selected.map_or_else(Vec::new, |partition| {
             partition
                 .content

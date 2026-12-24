@@ -391,7 +391,7 @@ impl Refusal {
             }
             Self::TargetTooSmall { why } => format!("the target is too small: {why}"),
             Self::TableOccupied { probe, regions } => format!(
-                "the table sectors already hold data (probe={probe}); regions {regions} would be overwritten"
+                "the table sectors already hold data (probe={probe}); {regions}"
             ),
             Self::PmbrInconsistent { why } => {
                 format!("the protective MBR is inconsistent: {why}")

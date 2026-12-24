@@ -89,7 +89,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
     if !resume && probe != TableProbe::Empty && !overwrite {
         return Decision::Refuse(Refusal::TableOccupied {
             probe: probe.as_str().to_owned(),
-            regions: describe_regions(snapshot),
+            regions: describe_regions(snapshot, format),
         });
     }
 
@@ -154,10 +154,7 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         Ok(strong) => strong,
         Err(refusal) => return Decision::Refuse(refusal),
     };
-    let stamp = match write_snapshot(snapshot, snapshot.stamp) {
-        Ok(stamp) => stamp,
-        Err(refusal) => return Decision::Refuse(refusal),
-    };
+    let stamp = snapshot.pre_write_table_stamp();
     let context = WriteContext::new(
         stamp,
         OccupancySnapshot {
@@ -204,24 +201,6 @@ pub fn decide(snapshot: &NewSnapshot, request: &Request) -> Decision {
         }
         Err(refusal) => Decision::Refuse(refusal),
     }
-}
-
-fn write_snapshot(
-    snapshot: &NewSnapshot,
-    digest: [u8; 32],
-) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
-    let regions = crate::app::observe::new::new_stamp_regions(
-        snapshot.target.bytes,
-        snapshot.target.sector_size(),
-        &snapshot.table,
-        &snapshot.captured,
-    )
-    .map_err(|error| Refusal::GeometryUnknown {
-        why: error.to_string(),
-    })?;
-    Ok(diskedit_core::table::TableSnapshot::from_digest(
-        digest, regions,
-    ))
 }
 
 fn build_segments(
@@ -312,10 +291,9 @@ fn build_segments(
                 })
                 .collect();
             for sheet in &snapshot.captured {
-                if !snapshot.signature_sites.contains(&sheet.region.start()) {
-                    continue;
-                }
-                if sheet.bytes.iter().all(|&byte| byte == 0)
+                // 表区外候选点只在捕获到完整 EFI PART 签名时清 8 字节签名，其余字节保留。
+                if !snapshot.signature_sites.contains(&sheet.region.start())
+                    || sheet.bytes.as_slice() != &b"EFI PART"[..]
                     || segments
                         .iter()
                         .any(|segment| segment.region.contains_offset(sheet.region.start()))
@@ -347,8 +325,16 @@ fn build_segments(
                 }
                 let bytes = if captured.region.start() == 0 {
                     create::new_mbr_lba0(&captured.bytes, snapshot.target.sector_size())
+                } else if captured.region.len() == 8
+                    && snapshot.signature_sites.contains(&captured.region.start())
+                {
+                    // 候选 8 字节签名站点只在捕获到 EFI PART 签名时清零，其它候选字节不动。
+                    if captured.bytes.as_slice() != &b"EFI PART"[..] {
+                        continue;
+                    }
+                    vec![0u8; captured.bytes.len()]
                 } else {
-                    // 清零长度取自同一份已读回字节，且上面已与计划区间逐字节核对。
+                    // LBA1 与末扇区整扇区清零策略保留；长度取自同一份已读回字节。
                     vec![0u8; captured.bytes.len()]
                 };
                 segments.push(TableSegment {
@@ -369,7 +355,7 @@ fn lba0_bytes(snapshot: &NewSnapshot) -> Option<Vec<u8>> {
         .map(|region| region.bytes.clone())
 }
 
-fn describe_regions(snapshot: &NewSnapshot) -> String {
+fn describe_regions(snapshot: &NewSnapshot, format: TableFormat) -> String {
     let mut parts = Vec::new();
     for captured in &snapshot.captured {
         parts.push(format!(
@@ -379,7 +365,22 @@ fn describe_regions(snapshot: &NewSnapshot) -> String {
             captured.region.end()
         ));
     }
-    parts.join(", ")
+    let targets = match sectors_floor(snapshot.target.bytes, snapshot.target.sector_size()) {
+        Some(total_lba) => match build_segments(snapshot, format, total_lba) {
+            Ok(segments) if !segments.is_empty() => segments
+                .iter()
+                .map(|segment| format!("[{}, {})", segment.region.start(), segment.region.end()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Ok(_) => "none".to_owned(),
+            Err(_) => "table regions (segment plan unavailable)".to_owned(),
+        },
+        None => "table regions (sector size zero)".to_owned(),
+    };
+    format!(
+        "captured intervals (inspected, not all overwritten): {}. Regions that would be overwritten: {targets}",
+        parts.join(", ")
+    )
 }
 
 fn record_path(snapshot: &NewSnapshot) -> String {
@@ -389,4 +390,287 @@ fn record_path(snapshot: &NewSnapshot) -> String {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "(record path unresolved)".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::observe::new::CapturedRegion;
+    use crate::app::observe::records::RecordState;
+    use crate::app::observe::{
+        GeometryContext, PriorState, Probe, SectorSource, TargetFacts, TargetSpec,
+    };
+    use crate::platform::{Occupancy, TargetKind};
+    use diskedit_core::fingerprint::Fingerprint;
+    use diskedit_core::region::Region;
+    use diskedit_core::table::Guid;
+    use std::path::PathBuf;
+
+    const TOTAL: u64 = 16 * 1024 * 1024;
+    const SECTOR: u64 = 512;
+
+    fn base_image() -> Vec<u8> {
+        let mut image = vec![0u8; TOTAL as usize];
+        let pmbr = create::protective_mbr_image(&[0u8; 512], TOTAL / SECTOR);
+        image[..512].copy_from_slice(&pmbr);
+        image[10] = 0x90;
+        image[32768..32776].copy_from_slice(b"PART-DAT");
+        image[16711680..16711688].copy_from_slice(b"DATA-END");
+        image[65536..65544].copy_from_slice(b"EFI PART");
+        image[16744448..16744456].copy_from_slice(b"EFI PART");
+        image
+    }
+
+    fn request(table: TableFormat, overwrite: bool) -> Request {
+        Request::new(
+            TargetSpec::new(PathBuf::from("memory"), None),
+            Command::New { table, overwrite },
+        )
+        .with_sector_size(Some(SECTOR))
+    }
+
+    fn snapshot(image: &[u8], base_regions: &[(Region, &'static str)]) -> NewSnapshot {
+        let signature_sites = create::signature_sites(TOTAL, SECTOR);
+        let mut captured: Vec<CapturedRegion> = base_regions
+            .iter()
+            .map(|(region, label)| {
+                let start = region.start() as usize;
+                let end = region.end() as usize;
+                CapturedRegion {
+                    label,
+                    region: *region,
+                    bytes: image[start..end].to_vec(),
+                }
+            })
+            .collect();
+        for offset in &signature_sites {
+            if base_regions
+                .iter()
+                .any(|(region, _)| region.contains_offset(*offset))
+            {
+                continue;
+            }
+            assert!(offset + 8 <= TOTAL);
+            let start = *offset as usize;
+            captured.push(CapturedRegion {
+                label: "candidate GPT signature site",
+                region: Region::sized(*offset, 8).expect("候选签名区间合法"),
+                bytes: image[start..start + 8].to_vec(),
+            });
+        }
+        captured.sort_by_key(|region| region.region.start());
+        NewSnapshot {
+            target: TargetFacts {
+                display: "memory".to_owned(),
+                path: PathBuf::from("memory"),
+                bytes: TOTAL,
+                kind: TargetKind::File,
+                geometry: GeometryContext::fixed(SECTOR, SectorSource::ImageDefault)
+                    .expect("512 是合法扇区"),
+                identity: Some(Fingerprint::strong([0x42; 32])),
+                is_partition_node: Some(false),
+            },
+            occupancy: Occupancy::Idle,
+            partition_usage: Probe::Known(Vec::new()),
+            record: RecordState {
+                directory: None,
+                directory_exists: false,
+                file: None,
+                bytes: None,
+                unavailable: None,
+            },
+            prior: PriorState::Absent,
+            table: TableView::None,
+            is_partition_node: false,
+            captured,
+            stamp: [0; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
+            resume_segments: None,
+            signature_sites,
+            disk_guid: Guid([0x5A; 16]),
+        }
+    }
+
+    fn apply_write_table(decision: Decision, image: &mut [u8]) {
+        let Decision::Execute { plan, .. } = decision else {
+            panic!("应生成执行计划，实际：{decision:?}");
+        };
+        let write_steps: Vec<&[TableSegment]> = plan
+            .steps()
+            .iter()
+            .filter_map(|step| {
+                if let StepKind::WriteTable { segments, .. } = &step.kind {
+                    Some(segments.as_slice())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(write_steps.len(), 1, "建表计划应恰有一个 WriteTable 步骤");
+        for segment in write_steps[0] {
+            let start = usize::try_from(segment.region.start()).expect("起点可表示");
+            let len = usize::try_from(segment.region.len()).expect("长度可表示");
+            assert_eq!(len, segment.bytes.len(), "写段字节数须与区间长度一致");
+            image[start..start + len].copy_from_slice(&segment.bytes);
+        }
+    }
+
+    #[test]
+    fn gpt_creation_clears_only_captured_efi_part_signatures_outside_table_regions() {
+        let image = base_image();
+        let layout = create::gpt_layout(TOTAL, SECTOR).expect("GPT 布局合法");
+        let layout_regions = layout.regions();
+        let labels = [
+            "protective MBR",
+            "primary GPT header",
+            "primary entry array",
+            "backup entry array",
+            "backup GPT header",
+        ];
+        let base: Vec<(Region, &str)> = layout_regions.into_iter().zip(labels).collect();
+        let snapshot = snapshot(&image, &base);
+
+        let mut actual = image.clone();
+        apply_write_table(
+            decide(&snapshot, &request(TableFormat::Gpt, true)),
+            &mut actual,
+        );
+
+        let content = create::gpt_content(TOTAL, SECTOR, Guid([0x5A; 16])).expect("GPT 内容可构造");
+        assert_eq!(content.segments.len(), 4);
+        assert!(create::protective_mbr_content(&image[..512], TOTAL / SECTOR).is_none());
+        let mut expected = image.clone();
+        for segment in &content.segments {
+            let start = segment.region.start() as usize;
+            let end = segment.region.end() as usize;
+            expected[start..end].copy_from_slice(&segment.bytes);
+        }
+        for offset in create::signature_sites(TOTAL, SECTOR) {
+            let inside_new_table = layout_regions
+                .iter()
+                .any(|region| region.contains_offset(offset));
+            if inside_new_table {
+                continue;
+            }
+            let at = offset as usize;
+            if image[at..at + 8] == b"EFI PART"[..] {
+                expected[at..at + 8].fill(0);
+            }
+        }
+        assert_eq!(
+            &actual[32768..32776],
+            b"PART-DAT",
+            "非签名候选点字节不得被清零"
+        );
+        assert_eq!(&actual[16711680..16711688], b"DATA-END");
+        assert_eq!(
+            &actual[65536..65544],
+            &[0u8; 8],
+            "候选 EFI PART 签名必须清零"
+        );
+        assert_eq!(
+            actual, expected,
+            "全镜像逐字节只应改动新表段与真实 EFI PART 签名"
+        );
+    }
+
+    #[test]
+    fn mbr_creation_clears_only_captured_signatures_and_keeps_full_sector_clears() {
+        let mut image = base_image();
+        image[512..1024].fill(0xA5);
+        image[(TOTAL - SECTOR) as usize..].fill(0x5A);
+        let lba1 = Region::sized(SECTOR, SECTOR).expect("LBA1 区间");
+        let last = Region::sized(TOTAL - SECTOR, SECTOR).expect("末扇区区间");
+        let lba0 = Region::sized(0, SECTOR).expect("LBA0 区间");
+        let base = [
+            (lba0, "the MBR sector"),
+            (lba1, "the GPT header sector this msdos table zeros"),
+            (last, "the last sector this msdos table zeros"),
+        ];
+        let snapshot = snapshot(&image, &base);
+
+        let mut actual = image.clone();
+        apply_write_table(
+            decide(&snapshot, &request(TableFormat::Mbr, true)),
+            &mut actual,
+        );
+
+        let mut expected = image.clone();
+        expected[446..510].fill(0);
+        expected[510..512].copy_from_slice(&[0x55, 0xAA]);
+        expected[512..1024].fill(0);
+        expected[(TOTAL - SECTOR) as usize..].fill(0);
+        for offset in create::signature_sites(TOTAL, SECTOR) {
+            if base
+                .iter()
+                .any(|(region, _)| region.contains_offset(offset))
+            {
+                continue;
+            }
+            let at = offset as usize;
+            if image[at..at + 8] == b"EFI PART"[..] {
+                expected[at..at + 8].fill(0);
+            }
+        }
+        assert_eq!(actual[10], 0x90, "LBA0 引导代码须由 new_mbr_lba0 保留");
+        assert_eq!(
+            &actual[32768..32776],
+            b"PART-DAT",
+            "非签名候选点字节不得被清零"
+        );
+        assert_eq!(&actual[16711680..16711688], b"DATA-END");
+        assert_eq!(
+            &actual[65536..65544],
+            &[0u8; 8],
+            "候选 EFI PART 签名必须清零"
+        );
+        assert_eq!(actual, expected, "LBA1/末扇区整扇区清零保留且只清真实签名");
+    }
+
+    #[test]
+    fn overwrite_refusal_still_discloses_captured_candidate_intervals_for_both_formats() {
+        let mut image = base_image();
+        image[512..1024].fill(0xA5);
+        image[(TOTAL - SECTOR) as usize..].fill(0x5A);
+        let layout = create::gpt_layout(TOTAL, SECTOR).expect("GPT 布局合法");
+        let layout_regions = layout.regions();
+        let labels = [
+            "protective MBR",
+            "primary GPT header",
+            "primary entry array",
+            "backup entry array",
+            "backup GPT header",
+        ];
+        let gpt_base: Vec<(Region, &str)> = layout_regions.into_iter().zip(labels).collect();
+        let mbr_base = vec![
+            (
+                Region::sized(0, SECTOR).expect("LBA0 区间"),
+                "the MBR sector",
+            ),
+            (
+                Region::sized(SECTOR, SECTOR).expect("LBA1 区间"),
+                "the GPT header sector this msdos table zeros",
+            ),
+            (
+                Region::sized(TOTAL - SECTOR, SECTOR).expect("末扇区区间"),
+                "the last sector this msdos table zeros",
+            ),
+        ];
+        for (format, base) in [(TableFormat::Gpt, gpt_base), (TableFormat::Mbr, mbr_base)] {
+            let snapshot = snapshot(&image, &base);
+            let decision = decide(&snapshot, &request(format, false));
+            assert!(
+                matches!(decision, Decision::Refuse(Refusal::TableOccupied { .. })),
+                "overwrite=false 且表区非空时仍须 TableOccupied 拒绝，实际：{decision:?}"
+            );
+            if let Decision::Refuse(refusal) = &decision {
+                let rendered = refusal.describe();
+                assert!(rendered.contains("would be overwritten"), "{rendered}");
+                assert!(rendered.contains("[32768, 32776)"), "{rendered}");
+                if let Refusal::TableOccupied { regions, .. } = refusal {
+                    assert!(regions.contains("[32768, 32776)"), "{regions}");
+                }
+            }
+        }
+    }
 }

@@ -4,7 +4,6 @@
 //! 设备号统一用 `(major, minor)` 数值比较，不依赖来源路径可 `stat`。
 
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::platform::{PlatformError, PlatformResult};
@@ -261,115 +260,9 @@ pub fn match_swap_entry(
     Ok((stat.major, stat.minor) == target)
 }
 
-/// 当前身份对目录是否具备直接写权限或可随时 `chmod` 取得写权限的条件。
-///
-/// root 与目录属主恒可取得写权限（属主对自己目录 `chmod` 不受当前权限位限制）；
-/// 其余身份按有效组/补充组写位或其他用户写位判定。
-pub fn directory_writable(
-    mode: u32,
-    dir_uid: u32,
-    dir_gid: u32,
-    euid: u32,
-    egid: u32,
-    groups: &[u32],
-) -> bool {
-    if euid == 0 || dir_uid == euid {
-        return true;
-    }
-    if dir_gid == egid || groups.contains(&dir_gid) {
-        mode & 0o020 != 0
-    } else {
-        mode & 0o002 != 0
-    }
-}
-
-/// 当前用户是否能在目录中替换指定属主 `entry_uid` 的目录项。
-///
-/// 在 `directory_writable` 之上处理 sticky 位：含 sticky 时只有目录属主、目录项属主
-/// 或 root 能替换该目录项。
-pub fn entry_replaceable_in_dir(
-    mode: u32,
-    dir_uid: u32,
-    dir_gid: u32,
-    entry_uid: u32,
-    euid: u32,
-    egid: u32,
-    groups: &[u32],
-) -> bool {
-    directory_writable(mode, dir_uid, dir_gid, euid, egid, groups)
-        && (mode & 0o1000 == 0 || dir_uid == euid || entry_uid == euid || euid == 0)
-}
-
-/// 读取当前进程的补充组列表；任一次 `getgroups` 返回负值都返回错误。
-pub fn supplementary_groups() -> io::Result<Vec<u32>> {
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut groups = vec![0 as libc::gid_t; count as usize];
-    let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
-    if filled < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    groups.truncate(filled as usize);
-    Ok(groups)
-}
-
-/// 可注入补充组读取结果的承载路径可替换性判定。
-///
-/// 补充组读取失败立即返回 `Err`。随后从直接父目录逐级向上检查：若当前用户能在
-/// 某级目录替换其内那一级目录项（直接替换目标文件，或替换包含它的子目录链），
-/// 目标路径就可被替换；任一祖先 `metadata` 失败都返回 `Err`。
-pub fn backing_path_is_replaceable_with(
-    backing: &Path,
-    groups: io::Result<Vec<u32>>,
-) -> io::Result<bool> {
-    let groups = groups?;
-    let euid = unsafe { libc::geteuid() } as u32;
-    if euid == 0 {
-        return Ok(true);
-    }
-    let egid = unsafe { libc::getegid() } as u32;
-    // 目标文件不存在时不存在他人目录项属主：新建目录项在 sticky 目录里也允许，按 euid 处理。
-    let mut entry_uid = match std::fs::metadata(backing) {
-        Ok(metadata) => metadata.uid(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => euid,
-        Err(error) => return Err(error),
-    };
-    let parent = backing
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for directory in parent.ancestors().filter(|dir| !dir.as_os_str().is_empty()) {
-        let metadata = std::fs::metadata(directory)?;
-        if entry_replaceable_in_dir(
-            metadata.mode(),
-            metadata.uid(),
-            metadata.gid(),
-            entry_uid,
-            euid,
-            egid,
-            &groups,
-        ) {
-            return Ok(true);
-        }
-        entry_uid = metadata.uid();
-    }
-    Ok(false)
-}
-
-/// 当前有效用户是否可替换 `backing` 路径上的目录项；权限或组信息不可读时报错。
-pub fn backing_path_is_replaceable(backing: &Path) -> io::Result<bool> {
-    backing_path_is_replaceable_with(backing, supplementary_groups())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn block_mount_uses_mountinfo_rdev_and_ignores_unstatable_sources() {
@@ -562,98 +455,5 @@ mod tests {
             ),
             Ok(false)
         ));
-    }
-
-    #[test]
-    fn backing_replaceability_owner_groups_sticky_and_groups_error() {
-        // 属主目录即便当前 0555，属主也能 chmod 加写位后替换目录项。
-        assert!(
-            entry_replaceable_in_dir(0o0555, 1000, 1000, 1000, 1000, 1000, &[]),
-            "目录属主是 euid 时恒可替换（可先 chmod），0555 不得判 false"
-        );
-        // 补充组在属组内且有组写位。
-        assert!(entry_replaceable_in_dir(
-            0o770,
-            0,
-            2000,
-            0,
-            1000,
-            1000,
-            &[2000]
-        ));
-        // 非补充组成员没有组写位可借。
-        assert!(!entry_replaceable_in_dir(
-            0o770,
-            0,
-            2000,
-            0,
-            1000,
-            1000,
-            &[1000]
-        ));
-        // root 拥有的 0755 目录对普通非属主不可写不可替换。
-        assert!(!entry_replaceable_in_dir(
-            0o755,
-            0,
-            0,
-            0,
-            1000,
-            1000,
-            &[1000]
-        ));
-        // sticky 目录里非属主不能替换别人拥有的目录项；属主自己的项可以。
-        assert!(!entry_replaceable_in_dir(
-            0o1777,
-            0,
-            0,
-            2001,
-            1000,
-            1000,
-            &[1000]
-        ));
-        assert!(entry_replaceable_in_dir(
-            0o1777,
-            0,
-            0,
-            1000,
-            1000,
-            1000,
-            &[1000]
-        ));
-
-        // getgroups 失败必须返回 Err，不能清空组后继续判。
-        assert!(
-            backing_path_is_replaceable_with(
-                Path::new("nonexistent-backing-file"),
-                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-            )
-            .is_err(),
-            "补充组信息不可读时必须失败关闭返回 Err"
-        );
-
-        // 真实目录验证属主 0555 子目录仍可由属主替换其中项；root 0755 对非 root 不可替换。
-        let root =
-            std::env::temp_dir().join(format!("diskedit-backing-perm-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&root));
-        std::fs::create_dir_all(&root).expect("临时目录可建");
-        // 目标条目尚未存在但父目录属主是 euid（非 sticky）：应判 Ok(true) 而非 NotFound 错误。
-        assert!(
-            backing_path_is_replaceable(&root.join("not-yet-existing-backing.img"))
-                .expect("父目录可读时应可判定"),
-            "属主目录中尚未存在的 backing 路径仍可由属主替换/建立"
-        );
-        let strict = root.join("strict");
-        std::fs::create_dir_all(&strict).expect("子目录可建");
-        let file = strict.join("backing.img");
-        std::fs::write(&file, b"other backing").expect("backing 文件可写");
-        if unsafe { libc::geteuid() } != 0 {
-            std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o555))
-                .expect("设 0555");
-            let verdict = backing_path_is_replaceable(&file);
-            std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o755))
-                .expect("恢复 0755");
-            assert!(verdict.expect("可判定"), "属主对自己 0555 目录应判可替换");
-        }
-        std::fs::remove_dir_all(&root).expect("清理临时目录");
     }
 }

@@ -12,8 +12,8 @@ use diskedit_core::table::edit::{self, GptTable};
 use crate::app::observe::resize::ResizeSnapshot;
 use crate::app::observe::table::TableView;
 use crate::app::observe::{
-    Command, MinimumSizeError, PartitionSelector, PriorState, Probe, Request, ResizeRequest,
-    SizeSpec, TableFacts, TableFormat,
+    Command, MinimumSizeError, PartitionSelector, Probe, Request, ResizeRequest, SizeSpec,
+    TableFacts, TableFormat,
 };
 
 use super::super::super::plan::step::{Step, StepKind, TableSegment, sectors_floor, span_bytes};
@@ -192,11 +192,6 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         && !zero_increment
         && super::resume::enter_content_resume(snapshot, resize, free == 0)
     {
-        if matches!(snapshot.prior, PriorState::Absent)
-            && let Some(refusal) = unconsumed_flags(resize)
-        {
-            return Decision::Refuse(refusal);
-        }
         let geometry = FsGeometry {
             number,
             start_lba: start,
@@ -371,7 +366,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
         }
     };
 
-    if !grow && !shrink && !resize.dry_run {
+    if !grow && !shrink {
         if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
             return decision;
         }
@@ -423,7 +418,7 @@ pub fn decide(snapshot: &ResizeSnapshot, request: &Request) -> Decision {
             steps.push(step.clone());
         }
     }
-    let plan = match super::write_plan(snapshot, steps, identity, snapshot.stamp) {
+    let plan = match super::write_plan(snapshot, steps, identity) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -985,7 +980,7 @@ pub(super) fn superfloppy(snapshot: &ResizeSnapshot, resize: &ResizeRequest) -> 
         },
         vec![region],
     );
-    let plan = match super::write_plan(snapshot, vec![step], identity, snapshot.stamp) {
+    let plan = match super::write_plan(snapshot, vec![step], identity) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
@@ -1220,6 +1215,7 @@ mod tests {
             }),
             whole_content: None,
             stamp: [0; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
             is_partition_node: false,
             selector: Some(PartitionSelector::Number(1)),
             selected: Some(partition),
@@ -1463,6 +1459,7 @@ mod tests {
             facts: None,
             whole_content: Some(ContentKind::Filesystem(diskedit_core::fs::FsKind::Ext)),
             stamp: [0; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
             is_partition_node: false,
             selector: None,
             selected: None,
@@ -1717,7 +1714,7 @@ mod tests {
     #[test]
     fn an_online_resize_after_table_commit_refuses_stale_kernel_and_resumes_when_current() {
         use crate::app::observe::table::{MbrView, PartitionView};
-        use crate::app::observe::{ContentSize, OnlineFacts, PriorRecord, PriorState, TargetFacts};
+        use crate::app::observe::{ContentSize, OnlineFacts, PriorRecord, TargetFacts};
         use crate::platform::Occupancy;
         use diskedit_core::fingerprint::Fingerprint;
         use diskedit_core::fs::{FsKind, Program, ProgramKind};
@@ -1844,7 +1841,7 @@ mod tests {
                 bytes: Some(record),
                 unavailable: None,
             },
-            prior: PriorState::Present(PriorRecord {
+            prior: crate::app::observe::PriorState::Present(PriorRecord {
                 target: fp,
                 plan_digest: operation,
                 pending: true,
@@ -1865,6 +1862,7 @@ mod tests {
             }),
             whole_content: None,
             stamp: [0u8; 32],
+            pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
             is_partition_node: false,
             selector: Some(PartitionSelector::Number(1)),
             selected: Some(partition),

@@ -42,6 +42,9 @@ pub struct ResizeSnapshot {
     /// 无分区表（superfloppy）时整盘内容；有表时为 `None`。
     pub whole_content: Option<ContentKind>,
     pub stamp: [u8; 32],
+    /// 写前表区摘要（含采样区间）：无未结表原像时等于当前 `stamp`；有 pending 表
+    /// 原像时按记录原像还原摘要窗口后计算。
+    pub pre_write_stamp: diskedit_core::table::stamp::TableSnapshot,
     pub is_partition_node: bool,
     pub selector: Option<PartitionSelector>,
     /// 选择器在表里的落点。
@@ -120,6 +123,13 @@ pub enum ContentSize {
     Pv(LvmCurrent),
     /// swap 没有尺寸回读出口；不能据此宣称内容阶段已完成。
     Unverifiable,
+}
+
+impl ResizeSnapshot {
+    /// 写前表摘要（含采样区间）；表写构造器据此构造写前闸期望摘要。
+    pub fn pre_write_table_stamp(&self) -> diskedit_core::table::stamp::TableSnapshot {
+        self.pre_write_stamp.clone()
+    }
 }
 
 impl ResizeRequest {
@@ -321,6 +331,13 @@ pub fn capture_resize<
         &tools,
     );
     let carrier = super::capture_carrier(platform);
+    let pre_write_stamp = super::new::pre_write_table_snapshot(
+        handle.as_ref(),
+        super::new::stamp_regions(target.bytes, sector_size, &view)?,
+        stamp,
+        &prior,
+        record.bytes.as_deref(),
+    )?;
     Ok(ResizeSnapshot {
         target,
         occupancy,
@@ -330,6 +347,7 @@ pub fn capture_resize<
         facts,
         whole_content,
         stamp,
+        pre_write_stamp,
         is_partition_node,
         selector,
         selected,
@@ -470,6 +488,13 @@ fn capture_mounted<
         }
         _ => None,
     };
+    let pre_write_stamp = super::new::pre_write_table_snapshot(
+        handle.as_ref(),
+        super::new::stamp_regions(target.bytes, sector_size, &view)?,
+        stamp,
+        &prior,
+        record.bytes.as_deref(),
+    )?;
     Ok(ResizeSnapshot {
         target,
         occupancy,
@@ -479,6 +504,7 @@ fn capture_mounted<
         facts: table_facts,
         whole_content: None,
         stamp,
+        pre_write_stamp,
         is_partition_node: false,
         selector: Some(selector),
         selected,
@@ -523,7 +549,7 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
     }
     let start = partition.first_lba.saturating_mul(target.sector_size());
     let bytes = partition.bytes;
-    let mut binding_guard = None;
+    let mut loop_binding = None;
     let device = match target.kind {
         TargetKind::BlockDevice => platform
             .partition_device(&target.path, partition.number)
@@ -534,7 +560,7 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
             }
             Launched::Started(LoopBindOutcome::Bound(binding)) => {
                 let path = binding.device().to_path_buf();
-                binding_guard = Some(binding);
+                loop_binding = Some(binding);
                 Ok(path)
             }
             Launched::Started(LoopBindOutcome::Indeterminate(reason, detail)) => {
@@ -557,41 +583,72 @@ fn capture_lvm<P: ToolRunner + TargetIo + MountControl + ?Sized>(
             "the target is neither an image nor a block device".to_owned(),
         )),
     };
-    let device = match device {
-        Ok(path) => path,
-        Err(error) => {
-            return Ok(LvmFacts {
-                selection: grow_lv.then(|| Err(error.clone())),
-                allocated_end: Err(error.clone()),
-                current: Some(Err(error)),
-            });
+    let lvm_failed_facts = |error: LvmError| LvmFacts {
+        selection: grow_lv.then(|| Err(error.clone())),
+        allocated_end: Err(error.clone()),
+        current: Some(Err(error)),
+    };
+    let facts = match device.and_then(|path| {
+        path.to_str().map(str::to_owned).ok_or_else(|| {
+            LvmError::Failed("the partition device path is not valid UTF-8".to_owned())
+        })
+    }) {
+        Ok(device) => {
+            let report = lvm::pv_size_report(platform, &device);
+            let allocated_end = match &report {
+                Ok(report) => lvm::pv_allocated_end_from_report(platform, &device, report),
+                Err(error) => Err(error.clone()),
+            };
+            let current = Some(report.map(|report| LvmCurrent {
+                dev_size: report.dev_size,
+                pv_size: report.pv_size,
+                pv_pe_count: report.pv_pe_count,
+            }));
+            let selection = grow_lv.then(|| lvm::select_lv(platform, &device, want_lv));
+            LvmFacts {
+                selection,
+                allocated_end,
+                current,
+            }
         }
+        Err(error) => lvm_failed_facts(error),
     };
-    let Some(device) = device.to_str() else {
-        let error = LvmError::Failed("the partition device path is not valid UTF-8".to_owned());
-        return Ok(LvmFacts {
-            selection: grow_lv.then(|| Err(error.clone())),
-            allocated_end: Err(error.clone()),
-            current: Some(Err(error)),
-        });
-    };
-    let report = lvm::pv_size_report(platform, device);
-    let allocated_end = match &report {
-        Ok(report) => lvm::pv_allocated_end_from_report(platform, device, report),
-        Err(error) => Err(error.clone()),
-    };
-    let current = Some(report.map(|report| LvmCurrent {
-        dev_size: report.dev_size,
-        pv_size: report.pv_size,
-        pv_pe_count: report.pv_pe_count,
-    }));
-    let selection = grow_lv.then(|| lvm::select_lv(platform, device, want_lv));
-    drop(binding_guard);
-    Ok(LvmFacts {
-        selection,
-        allocated_end,
-        current,
+    // 只要建立了临时 loop，交回事实前必须显式解绑一次；解绑未证成功不返回干净事实。
+    if let Some(binding) = loop_binding {
+        release_probe_loop(platform, binding).map_err(|why| CaptureError::Unreadable { why })?;
+    }
+    Ok(facts)
+}
+
+/// 显式解绑只读探针的临时 loop；失败时返回带残留警告与人工分离指引的错误文本。
+fn release_probe_loop<P: MountControl + ToolRunner + ?Sized>(
+    platform: &P,
+    binding: LoopBinding,
+) -> Result<(), String> {
+    let node = binding.device().to_path_buf();
+    platform.release_loop(binding).map_err(|error| {
+        let tool = platform.tool_name(diskedit_core::fs::LOSETUP_STEP.program);
+        format!(
+            "temporary loop detach for {} was not confirmed ({error}); a loop mapping may remain \
+             attached and must be checked and detached manually with {tool} -d {} after verifying \
+             ownership before relying on probe results or retrying",
+            node.display(),
+            node.display(),
+        )
     })
+}
+
+/// 汇总探针结果与显式解绑结果：解绑未证成功时绝不返回干净的探针值。
+fn finish_probe<T>(
+    probe_result: Result<T, String>,
+    released: Result<(), String>,
+) -> Result<T, String> {
+    match (probe_result, released) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(probe), Ok(())) => Err(probe),
+        (Ok(_), Err(release)) => Err(release),
+        (Err(probe), Err(release)) => Err(format!("{release}; the probe had also failed: {probe}")),
+    }
 }
 
 /// 收缩前的最小尺寸探针：只对"离线 + 未 `--no-fs` + 可收缩族 + 收缩请求"采集。
@@ -649,21 +706,31 @@ fn is_shrink_request(resize: &ResizeRequest, partition: &PartitionView) -> bool 
 
 /// 探针用的分区设备节点。
 ///
-/// 镜像要先绑定临时块设备视图；解绑发生在绑定的析构里，所以绑定必须跟着返回值
-/// 活到探针读完之后。
+/// 镜像要先绑定临时块设备视图；探针读完必须经 [`ProbeDevice::release`] 显式解绑后
+/// 才采信探针结果。
 struct ProbeDevice {
     path: String,
-    _binding: Option<LoopBinding>,
+    binding: Option<LoopBinding>,
 }
 
 impl ProbeDevice {
     fn path(&self) -> &str {
         &self.path
     }
+
+    fn release<P: MountControl + ToolRunner + ?Sized>(
+        mut self,
+        platform: &P,
+    ) -> Result<(), String> {
+        match self.binding.take() {
+            Some(binding) => release_probe_loop(platform, binding),
+            None => Ok(()),
+        }
+    }
 }
 
 /// 定位分区设备节点；镜像同时拿到保持到探针结束的临时绑定。
-fn probe_device<P: MountControl + ?Sized>(
+fn probe_device<P: MountControl + ToolRunner + ?Sized>(
     platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
@@ -702,14 +769,16 @@ fn probe_device<P: MountControl + ?Sized>(
             return Err("the target is neither an image nor a block device".to_owned());
         }
     };
-    let path = path
-        .to_str()
-        .ok_or_else(|| "the partition device path is not valid UTF-8".to_owned())?
-        .to_owned();
-    Ok(ProbeDevice {
-        path,
-        _binding: binding,
-    })
+    let Some(path_text) = path.to_str() else {
+        let failure = Err("the partition device path is not valid UTF-8".to_owned());
+        let released = match binding {
+            Some(binding) => release_probe_loop(platform, binding),
+            None => Ok(()),
+        };
+        return finish_probe::<ProbeDevice>(failure, released);
+    };
+    let path = path_text.to_owned();
+    Ok(ProbeDevice { path, binding })
 }
 
 /// ext 只读探针：最小块数 × 超级块块大小。
@@ -723,57 +792,60 @@ fn probe_min_bytes<P: ToolRunner + MountControl + ?Sized>(
         return Err("the ext minimum-size probe needs two programs".to_owned());
     };
     let device = probe_device(platform, target, partition)?;
-    let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
-        .map_err(|error| error.to_string())?;
-    let run = match platform.run(
-        *resize,
-        &["-P".to_owned(), target_operand.clone()],
-        crate::platform::TOOL_DEADLINE,
-    ) {
-        Launched::Started(run) => run,
-        Launched::Unstarted(error) => return Err(error.to_string()),
-    };
-    if !run.succeeded() {
-        return Err(format!(
-            "the minimum-size probe (-P) {}: {}",
-            run.outcome_text(),
-            run.stderr.trim()
-        ));
-    }
-    let blocks = leading_number(
-        &format!("{}{}", run.stdout, run.stderr),
-        "Estimated minimum size of the filesystem:",
-    )
-    .ok_or_else(|| {
-        "the minimum-size probe (-P) did not report \"Estimated minimum size of the filesystem\""
-            .to_owned()
-    })?;
-    if blocks == 0 {
-        return Err("the minimum-size probe (-P) reported zero minimum blocks".to_owned());
-    }
-    let run = match platform.run(
-        *dumpe,
-        &["-h".to_owned(), target_operand],
-        crate::platform::TOOL_DEADLINE,
-    ) {
-        Launched::Started(run) => run,
-        Launched::Unstarted(error) => return Err(error.to_string()),
-    };
-    if !run.succeeded() {
-        return Err(format!(
-            "the superblock probe (-h) {}: {}",
-            run.outcome_text(),
-            run.stderr.trim()
-        ));
-    }
-    let block_size = leading_number(&format!("{}{}", run.stdout, run.stderr), "Block size:")
-        .ok_or_else(|| "the superblock probe (-h) did not report \"Block size\"".to_owned())?;
-    if block_size == 0 {
-        return Err("the superblock probe (-h) reported a zero block size".to_owned());
-    }
-    blocks.checked_mul(block_size).ok_or_else(|| {
-        format!("minimum-size probe × block size overflows ({blocks} × {block_size})")
-    })
+    let probe_result: Result<u64, String> = (|| {
+        let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
+            .map_err(|error| error.to_string())?;
+        let run = match platform.run(
+            *resize,
+            &["-P".to_owned(), target_operand.clone()],
+            crate::platform::TOOL_DEADLINE,
+        ) {
+            Launched::Started(run) => run,
+            Launched::Unstarted(error) => return Err(error.to_string()),
+        };
+        if !run.succeeded() {
+            return Err(format!(
+                "the minimum-size probe (-P) {}: {}",
+                run.outcome_text(),
+                run.stderr.trim()
+            ));
+        }
+        let blocks = leading_number(
+            &format!("{}{}", run.stdout, run.stderr),
+            "Estimated minimum size of the filesystem:",
+        )
+        .ok_or_else(|| {
+            "the minimum-size probe (-P) did not report \"Estimated minimum size of the filesystem\""
+                .to_owned()
+        })?;
+        if blocks == 0 {
+            return Err("the minimum-size probe (-P) reported zero minimum blocks".to_owned());
+        }
+        let run = match platform.run(
+            *dumpe,
+            &["-h".to_owned(), target_operand],
+            crate::platform::TOOL_DEADLINE,
+        ) {
+            Launched::Started(run) => run,
+            Launched::Unstarted(error) => return Err(error.to_string()),
+        };
+        if !run.succeeded() {
+            return Err(format!(
+                "the superblock probe (-h) {}: {}",
+                run.outcome_text(),
+                run.stderr.trim()
+            ));
+        }
+        let block_size = leading_number(&format!("{}{}", run.stdout, run.stderr), "Block size:")
+            .ok_or_else(|| "the superblock probe (-h) did not report \"Block size\"".to_owned())?;
+        if block_size == 0 {
+            return Err("the superblock probe (-h) reported a zero block size".to_owned());
+        }
+        blocks.checked_mul(block_size).ok_or_else(|| {
+            format!("minimum-size probe × block size overflows ({blocks} × {block_size})")
+        })
+    })();
+    finish_probe(probe_result, device.release(platform))
 }
 
 /// ntfs 只读探针：info 输出里的 "You might resize at … bytes"。
@@ -789,47 +861,50 @@ fn probe_ntfs_min_bytes<P: ToolRunner + MountControl + ?Sized>(
         return Err("the ntfs minimum-size probe needs one program".to_owned());
     };
     let device = probe_device(platform, target, partition)?;
-    let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
-        .map_err(|error| error.to_string())?;
-    let run = match platform.run(
-        *tool,
-        &["--info".to_owned(), "--force".to_owned(), target_operand],
-        crate::platform::TOOL_DEADLINE,
-    ) {
-        Launched::Started(run) => run,
-        Launched::Unstarted(error) => return Err(error.to_string()),
-    };
-    if !run.succeeded() {
-        return Err(format!(
-            "the ntfs minimum-size probe (--info) {}: {}",
-            run.outcome_text(),
-            run.stderr.trim()
-        ));
-    }
-    let bytes = leading_number(
-        &format!("{}{}", run.stdout, run.stderr),
-        "You might resize at",
-    )
-    .ok_or_else(|| {
-        "the ntfs minimum-size probe (--info) did not report \"You might resize at\"".to_owned()
-    })?;
-    if bytes == 0 {
-        return Err("the ntfs minimum-size probe (--info) reported zero bytes".to_owned());
-    }
-    Ok(bytes)
+    let probe_result: Result<u64, String> = (|| {
+        let target_operand = diskedit_core::fs::path_operand(std::path::Path::new(device.path()))
+            .map_err(|error| error.to_string())?;
+        let run = match platform.run(
+            *tool,
+            &["--info".to_owned(), "--force".to_owned(), target_operand],
+            crate::platform::TOOL_DEADLINE,
+        ) {
+            Launched::Started(run) => run,
+            Launched::Unstarted(error) => return Err(error.to_string()),
+        };
+        if !run.succeeded() {
+            return Err(format!(
+                "the ntfs minimum-size probe (--info) {}: {}",
+                run.outcome_text(),
+                run.stderr.trim()
+            ));
+        }
+        let bytes = leading_number(
+            &format!("{}{}", run.stdout, run.stderr),
+            "You might resize at",
+        )
+        .ok_or_else(|| {
+            "the ntfs minimum-size probe (--info) did not report \"You might resize at\"".to_owned()
+        })?;
+        if bytes == 0 {
+            return Err("the ntfs minimum-size probe (--info) reported zero bytes".to_owned());
+        }
+        Ok(bytes)
+    })();
+    finish_probe(probe_result, device.release(platform))
 }
 
 /// btrfs 只读探针：平台从超级块读出的本设备已分配字节数。
 ///
 /// 超级块里没有可用尺寸、或是多设备成员时平台返回 `None`，这里按探针失败处理，
 /// 不折成"可收缩"。
-fn probe_btrfs_min_bytes<P: MountControl + OccupancyProbe + ?Sized>(
+fn probe_btrfs_min_bytes<P: MountControl + OccupancyProbe + ToolRunner + ?Sized>(
     platform: &P,
     target: &TargetFacts,
     partition: &PartitionView,
 ) -> Result<u64, String> {
     let device = probe_device(platform, target, partition)?;
-    match platform.minimum_content_bytes(std::path::Path::new(device.path())) {
+    let probe_result = match platform.minimum_content_bytes(std::path::Path::new(device.path())) {
         Ok(Some(0)) => Err(format!(
             "the btrfs superblock of {} reports zero allocated bytes, which cannot be a shrink floor",
             device.path()
@@ -840,7 +915,8 @@ fn probe_btrfs_min_bytes<P: MountControl + OccupancyProbe + ?Sized>(
             device.path()
         )),
         Err(error) => Err(error.to_string()),
-    }
+    };
+    finish_probe(probe_result, device.release(platform))
 }
 
 /// 取以 `prefix` 开头的行里紧随其后的十进制数。
@@ -1003,90 +1079,98 @@ fn capture_content_size<P: ToolRunner + TargetIo + MountControl + OccupancyProbe
     } else {
         None
     };
-    let probe_path = match probe_target {
-        ProbeTarget::Device => diskedit_core::fs::path_operand(std::path::Path::new(
-            device.expect("设备探针已建立").path(),
-        ))
-        .map_err(|error| error.to_string())?,
-        ProbeTarget::MountPoint => {
-            let path = online
-                .map(|facts| facts.mount_point.as_path())
-                .ok_or_else(|| {
-                    format!(
-                        "the {} size probe for partition #{} requires its mount point",
-                        filesystem.as_str(),
-                        partition.number
-                    )
+    let probe_result: Result<ContentSize, String> = (|| {
+        let probe_path = match probe_target {
+            ProbeTarget::Device => diskedit_core::fs::path_operand(std::path::Path::new(
+                device.as_ref().expect("设备探针已建立").path(),
+            ))
+            .map_err(|error| error.to_string())?,
+            ProbeTarget::MountPoint => {
+                let path = online
+                    .map(|facts| facts.mount_point.as_path())
+                    .ok_or_else(|| {
+                        format!(
+                            "the {} size probe for partition #{} requires its mount point",
+                            filesystem.as_str(),
+                            partition.number
+                        )
+                    })?;
+                diskedit_core::fs::path_operand(path).map_err(|error| error.to_string())?
+            }
+        };
+        let mut args = flags
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect::<Vec<_>>();
+        args.push(probe_path);
+        let run = match platform.run(program, &args, crate::platform::TOOL_DEADLINE) {
+            Launched::Started(run) => run,
+            Launched::Unstarted(error) => return Err(error.to_string()),
+        };
+        if !run.succeeded() {
+            return Err(format!(
+                "{} {}: {}",
+                platform.tool_name(program),
+                run.outcome_text(),
+                run.stderr.trim()
+            ));
+        }
+        let (bytes, unit) = match parse {
+            SizeParse::ExtGeometry | SizeParse::XfsDataGeometry => {
+                let (blocks, unit) = if parse == SizeParse::ExtGeometry {
+                    content::ext_geometry(&run.stdout)
+                } else {
+                    content::xfs_geometry(&run.stdout)
+                }
+                .ok_or_else(|| "the filesystem probe did not report its geometry".to_owned())?;
+                if blocks == 0 || unit == 0 {
+                    return Err(
+                        "the filesystem probe reported a zero block count or block size; the value is untrusted"
+                            .to_owned(),
+                    );
+                }
+                (
+                    blocks
+                        .checked_mul(unit)
+                        .ok_or_else(|| "the filesystem size overflows".to_owned())?,
+                    unit,
+                )
+            }
+            SizeParse::BtrfsSuperblock => {
+                let bytes = content::leading_field(&run.stdout, "total_bytes")
+                    .ok_or_else(|| "the btrfs probe did not report total_bytes".to_owned())?;
+                let unit = content::leading_field(&run.stdout, "sectorsize")
+                    .ok_or_else(|| "the btrfs probe did not report sectorsize".to_owned())?;
+                if bytes == 0 || unit == 0 {
+                    return Err(
+                        "the btrfs probe reported a zero size or sectorsize; the value is untrusted"
+                            .to_owned(),
+                    );
+                }
+                (bytes, unit)
+            }
+            SizeParse::NtfsVolume => {
+                let bytes = content::ntfs_current_size(&run.stdout).ok_or_else(|| {
+                    "the NTFS probe did not report Current volume size".to_owned()
                 })?;
-            diskedit_core::fs::path_operand(path).map_err(|error| error.to_string())?
-        }
+                let unit = content::ntfs_cluster_size(&run.stdout)
+                    .ok_or_else(|| "the NTFS probe did not report its cluster size".to_owned())?;
+                if bytes == 0 || unit == 0 {
+                    return Err(
+                        "the NTFS probe reported a zero volume size or cluster size; the value is untrusted"
+                            .to_owned(),
+                    );
+                }
+                (bytes, unit)
+            }
+        };
+        Ok(ContentSize::Filesystem { bytes, unit })
+    })();
+    let released = match device {
+        Some(device) => device.release(platform),
+        None => Ok(()),
     };
-    let mut args = flags
-        .iter()
-        .map(|flag| (*flag).to_owned())
-        .collect::<Vec<_>>();
-    args.push(probe_path);
-    let run = match platform.run(program, &args, crate::platform::TOOL_DEADLINE) {
-        Launched::Started(run) => run,
-        Launched::Unstarted(error) => return Err(error.to_string()),
-    };
-    if !run.succeeded() {
-        return Err(format!(
-            "{} {}: {}",
-            platform.tool_name(program),
-            run.outcome_text(),
-            run.stderr.trim()
-        ));
-    }
-    let (bytes, unit) = match parse {
-        SizeParse::ExtGeometry | SizeParse::XfsDataGeometry => {
-            let (blocks, unit) = if parse == SizeParse::ExtGeometry {
-                content::ext_geometry(&run.stdout)
-            } else {
-                content::xfs_geometry(&run.stdout)
-            }
-            .ok_or_else(|| "the filesystem probe did not report its geometry".to_owned())?;
-            if blocks == 0 || unit == 0 {
-                return Err(
-                    "the filesystem probe reported a zero block count or block size; the value is untrusted"
-                        .to_owned(),
-                );
-            }
-            (
-                blocks
-                    .checked_mul(unit)
-                    .ok_or_else(|| "the filesystem size overflows".to_owned())?,
-                unit,
-            )
-        }
-        SizeParse::BtrfsSuperblock => {
-            let bytes = content::leading_field(&run.stdout, "total_bytes")
-                .ok_or_else(|| "the btrfs probe did not report total_bytes".to_owned())?;
-            let unit = content::leading_field(&run.stdout, "sectorsize")
-                .ok_or_else(|| "the btrfs probe did not report sectorsize".to_owned())?;
-            if bytes == 0 || unit == 0 {
-                return Err(
-                    "the btrfs probe reported a zero size or sectorsize; the value is untrusted"
-                        .to_owned(),
-                );
-            }
-            (bytes, unit)
-        }
-        SizeParse::NtfsVolume => {
-            let bytes = content::ntfs_current_size(&run.stdout)
-                .ok_or_else(|| "the NTFS probe did not report Current volume size".to_owned())?;
-            let unit = content::ntfs_cluster_size(&run.stdout)
-                .ok_or_else(|| "the NTFS probe did not report its cluster size".to_owned())?;
-            if bytes == 0 || unit == 0 {
-                return Err(
-                    "the NTFS probe reported a zero volume size or cluster size; the value is untrusted"
-                        .to_owned(),
-                );
-            }
-            (bytes, unit)
-        }
-    };
-    Ok(ContentSize::Filesystem { bytes, unit })
+    finish_probe(probe_result, released)
 }
 
 fn programs_for(content: ContentKind) -> Vec<Program> {
@@ -1113,4 +1197,100 @@ fn programs_for(content: ContentKind) -> Vec<Program> {
         | ContentKind::Unknown => {}
     }
     programs
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::app::observe::table::PartitionView;
+    use crate::app::observe::{GeometryContext, SectorSource};
+    use crate::platform::testing::FakePlatform;
+    use crate::platform::{ToolOutcome, ToolRun};
+    use diskedit_core::fingerprint::Fingerprint;
+    use diskedit_core::fs::FsKind;
+
+    fn ext_image_target() -> (TargetFacts, PartitionView) {
+        let target = TargetFacts {
+            display: "image".to_owned(),
+            path: PathBuf::from("/images/content.img"),
+            bytes: 64 * 1024 * 1024,
+            kind: TargetKind::File,
+            geometry: GeometryContext::fixed(512, SectorSource::ImageDefault)
+                .expect("512 是合法扇区"),
+            identity: Some(Fingerprint::strong([0x11; 32])),
+            is_partition_node: Some(false),
+        };
+        let partition = PartitionView {
+            number: 1,
+            first_lba: 2048,
+            last_lba: 4095,
+            type_text: "ext".to_owned(),
+            name: "data".to_owned(),
+            base_bytes: 2048 * 512,
+            bytes: 2048 * 512,
+            content: ContentKind::Filesystem(FsKind::Ext),
+        };
+        (target, partition)
+    }
+
+    fn platform_with_ext_probe(release_fails: bool) -> FakePlatform {
+        let platform = FakePlatform {
+            fail_loop_release: release_fails,
+            ..FakePlatform::default()
+        };
+        platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(Launched::Started(LoopBindOutcome::Bound(LoopBinding::new(
+                PathBuf::from("/dev/loop-test"),
+            ))));
+        platform.replies.lock().unwrap().push_back(ToolRun {
+            outcome: ToolOutcome::Succeeded,
+            stdout: "Block count:               1024\nBlock size:               4096\n".to_owned(),
+            stderr: String::new(),
+        });
+        platform
+    }
+
+    #[test]
+    fn content_probe_releases_temporary_loop_once_before_returning_size() {
+        let platform = platform_with_ext_probe(false);
+        let (target, partition) = ext_image_target();
+        let (program, ..) = catalog::profile(partition.content)
+            .size_readback
+            .probe()
+            .expect("ext 有尺寸回读探针");
+        let tools = vec![(program, true)];
+
+        let size = capture_content_size(&platform, &target, &partition, &tools, None, None);
+
+        assert_eq!(
+            size,
+            Ok(ContentSize::Filesystem {
+                bytes: 1024 * 4096,
+                unit: 4096,
+            })
+        );
+        assert_eq!(platform.loop_release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn content_probe_refuses_size_when_temporary_loop_detach_is_unconfirmed() {
+        let platform = platform_with_ext_probe(true);
+        let (target, partition) = ext_image_target();
+        let (program, ..) = catalog::profile(partition.content)
+            .size_readback
+            .probe()
+            .expect("ext 有尺寸回读探针");
+        let tools = vec![(program, true)];
+
+        let size = capture_content_size(&platform, &target, &partition, &tools, None, None);
+
+        let err = size.expect_err("解绑未证成功时不得返回干净的尺寸事实");
+        assert!(err.contains("injected loop detach failure"), "{err}");
+        assert_eq!(platform.loop_release_calls.load(Ordering::SeqCst), 1);
+    }
 }

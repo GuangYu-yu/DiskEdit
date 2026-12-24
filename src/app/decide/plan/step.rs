@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use diskedit_core::fs::{
-    ContentKind, FsKind, MkfsKind, Program, Verb, catalog, filesystem_resize_programs,
+    ContentKind, FsKind, FsLabel, MkfsKind, Program, Verb, catalog, filesystem_resize_programs,
     label_programs, lvm_grow_chain_programs, lvm_shrink_programs, mkfs_programs,
     online_filesystem_programs, swap_rebuild_programs, uuid_programs,
 };
@@ -69,7 +69,9 @@ impl TableWriteIntent {
 /// 内容属性要写的值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropertyValue {
-    /// 明确的文本：卷标，或调用方给定的 UUID。
+    /// 已经按 `set` 通道准入的卷标。
+    Label(FsLabel),
+    /// 明确的 UUID 文本。
     Text(String),
     /// 让目标生成新的 UUID（ntfs 的 serial 只有这一种可写形式）。
     Generate,
@@ -108,8 +110,8 @@ pub enum StepKind {
     },
     /// 修改分区内部的文件系统属性（卷标或 UUID）。
     ///
-    /// 属性值只有两种落地形态：明确的文本，或让目标自己生成新的 UUID。后者是
-    /// 目标自带的生成能力，计划里保留这个意图而不是先造一个随机值，重跑才稳定。
+    /// 卷标只能携带已准入的 [`FsLabel`]；UUID 为明确文本，或让目标自己生成新的 UUID。
+    /// 后者是目标自带的生成能力，计划里保留这个意图而不是先造一个随机值，重跑才稳定。
     SetProperty {
         partition: u32,
         property: ContentProperty,
@@ -121,7 +123,7 @@ pub enum StepKind {
     MakeFilesystem {
         partition: u32,
         filesystem: MkfsKind,
-        label: Option<String>,
+        label: Option<FsLabel>,
     },
     /// 扩展文件系统到指定字节数。
     GrowFilesystem {
@@ -350,7 +352,9 @@ impl StepKind {
                     uuid_programs(*content, matches!(value, PropertyValue::Generate))
                 }
             },
-            Self::MakeFilesystem { filesystem, .. } => mkfs_programs(*filesystem),
+            Self::MakeFilesystem {
+                filesystem, label, ..
+            } => mkfs_programs(*filesystem, label.is_some()),
             Self::GrowFilesystem { filesystem, .. } => {
                 filesystem_resize_programs(*filesystem, Verb::Grow)
             }

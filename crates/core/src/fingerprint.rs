@@ -69,20 +69,20 @@ impl Fingerprint {
 
     /// 由记录里持久化的字节与来源标记重建指纹。
     ///
-    /// 标记字节只能包含已定义的来源位；出现未定义位时拒绝，不按当前语义猜测。
+    /// 标记字节只接受三种已定义的来源状态：`0`（设备事实强身份）、`FLAG_UNUSABLE`
+    /// （不可比较身份）与 `FLAG_DECLARED`（用户声明强身份）；不可用且声明的组合
+    /// 与其余含高位标记一律拒绝，不按位拆解猜测。
     pub const fn from_persisted(bytes: [u8; 32], flags: u8) -> Option<Self> {
-        if flags & !(FLAG_UNUSABLE | FLAG_DECLARED) != 0 {
-            return None;
-        }
-        let strength = if flags & FLAG_UNUSABLE == 0 {
-            Strength::Strong
-        } else {
-            Strength::Unusable
+        let (strength, declared) = match flags {
+            0 => (Strength::Strong, false),
+            FLAG_UNUSABLE => (Strength::Unusable, false),
+            FLAG_DECLARED => (Strength::Strong, true),
+            _ => return None,
         };
         Some(Self {
             strength,
             bytes,
-            declared: flags & FLAG_DECLARED != 0,
+            declared,
         })
     }
 
@@ -122,7 +122,7 @@ impl Fingerprint {
     pub fn accepts(self, observed: Option<Fingerprint>) -> bool {
         match observed {
             Some(observed) if observed.strength() == Strength::Strong => self.matches(observed),
-            _ => self.is_declared(),
+            _ => self.strength == Strength::Strong && self.declared,
         }
     }
 }
@@ -226,6 +226,70 @@ mod tests {
                 "flags {flags:#04x} carry undefined bits"
             );
         }
+    }
+
+    #[test]
+    fn persisted_flags_accept_only_the_three_defined_source_states() {
+        let bytes = [0x3c; 32];
+        for flags in 0u8..=255 {
+            let decoded = Fingerprint::from_persisted(bytes, flags);
+            match flags {
+                0 => {
+                    let fingerprint = decoded.expect("flags 0 是设备事实强身份");
+                    assert_eq!(fingerprint.strength(), Strength::Strong);
+                    assert!(!fingerprint.is_declared());
+                    assert_eq!(fingerprint.bytes(), bytes);
+                    assert_eq!(fingerprint.source_flags(), 0);
+                }
+                1 => {
+                    let fingerprint = decoded.expect("flags 1 是不可比较身份");
+                    assert_eq!(fingerprint.strength(), Strength::Unusable);
+                    assert!(!fingerprint.is_declared());
+                    assert_eq!(fingerprint.bytes(), bytes);
+                    assert_eq!(fingerprint.source_flags(), 1);
+                }
+                2 => {
+                    let fingerprint = decoded.expect("flags 2 是用户声明身份");
+                    assert_eq!(fingerprint.strength(), Strength::Strong);
+                    assert!(fingerprint.is_declared());
+                    assert_eq!(fingerprint.bytes(), bytes);
+                    assert_eq!(fingerprint.source_flags(), 2);
+                }
+                _ => assert!(
+                    decoded.is_none(),
+                    "flags {flags:#04x} 不在三种已定义来源状态内，必须拒绝"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn non_device_declared_fields_never_accept_without_a_matching_strong_fact() {
+        let unusable_but_declared = Fingerprint {
+            strength: Strength::Unusable,
+            bytes: [0x51; 32],
+            declared: true,
+        };
+        assert!(!unusable_but_declared.accepts(None));
+        assert!(!unusable_but_declared.accepts(Some(Fingerprint::unusable([0x51; 32]))));
+        assert!(!unusable_but_declared.accepts(Some(Fingerprint::strong([0x51; 32]))));
+
+        let strong_not_declared = Fingerprint {
+            strength: Strength::Strong,
+            bytes: [0x51; 32],
+            declared: false,
+        };
+        assert!(!strong_not_declared.accepts(None));
+        assert!(!strong_not_declared.accepts(Some(Fingerprint::unusable([0x51; 32]))));
+
+        let declared_strong = Fingerprint {
+            strength: Strength::Strong,
+            bytes: [0x52; 32],
+            declared: true,
+        };
+        assert!(declared_strong.accepts(None));
+        assert!(declared_strong.accepts(Some(Fingerprint::unusable([0x00; 32]))));
+        assert!(declared_strong.accepts(Some(declared_strong)));
     }
 
     #[test]

@@ -315,6 +315,7 @@ fn platform_stub_sources_have_no_success_or_idle_defaults() {
             "fn kernel_partition(",
             "fn kernel_partitions(",
             "fn bind_loop(",
+            "fn release_loop(",
             "fn verify_loop_binding(",
             "fn open_verified_partition(",
             "fn partition_device(",

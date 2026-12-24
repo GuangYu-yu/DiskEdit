@@ -225,6 +225,10 @@ struct Memory {
     loop_ready: bool,
     /// 模拟 loop 活动映射复核失败。
     loop_verify_error: bool,
+    /// 模拟显式 loop 解绑失败。
+    loop_release_error: bool,
+    /// 显式 loop 解绑端口的调用次数。
+    loop_release_calls: AtomicUsize,
     /// 模拟在线挂载与整盘设备号核对失败。
     online_mount_error: bool,
     /// 模拟分区节点拓扑/几何核对失败。
@@ -289,6 +293,8 @@ impl Memory {
             loop_calls: Mutex::new(Vec::new()),
             loop_ready: false,
             loop_verify_error: false,
+            loop_release_error: false,
+            loop_release_calls: AtomicUsize::new(0),
             online_mount_error: false,
             partition_verify_error: false,
             block_rdev: None,
@@ -742,6 +748,15 @@ impl diskedit::platform::MountControl for Memory {
                 PathBuf::from("/dev/loop-test"),
             ))),
             None => Launched::Unstarted(PlatformError::not_supported("no loop")),
+        }
+    }
+
+    fn release_loop(&self, _binding: LoopBinding) -> PlatformResult<()> {
+        self.loop_release_calls.fetch_add(1, Ordering::SeqCst);
+        if self.loop_release_error {
+            Err(PlatformError::parse("injected loop detach failure"))
+        } else {
+            Ok(())
         }
     }
 
@@ -4769,4 +4784,318 @@ fn interrupted_cursor_relocation_guides_rerun_and_blocks_waiverless_release() {
         "从游标续跑结果必须与未中断运行逐字节一致"
     );
     assert!(resumed.files.lock().unwrap().get(&record_path()).is_none());
+}
+
+fn table_rerun_gpt_image(total_bytes: u64, entries: &[(u64, u64)]) -> Vec<u8> {
+    use diskedit_core::table::Guid;
+    use diskedit_core::table::create::gpt_content;
+    use diskedit_core::table::edit::{GptTable, new_entry};
+    use diskedit_core::table::gpt::entries::PartitionEntry;
+    use diskedit_core::table::gpt::header::GptHeader;
+
+    let sector = SECTOR;
+    let content = gpt_content(total_bytes, sector, Guid([9; 16])).expect("GPT 内容可生成");
+    let mut bytes = vec![0u8; total_bytes as usize];
+    for segment in &content.segments {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    let pmbr =
+        diskedit_core::table::create::protective_mbr_image(&[0u8; 512], total_bytes / sector);
+    bytes[..512].copy_from_slice(&pmbr);
+    let header =
+        GptHeader::parse(&bytes[sector as usize..(sector as usize) * 2]).expect("主头可解析");
+    let mut all = vec![PartitionEntry::EMPTY; header.number_of_partition_entries as usize];
+    for (index, &(start, end)) in entries.iter().enumerate() {
+        all[index] = new_entry(
+            start,
+            end,
+            Guid([0x83; 16]),
+            Guid([index as u8 + 1; 16]),
+            "",
+        );
+    }
+    let table = GptTable {
+        header,
+        entries: all.clone(),
+        sector_size: sector,
+        total_bytes,
+    };
+    for segment in table.segments(&all).expect("GPT 表段可生成") {
+        let start = segment.region.start() as usize;
+        let end = segment.region.end() as usize;
+        bytes[start..end].copy_from_slice(&segment.bytes);
+    }
+    bytes
+}
+
+fn run_table_plan_on(memory: &Memory, plan: Plan) -> Outcome {
+    let confirmed = confirm(
+        plan,
+        true,
+        &Observation::known(IDENTITY, Source::new("test")),
+    )
+    .expect("判定层给出的计划应可确认");
+    diskedit::app::execute::run(memory, Path::new("memory"), &confirmed)
+}
+
+#[test]
+fn new_rerun_after_commit_frame_failure_commits_with_pre_write_stamp() {
+    use diskedit::app::observe::{Command, Request, TargetSpec, capture_new};
+
+    let request = Request::new(
+        TargetSpec::new("memory", None),
+        Command::New {
+            table: TableFormat::Gpt,
+            overwrite: false,
+        },
+    )
+    .with_sector_size(Some(SECTOR))
+    .with_confirmation(true);
+
+    let first_mem = Memory::new(
+        vec![0u8; 16 << 20],
+        Faults {
+            fail_state_write: Some(2),
+            ..Faults::default()
+        },
+    );
+    let snap1 = capture_new(&first_mem, &request).expect("首轮建表现场应可采集");
+    let decision1 = diskedit::app::decide::command::new::decide(&snap1, &request);
+    let Decision::Execute { plan: plan1, .. } = decision1 else {
+        panic!("首轮空白盘建表应给出执行计划：{decision1:?}");
+    };
+    let outcome1 = run_table_plan_on(&first_mem, plan1);
+    assert_eq!(
+        outcome1.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome1:?}"
+    );
+    assert!(
+        !first_mem
+            .files
+            .lock()
+            .unwrap()
+            .get(&record_path())
+            .is_none()
+    );
+    let recorded = decode(&read_record(&first_mem)).expect("首轮中断记录可解码");
+    assert!(
+        recorded
+            .frames
+            .iter()
+            .any(|frame| frame.is_restorable_preimage()),
+        "首轮提交帧写失败时记录必须带表原像"
+    );
+    let post_image = first_mem.target.lock().unwrap().clone();
+
+    let second_mem = resumed_memory(&first_mem);
+    let snap2 = capture_new(&second_mem, &request).expect("第二轮建表现场应可重新采集");
+    let decision2 = diskedit::app::decide::command::new::decide(&snap2, &request);
+    let Decision::Execute { plan: plan2, .. } = decision2 else {
+        panic!("第二轮同参数建表续跑应给出执行计划：{decision2:?}");
+    };
+    let outcome2 = run_table_plan_on(&second_mem, plan2);
+    assert_eq!(outcome2.state(), ExecutionState::Committed, "{outcome2:?}");
+    assert_eq!(exit_of(&outcome2), SUCCESS, "{outcome2:?}");
+    assert!(
+        !second_mem
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path()),
+        "续跑提交成功后恢复记录必须清理"
+    );
+    let final_bytes = second_mem.target.lock().unwrap().clone();
+    assert_eq!(
+        final_bytes, post_image,
+        "续跑应完成同一份写后表段，不得改出不同后像"
+    );
+    assert_eq!(
+        &final_bytes[SECTOR as usize..SECTOR as usize + 8],
+        b"EFI PART",
+        "提交后盘首必须有有效 GPT 头签名"
+    );
+    let handle =
+        diskedit::platform::TargetIo::open_target_read_only(&second_mem, Path::new("memory"))
+            .expect("只读句柄可打开");
+    let geometry =
+        diskedit::app::observe::GeometryContext::resolve_override(handle.as_ref(), Some(SECTOR))
+            .expect("几何可解析");
+    let observed =
+        diskedit::app::observe::table::observe(handle.as_ref(), &geometry).expect("表可观察");
+    assert!(
+        matches!(
+            observed.view,
+            diskedit::app::observe::table::TableView::Gpt(_)
+        ),
+        "{:?}",
+        observed.view
+    );
+}
+
+#[test]
+fn set_name_rerun_after_commit_frame_failure_commits_with_pre_write_stamp() {
+    use diskedit::app::observe::{
+        Command, PartitionSelector, Request, SetKey, SetRequest, TargetSpec, capture_edit,
+    };
+
+    let request = Request::new(
+        TargetSpec::new("memory", Some(PartitionSelector::Number(1))),
+        Command::Set(SetRequest {
+            partition: PartitionSelector::Number(1),
+            key: SetKey::Name,
+            value: "rescued".to_owned(),
+            state: String::new(),
+            random: false,
+            type_guid: None,
+        }),
+    )
+    .with_sector_size(Some(SECTOR))
+    .with_confirmation(true);
+
+    let initial = table_rerun_gpt_image(16 << 20, &[(2048, 4095)]);
+    let first_mem = Memory::new(
+        initial,
+        Faults {
+            fail_state_write: Some(2),
+            ..Faults::default()
+        },
+    );
+    let snap1 = capture_edit(&first_mem, &request).expect("首轮改名现场应可采集");
+    let decision1 = diskedit::app::decide::command::edit::set(&snap1, &request);
+    let Decision::Execute { plan: plan1, .. } = decision1 else {
+        panic!("首轮表属性 set name 应给出执行计划：{decision1:?}");
+    };
+    let outcome1 = run_table_plan_on(&first_mem, plan1);
+    assert_eq!(
+        outcome1.state(),
+        ExecutionState::NeedsRecovery,
+        "{outcome1:?}"
+    );
+    let recorded = decode(&read_record(&first_mem)).expect("首轮中断记录可解码");
+    assert!(
+        recorded
+            .frames
+            .iter()
+            .any(|frame| frame.is_restorable_preimage()),
+        "set name 提交帧写失败时记录必须带表原像"
+    );
+
+    let second_mem = resumed_memory(&first_mem);
+    let snap2 = capture_edit(&second_mem, &request).expect("第二轮改名现场应可重新采集");
+    let decision2 = diskedit::app::decide::command::edit::set(&snap2, &request);
+    let Decision::Execute { plan: plan2, .. } = decision2 else {
+        panic!("第二轮同参数 set name 续跑应给出执行计划：{decision2:?}");
+    };
+    let outcome2 = run_table_plan_on(&second_mem, plan2);
+    assert_eq!(outcome2.state(), ExecutionState::Committed, "{outcome2:?}");
+    assert_eq!(exit_of(&outcome2), SUCCESS, "{outcome2:?}");
+    assert!(
+        !second_mem
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path()),
+        "set name 续跑提交后记录必须删除"
+    );
+
+    let handle =
+        diskedit::platform::TargetIo::open_target_read_only(&second_mem, Path::new("memory"))
+            .expect("只读句柄可打开");
+    let geometry =
+        diskedit::app::observe::GeometryContext::resolve_override(handle.as_ref(), Some(SECTOR))
+            .expect("几何可解析");
+    let observed =
+        diskedit::app::observe::table::observe(handle.as_ref(), &geometry).expect("改名后表可观察");
+    let diskedit::app::observe::table::TableView::Gpt(view) = observed.view else {
+        panic!("改名后仍是有效 GPT");
+    };
+    assert_eq!(view.partitions.len(), 1);
+    assert_eq!(view.partitions[0].name, "rescued");
+}
+
+#[test]
+fn resumed_table_write_refuses_external_change_outside_record_preimages() {
+    use diskedit::app::decide::plan::TableStamp;
+    use diskedit::app::observe::{Command, Request, TargetSpec, capture_new};
+
+    let request = Request::new(
+        TargetSpec::new("memory", None),
+        Command::New {
+            table: TableFormat::Gpt,
+            overwrite: false,
+        },
+    )
+    .with_sector_size(Some(SECTOR))
+    .with_confirmation(true);
+
+    // 用一个带非预写段残留签名的 MBR 区域让 new 的 stamp 窗口比写段更宽：
+    // 主数组之外的非原像 stamp 字节取分区项数组之外的备份头尾部之外的 LBA0 引导码；
+    // 直接选记录原像覆盖不到的任一 stamp 字节。
+    let initial = vec![0u8; 16 << 20];
+    let first_mem = Memory::new(
+        initial,
+        Faults {
+            fail_state_write: Some(2),
+            ..Faults::default()
+        },
+    );
+    let snap1 = capture_new(&first_mem, &request).expect("首轮采集");
+    let Decision::Execute { plan: plan1, .. } =
+        diskedit::app::decide::command::new::decide(&snap1, &request)
+    else {
+        panic!("首轮应可执行");
+    };
+    let _ = run_table_plan_on(&first_mem, plan1);
+
+    let second_mem = resumed_memory(&first_mem);
+    let snap2 = capture_new(&second_mem, &request).expect("第二轮采集");
+    let decision2 = diskedit::app::decide::command::new::decide(&snap2, &request);
+    let Decision::Execute { plan: plan2, .. } = decision2 else {
+        panic!("第二轮同参数续跑应给出执行计划：{decision2:?}");
+    };
+    let preimages: Vec<(u64, u64)> = decode(&read_record(&first_mem))
+        .expect("记录可解码")
+        .frames
+        .iter()
+        .filter(|frame| frame.is_restorable_preimage())
+        .flat_map(|frame| &frame.regions)
+        .map(|region| (region.offset, region.offset + region.len))
+        .collect();
+    let TableStamp::Sampled(stamp) = plan2.context().expect("写计划必须带上下文").stamp()
+    else {
+        panic!("普通续跑计划必须带已采样表摘要");
+    };
+    let mut offset = None;
+    'outer: for window in stamp.regions() {
+        for candidate in window.start()..window.end() {
+            if preimages
+                .iter()
+                .all(|&(a, b)| candidate < a || candidate >= b)
+            {
+                offset = Some(candidate);
+                break 'outer;
+            }
+        }
+    }
+    let offset = offset.expect("stamp 窗口必须存在未被原像覆盖的字节");
+    second_mem.target.lock().unwrap()[offset as usize] ^= 0x40;
+
+    let outcome = run_table_plan_on(&second_mem, plan2);
+    assert_eq!(
+        outcome.state(),
+        ExecutionState::NeedsRecovery,
+        "非原像覆盖的 stamp 字节在判后被改必须按写后待恢复拒绝：{outcome:?}"
+    );
+    assert_eq!(exit_of(&outcome), PARTIAL, "{outcome:?}");
+    assert!(
+        second_mem
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(&record_path()),
+        "身份/摘要拒绝后原记录必须保留"
+    );
 }

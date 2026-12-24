@@ -6,7 +6,7 @@ pub mod geometry;
 pub mod profile;
 pub mod program;
 
-pub use attrs::{UuidSupport, label_problem, label_program, uuid_program, uuid_support};
+pub use attrs::{FsLabel, LabelChannel, UuidSupport, label_program, uuid_program, uuid_support};
 pub use catalog::{
     Arg, ArgSpec, CONTENT_TYPE_READ, CheckExitClass, CheckExitContract, CheckGrammar, CheckRules,
     ExpandError, LOSETUP_STEP, LVM_LV_EXTEND, LVM_LV_REPORT, LVM_PV_REPORT, LVM_PV_RESIZE,

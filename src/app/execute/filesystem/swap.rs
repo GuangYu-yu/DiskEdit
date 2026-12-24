@@ -5,7 +5,7 @@ use crate::app::execute::attempt::ExecutionAttempt;
 
 use std::path::Path;
 
-use diskedit_core::fs::{ContentKind, SWAP_REBUILD_STEP, label_problem, path_operand};
+use diskedit_core::fs::{SWAP_REBUILD_STEP, path_operand};
 
 use super::resize::run_checked;
 use crate::app::decide::{ConfirmedPlan, StepKind};
@@ -41,16 +41,33 @@ pub(crate) fn preflight_swap(
     validate_identity(&identity)
 }
 
-/// 旧首部里的卷标必须能在新 swap 区上原样保留；不合法标签在动表前拒绝。
+/// 旧首部里的卷标必须能在新 swap 区上原样保留；无法原样保留的标签在动表前拒绝。
 pub(super) fn validate_identity(identity: &SwapIdentity) -> Result<(), ExecError> {
     if let Some(label) = &identity.label
-        && let Some(why) = label_problem(ContentKind::Swap, label)
+        && let Some(why) = swap_label_preserve_problem(label)
     {
         return Err(ExecError::InvalidPlan(format!(
             "the old swap label cannot be preserved safely: {why}"
         )));
     }
     Ok(())
+}
+
+/// 旧盘裸卷标经 `mkswap -L` 原样保留的判据：`-L` 是必填参数选项，getopt 把紧随其后的
+/// 参数收作选项值（即使以 `-` 开头），也不把 `none` 当特殊拼写。`mkswap` 用 `xstrncpy`
+/// 向 `volume_name[16]` 至多复制 15 字节并补 NUL，超过 15 字节会被截断故拒绝；NUL 与
+/// 控制字符不能安全放进 argv 故拒绝。`&str` 类型与首部解码保证有效 UTF-8。
+fn swap_label_preserve_problem(label: &str) -> Option<String> {
+    if label.len() > 15 {
+        return Some(format!(
+            "swap label exceeds the 15-byte volume_name field (got {} bytes)",
+            label.len()
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Some("label contains a NUL or control character".to_owned());
+    }
+    None
 }
 
 /// 旧 swap 首部的 UUID 与卷标：`info` 区固定偏移，与页大小无关
@@ -318,16 +335,102 @@ mod tests {
         assert!(parse_swap_identity(&fields).is_err());
     }
 
-    #[test]
-    fn an_old_swap_label_that_cannot_round_trip_is_refused() {
-        let identity = SwapIdentity {
-            uuid: None,
-            label: Some(" SWAP".to_owned()),
+    fn swap_preflight_plan(total: u64) -> crate::app::decide::ConfirmedPlan {
+        use crate::app::decide::{
+            GeometryExpectation, OccupancyScope, OccupancySnapshot, Plan, Step, WriteContext,
+            confirm,
         };
-        assert!(matches!(
-            validate_identity(&identity),
-            Err(ExecError::InvalidPlan(_))
-        ));
+        use crate::platform::Occupancy;
+        use diskedit_core::region::Region;
+
+        let region = Region::sized(0, total).expect("swap region");
+        let step = Step::new(
+            StepKind::RebuildSwap {
+                partition: 1,
+                start_bytes: 0,
+                bytes: total,
+            },
+            vec![region],
+        );
+        let stamp_region = Region::sized(0, 512).expect("stamp region");
+        let target_bytes = vec![0u8; total as usize];
+        let stamp = diskedit_core::table::TableSnapshot::from_parts(
+            vec![stamp_region],
+            &[&target_bytes[..512]],
+        );
+        let context = WriteContext::new(
+            stamp,
+            OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::NotApplicable(512),
+        );
+        let identity = crate::platform::testing::IDENTITY;
+        let plan = Plan::write(
+            vec![step],
+            identity.try_strong().expect("strong identity"),
+            context,
+        )
+        .expect("swap plan");
+        confirm(
+            plan,
+            true,
+            &diskedit_core::evidence::Observation::known(
+                identity,
+                diskedit_core::evidence::Source::new("test"),
+            ),
+        )
+        .expect("confirmed swap plan")
+    }
+
+    fn preflight_with_header_label(label: &str) -> Result<(), ExecError> {
+        use crate::platform::testing::FakePlatform;
+
+        let mut bytes = vec![0u8; 4096];
+        let label_bytes = label.as_bytes();
+        assert!(label_bytes.len() < 16, "fixture label fits before NUL");
+        bytes[1052..1052 + label_bytes.len()].copy_from_slice(label_bytes);
+        let platform =
+            FakePlatform::with_target(bytes).with_occupancy(crate::platform::Occupancy::Idle);
+        preflight_swap(&platform, Path::new("memory"), &swap_preflight_plan(4096))
+    }
+
+    #[test]
+    fn old_swap_labels_that_mkswap_can_reapply_are_accepted() {
+        for label in ["none", "NONE", "<none>", "-SWAP", " SWAP", "SWAP "] {
+            assert!(
+                preflight_with_header_label(label).is_ok(),
+                "mkswap -L can reapply existing label {label:?} verbatim, so preflight must accept it: {:?}",
+                preflight_with_header_label(label)
+            );
+        }
+        let max_fifteen = "x".repeat(15);
+        assert!(preflight_with_header_label(&max_fifteen).is_ok());
+    }
+
+    #[test]
+    fn unpreservable_old_swap_labels_are_still_refused() {
+        for label in [
+            "x".repeat(16),
+            "SW\nAP".to_owned(),
+            "SW\tAP".to_owned(),
+            "A\0B".to_owned(),
+        ] {
+            let identity = SwapIdentity {
+                uuid: None,
+                label: Some(label.clone()),
+            };
+            assert!(
+                matches!(validate_identity(&identity), Err(ExecError::InvalidPlan(_))),
+                "label {label:?} cannot be preserved verbatim and must be refused"
+            );
+        }
+        let mut non_utf8 = [0u8; 32];
+        non_utf8[16] = 0xFF;
+        assert!(parse_swap_identity(&non_utf8).is_err());
     }
 
     #[test]

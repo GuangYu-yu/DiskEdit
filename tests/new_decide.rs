@@ -99,6 +99,7 @@ fn snapshot(prior: PriorState) -> NewSnapshot {
             bytes: vec![0x11; 1024],
         }],
         stamp: [0; 32],
+        pre_write_stamp: diskedit_core::table::TableSnapshot::from_digest([0; 32], Vec::new()),
         resume_segments: None,
         signature_sites: Vec::new(),
         disk_guid: Guid([0; 16]),

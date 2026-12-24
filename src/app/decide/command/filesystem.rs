@@ -82,7 +82,6 @@ pub fn write_plan(
     snapshot: &FilesystemSnapshot,
     steps: Vec<Step>,
     identity: impl Into<WriteIdentity>,
-    stamp: [u8; 32],
 ) -> Result<Plan, Refusal> {
     let geometry = geometry_snapshot(snapshot)?;
     let sector_size = snapshot.target.sector_size();
@@ -95,7 +94,7 @@ pub fn write_plan(
         steps,
         identity,
         WriteContext::new(
-            write_snapshot(snapshot, stamp)?,
+            write_snapshot(snapshot)?,
             occupancy_snapshot(snapshot),
             geometry,
         ),
@@ -104,7 +103,6 @@ pub fn write_plan(
 
 fn write_snapshot(
     snapshot: &FilesystemSnapshot,
-    digest: [u8; 32],
 ) -> Result<diskedit_core::table::TableSnapshot, Refusal> {
     let regions = crate::app::observe::new::stamp_regions(
         snapshot.target.bytes,
@@ -115,7 +113,8 @@ fn write_snapshot(
         why: error.to_string(),
     })?;
     Ok(diskedit_core::table::TableSnapshot::from_digest(
-        digest, regions,
+        snapshot.stamp,
+        regions,
     ))
 }
 

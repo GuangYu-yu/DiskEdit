@@ -183,18 +183,27 @@ pub(super) fn run_while_mounted(
         &mount_args,
         crate::platform::TOOL_DEADLINE,
     );
-    let mount_error = match mounted {
-        Launched::Started(run) if run.succeeded() => None,
-        Launched::Started(run) => Some(ExecError::Postcondition(format!(
-            "mount {}: {}",
-            run.outcome_text(),
-            run.stderr.trim()
-        ))),
-        Launched::Unstarted(error) => Some(ExecError::from(error)),
-    };
-    if let Some(error) = mount_error {
-        remove_empty_directory_best_effort(platform, &mount_point);
-        return Err(error);
+    match mounted {
+        Launched::Started(run) if run.succeeded() => {}
+        Launched::Started(run) => {
+            // 子进程已启动：挂载可能已经建立，保留目录供检查与人工卸载，不按空目录删除。
+            return Err(ExecError::WithContext {
+                primary: Box::new(ExecError::Postcondition(format!(
+                    "mount {}: {}",
+                    run.outcome_text(),
+                    run.stderr.trim()
+                ))),
+                context: format!(
+                    "the mount point was retained at {} because the filesystem may still be mounted \
+                     there; inspect the mount table and unmount it if present",
+                    mount_point.display()
+                ),
+            });
+        }
+        Launched::Unstarted(error) => {
+            remove_empty_directory_best_effort(platform, &mount_point);
+            return Err(ExecError::from(error));
+        }
     }
 
     let mut failure = None;
@@ -263,7 +272,10 @@ pub(super) fn run_while_mounted(
         return Err(error);
     }
     if let Some(error) = unmount_error {
-        return Err(error);
+        return Err(ExecError::WithContext {
+            primary: Box::new(error),
+            context: format!("the mount point was retained at {}", mount_point.display()),
+        });
     }
     Ok(())
 }
@@ -470,16 +482,106 @@ mod tests {
     #[test]
     fn unmount_failure_leaves_the_mount_temp_dir_in_place() {
         let temp = PathBuf::from("target/fixtures/mount-fail");
-        let fake = Probe::with_temp_dir(temp, vec![ok_run(), fail_run()]);
+        let fake = Probe::with_temp_dir(temp.clone(), vec![ok_run(), fail_run()]);
         let mut attempt = ExecutionAttempt::for_test();
-        assert!(
-            run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt,)
-                .is_err()
-        );
+        let error = run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt)
+            .expect_err("卸载失败必须报错");
         assert!(
             fake.removed().is_empty(),
             "卸载失败时临时目录必须保留，不得删除"
         );
+        let message = error.to_string();
+        assert!(
+            message.contains("the mount point was retained"),
+            "卸载失败必须明确说明挂载点已保留：{message}"
+        );
+        assert!(
+            message.contains(&temp.display().to_string()),
+            "卸载失败必须附上保留目录的路径：{message}"
+        );
+        assert_eq!(
+            attempt.fail(error).failure(),
+            Some(FailureKind::Internal),
+            "纯卸载失败的 WithContext 必须保持 Postcondition 主错误的分类"
+        );
+    }
+
+    #[test]
+    fn mount_started_failure_keeps_directory_and_reports_its_path() {
+        let temp = PathBuf::from("target/fixtures/mount-start-nonzero");
+        let fake = Probe::with_temp_dir(temp.clone(), vec![fail_run()]);
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt)
+            .expect_err("mount 非零退出必须失败");
+        assert!(
+            fake.removed().is_empty(),
+            "mount 已启动且失败时不得删除可能仍挂载的目录：{:?}",
+            fake.removed()
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&temp.display().to_string()),
+            "mount 失败错误必须包含保留的挂载点路径：{message}"
+        );
+        assert_eq!(
+            attempt.fail(error).failure(),
+            Some(FailureKind::Internal),
+            "mount Started 失败的分类必须保持 Postcondition 主错误类别"
+        );
+    }
+
+    #[test]
+    fn mount_indeterminate_keeps_directory_and_reports_its_path() {
+        let temp = PathBuf::from("target/fixtures/mount-indeterminate");
+        let fake = Probe::with_temp_dir(
+            temp.clone(),
+            vec![super::super::testing::tool_run(
+                crate::platform::ToolOutcome::Indeterminate(
+                    crate::platform::IndeterminateReason::TimedOut,
+                ),
+                "",
+            )],
+        );
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt)
+            .expect_err("mount 结局不明必须失败");
+        assert!(
+            fake.removed().is_empty(),
+            "mount 结局不明时不得删除可能仍挂载的目录：{:?}",
+            fake.removed()
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&temp.display().to_string()),
+            "mount 结局不明错误必须包含保留的挂载点路径：{message}"
+        );
+        assert_eq!(
+            attempt.fail(error).failure(),
+            Some(FailureKind::Internal),
+            "mount Indeterminate 的分类必须保持 Postcondition 主错误类别"
+        );
+    }
+
+    #[test]
+    fn mount_unstarted_removes_empty_directory_and_keeps_unstarted_error() {
+        let temp = PathBuf::from("target/fixtures/mount-unstarted");
+        let fake = Probe::with_temp_dir(temp.clone(), Vec::new());
+        fake.tool_spawn_errors.lock().unwrap().push_back(
+            crate::platform::PlatformError::not_supported("mount is unavailable"),
+        );
+        let mut attempt = ExecutionAttempt::for_test();
+        let error = run_while_mounted(&fake, Path::new("fixture-disk"), &[], 0, None, &mut attempt)
+            .expect_err("mount 未启动必须失败");
+        assert_eq!(
+            fake.removed(),
+            vec![temp],
+            "mount 可证明未启动时必须清理空挂载目录"
+        );
+        assert!(
+            matches!(error, ExecError::Platform(_)),
+            "mount 未启动必须保持原端口错误映射：{error:?}"
+        );
+        assert_eq!(attempt.exposure(), Exposure::BeforeWrite);
     }
 
     #[test]

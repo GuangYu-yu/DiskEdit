@@ -6,6 +6,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use diskedit_core::policy::procfs::{
+    CAP_SYS_PTRACE, USER_NS_INIT_INO, effective_capabilities_from_status,
+    filesystem_gid_from_status, hidepid_enumeration_authorized, initial_pid_namespace_problem,
+    supplementary_gids_from_status,
+};
+
 use crate::platform::unix::occupancy::{
     SwapEntry, invalid_record, parse_mountinfo, parse_swap_sources, significant_lines,
 };
@@ -153,64 +159,29 @@ pub(super) fn read_swap_sources(path: &Path) -> io::Result<Vec<SwapEntry>> {
     parse_swap_sources(&text, path)
 }
 
-/// `/proc/<pid>/status` 的 `NSpid:` 条目数：初始 PID namespace 恰为 1，每深一层多一项。
+/// 打开命名空间文件并对其描述符取 `metadata`，取得命名空间对象的 inode。
 ///
-/// 字段缺失、重复、空列表、非数字或零 PID 都返回错误；调用方不得把缺字段当成初始
-/// namespace。老内核不输出 `NSpid` 时按无法确认处理，不猜测层级。
-pub(super) fn nspid_depth(status: &str) -> io::Result<usize> {
-    let mut found = None;
-    for line in status.lines() {
-        let Some(rest) = line.strip_prefix("NSpid:") else {
-            continue;
-        };
-        if found.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duplicate NSpid field in process status",
-            ));
-        }
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        let invalid = fields.is_empty()
-            || fields
-                .iter()
-                .any(|field| field.parse::<u32>().ok().is_none_or(|pid| pid == 0));
-        if invalid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NSpid field does not list positive numeric PIDs",
-            ));
-        }
-        found = Some(fields.len());
-    }
-    found.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "NSpid field is missing from process status",
-        )
-    })
+/// `File::open` 跟随 `/proc/<pid>/ns/*` 符号链接落到 nsfs 对象；打开或 `fstat` 失败
+/// 返回 `None`，由调用方按无法确认处理。
+fn namespace_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::File::open(path)
+        .and_then(|file| file.metadata())
+        .map(|metadata| metadata.ino())
+        .ok()
 }
 
-/// 确认当前进程处于初始 PID namespace 的原因；已确认处于初始 namespace 时为 `None`。
+/// 当前进程与 `/proc` 未同时处于初始 PID namespace 的原因；已确认时返回 `None`。
+///
+/// `/proc/self/ns/pid` 的 inode 等于初始 PID namespace 静态 inode，同时证明本进程处于
+/// level 0 且解析 `/proc/self` 所用超块也属于初始 PID namespace。
 pub(super) fn initial_pid_namespace_error() -> Option<String> {
-    initial_pid_namespace_error_from(std::fs::read_to_string("/proc/self/status"))
+    initial_pid_namespace_error_from(namespace_inode(Path::new("/proc/self/ns/pid")))
 }
 
-fn initial_pid_namespace_error_from(read: io::Result<String>) -> Option<String> {
-    match read {
-        Ok(status) => match nspid_depth(&status) {
-            Ok(1) => None,
-            Ok(depth) => Some(format!(
-                "this process is not in the initial PID namespace (NSpid depth {depth}); \
-                 mounts or processes outside this PID namespace cannot be enumerated completely"
-            )),
-            Err(error) => Some(format!(
-                "cannot establish the PID namespace nesting from /proc/self/status NSpid: {error}"
-            )),
-        },
-        Err(error) => Some(format!(
-            "cannot read /proc/self/status to verify the PID namespace for block-device probing: {error}"
-        )),
-    }
+fn initial_pid_namespace_error_from(ns_ino: Option<u64>) -> Option<String> {
+    initial_pid_namespace_problem(ns_ino).map(str::to_owned)
 }
 
 /// 本命名空间的 `/proc/self/mountinfo`。
@@ -355,9 +326,6 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-/// `CAP_SYS_PTRACE` 在 Linux capability 位掩码中的编号。
-const CAP_SYS_PTRACE: u32 = 19;
-
 /// 当前 `/proc` 挂载给出的进程可见性策略。
 #[derive(Debug, PartialEq, Eq)]
 struct ProcVisibility {
@@ -369,19 +337,29 @@ struct ProcVisibility {
 
 /// 证明当前调用不会因 `hidepid>0` 漏掉其他用户的进程。
 ///
-/// `hidepid=0/off`（包括挂载行未写该选项的默认情形）不需要 capability、授权组或
-/// status 中的凭据字段。`hidepid=1/noaccess`、`2/invisible`、`4/ptraceable` 时，
-/// 只有挂载选项 `gid=GROUP` 与有效 Gid 或 `Groups:` 补充组之一相符，或者有效
-/// capability 集合含 `CAP_SYS_PTRACE`，才能继续声称当前 PID 命名空间内的进程枚举
-/// 完整。这里只使用各模式共同需要的可读性证明，不声称理解它们不同的可见性规则。
-/// Uid/Gid 为 0 本身不是证明：容器或用户命名空间中的 root 也可能没有该 capability。
+/// `hidepid=0/off`（包括未写该选项的默认情形）直接放行。非零模式按内核凭据规则判定：
+/// 组比较使用 `Gid:` 第四列的文件系统组 `fsgid` 与 `Groups:` 补充组，且 `gid=` 选项、
+/// `fsgid`、补充组与 `CapEff` 都只在当前进程处于初始用户命名空间
+/// （`/proc/self/ns/user` inode 等于 `USER_NS_INIT_INO`）时采信。`hidepid=1/2` 允许
+/// 匹配授权组的组豁免或初始用户命名空间的 `CAP_SYS_PTRACE`；`hidepid=4` 没有组豁免，
+/// 只认初始用户命名空间的 `CAP_SYS_PTRACE`。预检通过后，真实的 `ns/mnt`/`mountinfo`
+/// 读取失败（包括 LSM 拒绝）仍按活进程错误上抛，不会被跳过。
 ///
-/// 无法读取 mounts、没有唯一 proc 挂载行、hidepid 模式未知/重复，或 gid 冲突时
-/// 一律拒绝。hidepid>0 且没有匹配授权组时，CapEff 缺失或不可解析也按不能证明
-/// 处理。预检通过后，真实的 `ns/mnt`/`mountinfo` 读取失败仍按活进程错误上抛。
+/// 无法读取 mounts 或 status、没有唯一 proc 挂载行、hidepid 模式未知或重复、`Gid:` 不是
+/// 恰四列，或 `Groups:` 缺失或含非法 token 时一律返回错误。
 fn ensure_complete_process_enumeration(
     status_path: &Path,
     mounts_path: &Path,
+) -> PlatformResult<()> {
+    let in_init_user_ns =
+        namespace_inode(Path::new("/proc/self/ns/user")).is_some_and(|ino| ino == USER_NS_INIT_INO);
+    ensure_complete_process_enumeration_with(status_path, mounts_path, in_init_user_ns)
+}
+
+fn ensure_complete_process_enumeration_with(
+    status_path: &Path,
+    mounts_path: &Path,
+    in_init_user_ns: bool,
 ) -> PlatformResult<()> {
     let policy = proc_visibility(mounts_path)?;
     if policy.hidepid == 0 {
@@ -390,35 +368,44 @@ fn ensure_complete_process_enumeration(
 
     let status = std::fs::read_to_string(status_path)
         .map_err(|error| PlatformError::io(status_path, error))?;
-    let effective_gid = effective_gid_from_status(&status);
-    let groups = supplementary_gids_from_status(&status);
-    let group_authorized = policy.authorized_gid.is_some_and(|authorized| {
-        effective_gid == Some(authorized) || groups.contains(&authorized)
-    });
-    if group_authorized {
-        return Ok(());
-    }
-
-    let capabilities = effective_capabilities_from_status(&status).ok_or_else(|| {
+    let fsgid = filesystem_gid_from_status(&status).ok_or_else(|| {
         PlatformError::parse(format!(
-            "{} lacks a parseable CapEff field; hidepid={} requires CAP_SYS_PTRACE or the \
-             authorized gid {}, so complete PID enumeration cannot be proven",
+            "{} lacks a Gid field with exactly four decimal values; cannot compare the \
+             filesystem gid under /proc hidepid={}",
             status_path.display(),
-            policy.hidepid,
-            policy
-                .authorized_gid
-                .map_or_else(|| "<none>".to_owned(), |gid| gid.to_string())
+            policy.hidepid
         ))
     })?;
-    if capabilities & (1u64 << CAP_SYS_PTRACE) != 0 {
+    let groups = supplementary_gids_from_status(&status).ok_or_else(|| {
+        PlatformError::parse(format!(
+            "{} lacks a parseable Groups field; cannot prove group authorization under \
+             /proc hidepid={}",
+            status_path.display(),
+            policy.hidepid
+        ))
+    })?;
+    let cap_sys_ptrace_effective = effective_capabilities_from_status(&status)
+        .is_some_and(|capabilities| capabilities & (1u64 << CAP_SYS_PTRACE) != 0);
+    if hidepid_enumeration_authorized(
+        policy.hidepid,
+        policy.authorized_gid,
+        fsgid,
+        &groups,
+        cap_sys_ptrace_effective,
+        in_init_user_ns,
+    ) {
         return Ok(());
     }
 
     Err(PlatformError::parse(format!(
-        "neither the effective/supplementary gids nor CAP_SYS_PTRACE authorize reading all \
-         other users' process mount namespaces under /proc hidepid={}; the absence of mounts \
+        "process credentials do not authorize complete process enumeration under /proc \
+         hidepid={} (option gid {}, in initial user namespace: {in_init_user_ns}, CAP_SYS_PTRACE \
+         effective in initial user namespace: {cap_sys_ptrace_effective}); the absence of mounts \
          in other namespaces cannot be proven",
-        policy.hidepid
+        policy.hidepid,
+        policy
+            .authorized_gid
+            .map_or_else(|| "<none>".to_owned(), |gid| gid.to_string()),
     )))
 }
 
@@ -510,36 +497,6 @@ fn proc_visibility(mounts_path: &Path) -> PlatformResult<ProcVisibility> {
     })
 }
 
-/// 取 `/proc/self/status` 中 `Gid:` 四个值的第二项（effective）；
-/// 顺序为 real、effective、saved、filesystem。
-fn effective_gid_from_status(status: &str) -> Option<u32> {
-    status_field(status, "Gid:")?
-        .split_whitespace()
-        .nth(1)?
-        .parse::<u32>()
-        .ok()
-}
-
-/// `Groups:` 列出补充组；缺失或含非法数字时按“没有可用的补充组证明”处理，
-/// 后续仍可由 egid 或 CapEff 授权，否则不会放行。
-fn supplementary_gids_from_status(status: &str) -> Vec<u32> {
-    status_field(status, "Groups:")
-        .into_iter()
-        .flat_map(|line| line.split_whitespace())
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default()
-}
-
-/// `CapEff:` 是十六进制 capability 位掩码。
-fn effective_capabilities_from_status(status: &str) -> Option<u64> {
-    u64::from_str_radix(status_field(status, "CapEff:")?.trim(), 16).ok()
-}
-
-fn status_field<'a>(status: &'a str, label: &str) -> Option<&'a str> {
-    status.lines().find_map(|line| line.strip_prefix(label))
-}
-
 /// `/proc/<pid>/ns/mnt` 是 nsfs 符号链接；`metadata` 跟随链接取得命名空间对象的
 /// `(dev, ino)`，不能用会读到符号链接自身的 `symlink_metadata`。
 fn mount_namespace_identity(path: &Path) -> io::Result<(u64, u64)> {
@@ -606,13 +563,11 @@ mod tests {
         std::fs::hard_link(source, ns).expect("同一 namespace 用同一 inode 表示");
     }
 
-    fn write_status(root: &Path, uid: u32, gid: u32, groups: &str, cap_eff: &str) -> PathBuf {
+    fn write_status(root: &Path, gids: &str, groups: &str, cap_eff: &str) -> PathBuf {
         let status = root.join("status");
         std::fs::write(
             &status,
-            format!(
-                "Name:\tdiskedit\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nGroups:\t{groups}\nCapEff:\t{cap_eff}\n"
-            ),
+            format!("Gid:\t{gids}\nGroups:\t{groups}\nCapEff:\t{cap_eff}\n"),
         )
         .expect("status 可写");
         status
@@ -685,27 +640,40 @@ mod tests {
                 ensure_complete_process_enumeration(&missing_status, &mounts)
                     .expect("off 不需要读取授权凭据");
             } else {
-                let unprivileged = write_status(&root, 1000, 1000, "1000", "0");
-                let error = ensure_complete_process_enumeration(&unprivileged, &mounts)
-                    .expect_err("无 gid/capability 时非 off 模式不能证明完整枚举");
+                let unprivileged = write_status(&root, "1000\t1000\t1000\t1000", "1000", "0");
+                let error = ensure_complete_process_enumeration_with(&unprivileged, &mounts, true)
+                    .expect_err("无授权组/capability 时非 off 模式不能证明完整枚举");
                 assert!(
                     error.to_string().contains(&format!("hidepid={mode}")),
                     "hidepid={option} 必须按模式 {mode} 授权，而不是按 off 放行：{error}"
                 );
             }
 
-            let authorized_gid = write_status(&root, 1000, 2000, "3000", "0");
+            let fsgid_match = write_status(&root, "1000\t1000\t1000\t2000", "3000", "0");
             let mounts = write_proc_mounts(&root, &format!("hidepid={option},gid=2000,gid=2000"));
-            ensure_complete_process_enumeration(&authorized_gid, &mounts)
-                .expect("匹配的有效 Gid 可授权全部非 off 模式");
+            if matches!(mode, 1 | 2) {
+                ensure_complete_process_enumeration_with(&fsgid_match, &mounts, true)
+                    .expect("初始用户命名空间内 fsgid 匹配可授权 hidepid=1/2");
+                assert!(
+                    ensure_complete_process_enumeration_with(&fsgid_match, &mounts, false).is_err(),
+                    "非初始用户命名空间的 fsgid 不能授权 hidepid={option}"
+                );
+            } else if mode == 4 {
+                assert!(
+                    ensure_complete_process_enumeration_with(&fsgid_match, &mounts, true).is_err(),
+                    "hidepid=4 没有组豁免"
+                );
+            }
 
-            let authorized_cap = write_status(&root, 1000, 1000, "1000", "0000000000080000");
+            let authorized_cap =
+                write_status(&root, "1000\t1000\t1000\t1000", "1000", "0000000000080000");
             let mounts = write_proc_mounts(&root, &format!("hidepid={option},gid=9999"));
-            ensure_complete_process_enumeration(&authorized_cap, &mounts)
-                .expect("CAP_SYS_PTRACE 可授权全部非 off 模式");
+            ensure_complete_process_enumeration_with(&authorized_cap, &mounts, true)
+                .expect("初始用户命名空间的 CAP_SYS_PTRACE 可授权全部非 off 模式");
         }
 
-        let authorized_cap = write_status(&root, 1000, 1000, "1000", "0000000000080000");
+        let authorized_cap =
+            write_status(&root, "1000\t1000\t1000\t1000", "1000", "0000000000080000");
         for unknown in ["3", "5", "0x1", "OFF", "no_access", "ptraceable=1"] {
             let mounts = write_proc_mounts(&root, &format!("hidepid={unknown}"));
             assert!(
@@ -713,7 +681,7 @@ mod tests {
                 "未知值 {unknown:?} 必须拒绝"
             );
             assert!(
-                ensure_complete_process_enumeration(&authorized_cap, &mounts).is_err(),
+                ensure_complete_process_enumeration_with(&authorized_cap, &mounts, true).is_err(),
                 "未知值 {unknown:?} 不能因已有授权而被忽略"
             );
         }
@@ -725,7 +693,7 @@ mod tests {
         ] {
             let mounts = write_proc_mounts(&root, options);
             assert!(
-                ensure_complete_process_enumeration(&authorized_cap, &mounts).is_err(),
+                ensure_complete_process_enumeration_with(&authorized_cap, &mounts, true).is_err(),
                 "重复 hidepid 或冲突 gid 必须拒绝：{options}"
             );
         }
@@ -733,24 +701,97 @@ mod tests {
     }
 
     #[test]
-    fn authorized_proc_gid_matches_both_effective_gid_and_supplementary_groups() {
-        let root = temporary_root("procfs-hidepid-gid");
-        let status = write_status(&root, 1000, 2000, "3000 4000", "0");
+    fn hidepid_modes_enforce_their_kernel_credential_rules() {
+        let root = temporary_root("procfs-hidepid-kernel-rules");
 
-        // 授权组是有效 Gid。
-        let mounts = write_proc_mounts(&root, "hidepid=1,gid=2000");
-        ensure_complete_process_enumeration(&status, &mounts)
-            .expect("egid 等于 gid=GROUP 时按 hidepid=0 行为放行");
+        let ptraceable_gid = write_status(&root, "1000\t1000\t1000\t2000", "2000\t3000", "0");
+        let mode4 = write_proc_mounts(&root, "hidepid=4,gid=2000");
+        for in_init_user_ns in [true, false] {
+            assert!(
+                ensure_complete_process_enumeration_with(&ptraceable_gid, &mode4, in_init_user_ns,)
+                    .is_err(),
+                "hidepid=4 即使 fsgid/Groups 匹配也不给组豁免"
+            );
+        }
+        assert!(
+            ensure_complete_process_enumeration(&ptraceable_gid, &mode4).is_err(),
+            "外层入口同样不能给 hidepid=4 组豁免"
+        );
 
-        // 授权组也可以来自 Groups: 补充组；两种情况都不依赖 CapEff。
-        let mounts = write_proc_mounts(&root, "hidepid=2,gid=3000");
-        ensure_complete_process_enumeration(&status, &mounts)
-            .expect("Groups 包含 gid=GROUP 时放行");
+        // Gid 四列为 rgid、egid、sgid、fsgid：这里仅 egid=2000 匹配 gid=2000，fsgid=3000 不匹配。
+        let egid_only = write_status(&root, "1000\t2000\t1000\t3000", "3000", "0");
+        for mode in [1, 2] {
+            let mounts = write_proc_mounts(&root, &format!("hidepid={mode},gid=2000"));
+            assert!(
+                ensure_complete_process_enumeration_with(&egid_only, &mounts, true).is_err(),
+                "hidepid={mode} 只比 egid 相等而 fsgid 不同不能豁免"
+            );
+        }
 
-        let mounts = write_proc_mounts(&root, "hidepid=2,gid=9999");
-        let error = ensure_complete_process_enumeration(&status, &mounts)
-            .expect_err("egid/Groups 均不匹配且 CapEff=0 时必须拒绝");
-        assert!(error.to_string().contains("CAP_SYS_PTRACE"), "{error}");
+        let fsgid_empty_groups = write_status(&root, "1\t2\t3\t2000", "", "0");
+        let groups_match = write_status(&root, "1\t2\t3\t4000", "5000 2000", "0");
+        for mode in [1, 2] {
+            let mounts = write_proc_mounts(&root, &format!("hidepid={mode},gid=2000"));
+            ensure_complete_process_enumeration_with(&fsgid_empty_groups, &mounts, true)
+                .expect("Groups 为空列表但 fsgid 匹配时在初始用户命名空间内放行");
+            ensure_complete_process_enumeration_with(&groups_match, &mounts, true)
+                .expect("Groups 包含 option gid 时在初始用户命名空间内放行");
+            assert!(
+                ensure_complete_process_enumeration_with(&groups_match, &mounts, false).is_err(),
+                "非初始用户命名空间内 Groups 匹配不能豁免 hidepid={mode}"
+            );
+        }
+
+        let with_ptrace = write_status(&root, "1000\t1000\t1000\t1000", "1000", "0000000000080000");
+        for mode in [1, 2, 4] {
+            let mounts = write_proc_mounts(&root, &format!("hidepid={mode},gid=9999"));
+            ensure_complete_process_enumeration_with(&with_ptrace, &mounts, true)
+                .expect("初始用户命名空间的 CAP_SYS_PTRACE bit 授权 mode 1/2/4");
+            assert!(
+                ensure_complete_process_enumeration_with(&with_ptrace, &mounts, false).is_err(),
+                "非初始用户命名空间的 CapEff bit 19 不能授权 hidepid={mode}"
+            );
+        }
+
+        let mode1 = write_proc_mounts(&root, "hidepid=1,gid=2000");
+        for gids in [
+            "1000\t2000\t2000",
+            "1000\t1000\t1000\t2000\t3000",
+            "1000\t1000\t1000\txyz",
+        ] {
+            let malformed_gid = write_status(&root, gids, "2000", "0000000000080000");
+            assert!(
+                ensure_complete_process_enumeration_with(&malformed_gid, &mode1, true).is_err(),
+                "Gid 非恰 4 个十进制列时必须拒绝：{gids:?}"
+            );
+        }
+
+        let mode2 = write_proc_mounts(&root, "hidepid=2,gid=2000");
+        let bad_groups = write_status(&root, "1\t1\t1\t2000", "2000\tbad", "0000000000080000");
+        assert!(
+            ensure_complete_process_enumeration_with(&bad_groups, &mode2, true).is_err(),
+            "Groups 含非法 token 必须拒绝，不能当成空列表或忽略"
+        );
+        let missing_groups = root.join("missing-groups.status");
+        std::fs::write(
+            &missing_groups,
+            "Gid:\t1\t1\t1\t2000\nCapEff:\t0000000000080000\n",
+        )
+        .expect("缺少 Groups 的 status 可写");
+        assert!(
+            ensure_complete_process_enumeration_with(&missing_groups, &mode2, true).is_err(),
+            "Groups 字段缺失时必须拒绝，不能默认空集放行"
+        );
+
+        let ungrouped_fsgid = write_status(&root, "1000\t1000\t1000\t1000", "1000", "0");
+        for mode in [1, 2] {
+            let no_option_gid = write_proc_mounts(&root, &format!("hidepid={mode}"));
+            assert!(
+                ensure_complete_process_enumeration_with(&ungrouped_fsgid, &no_option_gid, true)
+                    .is_err(),
+                "挂载未给 gid= 时没有组豁免对象，fsgid/Groups 本身不授权"
+            );
+        }
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 
@@ -758,7 +799,7 @@ mod tests {
     fn cap_sys_ptrace_bit_authorizes_hidepid_but_other_capability_bits_do_not() {
         const PTRACE: &str = "0000000000080000"; // 1 << 19
         let root = temporary_root("procfs-hidepid-cap");
-        let status = write_status(&root, 0, 0, "0", PTRACE);
+        let status = write_status(&root, "0\t0\t0\t0", "0", PTRACE);
         assert_eq!(
             effective_capabilities_from_status(
                 &std::fs::read_to_string(&status).expect("status 可读")
@@ -766,16 +807,20 @@ mod tests {
             Some(1 << CAP_SYS_PTRACE)
         );
 
-        for mode in [1, 2] {
+        for mode in [1, 2, 4] {
             let mounts = write_proc_mounts(&root, &format!("hidepid={mode},gid=9999"));
-            ensure_complete_process_enumeration(&status, &mounts)
-                .expect("CapEff 的 CAP_SYS_PTRACE 位可独立授权，不要求 uid/gid=0");
+            ensure_complete_process_enumeration_with(&status, &mounts, true)
+                .expect("初始用户命名空间的 CAP_SYS_PTRACE 位可独立授权，不要求 uid/gid=0");
+            assert!(
+                ensure_complete_process_enumeration_with(&status, &mounts, false).is_err(),
+                "非初始用户命名空间不能凭 CAP_SYS_PTRACE 位授权"
+            );
         }
 
-        let without_ptrace = write_status(&root, 0, 0, "0", "0000000000040000"); // 1 << 18
+        let without_ptrace = write_status(&root, "0\t0\t0\t0", "0", "0000000000040000"); // 1 << 18
         let mounts = write_proc_mounts(&root, "hidepid=2");
         assert!(
-            ensure_complete_process_enumeration(&without_ptrace, &mounts).is_err(),
+            ensure_complete_process_enumeration_with(&without_ptrace, &mounts, true).is_err(),
             "其它 capability 位不能冒充 CAP_SYS_PTRACE"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
@@ -785,22 +830,22 @@ mod tests {
     fn root_without_cap_sys_ptrace_is_not_assumed_to_enumerate_every_pid() {
         let root = temporary_root("procfs-hidepid-root-cap");
         let mounts = write_proc_mounts(&root, "hidepid=2");
-        let status = write_status(&root, 0, 0, "0", "0");
-        let error = ensure_complete_process_enumeration(&status, &mounts)
-            .expect_err("uid=gid=0 不能替代 capability 证明");
+        let status = write_status(&root, "0\t0\t0\t0", "0", "0");
+        let error = ensure_complete_process_enumeration_with(&status, &mounts, true)
+            .expect_err("uid=gid=0 不能替代 capability 或授权组证明");
         assert!(error.to_string().contains("CAP_SYS_PTRACE"), "{error}");
 
         let missing = root.join("missing-cap.status");
         std::fs::write(&missing, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t0\n")
             .expect("缺少 CapEff 的 status 可写");
         assert!(
-            ensure_complete_process_enumeration(&missing, &mounts).is_err(),
-            "CapEff 缺失时不能证明 root 完整枚举"
+            ensure_complete_process_enumeration_with(&missing, &mounts, true).is_err(),
+            "CapEff 缺失且组不匹配时不能证明完整枚举"
         );
 
-        let invalid = write_status(&root, 0, 0, "0", "not-hex");
+        let invalid = write_status(&root, "0\t0\t0\t0", "0", "not-hex");
         assert!(
-            ensure_complete_process_enumeration(&invalid, &mounts).is_err(),
+            ensure_complete_process_enumeration_with(&invalid, &mounts, true).is_err(),
             "CapEff 不可解析时不能当成无限制 root"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
@@ -809,7 +854,7 @@ mod tests {
     #[test]
     fn ambiguous_or_unknown_proc_visibility_remains_an_error() {
         let root = temporary_root("procfs-hidepid-conflicts");
-        let status = write_status(&root, 1000, 1000, "1000", "0000000000080000");
+        let status = write_status(&root, "1000\t1000\t1000\t1000", "1000", "0000000000080000");
 
         let unknown = write_proc_mounts(&root, "hidepid=3");
         assert!(proc_visibility(&unknown).is_err(), "未知模式必须拒绝");
@@ -824,7 +869,7 @@ mod tests {
         )
         .expect("多个 proc 挂载行可写");
         assert!(
-            ensure_complete_process_enumeration(&status, &multiple).is_err(),
+            ensure_complete_process_enumeration_with(&status, &multiple, true).is_err(),
             "多个 /proc 挂载行不能任选其一"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
@@ -837,7 +882,7 @@ mod tests {
         install_self_namespace(&proc_root);
         std::fs::write(
             proc_root.join("self/status"),
-            "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
+            "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000\nCapEff:\t0\n",
         )
         .expect("非 root status 可写");
         std::fs::write(
@@ -1250,50 +1295,38 @@ mod tests {
     }
 
     #[test]
-    fn nspid_depth_accepts_only_positive_pid_lists() {
-        assert_eq!(nspid_depth("Name:\tdiskedit\nNSpid:\t1\n").ok(), Some(1));
-        assert_eq!(nspid_depth("NSpid:\t1 42 7\n").ok(), Some(3));
+    fn only_initial_pid_namespace_inode_passes_block_probe_gate() {
         assert_eq!(
-            nspid_depth("NSpid:\t  1\t43  \n").ok(),
-            Some(2),
-            "任意空白分隔的正整数 PID 序列都按项数计层级"
+            initial_pid_namespace_error_from(Some(0xEFFF_FFFC)),
+            None,
+            "初始 PID namespace 静态 inode 放行"
         );
-        for bad in [
-            "",
-            "Name:\tdiskedit\n",
-            "NSpid:\n",
-            "NSpid:   \n",
-            "NSpid: abc\n",
-            "NSpid: 0\n",
-            "NSpid: -1\n",
-            "NSpid: 1\nNSpid: 1\n",
-            " nspid: 1\n",
+        for ns_ino in [
+            Some(0xEFFF_FFFD),
+            Some(0xEFFF_FFFB),
+            Some(4_026_532_346),
+            Some(0xF000_0000),
+            None,
         ] {
-            assert!(nspid_depth(bad).is_err(), "畸形 NSpid 必须报错：{bad:?}");
+            assert!(
+                initial_pid_namespace_error_from(ns_ino).is_some(),
+                "非初始 inode 或打开失败必须给出失败原因：{ns_ino:?}"
+            );
         }
     }
 
     #[test]
-    fn only_initial_pid_namespace_passes_block_probe_gate() {
+    fn namespace_inode_follows_the_opened_object_and_fails_closed_on_missing() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = temporary_root("procfs-ns-inode");
+        let file_path = root.join("ns-file");
+        std::fs::write(&file_path, b"namespace").expect("临时命名空间文件可写");
         assert_eq!(
-            initial_pid_namespace_error_from(Ok("NSpid:\t1\n".to_owned())),
-            None
+            namespace_inode(&file_path),
+            Some(std::fs::metadata(&file_path).expect("元数据可读").ino())
         );
-        for bad in [
-            "NSpid:\t1\t99\n",
-            "Name:\tdiskedit\n",
-            "NSpid:\t0\n",
-            "NSpid:\n",
-        ] {
-            assert!(
-                initial_pid_namespace_error_from(Ok(bad.to_owned())).is_some(),
-                "非初始或读不出层级必须给出失败原因：{bad:?}"
-            );
-        }
-        assert!(
-            initial_pid_namespace_error_from(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
-                .is_some(),
-            "status 读失败必须失败关闭"
-        );
+        assert_eq!(namespace_inode(&root.join("missing-ns")), None);
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

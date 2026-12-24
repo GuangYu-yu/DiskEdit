@@ -195,7 +195,7 @@ fn undo_and_replay_restore_diverging_gpt_copies_from_record() {
         diskedit_core::table::Guid([0x21; 16]),
     )
     .expect("GPT content");
-    let last_lba = content.layout.last_lba;
+    let last_lba = content.layout.last_lba();
     let mut clean_image = vec![0u8; total_bytes as usize];
     for segment in &content.segments {
         let start = segment.region.start() as usize;

@@ -914,6 +914,10 @@ mod tests {
             crate::platform::Launched::Unstarted(PlatformError::not_supported("not probed"))
         }
 
+        fn release_loop(&self, _binding: LoopBinding) -> PlatformResult<()> {
+            Err(PlatformError::not_supported("no loop was bound"))
+        }
+
         fn verify_loop_binding(
             &self,
             _binding: &LoopBinding,
@@ -1561,6 +1565,10 @@ mod tests {
                 crate::platform::Launched::Unstarted(PlatformError::not_supported("not supported"))
             }
 
+            fn release_loop(&self, _binding: LoopBinding) -> PlatformResult<()> {
+                Err(PlatformError::not_supported("no loop was bound"))
+            }
+
             fn verify_loop_binding(
                 &self,
                 _binding: &LoopBinding,
@@ -1929,6 +1937,10 @@ mod tests {
                 _len: u64,
             ) -> crate::platform::Launched<crate::platform::LoopBindOutcome> {
                 crate::platform::Launched::Unstarted(PlatformError::not_supported("no loop"))
+            }
+
+            fn release_loop(&self, _binding: LoopBinding) -> PlatformResult<()> {
+                Err(PlatformError::not_supported("no loop was bound"))
             }
 
             fn verify_loop_binding(

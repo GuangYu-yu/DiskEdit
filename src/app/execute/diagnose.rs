@@ -1,7 +1,8 @@
 //! 只读诊断的执行：把检查请求变成一个可检查的设备节点并运行外部程序。
 //!
-//! 检查不写目标字节；镜像分区先绑定临时块设备视图，诊断结束即解除。结论由
-//! [`DiagnoseResult`] 的变体表达，报告层据此映射成退出码。
+//! 检查不写目标字节；镜像分区先绑定临时块设备视图，交回报告前显式解除绑定。
+//! 结论由 [`DiagnoseResult`] 的变体表达，报告层据此映射成退出码；临时 loop
+//! 解绑未证成功时不认证目标，统一给出 `CheckUnavailable`。
 
 use std::path::PathBuf;
 
@@ -21,7 +22,7 @@ pub enum DiagnoseResult {
     Missing { message: String },
     /// 工具在检查前拒绝运行，没有形成文件系统结论。
     Refused { message: String },
-    /// 检查工具没有完成，或其输出不足以形成结论；目标未被认证。
+    /// 检查工具没有完成、其输出不足以形成结论，或临时 loop 解绑未证成功；目标未被认证。
     CheckUnavailable { message: String },
 }
 
@@ -64,6 +65,10 @@ impl DiagnoseResult {
 }
 
 /// 运行一次 `check`。
+///
+/// 镜像分区一旦建立临时 loop 绑定，所有后续失败与正常结论都先交回内部闭块汇总，
+/// 再在返回前显式调用一次 [`MountControl::release_loop`]。解绑未证成功时覆盖原
+/// 结论返回 [`DiagnoseResult::CheckUnavailable`]，不声称目标已认证或检查结论成立。
 pub fn run<P: ToolRunner + MountControl + TargetIo + ?Sized>(
     platform: &P,
     query: &CheckQuery,
@@ -76,7 +81,7 @@ pub fn run<P: ToolRunner + MountControl + TargetIo + ?Sized>(
             ),
         };
     }
-    let device = match resolve(platform, &query.target) {
+    let mut device = match resolve(platform, &query.target) {
         Ok(device) => device,
         Err(ResolveFailure::Refused(error)) => {
             return DiagnoseResult::Refused {
@@ -91,76 +96,123 @@ pub fn run<P: ToolRunner + MountControl + TargetIo + ?Sized>(
             };
         }
     };
-    let mut args: Vec<String> = platform
-        .check_arguments(query.program)
-        .iter()
-        .map(|flag| (*flag).to_owned())
-        .collect();
-    let target = match diskedit_core::fs::path_operand(device.device()) {
-        Ok(target) => target,
-        Err(error) => {
-            return DiagnoseResult::Refused {
-                message: format!("check refused: {error}"),
+    let loop_node = device
+        .binding
+        .as_ref()
+        .map(|binding| binding.device().to_path_buf());
+    let result = (|| {
+        if let Some(binding) = &device.binding
+            && let CheckTarget::ImageRegion {
+                path,
+                identity,
+                offset,
+                len,
+            } = &query.target
+        {
+            let expected = match snapshot_identity(*identity, "image") {
+                Ok(expected) => expected,
+                Err(error) => {
+                    return DiagnoseResult::Refused {
+                        message: format!("check failed: {error}"),
+                    };
+                }
             };
+            if let Err(error) = platform.verify_loop_binding(binding, path, expected, *offset, *len)
+            {
+                return DiagnoseResult::Refused {
+                    message: format!("check failed: {error}"),
+                };
+            }
         }
-    };
-    args.push(target);
-    let run = match platform.run(query.program, &args, crate::platform::TOOL_DEADLINE) {
-        crate::platform::Launched::Started(run) => run,
-        crate::platform::Launched::Unstarted(error) => {
+        let mut args: Vec<String> = platform
+            .check_arguments(query.program)
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect();
+        let target = match diskedit_core::fs::path_operand(device.device()) {
+            Ok(target) => target,
+            Err(error) => {
+                return DiagnoseResult::Refused {
+                    message: format!("check refused: {error}"),
+                };
+            }
+        };
+        args.push(target);
+        let run = match platform.run(query.program, &args, crate::platform::TOOL_DEADLINE) {
+            crate::platform::Launched::Started(run) => run,
+            crate::platform::Launched::Unstarted(error) => {
+                return DiagnoseResult::CheckUnavailable {
+                    message: format!(
+                        "checker did not complete; the target was not certified: could not start {}: {error}",
+                        platform.tool_name(query.program)
+                    ),
+                };
+            }
+        };
+        let output = [run.stdout.trim(), run.stderr.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let grammar = catalog::profile(query.content).check_output;
+        match classify(grammar, &run.outcome, &output) {
+            Verdict::Clean => DiagnoseResult::Clean {
+                message: format!(
+                    "check done on partition #{} ({})",
+                    query.partition,
+                    query.content.as_str()
+                ),
+            },
+            Verdict::Problems => DiagnoseResult::Problems {
+                message: format!(
+                    "check reported problems on partition #{} ({}){}",
+                    query.partition,
+                    query.content.as_str(),
+                    suffix(&output)
+                ),
+            },
+            Verdict::Refused => DiagnoseResult::Refused {
+                message: format!(
+                    "check refused on partition #{} ({}) before examining the filesystem{}",
+                    query.partition,
+                    query.content.as_str(),
+                    suffix(&output)
+                ),
+            },
+            Verdict::CheckUnavailable => DiagnoseResult::CheckUnavailable {
+                message: format!(
+                    "checker did not complete; the target was not certified: the tool failed without \
+                     a recognizable filesystem problem conclusion{}",
+                    suffix(&output)
+                ),
+            },
+            Verdict::Interrupted => DiagnoseResult::CheckUnavailable {
+                message: format!(
+                    "checker did not complete; the target was not certified: the tool terminated \
+                     without an exit status{}",
+                    suffix(&output)
+                ),
+            },
+        }
+    })();
+    if let Some(binding) = device.binding.take() {
+        let node = loop_node.unwrap_or_else(|| device.path.clone());
+        if let Err(error) = platform.release_loop(binding) {
+            let tool = platform.tool_name(diskedit_core::fs::LOSETUP_STEP.program);
             return DiagnoseResult::CheckUnavailable {
                 message: format!(
-                    "checker did not complete; the target was not certified: could not start {}: {error}",
-                    platform.tool_name(query.program)
+                    "temporary loop detach was not confirmed after check; a loop mapping on {} may \
+                     remain attached and the target was not certified; inspect loop mappings and, \
+                     if {} is still attached to this target, detach it manually with {tool} -d {} \
+                     before retrying (detach error: {error})",
+                    node.display(),
+                    node.display(),
+                    node.display()
                 ),
             };
         }
-    };
-    let output = [run.stdout.trim(), run.stderr.trim()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let grammar = catalog::profile(query.content).check_output;
-    match classify(grammar, &run.outcome, &output) {
-        Verdict::Clean => DiagnoseResult::Clean {
-            message: format!(
-                "check done on partition #{} ({})",
-                query.partition,
-                query.content.as_str()
-            ),
-        },
-        Verdict::Problems => DiagnoseResult::Problems {
-            message: format!(
-                "check reported problems on partition #{} ({}){}",
-                query.partition,
-                query.content.as_str(),
-                suffix(&output)
-            ),
-        },
-        Verdict::Refused => DiagnoseResult::Refused {
-            message: format!(
-                "check refused on partition #{} ({}) before examining the filesystem: {}",
-                query.partition,
-                query.content.as_str(),
-                output.trim()
-            ),
-        },
-        Verdict::CheckUnavailable => DiagnoseResult::CheckUnavailable {
-            message: format!(
-                "checker did not complete; the target was not certified: the tool failed without \
-                 a recognizable filesystem problem conclusion{}",
-                suffix(&output)
-            ),
-        },
-        Verdict::Interrupted => DiagnoseResult::CheckUnavailable {
-            message: format!(
-                "checker did not complete; the target was not certified: the tool terminated \
-                 without an exit status{}",
-                suffix(&output)
-            ),
-        },
     }
+    result
 }
 
 /// 检查结论的纯判定；消息拼装留在 [`run`]。
@@ -174,22 +226,19 @@ enum Verdict {
 
 /// 按工具登记的退出码契约与输出终态语法分类。
 ///
-/// 退出码契约先给出可证明的结论：0 退出按登记的干净契约认证，明确的非零问题码
-/// 直接判问题，拒绝码判拒绝。输出里的问题行优先于干净结论，但否定句只消去它
-/// 自身登记的整段文字，不能吞掉同一行其余问题证据。没有退出码契约定论时，只有
-/// 明确的终态语法才能形成结论；其余一律保留为 bounded-unknown，附带上限内的
-/// 原始输出尾段。
+/// 输入结局不明先判中断；行首锚定的拒绝诊断（拒绝短语起行，或诊断前缀后的
+/// 短语里含拒绝短语）判拒绝。退出码契约判拒绝或问题时直接采用；判干净时，输出里的
+/// 问题行优先于干净结论，否定句只消去它自身登记的整段文字，不能吞掉同一行
+/// 其余问题证据，没有明确终态语法则不认证干净。退出码不足以定论时，问题证据
+/// 判问题，其余一律保留为 bounded-unknown，附带上限内的原始输出尾段。
 // report-contract: RC-DIAGNOSE-BOUNDED-UNKNOWN
 fn classify(grammar: CheckGrammar, outcome: &ToolOutcome, output: &str) -> Verdict {
     let rules = catalog::check_rules(grammar);
     match outcome {
         ToolOutcome::Indeterminate(_) => Verdict::Interrupted,
         ToolOutcome::Succeeded | ToolOutcome::Failed(_) => {
-            if output_has_refusal(&rules, output) {
+            if output_has_anchored_refusal(&rules, output) {
                 return Verdict::Refused;
-            }
-            if output_reports_problem(&rules, output) {
-                return Verdict::Problems;
             }
             let exit_class = match outcome {
                 ToolOutcome::Succeeded => catalog::CheckExitClass::Clean,
@@ -197,16 +246,24 @@ fn classify(grammar: CheckGrammar, outcome: &ToolOutcome, output: &str) -> Verdi
                 ToolOutcome::Indeterminate(_) => unreachable!("已单独处理"),
             };
             match exit_class {
+                catalog::CheckExitClass::Refused => Verdict::Refused,
+                catalog::CheckExitClass::Problems => Verdict::Problems,
                 catalog::CheckExitClass::Clean => {
-                    if output_has_clean_final(&rules, output) {
+                    if output_reports_problem(&rules, output) {
+                        Verdict::Problems
+                    } else if output_has_clean_final(&rules, output) {
                         Verdict::Clean
                     } else {
                         Verdict::CheckUnavailable
                     }
                 }
-                catalog::CheckExitClass::Problems => Verdict::Problems,
-                catalog::CheckExitClass::Refused => Verdict::Refused,
-                catalog::CheckExitClass::Unknown => Verdict::CheckUnavailable,
+                catalog::CheckExitClass::Unknown => {
+                    if output_reports_problem(&rules, output) {
+                        Verdict::Problems
+                    } else {
+                        Verdict::CheckUnavailable
+                    }
+                }
             }
         }
     }
@@ -227,9 +284,20 @@ fn output_reports_problem(rules: &catalog::CheckRules, output: &str) -> bool {
     })
 }
 
-fn output_has_refusal(rules: &catalog::CheckRules, output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    rules.refusals.iter().any(|marker| lower.contains(marker))
+/// 行首锚定的拒绝诊断：拒绝短语起行，或常见诊断前缀后的短语里含拒绝标记；
+/// 文件名等行内文本偶然包含拒绝词不构成拒绝。
+fn output_has_anchored_refusal(rules: &catalog::CheckRules, output: &str) -> bool {
+    const DIAGNOSTIC_PREFIXES: &[&str] = &["error:", "warning:", "fatal:"];
+    output.lines().any(|raw| {
+        let line = raw.trim().to_ascii_lowercase();
+        if rules.refusals.iter().any(|marker| line.starts_with(marker)) {
+            return true;
+        }
+        DIAGNOSTIC_PREFIXES.iter().any(|prefix| {
+            line.strip_prefix(prefix)
+                .is_some_and(|rest| rules.refusals.iter().any(|marker| rest.contains(marker)))
+        })
+    })
 }
 
 /// 明确干净终态：某个登记否定句出现，或同一行满足一组完整终态标记。
@@ -323,7 +391,7 @@ fn resolve<P: MountControl + TargetIo + ?Sized>(
             offset,
             len,
         } => {
-            let expected = snapshot_identity(*identity, "image")?;
+            let _expected = snapshot_identity(*identity, "image")?;
             if *len == 0 {
                 return Err(
                     PlatformError::parse("the snapshot image region has zero length").into(),
@@ -363,7 +431,6 @@ fn resolve<P: MountControl + TargetIo + ?Sized>(
                     )));
                 }
             };
-            platform.verify_loop_binding(&binding, path, expected, *offset, *len)?;
             Ok(Device {
                 path: path.clone(),
                 binding: Some(binding),
@@ -855,5 +922,118 @@ mod tests {
         assert!(tail.starts_with(": …"), "{tail}");
         assert!(tail.chars().count() <= super::OUTPUT_TAIL_CHARS + 3);
         assert_eq!(suffix("  "), "");
+    }
+
+    #[test]
+    fn e2fsck_problem_exit_with_refusal_words_in_entry_name_is_problems() {
+        use crate::app::decide::report_value::{CheckQuery, CheckTarget};
+        use crate::platform::testing::{FakePlatform, IDENTITY};
+        use crate::platform::{Launched, LoopBindOutcome, LoopBinding, ToolRun};
+        use diskedit_core::fs::{ContentKind, FsKind, Program, ProgramKind};
+
+        let output = "e2fsck 1.47.0 (26-Feb-2023)\n\
+                      Pass 1: Checking inodes, blocks, and sizes\n\
+                      Pass 2: Checking directory structure\n\
+                      Entry 'foo cannot open bar' in / (12) has an incorrect filetype (was 1, should be 2).\n\
+                      Pass 3: Checking directory connectivity\n\
+                      Pass 4: Checking reference counts\n\
+                      Pass 5: Checking group summary information";
+        assert!(matches!(
+            classify(CheckGrammar::E2fsck, &ToolOutcome::Failed(4), output),
+            Verdict::Problems
+        ));
+        assert!(matches!(
+            classify(
+                CheckGrammar::E2fsck,
+                &ToolOutcome::Failed(8),
+                "Entry 'foo cannot open bar' in / (12)"
+            ),
+            Verdict::CheckUnavailable
+        ));
+
+        let platform = FakePlatform {
+            loop_verify_ok: true,
+            ..FakePlatform::default()
+        };
+        platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(Launched::Started(LoopBindOutcome::Bound(LoopBinding::new(
+                std::path::PathBuf::from("/dev/loop-check"),
+            ))));
+        platform.replies.lock().unwrap().push_back(ToolRun {
+            outcome: ToolOutcome::Failed(4),
+            stdout: output.to_owned(),
+            stderr: String::new(),
+        });
+        let query = CheckQuery {
+            program: Program::from_kind(ProgramKind::E2fsck),
+            partition: 1,
+            content: ContentKind::Filesystem(FsKind::Ext),
+            target: CheckTarget::ImageRegion {
+                path: std::path::PathBuf::from("disk.img"),
+                identity: Some(IDENTITY),
+                offset: 0,
+                len: 8192,
+            },
+        };
+        let result = super::run(&platform, &query);
+        assert!(
+            matches!(result, DiagnoseResult::Problems { .. }),
+            "问题码下文件名里的拒绝词不得判成拒绝：{result:?}"
+        );
+        assert_eq!(result.status(), "problems");
+        assert!(result.completed());
+        assert_eq!(crate::app::report::exit::exit_of_diagnose(&result), 3);
+        let json: serde_json::Value =
+            serde_json::from_str(&crate::app::report::json::check(&result)).expect("JSON 可解析");
+        assert_eq!(json["status"], "problems");
+        assert_eq!(json["completed"], true);
+        assert_eq!(json["conclusion"], "problems");
+    }
+
+    #[test]
+    fn vfat_refusal_exit_outranks_geometry_error_problem_words() {
+        assert!(matches!(
+            classify(
+                CheckGrammar::FsckVfat,
+                &ToolOutcome::Failed(2),
+                "geometry error"
+            ),
+            Verdict::Refused
+        ));
+    }
+
+    #[test]
+    fn e2fsck_usage_error_exit_outranks_invalid_parameter_problem_words() {
+        assert!(matches!(
+            classify(
+                CheckGrammar::E2fsck,
+                &ToolOutcome::Failed(16),
+                "invalid parameter"
+            ),
+            Verdict::Refused
+        ));
+    }
+
+    #[test]
+    fn refusal_words_match_at_line_start_or_after_a_diagnostic_prefix() {
+        assert!(matches!(
+            classify(
+                CheckGrammar::E2fsck,
+                &ToolOutcome::Failed(8),
+                "error: cannot open the device: permission denied"
+            ),
+            Verdict::Refused
+        ));
+        assert!(matches!(
+            classify(
+                CheckGrammar::E2fsck,
+                &ToolOutcome::Failed(1),
+                "ERROR: sda1 is mounted"
+            ),
+            Verdict::Refused
+        ));
     }
 }

@@ -376,7 +376,15 @@ impl Plan {
         identity: impl Into<WriteIdentity>,
         context: WriteContext,
     ) -> Result<Self, super::super::Refusal> {
-        Self::build(steps, identity, Some(context))
+        let plan = Self::build(steps, identity, Some(context))?;
+        if matches!(plan.shape, ExecutionShape::Recovery(_)) {
+            return Err(Refusal::PlanIncompatibleSteps {
+                why: "a record-chain recovery plan must use a record-chain recovery constructor, \
+                      not Plan::write"
+                    .to_owned(),
+            });
+        }
+        Ok(plan)
     }
 
     /// 构造表已到位后的剩余内容阶段计划。
@@ -545,17 +553,6 @@ impl Plan {
     /// 随本计划记录一起持久化的 `resize` 阶段意图绑定。
     pub(crate) fn resize_binding(&self) -> Option<&[u8]> {
         self.resize_binding.as_deref()
-    }
-
-    /// 构造落盘由外部工具或内核接口承担的计划。
-    ///
-    /// 这类计划同样要求确认与可写身份：外部工具会改动目标字节或目标之外的
-    /// 外部状态。
-    pub fn external(
-        steps: Vec<Step>,
-        identity: impl Into<WriteIdentity>,
-    ) -> Result<Self, super::super::Refusal> {
-        Self::build(steps, identity, None)
     }
 
     pub fn steps(&self) -> &[Step] {
@@ -1357,7 +1354,7 @@ mod tests {
             Err(Refusal::PlanEmpty)
         ));
         assert!(matches!(
-            Plan::external(Vec::new(), identity()),
+            Plan::write(Vec::new(), identity(), test_context()),
             Err(Refusal::PlanEmpty)
         ));
     }
@@ -1585,7 +1582,7 @@ mod tests {
             Err(Refusal::PlanIncompatibleSteps { .. })
         ));
         assert!(matches!(
-            Plan::external(vec![check()], identity()),
+            Plan::write(vec![check()], identity(), test_context()),
             Err(Refusal::PlanIncompatibleSteps { .. })
         ));
         assert!(matches!(

@@ -506,7 +506,7 @@ mod tests {
 
     use super::{RecordEntryState, ScannedRecord, record_id, scan_with};
     use crate::app::decide::{Decision, Report};
-    use crate::app::report::{json, text};
+    use crate::app::report::json;
 
     /// 目标总字节数：记录里的长度代次与恢复期期望用同一个值。
     const TOTAL_BYTES: u64 = 1 << 20;
@@ -654,9 +654,6 @@ mod tests {
         assert_eq!(value["records"][0]["state"], "damaged");
         assert!(value["records"][1]["id"].is_null());
         assert!(value["records"][1]["bytes"].is_null());
-        let line = text::record_entry(&report.records[0]);
-        assert!(line.contains("damaged=true"), "{line}");
-        assert!(line.contains("state=damaged"), "{line}");
     }
 
     #[test]

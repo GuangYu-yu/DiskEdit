@@ -100,6 +100,10 @@ fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind, include_stamp: bool
             encoder.u8(property_tag(*property));
             encoder.field(content.as_str().as_bytes());
             match value {
+                PropertyValue::Label(label) => {
+                    encoder.u8(1);
+                    encoder.field(label.text().as_bytes());
+                }
                 PropertyValue::Text(text) => {
                     encoder.u8(1);
                     encoder.field(text.as_bytes());
@@ -115,9 +119,9 @@ fn encode_kind(encoder: &mut seal::Encoder, kind: &StepKind, include_stamp: bool
             encoder.u32(*partition);
             encoder.field(filesystem.as_str().as_bytes());
             match label {
-                Some(text) => {
+                Some(label) => {
                     encoder.u8(1);
-                    encoder.field(text.as_bytes());
+                    encoder.field(label.text().as_bytes());
                 }
                 None => encoder.u8(0),
             }

@@ -73,8 +73,10 @@ pub(crate) fn verify_online(
 /// 核对当前表与内核的新几何。意图帧落盘后、工具 spawn 前还会按同一阶段再复核一次，
 /// 缩小记录已写明但外部工具尚未启动时的目标变化窗口。
 ///
-/// 工具返回且回读确认之后才追加完成帧并提交记录；工具没能启动时撤回本次刚写下的
-/// 意图，本次之前已在盘上的记录原样留给恢复流程。
+/// 工具返回且回读确认之后才追加完成帧并提交记录；意图落盘后工具启动前的复核拒绝、
+/// 或外部工具没能启动时，撤回本会话新建且尚未写目标字节的意图并退回写前状态，本次
+/// 之前已在盘上的记录原样留给恢复流程。撤回后失败按具体错误类别归档（身份/占用类
+/// 拒绝退出码 3、平台/IO 环境故障 4、能力不支持 6），未撤回或接手记录按待恢复报 5。
 pub(crate) fn execute_online_step(
     platform: &dyn Platform,
     plan: &ConfirmedPlan,
@@ -137,17 +139,26 @@ pub(crate) fn execute_online_step(
     // 意图落盘与工具选择之后、真正 spawn 之前再缩小一次 TOCTOU 窗口；只读目标
     // 探针仍由本函数持有，不提前释放。几何闸必须再次覆盖独立 fs-only 的在线 grow，
     // 不能只复核挂载字符串与身份。
-    crate::app::execute::preflight::gate_for_step(
-        platform,
-        online.disk,
-        plan,
-        step_index,
-        probe.as_ref(),
-        None,
-        phase,
-    )?;
-    verify_online(platform, plan, probe.as_ref())?;
-    verify_online_device(platform, &online, step, probe.as_ref())?;
+    let pre_spawn_recheck: Result<(), ExecError> = (|| {
+        crate::app::execute::preflight::gate_for_step(
+            platform,
+            online.disk,
+            plan,
+            step_index,
+            probe.as_ref(),
+            None,
+            phase,
+        )?;
+        verify_online(platform, plan, probe.as_ref())?;
+        verify_online_device(platform, &online, step, probe.as_ref())
+    })();
+    if let Err(error) = pre_spawn_recheck {
+        return Err(crate::app::execute::preflight::withdraw_unstarted_on_error(
+            error,
+            &mut session,
+            attempt,
+        ));
+    }
 
     let result = if native {
         run_online_native(platform, &online, program, &args, attempt)
@@ -1123,5 +1134,97 @@ mod tests {
         let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
         assert_partial_with_guidance(&outcome, "来宾启动后摘要核对失败");
         assert_recovery_record_kept(&platform, &bytes, None);
+    }
+
+    fn arm_occupancy_change_after_intent_write(platform: &mut FakePlatform) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let written = Arc::new(AtomicBool::new(false));
+        let after = Arc::clone(&written);
+        *platform.after_write_record.lock().unwrap() = Some(Arc::new(move || {
+            after.store(true, Ordering::SeqCst);
+        }));
+        platform.attached_occupancy_hook = Some(Arc::new(move |_path, request| {
+            if !matches!(request, crate::platform::OccupancyRequest::Target) {
+                return None;
+            }
+            if written.load(Ordering::SeqCst) {
+                Some(Occupancy::Used {
+                    evidence: "holder appeared after the online intent record was written"
+                        .to_owned(),
+                })
+            } else {
+                Some(Occupancy::Idle)
+            }
+        }));
+    }
+
+    #[test]
+    fn online_pre_spawn_recheck_refusal_withdraws_fresh_intent() {
+        let plan = confirmed_online_plan(FsKind::Ext);
+        let (bytes, mut platform) = online_fake_platform();
+        arm_occupancy_change_after_intent_write(&mut platform);
+
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+
+        assert_eq!(outcome.state(), ExecutionState::Unwritten, "{outcome:?}");
+        assert_eq!(outcome.failure(), Some(FailureKind::Refused), "{outcome:?}");
+        assert_eq!(exit::exit_of(&outcome), exit::REFUSED, "{outcome:?}");
+        assert!(
+            !platform
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&record_file_path()),
+            "pre-spawn 复核拒绝撤回 Fresh 意图后盘上不得留下记录文件"
+        );
+        assert_eq!(
+            platform.target_bytes(),
+            bytes,
+            "工具未启动且被撤回时目标字节必须不变"
+        );
+        assert!(
+            platform.calls().is_empty(),
+            "pre-spawn 复核拒绝不得启动写工具：{:?}",
+            platform.calls()
+        );
+    }
+
+    #[test]
+    fn online_pre_spawn_recheck_refusal_keeps_adopted_record() {
+        let plan = confirmed_online_plan(FsKind::Ext);
+        let (bytes, mut platform) = online_fake_platform();
+        let adopted = record::encode(
+            &RecordBody {
+                target: IDENTITY,
+                length_generation: length_generation(ONLINE_BYTES),
+                plan_digest: plan.request_digest(),
+            },
+            &[record::Frame {
+                seq: 0,
+                kind: FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: b"earlier-stage-intent".to_vec(),
+                regions: Vec::new(),
+            }],
+        )
+        .expect("既有记录可编码");
+        platform
+            .files
+            .lock()
+            .unwrap()
+            .insert(record_file_path(), adopted);
+        arm_occupancy_change_after_intent_write(&mut platform);
+
+        let outcome = crate::app::execute::filesystem::run_online(&platform, &plan);
+
+        assert_partial_with_guidance(&outcome, "接手记录后在线 pre-spawn 复核拒绝");
+        assert_recovery_record_kept(&platform, &bytes, Some(b"earlier-stage-intent"));
+        assert!(
+            platform.calls().is_empty(),
+            "接手记录 pre-spawn 拒绝同样不得启动写工具：{:?}",
+            platform.calls()
+        );
     }
 }

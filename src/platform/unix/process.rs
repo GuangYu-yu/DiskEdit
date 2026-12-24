@@ -60,16 +60,15 @@ pub fn is_trusted_tool_dir(directory: &Path) -> bool {
 /// 子进程环境白名单：(变量名, 用途)。其余父进程环境一律不透传给工具。
 ///
 /// - `PATH`：工具内部派生辅助程序时按受信路径查找；透传前只保留受信目录。
-/// - `LANG` / `LC_ALL`：工具输出的本地化形式；缺失时工具回退默认 locale。
 /// - `HOME`：读取用户级工具配置与默认值。
 /// - `TMPDIR`：工具需要临时文件时的落点。
+///
+/// locale 不经白名单透传；[`lock_environment`] 强制把子进程 `LC_ALL` 设为 `C`。
 pub const ENVIRONMENT_WHITELIST: &[(&str, &str)] = &[
     (
         "PATH",
         "工具内部派生辅助程序时的受信查找路径（只含受信目录）",
     ),
-    ("LANG", "工具输出与消息的本地化设置"),
-    ("LC_ALL", "覆盖单个类别的本地化设置，优先级高于 LANG"),
     ("HOME", "读取用户级工具配置与默认值"),
     ("TMPDIR", "工具临时文件落点"),
 ];
@@ -125,12 +124,12 @@ pub fn locate_in_paths(paths: &OsStr, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 清空子进程环境，只透传白名单中父进程实际设置的变量。
+/// 清空子进程环境，透传白名单中父进程实际设置的变量，并强制 `LC_ALL=C`。
 ///
 /// `PATH` 只保留父值中规范化后落在 [`TRUSTED_TOOL_DIRS`] 内的目录；过滤后为空时不设置
-/// `PATH`，子进程按系统默认查找路径解析内部辅助程序。`LD_PRELOAD`/
-/// `LD_LIBRARY_PATH`/`LD_AUDIT`/`LD_DEBUG`/`IFS` 等注入面不在白名单内，子进程
-/// 不得看到父进程里的这类设置。
+/// `PATH`，子进程按系统默认查找路径解析内部辅助程序。固定 `LC_ALL=C` 使外部工具输出
+/// 保持英文未本地化格式，匹配回读解析契约。`LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`/
+/// `LD_DEBUG`/`IFS` 等注入面不在白名单内，子进程不得看到父进程里的这类设置。
 pub fn lock_environment(command: &mut Command) {
     command.env_clear();
     for (variable, _purpose) in ENVIRONMENT_WHITELIST {
@@ -145,6 +144,7 @@ pub fn lock_environment(command: &mut Command) {
         }
         command.env(variable, value);
     }
+    command.env("LC_ALL", "C");
 }
 
 /// `losetup --show` 输出必须是 `/dev/loopN` 形态；其它路径（块设备、普通文件、
@@ -452,6 +452,8 @@ mod tests {
             "IFS",
             "PYTHONPATH",
             "PERL5LIB",
+            "LANG",
+            "LC_ALL",
         ];
         for blocked in blacklist {
             assert!(
@@ -485,5 +487,62 @@ mod tests {
         assert!(validate_loop_device("/dev/loop").is_none());
         assert!(validate_loop_device("/dev/loop0p1").is_none());
         assert!(validate_loop_device("/etc/passwd").is_none());
+    }
+
+    struct LocaleEnvGuard {
+        lc_all: Option<OsString>,
+        lang: Option<OsString>,
+    }
+
+    impl Drop for LocaleEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.lc_all {
+                    Some(value) => std::env::set_var("LC_ALL", value),
+                    None => std::env::remove_var("LC_ALL"),
+                }
+                match &self.lang {
+                    Some(value) => std::env::set_var("LANG", value),
+                    None => std::env::remove_var("LANG"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lock_environment_forces_c_locale_for_child_processes() {
+        let _serial = PATH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _guard = LocaleEnvGuard {
+            lc_all: std::env::var_os("LC_ALL"),
+            lang: std::env::var_os("LANG"),
+        };
+        unsafe {
+            std::env::set_var("LC_ALL", "fr_FR.UTF-8");
+            std::env::set_var("LANG", "zh_CN.UTF-8");
+        }
+        let mut command = Command::new("/usr/bin/env");
+        lock_environment(&mut command);
+        let output = command.output().expect("run /usr/bin/env");
+        assert!(
+            output.status.success(),
+            "env exited with {:?}",
+            output.status
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.lines().any(|line| line == "LC_ALL=C"),
+            "child process must receive LC_ALL=C regardless of parent locale: {stdout:?}"
+        );
+        assert!(
+            !stdout.lines().any(|line| line.starts_with("LANG=")),
+            "parent LANG must not pass through to the tool environment: {stdout:?}"
+        );
+        assert_eq!(
+            std::env::var("LC_ALL").as_deref(),
+            Ok("fr_FR.UTF-8"),
+            "lock_environment must not mutate the parent environment"
+        );
     }
 }

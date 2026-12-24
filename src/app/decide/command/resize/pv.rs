@@ -386,9 +386,6 @@ pub(super) fn pv_online_decide(
                     .to_owned(),
             });
         }
-        if let Some(decision) = super::existing_record_blocks_noop(snapshot) {
-            return decision;
-        }
         return Decision::Unchanged {
             note: format!("partition #{number} is already {current} bytes — nothing to do"),
         };
@@ -444,12 +441,7 @@ pub(super) fn pv_online_decide(
         Vec::new(),
     );
     // 扩容：先写表、再同步内核视图、最后让 PV 吸收新空间。
-    let plan = match write_plan(
-        snapshot,
-        vec![table_step, refresh, lvm_step],
-        identity,
-        snapshot.stamp,
-    ) {
+    let plan = match write_plan(snapshot, vec![table_step, refresh, lvm_step], identity) {
         Ok(plan) => plan,
         Err(refusal) => return Decision::Refuse(refusal),
     };
