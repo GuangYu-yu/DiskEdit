@@ -136,10 +136,11 @@ pub(super) fn execute_plan(
     let total_bytes = probe.len();
     let mut session =
         RecordSession::prepare_for_plan(platform, target, plan, total_bytes, attempt)?;
-    // 每个文件系统阶段在启动工具或直接擦除前都复核身份与占用；表已提交时
-    // 只做内容阶段检查，不拿旧表摘要和旧偏移误判自己的写入。
+    // 每个文件系统阶段先按阶段口径复核身份与占用，落不可逆意图后、擦除或启动
+    // 外部工具前再复核一次；表已提交时只做内容阶段检查，不拿计划前表摘要和
+    // 表前偏移误判本计划已经提交的写入。
     let phase = super::preflight::phase_for_step(plan, step_index);
-    let pass = super::preflight::gate_for_step(
+    super::preflight::gate_for_step(
         platform,
         target,
         plan,
@@ -367,6 +368,22 @@ pub(super) fn execute_plan(
         return Ok(());
     }
 
+    // 不可逆意图已落盘、擦除与外部写工具均未启动：再核一次身份、占用、loop 绑定与表几何。
+    super::preflight::recheck_content_step_before_spawn(
+        platform,
+        plan,
+        super::preflight::SpawnRecheck {
+            target,
+            step_index,
+            probe: probe.as_ref(),
+            device: &device,
+            region,
+            phase,
+        },
+        &mut session,
+        attempt,
+    )?;
+
     match &action {
         FsAction::Make {
             filesystem, label, ..
@@ -378,6 +395,15 @@ pub(super) fn execute_plan(
                 let mut handle = platform
                     .open_target(device.device())
                     .map_err(ExecError::from)?;
+                let content_pass = super::preflight::content_write_pass(
+                    platform,
+                    target,
+                    plan,
+                    &device,
+                    region,
+                    probe.block_device_number(),
+                    handle.as_ref(),
+                )?;
                 let declared = [Region::sized(0, region.len()).map_err(|_| {
                     ExecError::InvalidPlan("the partition region is not constructible".to_owned())
                 })?];
@@ -386,7 +412,7 @@ pub(super) fn execute_plan(
                 let mut channel = WriteChannel::new(
                     handle.as_mut(),
                     attempt,
-                    &pass,
+                    &content_pass,
                     WriteGrant::new(
                         session.id(),
                         session.bound_identity(),
@@ -818,11 +844,13 @@ fn fs_action(plan: &ConfirmedPlan) -> Result<(usize, FsAction, Region), ExecErro
 /// 已在 `resolve_device` 时点核验的一步文件系统动作设备视图。
 ///
 /// 外部工具仍按 `device()` 路径打开节点；内核对象可能在核验后被替换，因此这里
-/// 不声称消除路径重开的 TOCTOU。现实边界是：先核对已打开节点的 rdev 与内核
-/// 几何，再立即登记意图并 spawn；调用方不得改用另一个未核验路径。
+/// 不声称消除路径重开的 TOCTOU。`verified_rdev` 是该视图在核验时打开节点读到的
+/// 设备号（普通文件为 `None`）；擦除与 spawn 前复核据此核对重开句柄与 loop 绑定。
 pub(super) struct Device {
     binding: Option<LoopBinding>,
     path: Option<PathBuf>,
+    verified_rdev: Option<u64>,
+    partition: u32,
 }
 
 impl Device {
@@ -832,6 +860,18 @@ impl Device {
             (None, Some(path)) => path,
             (None, None) => Path::new(""),
         }
+    }
+
+    pub(super) fn loop_binding(&self) -> Option<&LoopBinding> {
+        self.binding.as_ref()
+    }
+
+    pub(super) fn verified_rdev(&self) -> Option<u64> {
+        self.verified_rdev
+    }
+
+    pub(super) fn partition(&self) -> u32 {
+        self.partition
     }
 }
 
@@ -943,6 +983,8 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
             }
             Ok(Device {
                 binding: None,
+                verified_rdev: handle.block_device_number(),
+                partition,
                 path: Some(target.to_path_buf()),
             })
         }
@@ -995,9 +1037,15 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
             platform
                 .verify_loop_binding(&binding, target, expected_target, base, len)
                 .map_err(ExecError::from)?;
+            let verified_rdev = platform
+                .open_target_read_only(binding.device())
+                .map_err(ExecError::from)?
+                .block_device_number();
             Ok(Device {
                 binding: Some(binding),
                 path: None,
+                verified_rdev,
+                partition,
             })
         }
         TargetKind::BlockDevice if partition == 0 && base == 0 => {
@@ -1058,16 +1106,25 @@ pub(super) fn resolve_device_with_probe<P: TargetIo + MountControl + ?Sized>(
             Ok(Device {
                 binding: None,
                 path: Some(target.to_path_buf()),
+                verified_rdev: Some(path_rdev),
+                partition,
             })
         }
-        TargetKind::BlockDevice => Ok(Device {
-            binding: None,
-            path: Some(
-                platform
-                    .open_verified_partition(target, expected_disk_rdev, partition, base, len)
-                    .map_err(ExecError::from)?,
-            ),
-        }),
+        TargetKind::BlockDevice => {
+            let path = platform
+                .open_verified_partition(target, expected_disk_rdev, partition, base, len)
+                .map_err(ExecError::from)?;
+            let verified_rdev = platform
+                .open_target_read_only(&path)
+                .map_err(ExecError::from)?
+                .block_device_number();
+            Ok(Device {
+                binding: None,
+                path: Some(path),
+                verified_rdev,
+                partition,
+            })
+        }
         TargetKind::Other => Err(ExecError::InvalidPlan(
             "the target is neither an image nor a block device".to_owned(),
         )),
@@ -2216,5 +2273,380 @@ mod tests {
             accepted_malformed.is_empty(),
             "畸形 UUID/序列号回读被错误放行（exit 0 提交删记录）的用例：{accepted_malformed:?}"
         )
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::platform::{Occupancy, OccupancyRequest};
+
+    fn watch_fs_plan(
+        kind: StepKind,
+        region: Region,
+        target: &[u8],
+        identity: diskedit_core::fingerprint::Fingerprint,
+    ) -> ConfirmedPlan {
+        let stamp_region = Region::sized(0, 512).expect("stamp region");
+        let stamp =
+            diskedit_core::table::TableSnapshot::from_parts(vec![stamp_region], &[&target[..512]]);
+        let step = crate::app::decide::Step::new(kind, vec![region]);
+        let context = crate::app::decide::WriteContext::new(
+            stamp,
+            crate::app::decide::OccupancySnapshot {
+                scope: crate::app::decide::OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            crate::app::decide::GeometryExpectation::NotApplicable(512),
+        );
+        let plan = crate::app::decide::Plan::write(
+            vec![step],
+            identity.try_strong().expect("strong identity"),
+            context,
+        )
+        .expect("watch plan");
+        crate::app::decide::confirm(
+            plan,
+            true,
+            &diskedit_core::evidence::Observation::known(
+                identity,
+                diskedit_core::evidence::Source::new("test"),
+            ),
+        )
+        .expect("confirmed watch plan")
+    }
+
+    fn no_write_tools_called(platform: &FakePlatform) -> bool {
+        platform
+            .calls()
+            .iter()
+            .all(|(program, _)| program.access() != diskedit_core::fs::Access::WritesTarget)
+    }
+
+    #[test]
+    fn mkfs_erase_refuses_a_reopened_handle_with_a_different_identity_before_erasing() {
+        let total = 1usize << 20;
+        let target_bytes = vec![0x11u8; total];
+        let mut platform =
+            FakePlatform::with_target(target_bytes.clone()).with_occupancy(Occupancy::Idle);
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, "ext4\n"),
+        ]);
+        let b_bytes = Arc::new(std::sync::Mutex::new(vec![0xC3u8; total]));
+        platform.rw_open_override = Some((
+            Arc::clone(&b_bytes),
+            diskedit_core::fingerprint::Fingerprint::strong([0x77; 32]),
+        ));
+        let plan = watch_fs_plan(
+            StepKind::MakeFilesystem {
+                partition: 0,
+                filesystem: MkfsKind::Ext4,
+                label: None,
+            },
+            Region::sized(0, total as u64).expect("whole region"),
+            &target_bytes,
+            IDENTITY,
+        );
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = execute_plan(&platform, Path::new("memory"), &plan, &mut attempt);
+        assert!(
+            result.is_err(),
+            "erase handle with a different identity must be refused before writing"
+        );
+        assert_eq!(
+            *b_bytes.lock().unwrap(),
+            vec![0xC3u8; total],
+            "unverified reopened handle must not have a single byte erased"
+        );
+        assert!(
+            no_write_tools_called(&platform),
+            "no write tool may run when the erase handle fails verification"
+        );
+    }
+
+    fn post_intent_target_used_hook(
+        platform: &mut FakePlatform,
+        injected: &Arc<AtomicBool>,
+    ) -> Arc<AtomicBool> {
+        let flag = Arc::clone(injected);
+        *platform.after_write_record.lock().unwrap() = Some(Arc::new(move || {
+            flag.store(true, Ordering::SeqCst);
+        }));
+        let flag = Arc::clone(injected);
+        platform.attached_occupancy_hook = Some(Arc::new(move |_path, request| {
+            if matches!(request, OccupancyRequest::Target) {
+                if flag.load(Ordering::SeqCst) {
+                    Some(Occupancy::Used {
+                        evidence: "target usage appeared after the intent record was written"
+                            .to_owned(),
+                    })
+                } else {
+                    Some(Occupancy::Idle)
+                }
+            } else {
+                None
+            }
+        }));
+        Arc::clone(injected)
+    }
+
+    #[test]
+    fn fs_spawn_recheck_refuses_usage_change_after_intent_and_withdraws_unstarted_record() {
+        let total = 1usize << 20;
+        let target_bytes = vec![0u8; total];
+        let mut platform =
+            FakePlatform::with_target(target_bytes.clone()).with_occupancy(Occupancy::Idle);
+        platform.path_kind = TargetKind::BlockDevice;
+        platform.block_rdev = Some(8 << 8);
+        platform.filesystem_ready_reply = Some(true);
+        platform
+            .verified_partition
+            .lock()
+            .unwrap()
+            .replace((1, 4096, 8192));
+        post_intent_target_used_hook(&mut platform, &Arc::new(AtomicBool::new(false)));
+        let plan = watch_fs_plan(
+            StepKind::MakeFilesystem {
+                partition: 1,
+                filesystem: MkfsKind::Ext4,
+                label: None,
+            },
+            Region::sized(4096, 8192).expect("partition region"),
+            &target_bytes,
+            IDENTITY,
+        );
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = execute_plan(&platform, Path::new("/dev/sda"), &plan, &mut attempt);
+        assert!(
+            result.is_err(),
+            "usage change after intent persistence must stop spawn"
+        );
+        assert!(
+            no_write_tools_called(&platform),
+            "no mkfs tool may start when usage changed after intent: {:?}",
+            platform.calls()
+        );
+        assert_eq!(
+            attempt.exposure(),
+            crate::app::execute::attempt::Exposure::BeforeWrite,
+            "fresh unstarted intent record must be withdrawn back to before-write"
+        );
+        assert!(
+            platform.files.lock().unwrap().is_empty(),
+            "withdrawn fresh record must not remain on disk"
+        );
+    }
+
+    #[test]
+    fn lvm_spawn_recheck_refuses_usage_change_after_intent_before_pvresize() {
+        use diskedit_core::fs::ProgramKind;
+
+        let old = 4u64 << 20;
+        let new = 8u64 << 20;
+        let target_bytes = vec![0u8; new as usize];
+        let row = format!("/dev/pv|{new}|{old}|1048576|4|0\n");
+        let mut platform = FakePlatform::with_replies(vec![fs_test_tool(
+            crate::platform::ToolOutcome::Succeeded,
+            &row,
+        )])
+        .with_occupancy(Occupancy::Idle);
+        platform.device_match = crate::platform::DeviceMatch::Same;
+        platform.path_kind = TargetKind::File;
+        platform.target = Some(Arc::new(std::sync::Mutex::new(target_bytes.clone())));
+        post_intent_target_used_hook(&mut platform, &Arc::new(AtomicBool::new(false)));
+
+        let region = Region::sized(0, new).expect("pv region");
+        let stamp_region = Region::sized(0, 512).expect("stamp region");
+        let stamp = diskedit_core::table::TableSnapshot::from_parts(
+            vec![stamp_region],
+            &[&target_bytes[..512]],
+        );
+        let step = crate::app::decide::Step::new(
+            StepKind::LvmGrowChain {
+                partition: 0,
+                start_bytes: 0,
+                old_bytes: old,
+                new_bytes: new,
+                lv_target: None,
+            },
+            vec![region],
+        );
+        let context = crate::app::decide::WriteContext::new(
+            stamp,
+            crate::app::decide::OccupancySnapshot {
+                scope: crate::app::decide::OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            crate::app::decide::GeometryExpectation::NotApplicable(512),
+        );
+        let plan = crate::app::decide::Plan::write(
+            vec![step],
+            IDENTITY.try_strong().expect("strong"),
+            context,
+        )
+        .expect("lvm plan");
+        let plan = crate::app::decide::confirm(
+            plan,
+            true,
+            &diskedit_core::evidence::Observation::known(
+                IDENTITY,
+                diskedit_core::evidence::Source::new("test"),
+            ),
+        )
+        .expect("confirmed lvm plan");
+
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = crate::app::execute::lvm::execute_plan(
+            &platform,
+            Path::new("/dev/pv"),
+            &plan,
+            &mut attempt,
+        );
+        assert!(
+            result.is_err(),
+            "usage change after LVM intent persistence must stop pvresize"
+        );
+        let calls = platform.calls();
+        assert!(
+            calls.iter().all(|(program, _)| {
+                !matches!(
+                    program.kind(),
+                    ProgramKind::Pvresize | ProgramKind::Lvextend
+                )
+            }),
+            "neither pvresize nor lvextend may start: {calls:?}"
+        );
+        assert_eq!(
+            attempt.exposure(),
+            crate::app::execute::attempt::Exposure::BeforeWrite,
+            "fresh unstarted LVM intent must be withdrawn"
+        );
+    }
+
+    type LoopFixture = (
+        FakePlatform,
+        ConfirmedPlan,
+        Arc<std::sync::Mutex<Occupancy>>,
+    );
+
+    fn loop_mkfs_fixture() -> LoopFixture {
+        let total = 16 * 1024usize;
+        let target_bytes = vec![0x11u8; total];
+        let mut platform =
+            FakePlatform::with_target(target_bytes.clone()).with_occupancy(Occupancy::Idle);
+        platform.loop_verify_ok = true;
+        platform
+            .loop_replies
+            .lock()
+            .unwrap()
+            .push_back(crate::platform::Launched::Started(
+                crate::platform::LoopBindOutcome::Bound(LoopBinding::new(PathBuf::from(
+                    "/dev/loop0",
+                ))),
+            ));
+        platform.replies.lock().unwrap().extend([
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, ""),
+            fs_test_tool(crate::platform::ToolOutcome::Succeeded, "ext4\n"),
+        ]);
+        let plan = watch_fs_plan(
+            StepKind::MakeFilesystem {
+                partition: 1,
+                filesystem: MkfsKind::Ext4,
+                label: None,
+            },
+            Region::sized(4096, 8192).expect("partition region"),
+            &target_bytes,
+            IDENTITY,
+        );
+        let loop_occ = Arc::new(std::sync::Mutex::new(Occupancy::Idle));
+        // 意图落盘后镜像自身因自有 loop 占用变 Used：镜像占用探测必须不被自有 loop 自撞。
+        let own_loop_attached = Arc::new(AtomicBool::new(false));
+        let own_loop_attached_hook = Arc::clone(&own_loop_attached);
+        *platform.after_write_record.lock().unwrap() = Some(Arc::new(move || {
+            own_loop_attached_hook.store(true, Ordering::SeqCst);
+        }));
+        let loop_occ_hook = Arc::clone(&loop_occ);
+        platform.attached_occupancy_hook = Some(Arc::new(move |path, request| {
+            if !matches!(request, OccupancyRequest::Target) {
+                return None;
+            }
+            if path == Path::new("/dev/loop0") {
+                return Some(loop_occ_hook.lock().unwrap().clone());
+            }
+            if own_loop_attached.load(Ordering::SeqCst) {
+                Some(Occupancy::Used {
+                    evidence: "bound to a block device through loop0".to_owned(),
+                })
+            } else {
+                Some(Occupancy::Idle)
+            }
+        }));
+        (platform, plan, loop_occ)
+    }
+
+    #[test]
+    fn loop_fs_recheck_does_not_collide_with_own_loop_and_runs_mkfs() {
+        let (platform, plan, _loop_occ) = loop_mkfs_fixture();
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = execute_plan(&platform, Path::new("disk.img"), &plan, &mut attempt);
+        assert!(
+            result.is_ok(),
+            "own loop binding must not make the spawn recheck refuse itself: {result:?}"
+        );
+        assert!(
+            !no_write_tools_called(&platform),
+            "mkfs must run when only DiskEdit's own loop exists"
+        );
+    }
+
+    #[test]
+    fn loop_fs_recheck_refuses_external_loop_mount_after_intent_before_mkfs() {
+        let (platform, plan, loop_occ) = loop_mkfs_fixture();
+        *platform.after_write_record.lock().unwrap() = Some(Arc::new(move || {
+            *loop_occ.lock().unwrap() = Occupancy::Mounted {
+                evidence: "loop content mounted by an external process".to_owned(),
+            };
+        }));
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = execute_plan(&platform, Path::new("disk.img"), &plan, &mut attempt);
+        assert!(
+            result.is_err(),
+            "external mount on the loop device after intent must refuse before spawn"
+        );
+        assert!(
+            no_write_tools_called(&platform),
+            "mkfs must not run when the loop device became occupied: {:?}",
+            platform.calls()
+        );
+        assert_eq!(
+            attempt.exposure(),
+            crate::app::execute::attempt::Exposure::BeforeWrite,
+            "fresh unstarted intent must be withdrawn"
+        );
+    }
+
+    #[test]
+    fn loop_fs_recheck_refuses_loop_binding_change_after_intent_before_mkfs() {
+        let (mut platform, plan, _loop_occ) = loop_mkfs_fixture();
+        let broken = Arc::new(AtomicBool::new(false));
+        let broken_hook = Arc::clone(&broken);
+        platform.loop_verify_hook = Some(Arc::new(move || !broken_hook.load(Ordering::SeqCst)));
+        *platform.after_write_record.lock().unwrap() = Some(Arc::new(move || {
+            broken.store(true, Ordering::SeqCst);
+        }));
+        let mut attempt = crate::app::execute::attempt::ExecutionAttempt::begin(&plan);
+        let result = execute_plan(&platform, Path::new("disk.img"), &plan, &mut attempt);
+        assert!(
+            result.is_err(),
+            "loop binding change after intent must refuse before spawn"
+        );
+        assert!(
+            no_write_tools_called(&platform),
+            "mkfs must not run when loop binding verification fails"
+        );
     }
 }

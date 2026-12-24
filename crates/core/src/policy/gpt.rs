@@ -114,7 +114,8 @@ pub enum RepairError {
     PartitionsBeyondNewUsable { max_end: u64, new_last_usable: u64 },
     /// 条目步长不是 128 的倍数，不能按本实现的写盘格式重建。
     UnsupportedEntrySize { size: u32 },
-    /// 主副本不可读、规范位置的备份不可读或主备副本内容分歧：不重建也不采纳副本。
+    /// 主副本不可读、规范位置的备份不可读、主备副本内容分歧或头扩展字节非零：
+    /// 不重建、不采纳副本，也不清零重写头扩展。
     CopiesDamagedOrDiverge,
 }
 
@@ -208,7 +209,8 @@ enum IssueImpact {
     Clean,
     /// 条目步长不是 128 的倍数：只读可用，写盘格式不成立。
     UnsupportedEntrySize { size: u32 },
-    /// 主副本不可读、规范位置的备份不可读或主备副本内容分歧：不重建、不采纳副本。
+    /// 主副本不可读、规范位置的备份不可读、主备副本内容分歧或头扩展字节非零：
+    /// 不重建、不采纳副本，也不清零重写头扩展。
     UnreliableCopies,
     /// 仅备份位置未处于容器末端规范位置（`BackupLbaStale` 及伴随的末端探查缺失）。
     Relocate,
@@ -232,9 +234,9 @@ impl IssueImpact {
                 HeaderIssue::EntrySizeNotMultiple { size } => {
                     Self::UnsupportedEntrySize { size: *size }
                 }
-                HeaderIssue::PrimaryUnreadable | HeaderIssue::CopiesDiverge => {
-                    Self::UnreliableCopies
-                }
+                HeaderIssue::PrimaryUnreadable
+                | HeaderIssue::CopiesDiverge
+                | HeaderIssue::HeaderExtensionNonZero => Self::UnreliableCopies,
                 HeaderIssue::BackupUnreadable if !backup_pointer_stale => Self::UnreliableCopies,
                 HeaderIssue::BackupUnreadable | HeaderIssue::BackupLbaStale { .. } => {
                     Self::Relocate
@@ -265,8 +267,9 @@ impl GptReadiness {
     /// `issues_state` 只由 `copy.issues` 与容器几何派生，不看保护 MBR：
     /// 1. `EntrySizeNotMultiple`（步长非 128 倍数）判 `Refused(UnsupportedEntrySize)`；
     /// 2. `PrimaryUnreadable`、无 `BackupLbaStale` 伴随的 `BackupUnreadable`（规范位置
-    ///    备份缺失或损坏）或 `CopiesDiverge`（两份自洽副本内容分歧，不论元数据还是 LBA）
-    ///    一律 `Refused(CopiesDamagedOrDiverge)`：不重建头、不用一份副本覆盖另一份；
+    ///    备份缺失或损坏）、`CopiesDiverge`（两份自洽副本内容分歧，不论元数据还是 LBA）
+    ///    或 `HeaderExtensionNonZero`（头声明长内 `92..header_size` 扩展字节非零，写回会
+    ///    将其清零）一律 `Refused(CopiesDamagedOrDiverge)`：不重建头、不用一份副本覆盖另一份；
     /// 3. 仅 `BackupLbaStale`（含主头指针仍指旧末端时在新末端探查不到备份头伴随的
     ///    `BackupUnreadable`）按容器末端减数组跨度减一重算备份位置与 `last_usable_lba`
     ///    并复查分区上界，判 `Repair`；容器容不下备份元数据或分区越出新上界时 `Refused`；
@@ -827,6 +830,62 @@ mod tests {
             );
             assert_eq!(readiness.new_last_usable(), None);
         }
+    }
+
+    #[test]
+    fn header_extension_nonzero_from_real_classify_is_refused_without_relocation() {
+        let mut backup_only = make_image(&[(100, 200)]);
+        let bat = backup_only.backup_header;
+        backup_only.bytes[bat + 12..bat + 16].copy_from_slice(&128u32.to_le_bytes());
+        backup_only.bytes[bat + 92..bat + 128].fill(0xAA);
+        repair_header_crc(&mut backup_only.bytes, bat);
+        let pat = backup_only.primary_header;
+        backup_only.bytes[pat + 12..pat + 16].copy_from_slice(&128u32.to_le_bytes());
+        repair_header_crc(&mut backup_only.bytes, pat);
+        let copy = backup_only.classify();
+        assert_eq!(
+            copy.issues,
+            vec![HeaderIssue::HeaderExtensionNonZero],
+            "只有备份扩展非零也要记到整盘 issues，且不被误当成 CopiesDiverge：{:?}",
+            copy.issues
+        );
+        let readiness = backup_only.readiness();
+        assert_eq!(
+            readiness.refusal_error(),
+            Some(RepairError::CopiesDamagedOrDiverge)
+        );
+        assert_eq!(
+            readiness.table_write_blocker(),
+            Some(RepairError::CopiesDamagedOrDiverge)
+        );
+        assert!(!readiness.table_issues_clean());
+
+        let mut stale_with_extension = make_image(&[(100, 200)]);
+        let pat = stale_with_extension.primary_header;
+        stale_with_extension.bytes[pat + 32..pat + 40]
+            .copy_from_slice(&(stale_with_extension.last_lba - 100).to_le_bytes());
+        stale_with_extension.bytes[pat + 12..pat + 16].copy_from_slice(&128u32.to_le_bytes());
+        stale_with_extension.bytes[pat + 92..pat + 128].fill(0x5A);
+        repair_header_crc(&mut stale_with_extension.bytes, pat);
+        let copy = stale_with_extension.classify();
+        assert!(copy.issues.contains(&HeaderIssue::HeaderExtensionNonZero));
+        assert!(
+            copy.issues
+                .iter()
+                .any(|issue| matches!(issue, HeaderIssue::BackupLbaStale { .. }))
+        );
+        let readiness = stale_with_extension.readiness();
+        assert_eq!(
+            readiness.refusal_error(),
+            Some(RepairError::CopiesDamagedOrDiverge),
+            "非零扩展优先于备份位置维护，不得借维护清零扩展"
+        );
+        assert_eq!(
+            readiness.table_write_blocker(),
+            Some(RepairError::CopiesDamagedOrDiverge)
+        );
+        assert_eq!(readiness.new_last_usable(), None);
+        assert_eq!(readiness.protective_mbr_bytes(), None);
     }
 
     #[test]

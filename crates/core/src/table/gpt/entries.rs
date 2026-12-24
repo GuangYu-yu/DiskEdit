@@ -9,6 +9,9 @@ const OFFSET_END: usize = 40;
 const OFFSET_ATTRIBUTES: usize = 48;
 const OFFSET_NAME: usize = 56;
 
+/// 条目数组逻辑字节总量的下限（规范实现要求至少 16 KiB）。
+pub(crate) const MIN_ARRAY_BYTES: usize = 16_384;
+
 /// 一条 GPT 分区条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionEntry {
@@ -260,6 +263,23 @@ pub fn validate_entries(
         }
     }
     Ok(())
+}
+
+/// 条目数组的逻辑字节数：按只读条目形状与 checked 乘法求值，并拒绝小于 16 KiB 的数组。
+///
+/// 读取单份副本与写准入布局校验共用这一下限；`entry_size` 是否为 128 倍数仍由写准入
+/// [`validate_write_shape`] 单独检查，只读解析不因非 128 倍数步长丢失可读副本。
+pub(crate) fn entry_array_logical_bytes(count: u32, entry_size: u32) -> Result<usize, TableError> {
+    validate_read_shape(count, entry_size)?;
+    let logical = (count as usize)
+        .checked_mul(entry_size as usize)
+        .ok_or(TableError::InvalidGeometry("entry array size overflow"))?;
+    if logical < MIN_ARRAY_BYTES {
+        return Err(TableError::InvalidGeometry(
+            "entry array is smaller than 16384 bytes",
+        ));
+    }
+    Ok(logical)
 }
 
 fn validate_read_shape(count: u32, entry_size: u32) -> Result<(), TableError> {

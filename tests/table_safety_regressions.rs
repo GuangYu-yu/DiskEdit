@@ -327,6 +327,204 @@ fn allow_move_grow_ceiling_refuses_redundant_and_uses_exact_blocked_end() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn set_header_extension(bytes: &mut [u8], header_offset: usize, header_size: u32, fill: u8) {
+    bytes[header_offset + 12..header_offset + 16].copy_from_slice(&header_size.to_le_bytes());
+    for byte in &mut bytes[header_offset + 92..header_offset + header_size as usize] {
+        *byte = fill;
+    }
+    bytes[header_offset + 16..header_offset + 20].fill(0);
+    let crc =
+        diskedit_core::table::crc32(&bytes[header_offset..header_offset + header_size as usize]);
+    bytes[header_offset + 16..header_offset + 20].copy_from_slice(&crc.to_le_bytes());
+}
+
+// 真实 CLI 写目标与 target identity 后端只在 Linux 提供（macOS 上以 exit 6 报 unsupported）；
+// 跨平台的 capture/decide 准入与布局行为由 src/app/decide/command/edit.rs 的单测覆盖。
+#[cfg(target_os = "linux")]
+#[test]
+fn nonzero_header_extension_refuses_table_writes_and_layout_reports_damage() {
+    let image = image_path("header-extension");
+    gpt_partition_image(&image);
+    let base = read(&image);
+    let primary = SECTOR as usize;
+    let backup = ((TOTAL / SECTOR - 1) * SECTOR) as usize;
+
+    // 正例：扩展全零时 128 字节头原样保留，普通表写可正常执行。
+    let mut zero_ext = base.clone();
+    set_header_extension(&mut zero_ext, primary, 128, 0);
+    set_header_extension(&mut zero_ext, backup, 128, 0);
+    std::fs::write(&image, &zero_ext).expect("全零扩展镜像可写");
+    let (code, stdout, stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
+    assert_eq!(code, 0, "全零扩展 layout 应可读：{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("layout JSON");
+    assert_eq!(report["damaged"], false, "全零扩展不判 damaged：{stdout}");
+    assert_eq!(report["partitions"].as_array().map(Vec::len), Some(1));
+
+    let (code, _stdout, stderr) = run(&[
+        "set",
+        &format!("{image}:1"),
+        "name",
+        "extended",
+        "--sector-size",
+        "512",
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "全零扩展表应允许普通表写：{stderr}");
+    let after_zero = read(&image);
+    for at in [primary, backup] {
+        assert_eq!(
+            u32_at(&after_zero, at + 12),
+            128,
+            "表写不得把头长缩回 92 字节"
+        );
+        assert!(
+            after_zero[at + 92..at + 128].iter().all(|&byte| byte == 0),
+            "全零扩展写回后仍全零"
+        );
+    }
+
+    for (name, primary_fill, backup_fill) in [
+        ("主备扩展分歧非零", 0xAA, 0xBB),
+        ("仅主扩展非零", 0xAA, 0x00),
+        ("仅备扩展非零", 0x00, 0xBB),
+    ] {
+        let mut bytes = base.clone();
+        set_header_extension(&mut bytes, primary, 128, primary_fill);
+        set_header_extension(&mut bytes, backup, 128, backup_fill);
+        std::fs::write(&image, &bytes).expect("非零扩展镜像可写");
+
+        let (code, stdout, stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
+        assert_eq!(code, 0, "{name}: layout 只读报告可读副本：{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).expect("layout JSON");
+        assert_eq!(
+            report["damaged"], true,
+            "{name}: 非零扩展必须判 damaged：{stdout}"
+        );
+        assert_eq!(
+            report["partitions"].as_array().map(Vec::len),
+            Some(1),
+            "{name}: 可读副本的分区列表必须保留：{stdout}"
+        );
+
+        for argv in [
+            vec![
+                "add",
+                &image,
+                "1M",
+                "--start",
+                "4096",
+                "--align",
+                "none",
+                "--part-number",
+                "2",
+                "--type-guid",
+                "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                "--sector-size",
+                "512",
+                "--yes",
+            ],
+            vec![
+                "set",
+                &format!("{image}:1"),
+                "name",
+                "other",
+                "--sector-size",
+                "512",
+                "--yes",
+            ],
+            vec![
+                "delete",
+                &format!("{image}:1"),
+                "--sector-size",
+                "512",
+                "--yes",
+            ],
+        ] {
+            std::fs::write(&image, &bytes).expect("重置非零扩展镜像");
+            let (code, _stdout, stderr) = run(&argv);
+            assert_eq!(
+                code, 3,
+                "{name} {argv:?} 必须以 TableDamaged(exit 3) 拒绝：{stderr}"
+            );
+            assert_eq!(
+                read(&image),
+                bytes,
+                "{name} {argv:?} 拒绝时不得改动任何镜像字节"
+            );
+        }
+    }
+
+    // 内容-only 与 mkfs 的行为与 CopiesDiverge 完全一致：同源 table_write_blocker 拒绝。
+    let mut diverge = base.clone();
+    diverge[1024 + 56] = b'Z';
+    let array_crc = diskedit_core::table::crc32(&diverge[1024..1024 + 16_384]);
+    diverge[primary + 88..primary + 92].copy_from_slice(&array_crc.to_le_bytes());
+    diverge[primary + 16..primary + 20].fill(0);
+    let header_crc = diskedit_core::table::crc32(&diverge[primary..primary + 92]);
+    diverge[primary + 16..primary + 20].copy_from_slice(&header_crc.to_le_bytes());
+    std::fs::write(&image, &diverge).expect("分歧对照镜像可写");
+    let (code, stdout, stderr) = run(&["layout", &image, "--json", "--sector-size", "512"]);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("layout JSON");
+    assert_eq!(
+        report["damaged"], true,
+        "CopiesDiverge 对照应判 damaged：{stdout}"
+    );
+
+    let selector = format!("{image}:1");
+    for content_argv in [
+        vec!["label", "DATA"],
+        vec!["uuid", "4d4f4e4b-0000-4000-8000-000000000000"],
+    ] {
+        let mut ext = base.clone();
+        set_header_extension(&mut ext, primary, 128, 0xAA);
+        set_header_extension(&mut ext, backup, 128, 0xBB);
+
+        let mut args = vec!["set", &selector];
+        args.extend(content_argv.iter().copied());
+        args.extend(["--sector-size", "512", "--yes"]);
+        std::fs::write(&image, &diverge).expect("重置分歧对照镜像");
+        let (div_code, _, div_stderr) = run(&args);
+
+        std::fs::write(&image, &ext).expect("重置非零扩展镜像");
+        let (ext_code, _, ext_stderr) = run(&args);
+
+        assert_eq!(
+            (ext_code, &ext_stderr),
+            (div_code, &div_stderr),
+            "set {} 在非零扩展与 CopiesDiverge 上必须给出同一拒绝",
+            content_argv[0]
+        );
+        assert_eq!(ext_code, 3, "set {} 必须拒绝非零扩展表", content_argv[0]);
+        assert_eq!(
+            read(&image),
+            ext,
+            "set {} 拒绝时镜像字节不变",
+            content_argv[0]
+        );
+    }
+
+    let mut ext = base.clone();
+    set_header_extension(&mut ext, primary, 128, 0xAA);
+    set_header_extension(&mut ext, backup, 128, 0xBB);
+    std::fs::write(&image, &diverge).expect("重置 mkfs 分歧对照");
+    let (div_code, _, div_stderr) = run(&["mkfs", &format!("{image}:1"), "ext4", "--yes"]);
+    std::fs::write(&image, &ext).expect("重置 mkfs 非零扩展镜像");
+    let (ext_code, _, ext_stderr) = run(&["mkfs", &format!("{image}:1"), "ext4", "--yes"]);
+    assert_eq!(
+        (ext_code, &ext_stderr),
+        (div_code, &div_stderr),
+        "mkfs 在非零扩展与 CopiesDiverge 上必须给出同一判定"
+    );
+    assert_eq!(read(&image), ext, "mkfs 判定不得改写非零扩展镜像");
+}
+
+#[cfg(target_os = "linux")]
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("偏移在界内"))
+}
+
 #[test]
 fn noop_move_does_not_swallow_a_pending_protective_mbr_repair() {
     let image = image_path("noop-move-repair");

@@ -5,7 +5,6 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -93,47 +92,13 @@ pub fn check_arguments(program: Program) -> &'static [&'static str] {
 
 /// 在受信目录中查找可执行文件。
 ///
-/// 候选目录必须绝对且落在受信前缀内；候选本身按落点核对——merged-usr 发行版里
-/// `pvs -> lvm`、`mkfs.vfat -> mkfs.fat` 这类工具是符号链接，解析到底后落点仍是
-/// 受信目录下的普通文件且带执行位才算可用，外指链接（`/usr/bin/evil ->
-/// /home/x/backdoor`）照样被拒。
+/// 查找路径先经 `filtered_path` 规范为受信目录集合，再由 `locate_in_paths` 核对
+/// 候选与链接落点；返回规范化父目录加原可执行名的绝对路径，不含 `..` 或链接目录。
 pub fn locate(program: Program) -> Option<PathBuf> {
     let name = executable(program);
     let paths = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&paths) {
-        if !unix::process::is_trusted_tool_dir(&directory) {
-            continue;
-        }
-        if let Some(executable) = trusted_executable(&directory.join(name)) {
-            return Some(executable);
-        }
-    }
-    None
-}
-
-/// 候选路径是否指向受信目录下的真实可执行文件；是则返回候选路径本身。
-///
-/// 候选所在目录与其链接落点的目录都必须在受信前缀内：只核落点会让
-/// `/tmp/x/evil -> /usr/bin/true` 这类“不受信目录里的链接”混进来。
-/// 返回候选而非落点，是因为 `pvs`、`pvresize`、`lvs` 同属一个多调用二进制，
-/// 行为由 `argv[0]` 决定，换成落点会跑成另一个子命令。
-pub(super) fn trusted_executable(candidate: &Path) -> Option<PathBuf> {
-    if !candidate
-        .parent()
-        .is_some_and(unix::process::is_trusted_tool_dir)
-    {
-        return None;
-    }
-    let resolved = std::fs::canonicalize(candidate).ok()?;
-    if !resolved
-        .parent()
-        .is_some_and(unix::process::is_trusted_tool_dir)
-    {
-        return None;
-    }
-    let metadata = std::fs::metadata(&resolved).ok()?;
-    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .then(|| candidate.to_path_buf())
+    let filtered = unix::process::filtered_path(&paths)?;
+    unix::process::locate_in_paths(&filtered, name)
 }
 
 /// 定位失败的诊断文案：列出受信目录清单，说明工具不在这些目录里。
@@ -216,6 +181,11 @@ impl ProcessLauncher {
     ) -> Launched<ToolRun> {
         let mut command = Command::new(executable);
         command.args(args);
+        // 执行路径已固定到规范化父目录；argv[0] 用原候选文件名，
+        // 多调用二进制（如 pvs）按名字分发时不因父目录规范化改名。
+        if let Some(name) = executable.file_name() {
+            command.arg0(name);
+        }
         unix::process::lock_environment(&mut command);
         command
             .stdin(Stdio::null())
@@ -538,50 +508,7 @@ fn indeterminate(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn symlinks_resolve_to_their_trusted_target() {
-        // merged-usr 的目录形态：/bin 本身是指向 /usr/bin 的链接，落点核对后可用；
-        // 返回的是候选路径，不是落点。（路径分两段拼，避免闸门把字面量当 shell 入口。）
-        let tool = Path::new("/bin").join("true");
-        assert_eq!(trusted_executable(&tool), Some(tool.clone()));
-        // 多调用二进制经符号链接分发（pvs -> lvm）：必须保留候选名，否则 argv[0]
-        // 变成 lvm，跑的是另一个子命令。
-        let multi_call = Path::new("/usr/sbin/pvs");
-        if multi_call.is_symlink() {
-            assert_eq!(
-                trusted_executable(multi_call),
-                Some(multi_call.to_path_buf())
-            );
-        }
-        // 工具链接形态（pvs -> lvm、awk -> alternatives）：存在即按落点接受。
-        let awk = Path::new("/usr/bin/awk");
-        if awk.exists() {
-            assert!(trusted_executable(awk).is_some(), "工具符号链接不得拒");
-        }
-        // 目录不是可执行文件；缺失的候选不可用。
-        assert!(trusted_executable(Path::new("/usr/bin")).is_none());
-        assert!(trusted_executable(Path::new("/usr/bin/no-such-tool")).is_none());
-        // 候选所在目录本身不受信：即便链接指向受信目录里的真文件也拒绝。
-        let root = std::env::temp_dir().join(format!("diskedit-tool-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("创建临时目录");
-        let escape = root.join("escape-tool");
-        std::os::unix::fs::symlink("/usr/bin/true", &escape).expect("建外指链接");
-        assert!(
-            trusted_executable(&escape).is_none(),
-            "不受信目录里的链接必须被拒"
-        );
-        // 受信目录里的链接指到不受信落点同样拒绝。
-        let outside = root.join("outside-tool");
-        std::fs::write(&outside, b"executable body").expect("写临时工具");
-        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))
-            .expect("赋予执行位");
-        assert!(
-            trusted_executable(&outside).is_none(),
-            "不受信目录里的可执行文件必须被拒"
-        );
-        std::fs::remove_dir_all(&root).expect("清理临时目录");
-    }
+    use std::os::unix::fs::PermissionsExt;
 
     fn started_run(executable: &Path, args: &[String], deadline: Duration) -> ToolRun {
         match run_executable(executable, args, deadline) {
@@ -598,6 +525,40 @@ mod tests {
             "{:?}",
             run.outcome
         );
+    }
+
+    #[test]
+    fn run_sets_argv0_to_the_tool_file_name_on_a_canonical_path() {
+        let awk = unix::process::locate_in_paths(std::ffi::OsStr::new("/usr/bin:/bin"), "awk")
+            .expect("awk 必在 /usr/bin 或 /bin");
+        let args = ["BEGIN { printf \"%s\", ARGV[0] }".to_owned()];
+        let run = started_run(&awk, &args, Duration::from_secs(5));
+        assert!(matches!(run.outcome, ToolOutcome::Succeeded), "{run:?}");
+        assert_eq!(
+            run.stdout, "awk",
+            "argv[0] 应为候选工具文件名而非目录全路径"
+        );
+    }
+
+    #[test]
+    fn locate_rejects_parent_traversal_path_entries_and_canonicalizes_parent() {
+        let name = executable(diskedit_core::fs::LOSETUP_STEP.program);
+        assert!(
+            unix::process::locate_in_paths(std::ffi::OsStr::new("/usr/bin/../bin"), name).is_none(),
+            "只含 .. 分量的 PATH 目录不得被搜索"
+        );
+        let losetup = unix::process::locate_in_paths(
+            std::ffi::OsStr::new("/tmp:/usr/sbin:/usr/bin:/sbin:/bin"),
+            name,
+        )
+        .expect("losetup 必在标准受信目录之一");
+        let parent = losetup.parent().expect("有父目录");
+        assert_eq!(
+            unix::process::canonical_trusted_dir(parent),
+            Some(parent.to_path_buf()),
+            "返回路径的父目录必须已是规范受信目录"
+        );
+        assert_eq!(losetup.file_name(), Some(std::ffi::OsStr::new("losetup")));
     }
 
     fn write_script(root: &std::path::Path, name: &str, body: &str) -> PathBuf {

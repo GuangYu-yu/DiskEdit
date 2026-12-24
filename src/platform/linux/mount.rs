@@ -26,6 +26,9 @@ use super::procfs::{
 };
 use super::target::file_fingerprint;
 use super::tools::{self, ProcessLauncher};
+use crate::platform::unix::occupancy::{
+    SwapSourceStat, match_swap_entry, mount_points_for_target, unique_mount_point,
+};
 use crate::platform::{
     IndeterminateReason, Launched, LoopBindOutcome, LoopBinding, MountControl, MountFacts,
     MountedFacts, PartitionMount, PlatformError, PlatformResult, TargetIo, TargetKind, ToolOutcome,
@@ -488,15 +491,25 @@ fn mount_facts(path: &Path) -> PlatformResult<MountFacts> {
     )))
 }
 
-/// 从挂载表反查设备唯一的挂载点。
+/// 从挂载记录反查设备唯一的挂载点。
 ///
-/// 挂载源的规范路径或设备身份（块设备比较 `rdev`，其他文件比较 `dev+ino`）
-/// 与目标一致才算命中；同一设备出现在多个不同挂载点按歧义失败，不任取一个。
+/// 块设备目标按 mountinfo 的 `(major, minor)` 与目标 `rdev` 匹配并复用 mountinfo
+/// 解析器的挂载点转义还原，不 `stat` 无关来源路径（容器内不可见的 `/dev/*` 来源
+/// 不影响本设备）。非块目标沿用来源路径严格身份比较：无关来源读不到仍报错。
+/// 同一设备出现在多个不同挂载点按歧义失败，不任取一个。
 fn device_mount_point(
     mounts_path: &Path,
     device: &Path,
 ) -> PlatformResult<Option<std::path::PathBuf>> {
     let metadata = std::fs::metadata(device).map_err(|error| PlatformError::io(device, error))?;
+    if metadata.file_type().is_block_device() {
+        let target = (
+            u64::from(libc::major(metadata.rdev())),
+            u64::from(libc::minor(metadata.rdev())),
+        );
+        let entries = own_mountinfo()?;
+        return unique_mount_point(device, mount_points_for_target(target, entries));
+    }
     let wanted = std::fs::canonicalize(device).ok();
     let mounts = read_mounts(mounts_path).map_err(|error| PlatformError::io(mounts_path, error))?;
     let mut points: Vec<std::path::PathBuf> = Vec::new();
@@ -514,31 +527,13 @@ fn device_mount_point(
         } else {
             let source_metadata =
                 std::fs::metadata(source).map_err(|error| PlatformError::io(source, error))?;
-            if metadata.file_type().is_block_device()
-                && source_metadata.file_type().is_block_device()
-            {
-                metadata.rdev() == source_metadata.rdev()
-            } else {
-                metadata.dev() == source_metadata.dev() && metadata.ino() == source_metadata.ino()
-            }
+            metadata.dev() == source_metadata.dev() && metadata.ino() == source_metadata.ino()
         };
         if same && !points.contains(&mount_point) {
             points.push(mount_point);
         }
     }
-    match points.len() {
-        0 => Ok(None),
-        1 => Ok(points.pop()),
-        _ => Err(PlatformError::parse(format!(
-            "{} is mounted at more than one mount point: {}",
-            device.display(),
-            points
-                .iter()
-                .map(|point| point.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
-    }
+    unique_mount_point(device, points)
 }
 
 /// 在线挂载的最小设备绑定：mountinfo 的设备号必须等于来源节点当前的 `st_rdev`，
@@ -993,29 +988,31 @@ fn classify_partition_mount(
     }
 }
 
-/// 分区是否是活动 swap 区域；读不出的条目按环境故障上抛，不折叠成"没有"。
+/// 分区是否是活动 swap 区域；读不出、来源类型与内核声明矛盾或 `stat` 失败按环境故障
+/// 上抛为端口错误（上层转 `Probe::Unknown` 拒绝），绝不折叠成 `Ok(false)`。
 fn swap_active(disk: &Path, partition: u32) -> PlatformResult<bool> {
     let target = partition_dev_no(disk, partition)?;
-    let sources = read_swap_sources(Path::new("/proc/swaps"))
+    let entries = read_swap_sources(Path::new("/proc/swaps"))
         .map_err(|error| PlatformError::io(Path::new("/proc/swaps"), error))?;
-    for escaped in sources {
-        let source = unescape_mount(&escaped);
+    for entry in &entries {
+        let source = unescape_mount(&entry.source);
         let path = Path::new(&source);
-        if !path.is_absolute() {
-            continue;
-        }
-        let metadata = std::fs::metadata(path).map_err(|error| {
-            PlatformError::io(
-                path,
+        let stat = std::fs::metadata(path)
+            .map(|metadata| SwapSourceStat {
+                is_block: metadata.file_type().is_block_device(),
+                major: u64::from(libc::major(metadata.rdev())),
+                minor: u64::from(libc::minor(metadata.rdev())),
+            })
+            .map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("cannot resolve the /proc/swaps entry {source}: {error}"),
-                ),
-            )
-        })?;
-        let rdev = metadata.rdev();
-        if (u64::from(libc::major(rdev)), u64::from(libc::minor(rdev))) == target {
-            return Ok(true);
+                )
+            });
+        match match_swap_entry(entry, stat, target) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => return Err(PlatformError::io(path, error)),
         }
     }
     Ok(false)
@@ -1138,6 +1135,72 @@ mod tests {
         assert_eq!(
             device_mount_point(&mounts, Path::new("/dev/null")).expect("未挂载为 None"),
             None
+        );
+    }
+
+    #[test]
+    fn block_device_mount_point_matches_mountinfo_rdev_without_stating_unrelated_sources() {
+        // 非块分支对无关不可 stat 来源仍严格报错（保持原行为）；
+        // 块分支纯核 mount_points_for_target + unique_mount_point 只看 major:minor。
+        let root = temporary_root("block-mount-point-sources");
+        let mounts = root.join("mounts");
+        std::fs::write(
+            &mounts,
+            concat!(
+                "/dev/nonexistent-unrelated-device /mnt/other ext4 rw 0 0\n",
+                "/dev/nonexistent-second-source /mnt/second ext4 rw 0 0\n",
+            ),
+        )
+        .expect("写挂载表");
+        assert!(
+            read_mounts(&mounts).is_ok(),
+            "挂载表本身必须是格式合法的 6 列记录，不靠格式错误提前失败"
+        );
+        let error = device_mount_point(&mounts, Path::new("/dev/null"))
+            .expect_err("非块分支无关来源不可 stat 必须继续报错，不放宽");
+        assert!(
+            error.kind() == Some(std::io::ErrorKind::NotFound)
+                && error.to_string().contains("nonexistent-unrelated-device"),
+            "非块分支必须因无关来源 stat 失败而非 mounts 格式错误报错: {error}"
+        );
+
+        let entries = crate::platform::unix::occupancy::parse_mountinfo(
+            concat!(
+                "36 35 253:0 / /mnt/missing-vda rw - ext4 /dev/vda rw\n",
+                "36 36 8:1 / /mnt/target\\040part rw - ext4 /dev/sda1 rw\n",
+            ),
+            Path::new("mountinfo"),
+        )
+        .expect("mountinfo 可解析");
+        let target = (
+            u64::from(libc::major(libc::makedev(8, 1))),
+            u64::from(libc::minor(libc::makedev(8, 1))),
+        );
+        assert_eq!(
+            unique_mount_point(
+                Path::new("/dev/sda1"),
+                mount_points_for_target(target, entries),
+            )
+            .expect("唯一挂载点"),
+            Some(PathBuf::from("/mnt/target part"))
+        );
+
+        let ambiguous_entries = crate::platform::unix::occupancy::parse_mountinfo(
+            concat!(
+                "36 36 8:1 / /mnt/target\\040part rw - ext4 /dev/sda1 rw\n",
+                "37 36 8:1 / /mnt/target-second rw - ext4 /dev/sda1 rw\n",
+            ),
+            Path::new("mountinfo"),
+        )
+        .expect("mountinfo 可解析");
+        let ambiguity = unique_mount_point(
+            Path::new("/dev/sda1"),
+            mount_points_for_target(target, ambiguous_entries),
+        )
+        .expect_err("块分支同一 major:minor 多个挂载点必须报歧义");
+        assert!(
+            ambiguity.to_string().contains("more than one mount point"),
+            "{ambiguity}"
         );
     }
 

@@ -479,6 +479,33 @@ fn partition_facts<P: TargetIo + OccupancyProbe + MountControl + ?Sized>(
     (target, usage)
 }
 
+/// 规范化内核分区号码列表：排序并拒绝 0 号与重复号码，返回升序的非零号码序列。
+///
+/// 快照采集与写前复核共用这一判据，不把重复号合并成一个看似合法的集合。
+pub(crate) fn normalized_partition_numbers(
+    numbers: impl IntoIterator<Item = u32>,
+) -> Result<Vec<u32>, String> {
+    let mut sorted: Vec<u32> = numbers.into_iter().collect();
+    sorted.sort_unstable();
+    let mut previous = None;
+    for number in &sorted {
+        if *number == 0 {
+            return Err(
+                "the kernel reported illegal partition number 0; the partition set is invalid"
+                    .to_owned(),
+            );
+        }
+        if previous == Some(*number) {
+            return Err(format!(
+                "the kernel reported partition number {number} more than once; the enumeration \
+                 is invalid"
+            ));
+        }
+        previous = Some(*number);
+    }
+    Ok(sorted)
+}
+
 /// 按表项采集，并核对内核实际子分区全集。
 ///
 /// 块设备即使拥有看似完整的表视图，也必须枚举内核：旧表被擦改后，内核仍可能保留
@@ -509,7 +536,7 @@ pub(super) fn partition_facts_for_view<P: OccupancyProbe + MountControl + ?Sized
         return Probe::Known(facts);
     }
 
-    let mut kernel_numbers = match platform.kernel_partitions(&target.path) {
+    let kernel_numbers = match platform.kernel_partitions(&target.path) {
         Ok(numbers) => numbers,
         Err(error) => {
             return Probe::unknown(format!(
@@ -517,22 +544,10 @@ pub(super) fn partition_facts_for_view<P: OccupancyProbe + MountControl + ?Sized
             ));
         }
     };
-    kernel_numbers.sort_unstable();
-    let mut previous = None;
-    for number in &kernel_numbers {
-        if *number == 0 {
-            return Probe::unknown(
-                "the kernel reported illegal partition number 0; the partition set is invalid",
-            );
-        }
-        if previous == Some(*number) {
-            return Probe::unknown(format!(
-                "the kernel reported partition number {number} more than once; the enumeration \
-                 is invalid"
-            ));
-        }
-        previous = Some(*number);
-    }
+    let kernel_numbers = match normalized_partition_numbers(kernel_numbers) {
+        Ok(numbers) => numbers,
+        Err(why) => return Probe::unknown(why),
+    };
 
     for number in kernel_numbers {
         if known_numbers.contains(&number) {

@@ -13,9 +13,23 @@ use super::filesystem::{admission, finish, identity, region, selected};
 
 /// 判定 `mkfs`。
 ///
-/// 本步不探测分区内既有文件系统或数据，建卷直接覆盖分区内容。
+/// 本步不探测分区内既有文件系统或数据，建卷直接覆盖分区内容。早期拒绝附带盘上
+/// 已有的未收尾恢复记录上下文，不隐去记录事实。
 // accepted-residual: D-MKFS — 建卷不探测分区既有内容，直接覆盖；可观察行为是目标分区原有数据不可恢复。
 pub fn decide(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
+    let path = super::filesystem::record_path(snapshot);
+    let prior = super::super::prior_admission(&snapshot.prior, || path.clone());
+    let decision = decide_inner(snapshot, request);
+    super::super::with_prior_record_context(
+        prior,
+        snapshot.record.bytes.as_deref(),
+        snapshot.target.bytes,
+        &path,
+        decision,
+    )
+}
+
+fn decide_inner(snapshot: &FilesystemSnapshot, request: &Request) -> Decision {
     let Command::Mkfs {
         filesystem, label, ..
     } = request.command()

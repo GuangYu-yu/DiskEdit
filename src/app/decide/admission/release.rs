@@ -1,7 +1,7 @@
 //! `release` 的判定：放弃回滚，只产出外部状态计划，不写目标字节。
 //!
-//! 闸门与 `undo` 共用。放弃之前还要过四道准入：目标身份与记录声明的
-//! 身份一致、布局归属可确认、记录状态允许放弃、记录可完整解码。记录头或固定前缀
+//! 闸门与 `undo` 共用。放弃准入核对目标身份、布局归属、记录状态与可解码性，
+//! 并拦截持有未完结游标的搬移记录（须 `--discard-replay` 显式放弃游标）。记录头或固定前缀
 //! 不可读、声明长度非法或超长、或前缀 CRC 不符——`HeaderCrc`、`ShortHeader`、
 //! `ShortBody`、`MalformedLength`、`PayloadTooLarge`、`BodyCrc`——映射为
 //! `ReleaseBlock::Damaged`，归属无从证明。固定部分与目标身份已核对、但载荷 CRC、
@@ -81,9 +81,9 @@ fn refusal(block: ReleaseBlock, path: &str) -> Refusal {
     match block {
         ReleaseBlock::DifferentTarget(_) => Refusal::RecordForeign { why },
         ReleaseBlock::Empty | ReleaseBlock::Damaged(_) => Refusal::RecordDamaged { why },
-        ReleaseBlock::ReplayableRanges(_) | ReleaseBlock::UnknownReplayableRanges => {
-            Refusal::RecoveryRefused { why }
-        }
+        ReleaseBlock::ReplayableRanges(_)
+        | ReleaseBlock::UnknownReplayableRanges
+        | ReleaseBlock::RelocationCursor => Refusal::RecoveryRefused { why },
     }
 }
 

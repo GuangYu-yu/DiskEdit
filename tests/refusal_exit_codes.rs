@@ -174,6 +174,11 @@ const REGISTRY: &[RegistryEntry] = &[
     }),
     ("TableEdit", || Refusal::TableEdit { why: String::new() }),
     ("LvmFailed", || Refusal::LvmFailed { why: String::new() }),
+    ("WithRecordContext", || Refusal::WithRecordContext {
+        primary: Box::new(Refusal::FilesystemUnknown { number: 1 }),
+        path: String::new(),
+        resume_hint: String::new(),
+    }),
 ];
 
 #[test]
@@ -301,6 +306,45 @@ fn resize_direction_and_flag_refusals_keep_their_contract_codes() {
     };
     assert_eq!(exit::exit_of_refusal(&unverified), exit::REFUSED);
     assert_ne!(exit::exit_of_refusal(&unverified), exit::SUCCESS);
+}
+
+#[test]
+fn with_record_context_delegates_exit_code_and_keeps_both_guidances() {
+    for (primary, expected_code) in [
+        (Refusal::FilesystemUnknown { number: 1 }, exit::REFUSED),
+        (
+            Refusal::ToolMissing {
+                program: Program::from_kind(ProgramKind::Mke2fs),
+            },
+            exit::UNSUPPORTED,
+        ),
+        (Refusal::ConfirmationRequired, exit::USAGE),
+    ] {
+        let primary_text = primary.describe();
+        let primary_next = primary.next_step();
+        let resume_hint = "run `diskedit records show` first and follow the record recovery guidance before retrying";
+        let wrapped = Refusal::WithRecordContext {
+            primary: Box::new(primary),
+            path: "/state/images/k/record".to_owned(),
+            resume_hint: resume_hint.to_owned(),
+        };
+        assert_eq!(exit::exit_of_refusal(&wrapped), expected_code);
+        assert!(wrapped.describe().contains(&primary_text), "{wrapped:?}");
+        assert!(wrapped.describe().contains("/state/images/k/record"));
+        assert!(wrapped.next_step().contains("diskedit records show"));
+        assert!(!wrapped.next_step().is_empty());
+        assert!(
+            !wrapped.describe().contains(resume_hint),
+            "describe 不得重复整段恢复 hint：{}",
+            wrapped.describe()
+        );
+        assert!(
+            wrapped.next_step().contains(resume_hint)
+                && wrapped.next_step().contains(&primary_next),
+            "next_step 须同时给出记录恢复动作与处理记录后的主动作：{}",
+            wrapped.next_step()
+        );
+    }
 }
 
 fn record_non_success_violation(code: u8, name: &str, errors: &mut Vec<String>) {

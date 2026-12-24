@@ -4640,3 +4640,133 @@ fn mkfs_on_a_4kn_mbr_image_uses_the_requested_sector_size() {
         "loop 必须使用显式 4096 扇区换算出的真实字节区间"
     );
 }
+
+#[test]
+fn interrupted_cursor_relocation_guides_rerun_and_blocks_waiverless_release() {
+    use diskedit::app::decide::admission::{replay, undo};
+    use diskedit::app::decide::plan::records;
+    use diskedit::app::observe::{
+        Command, Request, TargetSpec, capture_record_site, capture_recover,
+    };
+    use diskedit::app::report::text;
+
+    let initial = resume_bytes();
+    let stamp = resume_stamp(&initial);
+    let plan = resume_plan_with_move(stamp, -2, 6, false);
+    let memory = Memory::new(
+        initial.clone(),
+        Faults {
+            fail_write: Some(3),
+            ..Faults::default()
+        },
+    );
+    let interrupted = relocate::run(&memory, Path::new("memory"), &plan);
+    assert_partial(&interrupted, "左移第三块写入失败");
+
+    let decoded = decode(&read_record(&memory)).expect("中断记录可解码");
+    assert!(
+        !decoded
+            .frames
+            .iter()
+            .any(|frame| frame.is_restorable_preimage()),
+        "数据阶段中断尚未登记表原像: {:?}",
+        decoded.frames
+    );
+    assert!(
+        decoded
+            .frames
+            .iter()
+            .any(|frame| frame.kind == FrameKind::Progress && frame.intent.len() == 24),
+        "数据阶段中断已落 24 字节游标: {:?}",
+        decoded.frames
+    );
+    // 第 2 块目标正好覆盖第 1 块源区：源前部已被搬移覆写，从头重读源不再无损。
+    let src_start = (RESUME_SOURCE_LBA * SECTOR) as usize;
+    let chunk_bytes = (2 * SECTOR) as usize;
+    assert_ne!(
+        &memory.target.lock().unwrap()[src_start..src_start + chunk_bytes],
+        &initial[src_start..src_start + chunk_bytes],
+        "前两块写完后源前部必须已被目标覆写"
+    );
+
+    let undo_req =
+        Request::new(TargetSpec::new("memory", None), Command::Undo).with_confirmation(true);
+    let replay_req =
+        Request::new(TargetSpec::new("memory", None), Command::Replay).with_confirmation(true);
+    let recover_snap = capture_recover(&memory, &undo_req).expect("采集恢复现场应成功");
+    assert!(
+        recover_snap
+            .target
+            .identity
+            .is_some_and(|identity| identity.matches(IDENTITY))
+    );
+
+    let show_req = Request::new(TargetSpec::new("memory", None), Command::RecordsShow);
+    let site = capture_record_site(&memory, &show_req).expect("采集 show 现场应成功");
+    let Decision::Report { report, .. } = records::show(&site) else {
+        panic!("游标可续记录 records show 必须给出报告");
+    };
+    let diskedit::app::decide::Report::Show(show_report) = report else {
+        panic!("必须是 Show 报告");
+    };
+    let rendered = text::show(&show_report);
+    assert!(
+        rendered.contains("rerun the original command")
+            && !rendered.contains("run undo before writing"),
+        "records show 必须指引重跑原命令而不是先 undo: {rendered}"
+    );
+
+    let undo_decision = undo::decide(&recover_snap, &undo_req);
+    let Decision::Refuse(diskedit::app::decide::Refusal::RecoveryRefused { why }) = undo_decision
+    else {
+        panic!("游标可续记录的 undo 必须拒绝: {undo_decision:?}");
+    };
+    assert!(why.contains("rerun the same command"), "{why}");
+    assert!(!why.contains("to abandon"), "{why}");
+    assert!(!why.contains("release"), "{why}");
+    assert!(!why.contains("diskedit replay"), "{why}");
+
+    let replay_decision = replay::decide(&recover_snap, &replay_req);
+    let Decision::Refuse(diskedit::app::decide::Refusal::RecoveryRefused { why }) = replay_decision
+    else {
+        panic!("游标可续记录的 replay 必须拒绝: {replay_decision:?}");
+    };
+    assert!(why.contains("rerun the same command"), "{why}");
+    assert!(!why.contains("to abandon"), "{why}");
+    assert!(!why.contains("release"), "{why}");
+
+    // 真实 CLI 分派路径：无 waiver 的 release 必须拒绝且不消费记录；带 waiver 放行。
+    let probe = resumed_memory(&memory);
+    let code = dispatch(&probe, &["diskedit", "release", "memory", "--yes"]);
+    assert_eq!(
+        code, REFUSED,
+        "持有游标的记录无 --discard-replay 不得 release（修前为 SUCCESS 且游标被归档）"
+    );
+    assert_eq!(
+        read_record(&probe),
+        read_record(&memory),
+        "拒绝不得改动原记录"
+    );
+    let code = dispatch(
+        &probe,
+        &["diskedit", "release", "memory", "--yes", "--discard-replay"],
+    );
+    assert_eq!(code, SUCCESS, "显式 --discard-replay 可放弃游标: {code}");
+
+    // 正例：按原命令重跑，从游标核对已写前缀并续跑，结果与不中断执行逐字节一致。
+    let clean_memory = Memory::new(initial.clone(), Faults::default());
+    let clean_plan = resume_plan_with_move(resume_stamp(&initial), -2, 6, false);
+    let clean = relocate::run(&clean_memory, Path::new("memory"), &clean_plan);
+    assert!(clean.succeeded(), "未中断运行应成功: {:?}", clean.reason());
+
+    let resumed = resumed_memory(&memory);
+    let rerun_plan = resume_plan_with_move(resume_stamp(&initial), -2, 6, false);
+    let rerun = relocate::run(&resumed, Path::new("memory"), &rerun_plan);
+    assert!(rerun.succeeded(), "从游标续跑应成功: {:?}", rerun.reason());
+    assert_eq!(
+        *resumed.target.lock().unwrap(),
+        *clean_memory.target.lock().unwrap(),
+        "从游标续跑结果必须与未中断运行逐字节一致"
+    );
+    assert!(resumed.files.lock().unwrap().get(&record_path()).is_none());
+}

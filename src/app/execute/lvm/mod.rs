@@ -246,6 +246,22 @@ pub(super) fn execute_plan(
         }
     };
 
+    // 不可逆意图与基线证据已落盘、pvresize/lvextend 尚未启动：再核一次目标与占用事实。
+    super::preflight::recheck_content_step_before_spawn(
+        platform,
+        plan,
+        super::preflight::SpawnRecheck {
+            target,
+            step_index,
+            probe: probe.as_ref(),
+            device: &device,
+            region,
+            phase,
+        },
+        &mut session,
+        attempt,
+    )?;
+
     let result = match &action {
         Action::Shrink { bytes, .. } => shrink_pv(platform, attempt, device.device(), *bytes),
         Action::Grow {

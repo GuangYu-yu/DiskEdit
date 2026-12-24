@@ -19,6 +19,8 @@ use diskedit_core::fingerprint::{Fingerprint, Strength};
 use diskedit_core::record::Preimage;
 
 use super::ExecError;
+use super::attempt::ExecutionAttempt;
+use super::transaction::{DiscardOutcome, RecordSession};
 use crate::app::decide::ConfirmedPlan;
 use crate::app::decide::admission::usage::UsageReading;
 use crate::app::decide::{GeometryExpectation, OccupancyScope, StepKind};
@@ -29,10 +31,13 @@ use crate::platform::{Occupancy, Platform, PlatformError, TargetHandle};
 /// 写前重验通过后铸造的凭据。
 ///
 /// 只有本模块的闸入口能铸造；字段私有，类型不实现 `Clone` 与 `Copy`。写通道开启必须
-/// 收下它，证明这次写入走过身份与占用复核。身份由闸从已确认计划取出，通道另外
-/// 核对它与记录绑定身份一致。
+/// 收下它，证明这次写入走过身份与占用复核。`identity` 是计划目标身份（与记录会话
+/// 绑定身份核对）；`handle_rdev` 与 `handle_identity` 是过闸句柄自身的设备号与强身份
+/// 见证（取不到强身份时不记身份见证），写通道据它们核对实际写入句柄就是过闸句柄。
 pub struct GatePass {
     identity: Fingerprint,
+    handle_rdev: Option<u64>,
+    handle_identity: Option<Fingerprint>,
     /// 首次表窗口去掉本计划数据目标区间后的摘要，供长数据阶段后的表前复核。
     table_stamp_baseline: Option<[u8; 32]>,
     /// 首次完整核对时读回的表区，供紧接着的原像登记直接切取。
@@ -80,11 +85,17 @@ impl TablePreimage {
 impl GatePass {
     fn issue(
         plan: &ConfirmedPlan,
+        handle: &dyn TargetHandle,
         table_stamp_baseline: Option<[u8; 32]>,
         table_preimage: Option<TablePreimage>,
     ) -> Self {
         Self {
             identity: plan.identity(),
+            handle_rdev: handle.block_device_number(),
+            handle_identity: handle
+                .identity()
+                .ok()
+                .filter(|identity| identity.strength() == Strength::Strong),
             table_stamp_baseline,
             table_preimage,
         }
@@ -102,14 +113,44 @@ impl GatePass {
     pub(crate) fn identity(&self) -> Fingerprint {
         self.identity
     }
+
+    /// 核对写通道实际持有的句柄与过闸句柄见证一致；在任何写入之前调用。
+    pub(super) fn verify_witnessed_handle(
+        &self,
+        handle: &dyn TargetHandle,
+    ) -> Result<(), ExecError> {
+        if let Some(expected_rdev) = self.handle_rdev
+            && handle.block_device_number() != Some(expected_rdev)
+        {
+            return Err(ExecError::IdentityChanged(
+                "the write handle's device number differs from the handle that passed the write gate"
+                    .to_owned(),
+            ));
+        }
+        if let Some(expected_identity) = self.handle_identity {
+            let observed = handle.identity().map_err(|error| {
+                ExecError::IdentityChanged(format!(
+                    "the write handle cannot attest the identity witnessed by the write gate: {error}"
+                ))
+            })?;
+            if !expected_identity.matches(observed) {
+                return Err(ExecError::IdentityChanged(
+                    "the write handle is not the object that passed the write gate".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 impl GatePass {
-    /// 测试用凭据：只供通道边界单测构造，生产路径一律走 [`gate`] 铸造。
+    /// 测试用凭据：只供通道边界单测构造，不带句柄见证，生产路径一律走闸入口铸造。
     pub(crate) fn for_test() -> Self {
         Self {
             identity: Fingerprint::strong([0x42; 32]),
+            handle_rdev: None,
+            handle_identity: None,
             table_stamp_baseline: None,
             table_preimage: None,
         }
@@ -142,7 +183,7 @@ pub(super) fn phase_for_step(plan: &ConfirmedPlan, step_index: usize) -> Phase {
     }
 }
 
-/// 恢复写入的写前闸：只核对句柄身份与计划记录的占用快照。
+/// 恢复写入的写前闸：核对句柄身份、计划记录的占用快照，以及块设备的内核分区号集合。
 pub(super) fn recovery_gate(
     platform: &dyn Platform,
     target: &Path,
@@ -355,16 +396,41 @@ fn gate_inner(
     } = subject;
     verify_identity(plan, handle)?;
     verify_occupancy(platform, target, plan, handle, phase)?;
+    let (table_stamp_baseline, table_preimage) =
+        check_table_expectation(platform, target, plan, handle, step_index, phase, table)?;
+    Ok(GatePass::issue(
+        plan,
+        handle,
+        table_stamp_baseline,
+        table_preimage,
+    ))
+}
+
+/// 表摘要与表几何复核；闸入口与 spawn 前复核共用同一实现。
+///
+/// 只有内容步骤（`step_index` 为 `Some`）在 `TableAlreadySatisfied` 下跳过计划表
+/// 摘要；表级闸（`step_index` 为 `None`）始终核对 `expected_stamp`。
+fn check_table_expectation(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    handle: &dyn TargetHandle,
+    step_index: Option<usize>,
+    phase: Phase,
+    table: Option<PlanTableCheck<'_>>,
+) -> Result<(Option<[u8; 32]>, Option<TablePreimage>), ExecError> {
     let mut table_stamp_baseline = None;
     let mut table_preimage = None;
     if let Some(check) = table {
         let context = plan.context().ok_or_else(|| {
             ExecError::InvalidPlan("a target-writing plan carries no write-time context".to_owned())
         })?;
-        if !matches!(
-            context.geometry(),
-            GeometryExpectation::TableAlreadySatisfied(..)
-        ) {
+        let content_resume_step = step_index.is_some()
+            && matches!(
+                context.geometry(),
+                GeometryExpectation::TableAlreadySatisfied(..)
+            );
+        if !content_resume_step {
             let expected = expected_stamp(context.stamp())?;
             let holes = stamp_holes(plan, check.data_regions);
             let current = read_stamp_bytes(handle, expected.regions())?;
@@ -471,7 +537,195 @@ fn gate_inner(
             )?;
         }
     }
-    Ok(GatePass::issue(plan, table_stamp_baseline, table_preimage))
+    Ok((table_stamp_baseline, table_preimage))
+}
+
+/// 内容句柄（分区或自有 loop 节点）自身的占用必须为已知空闲。
+///
+/// 对句柄对应的块设备探测 `OccupancyRequest::Target`，不探测镜像 backing 文件，
+/// 因此 DiskEdit 自己建立的 loop 映射不会被当成镜像占用。
+fn verify_content_handle_occupancy(
+    platform: &dyn crate::platform::OccupancyProbe,
+    device_path: &Path,
+    handle: &dyn TargetHandle,
+) -> Result<(), ExecError> {
+    let occupancy = Probe::from_result(
+        platform.occupancy_attached_to(
+            device_path,
+            handle,
+            crate::platform::OccupancyRequest::Target,
+        ),
+        "the content device usage",
+    );
+    if !probe_is_idle(&occupancy) {
+        return Err(ExecError::IdentityChanged(format!(
+            "the content device {} is in use or its usage is unknown before writing",
+            device_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// mkfs 擦除前的句柄闸：核验即将交给写通道的句柄并铸造带该句柄见证的 [`GatePass`]。
+///
+/// `pass.identity()` 保持计划目标身份供会话绑定核对；分区或 loop 句柄自身身份与整盘
+/// 身份不同，因此这里按 loop 绑定或分区节点 rdev 绑定句柄，而不拿整盘计划身份去要求
+/// 分区句柄自证。句柄长度必须覆盖擦除区间，句柄对应内容必须已知空闲。
+pub(super) fn content_write_pass(
+    platform: &dyn Platform,
+    target: &Path,
+    plan: &ConfirmedPlan,
+    device: &super::filesystem::Device,
+    region: diskedit_core::region::Region,
+    expected_disk_rdev: Option<u64>,
+    handle: &dyn TargetHandle,
+) -> Result<GatePass, ExecError> {
+    if handle.len() < region.len() {
+        return Err(ExecError::IdentityChanged(format!(
+            "the opened content write handle is {} bytes, shorter than the authorized {}-byte range",
+            handle.len(),
+            region.len()
+        )));
+    }
+    if handle.block_device_number() != device.verified_rdev() {
+        return Err(ExecError::IdentityChanged(
+            "the opened content write handle's device number differs from the verified content node"
+                .to_owned(),
+        ));
+    }
+    if let Some(binding) = device.loop_binding() {
+        platform
+            .verify_loop_binding(
+                binding,
+                target,
+                plan.identity(),
+                region.start(),
+                region.len(),
+            )
+            .map_err(ExecError::from)?;
+    } else if device.partition() == 0 {
+        verify_identity(plan, handle)?;
+    } else {
+        let verified = platform
+            .open_verified_partition(
+                target,
+                expected_disk_rdev,
+                device.partition(),
+                region.start(),
+                region.len(),
+            )
+            .map_err(ExecError::from)?;
+        if verified != device.device() {
+            return Err(ExecError::IdentityChanged(
+                "the verified partition node path changed before content erasure".to_owned(),
+            ));
+        }
+    }
+    verify_content_handle_occupancy(platform, device.device(), handle)?;
+    Ok(GatePass::issue(plan, handle, None, None))
+}
+
+/// 外部内容写工具启动前的复核：落不可逆意图之后、spawn 之前缩小现场变化窗口。
+///
+/// 复核在任何内容字节写入与任何写工具启动之前进行；若拒绝且记录是本会话新建、
+/// 尚未写目标字节，则撤回这份未启动意图并退回写前状态。接手已有记录只保留记录
+/// 报错，不撤回别人的记录。
+/// spawn 前复核消费的现场句柄、设备视图与区间。
+pub(super) struct SpawnRecheck<'a> {
+    pub target: &'a Path,
+    pub step_index: usize,
+    pub probe: &'a dyn TargetHandle,
+    pub device: &'a super::filesystem::Device,
+    pub region: diskedit_core::region::Region,
+    pub phase: Phase,
+}
+
+pub(super) fn recheck_content_step_before_spawn(
+    platform: &dyn Platform,
+    plan: &ConfirmedPlan,
+    subject: SpawnRecheck<'_>,
+    session: &mut RecordSession<'_>,
+    attempt: &mut ExecutionAttempt,
+) -> Result<(), ExecError> {
+    let Err(error) = recheck_content_step_inner(platform, plan, &subject) else {
+        return Ok(());
+    };
+    match session.discard_unstarted() {
+        Ok(DiscardOutcome::Withdrawn(witness)) => attempt.note_withdrawn(witness),
+        Ok(DiscardOutcome::KeptExisting | DiscardOutcome::NotPersisted) => {}
+        Err(cleanup) => {
+            return Err(ExecError::WithContext {
+                primary: Box::new(error),
+                context: format!(
+                    "the intent record could not be withdrawn after the pre-spawn recheck refused: {cleanup}"
+                ),
+            });
+        }
+    }
+    Err(error)
+}
+
+fn recheck_content_step_inner(
+    platform: &dyn Platform,
+    plan: &ConfirmedPlan,
+    subject: &SpawnRecheck<'_>,
+) -> Result<(), ExecError> {
+    if let Some(binding) = subject.device.loop_binding() {
+        // 镜像分区走自有 loop：整盘 `reprobe` 会把自有 loop 报成镜像占用，因此改为核对
+        // backing 身份、loop 绑定、loop 节点自身占用，并在整盘句柄上核对表摘要与几何。
+        verify_identity(plan, subject.probe)?;
+        platform
+            .verify_loop_binding(
+                binding,
+                subject.target,
+                plan.identity(),
+                subject.region.start(),
+                subject.region.len(),
+            )
+            .map_err(ExecError::from)?;
+        let content_handle = platform
+            .open_target_read_only(subject.device.device())
+            .map_err(ExecError::from)?;
+        if let Some(expected_rdev) = subject.device.verified_rdev()
+            && content_handle.block_device_number() != Some(expected_rdev)
+        {
+            return Err(ExecError::IdentityChanged(
+                "the loop node reopened for occupancy probing differs from the verified loop node"
+                    .to_owned(),
+            ));
+        }
+        verify_content_handle_occupancy(
+            platform,
+            subject.device.device(),
+            content_handle.as_ref(),
+        )?;
+        let table = (subject.phase == Phase::TableAndData).then_some(PlanTableCheck {
+            resumed_preimage: false,
+            preimages: &[],
+            baseline: None,
+            data_regions: &[],
+        });
+        check_table_expectation(
+            platform,
+            subject.target,
+            plan,
+            subject.probe,
+            Some(subject.step_index),
+            subject.phase,
+            table,
+        )?;
+        return Ok(());
+    }
+    gate_for_step(
+        platform,
+        subject.target,
+        plan,
+        subject.step_index,
+        subject.probe,
+        None,
+        subject.phase,
+    )?;
+    Ok(())
 }
 
 /// 句柄自证身份必须与计划身份相符。
@@ -923,7 +1177,8 @@ fn verify_kernel_content_view(
 /// 按计划记录的探测范围重探占用，任何 `Unknown` 或与快照不符都拒绝。
 ///
 /// 与判定层同一套三态语义：`Unknown` 不能当作空闲；只有重探结论与快照逐项相等
-/// 才继续。分区挂载、swap 与分区设备占用一并复核。
+/// 才继续。分区挂载、swap 与分区设备占用一并复核。`Phase::Recovery` 下块设备还要求
+/// 当前内核分区号集合与快照记录的分区号集合完全一致。
 pub(super) fn verify_occupancy(
     platform: &dyn Platform,
     target: &Path,
@@ -972,6 +1227,43 @@ pub(super) fn verify_occupancy(
             usage_summary(&snapshot.occupancy),
             usage_summary(&observed)
         )));
+    }
+    // 恢复阶段写回的是判后旧表原像：块设备的内核子分区号全集必须仍等于快照记录的
+    // 分区号全集（`extra_partitions` 在恢复快照中包含表内与内核补齐的全部号码）。
+    // 表提交后的内容阶段可能已改变内核分区，故只在 `Phase::Recovery` 施加集合相等闸。
+    if phase == Phase::Recovery
+        && platform.path_kind(target) == crate::platform::TargetKind::BlockDevice
+    {
+        verify_target_path_binding(platform, target, handle)?;
+        let current = platform.kernel_partitions(target).map_err(|error| {
+            ExecError::IdentityChanged(format!(
+                "the kernel's current child partitions could not be enumerated during recovery: \
+                 {error}"
+            ))
+        })?;
+        let current = crate::app::observe::snapshot::normalized_partition_numbers(current)
+            .map_err(|why| {
+                ExecError::IdentityChanged(format!(
+                    "the kernel's current partition number set is invalid during recovery: {why}"
+                ))
+            })?;
+        let planned = crate::app::observe::snapshot::normalized_partition_numbers(
+            snapshot
+                .extra_partitions
+                .iter()
+                .map(PartitionUsageFacts::number),
+        )
+        .map_err(|why| {
+            ExecError::InvalidPlan(format!(
+                "the plan's recorded partition number set is invalid: {why}"
+            ))
+        })?;
+        if current != planned {
+            return Err(ExecError::IdentityChanged(format!(
+                "the kernel's partition numbers changed after the snapshot: expected {planned:?}, \
+                 now {current:?}; refusing to write recorded preimages over a changed partition set"
+            )));
+        }
     }
     if let Some(partition) = &snapshot.partition {
         verify_partition_occupancy(platform, target, plan, handle, partition, phase)?;
@@ -1485,5 +1777,233 @@ mod tests {
                 .expect_err("Attested 计划在 NotSupported/Unusable 下必须拒绝");
             assert!(matches!(error, ExecError::IdentityChanged(_)));
         }
+    }
+
+    #[test]
+    fn recovery_on_block_device_refuses_unverifiable_kernel_partition_set() {
+        let identity = Fingerprint::strong([0x42; 32]);
+        let plan = confirmed_plan(identity);
+        let mut platform = FakePlatform::with_target(vec![0; 8192]);
+        platform.path_kind = crate::platform::TargetKind::BlockDevice;
+        *platform.occupancy.lock().unwrap() = Some(Occupancy::Idle);
+        let handle = platform
+            .open_target(Path::new("memory"))
+            .expect("内存目标句柄");
+        let result = verify_occupancy(
+            &platform,
+            Path::new("memory"),
+            &plan,
+            handle.as_ref(),
+            Phase::Recovery,
+        );
+        assert!(
+            matches!(result, Err(ExecError::IdentityChanged(_))),
+            "Recovery 在块设备上无法枚举当前内核分区集合时必须拒绝：{result:?}"
+        );
+    }
+
+    fn partition_five_idle() -> PartitionUsageFacts {
+        PartitionUsageFacts::Device {
+            number: 5,
+            mount: Probe::Known(crate::platform::PartitionMount::NotMounted),
+            swap_active: Probe::Known(false),
+            occupancy: Probe::Known(Occupancy::Idle),
+        }
+    }
+
+    fn block_plan_with_extra_partitions(
+        extra_partitions: Vec<PartitionUsageFacts>,
+    ) -> ConfirmedPlan {
+        let identity = Fingerprint::strong([0x42; 32]);
+        let step = Step::new(
+            StepKind::RecoverRecords {
+                mode: crate::app::observe::RecoverMode::Undo,
+            },
+            vec![diskedit_core::region::Region::sized(0, 512).expect("恢复区间")],
+        );
+        let plan = crate::app::decide::Plan::recover_write_with_occupancy(
+            vec![step],
+            crate::app::decide::WriteIdentity::Attested(identity.try_strong().expect("强身份")),
+            crate::app::decide::OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions,
+            },
+            crate::app::decide::RecordBinding::for_record(identity, &[1, 2, 3]),
+        )
+        .expect("恢复计划可构造");
+        let current = Observation::known(identity, Source::new("test"));
+        confirm(plan, true, &current).expect("恢复计划确认成立")
+    }
+
+    #[test]
+    fn recovery_on_block_device_enforces_snapshot_kernel_partition_numbers() {
+        // 判后内核多出快照之外的分区 5：拒绝，不覆盖写原像。
+        let plan_empty = block_plan_with_extra_partitions(Vec::new());
+        let mut platform = FakePlatform::with_target(vec![0; 8192])
+            .with_kernel_partitions(vec![5])
+            .with_occupancy(Occupancy::Idle);
+        platform.path_kind = crate::platform::TargetKind::BlockDevice;
+        let handle = platform.open_target(Path::new("memory")).expect("句柄");
+        let error = verify_occupancy(
+            &platform,
+            Path::new("memory"),
+            &plan_empty,
+            handle.as_ref(),
+            Phase::Recovery,
+        )
+        .expect_err("快照之外新增内核分区号必须拒绝恢复写");
+        assert!(matches!(error, ExecError::IdentityChanged(_)), "{error:?}");
+
+        // 表后内容阶段允许出现计划执行新建立的号码，不误拒。
+        verify_occupancy(
+            &platform,
+            Path::new("memory"),
+            &plan_empty,
+            handle.as_ref(),
+            Phase::ContentAfterTable,
+        )
+        .expect("ContentAfterTable 不得套用 Recovery 的内核分区号集合相等闸");
+
+        // 0 号或重复号码不是合法集合：拒绝。
+        for bad in [vec![0], vec![1, 1]] {
+            let mut bad_platform = FakePlatform::with_target(vec![0; 8192])
+                .with_kernel_partitions(bad)
+                .with_occupancy(Occupancy::Idle);
+            bad_platform.path_kind = crate::platform::TargetKind::BlockDevice;
+            let bad_handle = bad_platform.open_target(Path::new("memory")).expect("句柄");
+            assert!(
+                verify_occupancy(
+                    &bad_platform,
+                    Path::new("memory"),
+                    &plan_empty,
+                    bad_handle.as_ref(),
+                    Phase::Recovery,
+                )
+                .is_err(),
+                "0 号/重复号必须拒绝"
+            );
+        }
+
+        // 文件目标不在块设备内核枚举口径内：不调用 kernel_partitions 也不误拒。
+        let file_platform =
+            FakePlatform::with_target(vec![0; 8192]).with_occupancy(Occupancy::Idle);
+        let file_handle = file_platform
+            .open_target(Path::new("memory"))
+            .expect("句柄");
+        verify_occupancy(
+            &file_platform,
+            Path::new("memory"),
+            &plan_empty,
+            file_handle.as_ref(),
+            Phase::Recovery,
+        )
+        .expect("文件目标 Recovery 不要求内核分区枚举");
+    }
+
+    #[test]
+    fn recovery_on_block_device_accepts_matching_kernel_partition_numbers() {
+        let plan_with_5 = block_plan_with_extra_partitions(vec![partition_five_idle()]);
+        let mut platform = FakePlatform::with_target(vec![0; 8192])
+            .with_kernel_partitions(vec![5])
+            .with_occupancy(Occupancy::Idle);
+        platform.path_kind = crate::platform::TargetKind::BlockDevice;
+        platform.partition_mount_reply = Some(crate::platform::PartitionMount::NotMounted);
+        platform.swap_active_reply = Some(false);
+        platform.partition_device_reply = Some(std::path::PathBuf::from("/dev/fake-partition-5"));
+        let handle = platform.open_target(Path::new("memory")).expect("句柄");
+        verify_occupancy(
+            &platform,
+            Path::new("memory"),
+            &plan_with_5,
+            handle.as_ref(),
+            Phase::Recovery,
+        )
+        .expect("快照与当前内核分区号集合一致且各分区空闲时必须放行");
+
+        // 快照含 5、内核却少了 5：同样拒绝。
+        let mut missing = FakePlatform::with_target(vec![0; 8192])
+            .with_kernel_partitions(Vec::new())
+            .with_occupancy(Occupancy::Idle);
+        missing.path_kind = crate::platform::TargetKind::BlockDevice;
+        let missing_handle = missing.open_target(Path::new("memory")).expect("句柄");
+        assert!(
+            verify_occupancy(
+                &missing,
+                Path::new("memory"),
+                &plan_with_5,
+                missing_handle.as_ref(),
+                Phase::Recovery,
+            )
+            .is_err(),
+            "内核缺少快照记录的分区号也必须拒绝"
+        );
+    }
+
+    #[test]
+    fn satisfied_table_geometry_still_checks_stamp_on_table_level_gates() {
+        let identity = Fingerprint::strong([0x42; 32]);
+        let geometry = vec![crate::app::decide::plan::model::PartitionGeometry {
+            number: 1,
+            start_lba: 8,
+            sectors: 16,
+        }];
+        let fs_region = diskedit_core::region::Region::sized(4096, 8192).expect("fs region");
+        let step = Step::new(
+            StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: diskedit_core::fs::FsKind::Ext,
+                bytes: 8192,
+            },
+            vec![fs_region],
+        );
+        let stamp_region = diskedit_core::region::Region::sized(0, 512).expect("stamp region");
+        let context = WriteContext::new(
+            diskedit_core::table::TableSnapshot::from_digest([0xEE; 32], vec![stamp_region]),
+            crate::app::decide::OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::TableAlreadySatisfied(512, geometry),
+        );
+        let plan = crate::app::decide::Plan::write(
+            vec![step],
+            identity.try_strong().expect("强身份"),
+            context,
+        )
+        .expect("content plan with TableAlreadySatisfied");
+        let plan = confirm(
+            plan,
+            true,
+            &Observation::known(identity, Source::new("test")),
+        )
+        .expect("confirm");
+        let platform = FakePlatform::with_target(vec![0x11; 16384]).with_occupancy(Occupancy::Idle);
+        let handle = platform
+            .open_target(Path::new("memory"))
+            .expect("memory handle");
+
+        let error = table_before_write_gate(
+            &platform,
+            Path::new("memory"),
+            &plan,
+            handle.as_ref(),
+            Some(TablePreimageCheck {
+                resumed_preimage: true,
+                preimages: &[],
+                baseline: None,
+                data_regions: &[],
+            }),
+        )
+        .err()
+        .expect("table-level gate must check table stamp even with TableAlreadySatisfied");
+        assert!(
+            matches!(error, ExecError::IdentityChanged(_))
+                && error.to_string().contains("changed after the plan"),
+            "stamp mismatch must be the refusal cause: {error}"
+        );
     }
 }

@@ -1421,9 +1421,9 @@ fn swap_without_a_record_does_not_instruct_replay_of_an_absent_record() {
         "用例必须确实走到 swap/Unverifiable 无 prior 分支：{stderr}"
     );
     assert!(
-        stderr.contains("when a record is present")
-            && stderr.contains("do not replay or release a record that is absent"),
-        "实际 stderr 必须条件化恢复指引：{stderr}"
+        stderr.contains("follow the specific recovery guidance in the error before writing")
+            && !stderr.contains("use `diskedit records show` first when a record is present"),
+        "实际 stderr 的次行须指向具体成因指引，不另给 records show 优先指令：{stderr}"
     );
     assert!(
         stderr.contains("no recovery record is present")

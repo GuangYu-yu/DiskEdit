@@ -5,6 +5,8 @@ use diskedit_core::fingerprint::Fingerprint;
 fn main() {
     let _pass = GatePass {
         identity: Fingerprint::strong([0; 32]),
+        handle_rdev: None,
+        handle_identity: None,
         table_stamp_baseline: None,
         table_preimage: None,
     };

@@ -4,7 +4,9 @@
 //! 记录后也必须重跑同一准入判据。这里只做纯记录分类，不接触目标、文件系统或
 //! 平台；两层因此不会各持一份记录规则或意图标签。
 
-use diskedit_core::record::{Disposition, Frame, FrameKind, ManualReason};
+use diskedit_core::record::{
+    Disposition, Frame, FrameKind, ManualReason, RecoveryClass, recovery_class,
+};
 
 /// 离线文件系统改写写入意图帧的固定标签。
 pub(crate) const FS_INTENT: &[u8] = b"filesystem";
@@ -295,6 +297,7 @@ pub(crate) enum ReleaseBlock {
     Damaged(ManualReason),
     ReplayableRanges(usize),
     UnknownReplayableRanges,
+    RelocationCursor,
 }
 
 impl ReleaseBlock {
@@ -320,20 +323,32 @@ impl ReleaseBlock {
                 "the record at {path} is not fully readable, so the ranges it could \
                  still replay are unknown; pass --discard-replay to give them up"
             ),
+            Self::RelocationCursor => format!(
+                "the record at {path} holds an unfinished move cursor and no table preimage; \
+                 releasing it abandons automatic cursor resume — pass --discard-replay to give \
+                 up the cursor, and after giving it up do not rerun the original move from \
+                 scratch without inspecting the target first"
+            ),
         }
     }
 }
 
-/// 释放的四道准入：目标身份、布局归属、记录状态与可解码性。
+/// 释放准入：目标身份、布局归属、记录状态、可解码性与未完结游标 waiver。
 pub(crate) fn admit_release(
     disposition: Disposition,
     discard_replay: bool,
 ) -> Result<(), ReleaseBlock> {
+    let class = recovery_class(&disposition);
     match disposition {
         // 记录文件为空：既没有可读的标识，也没有可读的目标身份。
         Disposition::Absent => Err(ReleaseBlock::Empty),
         Disposition::Discard { .. } | Disposition::Foreign { .. } => Ok(()),
         Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
+            if matches!(class, RecoveryClass::RelocationResume { has_cursor: true })
+                && !discard_replay
+            {
+                return Err(ReleaseBlock::RelocationCursor);
+            }
             let replayable = replayable_ranges(&frames);
             if replayable > 0 && !discard_replay {
                 return Err(ReleaseBlock::ReplayableRanges(replayable));
@@ -465,6 +480,86 @@ mod tests {
                 true,
             ),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn release_needs_a_waiver_to_give_up_a_recorded_relocation_cursor() {
+        use diskedit_core::fingerprint::Fingerprint;
+        use diskedit_core::record::{
+            Frame, Preimage, RecordBody, RecoveryExpectation, RelocationSpec, encode,
+            length_generation, recover,
+        };
+        let total = 1u64 << 20;
+        let target = Fingerprint::strong([0x42; 32]);
+        let body = RecordBody {
+            target,
+            length_generation: length_generation(total),
+            plan_digest: [0x11; 32],
+        };
+        let intent = Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: RelocationSpec {
+                resumable: true,
+                source_lba: 2048,
+                sectors: 1024,
+                dest_lba: 8192,
+                chunk: 64 * 512,
+                sector_size: 512,
+                disk_len: total,
+            }
+            .encode(),
+            regions: Vec::new(),
+        };
+        let mut progress = Frame {
+            seq: 1,
+            kind: FrameKind::Progress,
+            completed: true,
+            irreversible: true,
+            intent: 1u64.to_le_bytes().to_vec(),
+            regions: Vec::new(),
+        };
+        progress.intent.extend_from_slice(&[0xAB; 16]);
+
+        let only_intent = encode(&body, std::slice::from_ref(&intent)).expect("编码应成立");
+        let disposition = recover(&only_intent, RecoveryExpectation::new(target, total));
+        assert_eq!(
+            admit_release(disposition, false),
+            Ok(()),
+            "no cursor progress recorded yet: release stays waiver-free"
+        );
+
+        let bytes = encode(&body, &[intent.clone(), progress.clone()]).expect("编码应成立");
+        let disposition = recover(&bytes, RecoveryExpectation::new(target, total));
+        assert!(
+            admit_release(disposition.clone(), false).is_err(),
+            "a recorded relocation cursor must not be abandoned without --discard-replay"
+        );
+        assert_eq!(admit_release(disposition, true), Ok(()));
+
+        let table = Frame {
+            seq: 2,
+            kind: FrameKind::Preimage,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: vec![Preimage {
+                offset: 512,
+                len: 4,
+                digest: diskedit_core::record::seal::content_digest16(&[1, 2, 3, 4]),
+                data: vec![1, 2, 3, 4],
+                after: vec![5, 6, 7, 8],
+            }],
+        };
+        let table_bytes = encode(&body, &[intent, progress, table]).expect("编码应成立");
+        let disposition = recover(&table_bytes, RecoveryExpectation::new(target, total));
+        assert_eq!(
+            admit_release(disposition, false),
+            Err(ReleaseBlock::ReplayableRanges(1)),
+            "table preimages keep the replayable-range waiver rule"
         );
     }
 }

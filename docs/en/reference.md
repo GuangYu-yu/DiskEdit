@@ -89,7 +89,7 @@ DiskEdit records show <TARGET>
 
 Notes:
 
-- The report names the suggested next step (`undo`, `replay` or `release`) when one applies. `--alias NAME` must be the same declared name used to address a target without an identity of its own.
+- The report's verdict follows the record's recovery guidance (`undo`, `replay`, `release` or rerunning the original command for an unfinished move cursor with a recorded chunk cursor); follow that verdict before writing. `--alias NAME` must be the same declared name used to address a target without an identity of its own.
 
 Examples:
 
@@ -157,7 +157,7 @@ DiskEdit release <TARGET> [--discard-replay] --yes
 Notes:
 
 - On success the target bytes are unchanged and the record is archived in the same directory as `record.<N>.abandoned`; an archived record is no longer an active record for `undo`, `replay` or `release`.
-- `--discard-replay` waives only the refusal raised while the record still has a replayable or unknown range; it does not delete the archive or erase the target.
+- `--discard-replay` waives only the refusal raised while the record still has a replayable or unknown range or holds an unfinished move cursor; waiving a cursor abandons automatic cursor resume, so after waiving inspect the target before any rerun and never restart a self-overlapping move blindly from zero. It does not delete the archive or erase the target.
 
 Examples:
 
@@ -387,7 +387,7 @@ DiskEdit add disk.img 1M --type-guid 0FC63DAF-8483-4772-8E79-3D69D8477DE4 --dry-
 | `--align` | `mib\|none` | placement alignment: `mib` rounds an explicit start up to the next 1 MiB boundary or a computed resize end down to one; `none` keeps the given LBA (default) |
 | `--allow-move` | — | explicitly allow relocating blocking partitions; it does not relocate anything unless a blocking range exists |
 | `--chunk` | `MiB` | resume granularity in MiB, 1..=64; default 4 for new jobs |
-| `--discard-replay` | — | waive the refusal raised when the record still has a replayable or unknown range; it does not delete the archive or erase the target |
+| `--discard-replay` | — | waive the refusal raised when the record still has a replayable or unknown range or holds an unfinished move cursor; waiving a cursor abandons automatic cursor resume, so after waiving inspect the target before any rerun and never restart a self-overlapping move blindly from zero; it does not delete the archive or erase the target |
 | `--dry-run` | — | print the plan and stop before the first write; no --yes needed |
 | `--end` | `LBA` | new end LBA for in-place resizing |
 | `--fs-only` | — | resize only the filesystem: grow it into its partition, or through a mountpoint; mutually exclusive with --no-fs and --table-only |

@@ -15,9 +15,12 @@ use super::blkdev::{
 };
 use super::procfs::{
     MountEntry, NamespaceMounts, initial_pid_namespace_error, is_path_source, other_mountinfo,
-    own_mountinfo, read_mounts, read_swap_sources, unescape_mount,
+    own_mountinfo, read_swap_sources, unescape_mount,
 };
 use super::{LinuxPlatform, hex};
+use crate::platform::unix::occupancy::{
+    MountInfoHit, SwapSourceStat, backing_path_is_replaceable, match_swap_entry, mountinfo_hit,
+};
 use crate::platform::{
     Occupancy, OccupancyProbe, OccupancyRequest, PlatformError, PlatformResult, TargetHandle,
 };
@@ -33,7 +36,6 @@ impl OccupancyProbe for LinuxPlatform {
             }
             block_occupancy_from_source(
                 std::path::Path::new(SYSFS),
-                std::path::Path::new(PROC_MOUNTS),
                 std::path::Path::new(PROC_SWAPS),
                 source,
                 object,
@@ -62,7 +64,6 @@ impl OccupancyProbe for LinuxPlatform {
             }
             return block_occupancy_from_source(
                 std::path::Path::new(SYSFS),
-                std::path::Path::new(PROC_MOUNTS),
                 std::path::Path::new(PROC_SWAPS),
                 source,
                 object,
@@ -98,7 +99,6 @@ impl OccupancyProbe for LinuxPlatform {
             }
             block_occupancy_from_source(
                 std::path::Path::new(SYSFS),
-                std::path::Path::new(PROC_MOUNTS),
                 std::path::Path::new(PROC_SWAPS),
                 source,
                 object,
@@ -134,7 +134,11 @@ impl OccupancyProbe for LinuxPlatform {
         disk: &std::path::Path,
         number: u32,
     ) -> PlatformResult<Occupancy> {
-        let metadata = std::fs::metadata(disk).map_err(|error| PlatformError::io(disk, error))?;
+        // 只打开一次设备路径，rdev 与块类型取自同一 fd 的 fstat，btrfs 也从同一 fd 读。
+        let file = File::open(disk).map_err(|error| PlatformError::io(disk, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| PlatformError::io(disk, error))?;
         if !metadata.file_type().is_block_device() {
             return Err(PlatformError::not_applicable(format!(
                 "{} is not a block device; its partition occupancy cannot be probed",
@@ -158,6 +162,7 @@ impl OccupancyProbe for LinuxPlatform {
         partition_occupancy_in(
             std::path::Path::new(PROC_PARTITIONS),
             disk,
+            &file,
             &directory,
             number,
         )
@@ -165,10 +170,11 @@ impl OccupancyProbe for LinuxPlatform {
 }
 
 /// 按整盘 sysfs 目录定位第 N 个内核分区，读取其 holders 链并在无持有者时按
-/// 磁盘偏移核对多设备 btrfs 成员关系。任何无法定位或读取都返回 `Unknown`。
+/// 同一已打开 fd 的磁盘偏移核对多设备 btrfs 成员关系。无法定位或读取都返回 `Unknown`。
 fn partition_occupancy_in(
     proc_partitions: &Path,
     disk: &Path,
+    disk_file: &File,
     disk_directory: &Path,
     number: u32,
 ) -> PlatformResult<Occupancy> {
@@ -275,7 +281,14 @@ fn partition_occupancy_in(
                     });
                 }
             };
-            btrfs_occupancy(disk, offset, "no holders")
+            btrfs_occupancy_from_source(
+                OccupancySource::File {
+                    file: disk_file,
+                    label: disk,
+                },
+                offset,
+                "no holders",
+            )
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Occupancy::Unknown {
             why: format!(
@@ -377,6 +390,7 @@ impl TargetObject {
 #[derive(Clone, Copy)]
 enum OccupancySource<'a> {
     Path(&'a Path),
+    File { file: &'a File, label: &'a Path },
     Handle(&'a dyn TargetHandle),
 }
 
@@ -384,6 +398,7 @@ impl OccupancySource<'_> {
     fn label(&self) -> &Path {
         match self {
             Self::Path(path) => path,
+            Self::File { label, .. } => label,
             Self::Handle(handle) => handle.path(),
         }
     }
@@ -487,39 +502,6 @@ fn loop_sysfs_backing_identity(
     Ok(Some(identity))
 }
 
-/// 当前有效用户是否能在该路径所在的父目录里替换目录项；root 一律视为可替换。
-fn backing_path_is_replaceable(backing: &std::path::Path) -> io::Result<bool> {
-    let euid = unsafe { libc::geteuid() };
-    if euid == 0 {
-        return Ok(true);
-    }
-    let egid = unsafe { libc::getegid() };
-    let mut groups = Vec::new();
-    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if count > 0 {
-        groups.resize_with(count as usize, || 0);
-        let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
-        if filled >= 0 {
-            groups.truncate(filled as usize);
-        } else {
-            groups.clear();
-        }
-    }
-    let parent = backing
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let metadata = std::fs::metadata(parent)?;
-    let needed = if metadata.uid() == euid {
-        0o200
-    } else if metadata.gid() == egid || groups.contains(&metadata.gid()) {
-        0o020
-    } else {
-        0o002
-    };
-    Ok(metadata.mode() & needed != 0)
-}
-
 /// 镜像的占用判定：活动 swap、任何 loop 绑定、任何多设备 btrfs 成员都算占用。
 ///
 /// `allow_dm` 时只为 DM 栈持有的 loop 不计入。
@@ -569,7 +551,8 @@ fn image_occupancy_source(
             });
         }
     };
-    for source in &swaps {
+    for entry in &swaps {
+        let source = entry.source.as_str();
         if !is_path_source(source) {
             continue;
         }
@@ -649,7 +632,7 @@ fn image_occupancy_source(
             continue;
         }
         for swap in &swaps {
-            let source_path = unescape_mount(swap);
+            let source_path = unescape_mount(&swap.source);
             let decoded_source = std::path::Path::new(&source_path);
             let loop_source = decoded_source == std::path::Path::new(&name)
                 || decoded_source == std::path::Path::new(&format!("/dev/{name}"));
@@ -658,8 +641,8 @@ fn image_occupancy_source(
                     evidence: format!("the image or its loop device {name} is active swap"),
                 });
             }
-            if is_path_source(swap) {
-                match target.matches_source(swap) {
+            if is_path_source(&swap.source) {
+                match target.matches_source(&swap.source) {
                     Ok(true) => {
                         return Ok(Occupancy::Used {
                             evidence: format!("the image or its loop device {name} is active swap"),
@@ -761,55 +744,49 @@ fn btrfs_occupancy_from_source(
     }
 }
 
-/// 本宿主记录挂载来源的 `/proc` 文件。
-const PROC_MOUNTS: &str = "/proc/self/mounts";
 /// 本宿主记录活动 swap 的 `/proc` 文件。
 const PROC_SWAPS: &str = "/proc/swaps";
 
 /// 按设备号核对整盘在 own/other mountinfo 中的直接挂载。
 ///
-/// `/proc/self/mounts` 的来源比较需要可 stat 的设备路径；其它命名空间里可能仍挂着
-/// 一个节点已被删除或路径不同的整盘，因此这里必须比较 mountinfo 的 `major:minor`。
-/// 读取/枚举失败由调用方转成 Unknown；进程正常退出的竞态由 `other_mountinfo` 豁免。
+/// 匹配核在 `unix::occupancy::mountinfo_hit` 只比 `major:minor`，这里把命中的位置
+/// 翻译成挂载占用事实。读取/枚举失败上抛由调用方转成 `Unknown`；进程正常退出的
+/// 竞态由 `other_mountinfo` 豁免。
 fn mountinfo_occupancy(
     rdev: u64,
     read_own: impl FnOnce() -> PlatformResult<Vec<MountEntry>>,
     read_other: impl FnOnce() -> PlatformResult<Vec<NamespaceMounts>>,
 ) -> PlatformResult<Option<Occupancy>> {
     let target = (u64::from(libc::major(rdev)), u64::from(libc::minor(rdev)));
-    for (device, mount_point) in read_own()? {
-        if device == target {
-            return Ok(Some(Occupancy::Mounted {
-                evidence: format!("mounted from {}", mount_point.display()),
-            }));
-        }
-    }
-    for (pid, entries) in read_other()? {
-        if let Some((_, mount_point)) = entries.into_iter().find(|(device, _)| *device == target) {
+    Ok(match mountinfo_hit(target, read_own, read_other)? {
+        Some(MountInfoHit::Here(mount_point)) => Some(Occupancy::Mounted {
+            evidence: format!("mounted from {}", mount_point.display()),
+        }),
+        Some(MountInfoHit::Elsewhere { mount_point, pid }) => {
             let pid = match pid {
                 Some(pid) => format!(" (pid {pid})"),
                 None => " (pid unavailable)".to_owned(),
             };
-            return Ok(Some(Occupancy::Mounted {
+            Some(Occupancy::Mounted {
                 evidence: format!(
                     "mounted at {} in another mount namespace{pid}",
                     mount_point.display()
                 ),
-            }));
+            })
         }
-    }
-    Ok(None)
+        None => None,
+    })
 }
 
-/// 从给定的挂载表、交换表与命名空间扫描判定块设备占用。
+/// 从交换表与命名空间 mountinfo 扫描判定块设备占用。
 ///
-/// 任一份 `/proc` 文本或命名空间事实读不出来都返回 [`Occupancy::Unknown`]，不能跳过
-/// 继续——跳过会把已挂载或已用作 swap 的设备判成空闲。生产路径固定读本宿主事实；
-/// 参数化只为让读失败路径可被测试直接覆盖。
+/// 块挂载事实只由 mountinfo 的 `major:minor` 与目标 `rdev` 比较（own 与 other 命名空间
+/// 都查），不读取 `/proc/self/mounts` 也不 `stat` 来源路径——无关来源节点被删除或路径
+/// 不同都不能干扰本设备判断。挂载扫描、交换表或命名空间事实读不出来都返回
+/// [`Occupancy::Unknown`]，不能跳过继续把已占用设备判成空闲。
 #[cfg(test)]
 fn block_occupancy_from(
     sysfs: &std::path::Path,
-    mounts_path: &std::path::Path,
     swaps_path: &std::path::Path,
     path: &std::path::Path,
     rdev: u64,
@@ -818,7 +795,6 @@ fn block_occupancy_from(
 ) -> PlatformResult<Occupancy> {
     block_occupancy_from_source(
         sysfs,
-        mounts_path,
         swaps_path,
         OccupancySource::Path(path),
         TargetObject::block(rdev),
@@ -829,7 +805,6 @@ fn block_occupancy_from(
 
 fn block_occupancy_from_source(
     sysfs: &std::path::Path,
-    mounts_path: &std::path::Path,
     swaps_path: &std::path::Path,
     source: OccupancySource<'_>,
     target: TargetObject,
@@ -837,39 +812,10 @@ fn block_occupancy_from_source(
     read_other_mountinfo: impl FnOnce() -> PlatformResult<Vec<NamespaceMounts>>,
 ) -> PlatformResult<Occupancy> {
     let path = source.label();
-    let mounts = match read_mounts(mounts_path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return Ok(Occupancy::Unknown {
-                why: format!(
-                    "cannot read the mount table {}: {error}",
-                    mounts_path.display()
-                ),
-            });
-        }
-    };
-    for (source, mount) in &mounts {
-        if !is_path_source(source) {
-            continue;
-        }
-        match target.matches_source(source) {
-            Ok(true) => {
-                return Ok(Occupancy::Mounted {
-                    evidence: format!("mounted from {}", mount.display()),
-                });
-            }
-            Ok(false) => {}
-            Err(error) => {
-                return Ok(Occupancy::Unknown {
-                    why: format!(
-                        "cannot compare the mount source {} with {}: {error}",
-                        unescape_mount(source),
-                        path.display()
-                    ),
-                });
-            }
-        }
-    }
+    let target_dev = (
+        u64::from(libc::major(target.rdev)),
+        u64::from(libc::minor(target.rdev)),
+    );
     match mountinfo_occupancy(target.rdev, read_own_mountinfo, read_other_mountinfo) {
         Ok(Some(occupancy)) => return Ok(occupancy),
         Ok(None) => {}
@@ -894,11 +840,19 @@ fn block_occupancy_from_source(
             });
         }
     };
-    for source in swaps {
-        if !is_path_source(&source) {
-            continue;
-        }
-        match target.matches_source(&source) {
+    for entry in &swaps {
+        let decoded = unescape_mount(&entry.source);
+        let source_path = Path::new(&decoded);
+        let stat = std::fs::metadata(source_path)
+            .map(|metadata| SwapSourceStat {
+                is_block: metadata.file_type().is_block_device(),
+                major: u64::from(libc::major(metadata.rdev())),
+                minor: u64::from(libc::minor(metadata.rdev())),
+            })
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("cannot stat {decoded}: {error}"))
+            });
+        match match_swap_entry(entry, stat, target_dev) {
             Ok(true) => {
                 return Ok(Occupancy::Used {
                     evidence: "active swap area".to_owned(),
@@ -908,8 +862,7 @@ fn block_occupancy_from_source(
             Err(error) => {
                 return Ok(Occupancy::Unknown {
                     why: format!(
-                        "cannot compare the swap source {} with {}: {error}",
-                        unescape_mount(&source),
+                        "cannot compare the swap source {decoded} with {}: {error}",
                         path.display()
                     ),
                 });
@@ -1042,6 +995,11 @@ fn read_btrfs_superblock(
                 .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
             read_btrfs_superblock_with(path, base, |offset, buffer| {
                 FileExt::read_at(&file, buffer, offset).map_err(|error| error.to_string())
+            })
+        }
+        OccupancySource::File { file, label } => {
+            read_btrfs_superblock_with(label, base, |offset, buffer| {
+                FileExt::read_at(file, buffer, offset).map_err(|error| error.to_string())
             })
         }
         OccupancySource::Handle(handle) => {
@@ -1526,8 +1484,6 @@ mod tests {
         std::fs::write(block_sysfs.join("class/block/sdz1/dev"), b"0:0\n").expect("rdev 属性可写");
         std::fs::write(block_sysfs.join("class/block/sdz1/holders"), b"x")
             .expect("写成普通文件使 read_dir 失败");
-        let no_matches = root.join("mounts-empty");
-        std::fs::write(&no_matches, b"").expect("空挂载表可写");
         let no_swaps = root.join("swaps-empty");
         std::fs::write(&no_swaps, b"Filename Type Size Used Priority\n").expect("空交换表可写");
         let target = root.join("target-device");
@@ -1536,7 +1492,6 @@ mod tests {
             matches!(
                 block_occupancy_from(
                     &block_sysfs,
-                    &no_matches,
                     &no_swaps,
                     &target,
                     0,
@@ -1755,13 +1710,10 @@ mod tests {
             .expect("class 符号链接可建立");
         let misleading = sysfs.join("class/block/sdz1");
         std::fs::create_dir_all(&misleading).expect("路径名节点可建立");
-        let mounts = root.join("mounts");
         let swaps = root.join("swaps");
-        std::fs::write(&mounts, b"").expect("空挂载表");
         std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空 swap 表");
         let occupancy = block_occupancy_from(
             &sysfs,
-            &mounts,
             &swaps,
             Path::new("/dev/sdz1"),
             8 << 8 | 17,
@@ -1785,14 +1737,11 @@ mod tests {
         std::fs::create_dir_all(sysfs.join("dev/block")).expect("dev/block 可建立");
         std::os::unix::fs::symlink("../../devices/sda1", sysfs.join("dev/block/8:17"))
             .expect("rdev 符号链接可建立");
-        let mounts = root.join("mounts");
         let swaps = root.join("swaps");
-        std::fs::write(&mounts, b"").expect("空挂载表");
         std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空 swap 表");
         let probe = || {
             block_occupancy_from(
                 &sysfs,
-                &mounts,
                 &swaps,
                 Path::new("/dev/sda1"),
                 8 << 8 | 17,
@@ -1816,7 +1765,7 @@ mod tests {
 
     #[test]
     fn whole_disk_mountinfo_matches_device_numbers_across_namespaces() {
-        let rdev = 8 << 8; // 8:0，libc major/minor 可直接还原。
+        let target = 8 << 8; // 8:0，libc major/minor 可直接还原。
         let own = || Ok(vec![((8, 1), PathBuf::from("/mnt/partition-only"))]);
         let other = || {
             Ok(vec![(
@@ -1825,7 +1774,7 @@ mod tests {
             )])
         };
         let Some(Occupancy::Mounted { evidence }) =
-            mountinfo_occupancy(rdev, own, other).expect("命名空间可读")
+            mountinfo_occupancy(target, own, other).expect("命名空间可读")
         else {
             panic!("other namespace 中同一整盘 dev 必须判为占用");
         };
@@ -1834,7 +1783,7 @@ mod tests {
         assert!(evidence.contains("another mount namespace"), "{evidence}");
 
         let Some(Occupancy::Mounted { evidence }) = mountinfo_occupancy(
-            rdev,
+            target,
             || Ok(vec![((8, 0), PathBuf::from("/mnt/here"))]),
             || Ok(Vec::new()),
         )
@@ -1845,7 +1794,7 @@ mod tests {
 
         assert!(
             mountinfo_occupancy(
-                rdev,
+                target,
                 || Ok(Vec::new()),
                 || Err(PlatformError::io(
                     Path::new("/proc/777/mountinfo"),
@@ -1855,7 +1804,7 @@ mod tests {
             .is_err(),
             "other namespace 枚举失败必须上抛，由整盘判定转 Unknown"
         );
-        let unrelated = mountinfo_occupancy(rdev, own, || {
+        let unrelated = mountinfo_occupancy(target, own, || {
             Ok(vec![(
                 Some(4242),
                 vec![((8, 17), PathBuf::from("/mnt/unrelated"))],
@@ -1875,8 +1824,6 @@ mod tests {
         std::fs::create_dir_all(sysfs.join("dev/block")).expect("dev/block 可建立");
         std::os::unix::fs::symlink("../../devices/sda", sysfs.join("dev/block/8:0"))
             .expect("rdev 链接可建立");
-        let mounts = root.join("mounts");
-        std::fs::write(&mounts, b"").expect("空 mounts 可写");
         let target = root.join("whole-disk");
         std::fs::write(&target, b"target").expect("目标文件可写");
         let swaps = root.join("swaps");
@@ -1893,7 +1840,6 @@ mod tests {
             matches!(
                 block_occupancy_from(
                     &sysfs,
-                    &mounts,
                     &swaps,
                     &target,
                     8 << 8,
@@ -1913,7 +1859,6 @@ mod tests {
             matches!(
                 block_occupancy_from(
                     &sysfs,
-                    &mounts,
                     &swaps,
                     &target,
                     8 << 8,
@@ -1985,33 +1930,31 @@ mod tests {
         let root = temporary_root("unreadable-procfs");
         let sysfs = root.join("sysfs");
         std::fs::create_dir_all(sysfs.join("block")).expect("空 sysfs 可建立");
-        let missing_mounts = root.join("no-mounts");
         let missing_swaps = root.join("no-swaps");
         assert!(
             matches!(
                 block_occupancy_from(
                     &sysfs,
-                    &missing_mounts,
                     &missing_swaps,
                     std::path::Path::new("/dev/sdz1"),
                     0,
-                    || Ok(Vec::new()),
+                    || Err(PlatformError::io(
+                        Path::new("/proc/self/mountinfo"),
+                        io::Error::from(io::ErrorKind::PermissionDenied),
+                    )),
                     || Ok(Vec::new()),
                 )
                 .expect("可判定"),
                 Occupancy::Unknown { .. }
             ),
-            "挂载表读不出时必须是未知，不能当成空闲"
+            "mountinfo 读不出时必须是未知，不能当成空闲"
         );
 
-        // 挂载表可读但没有命中，交换表读不出：同样是未知。
-        let mounts = root.join("mounts");
-        std::fs::write(&mounts, b"/dev/other / ext4 rw 0 0\n").expect("挂载表可写");
+        // mountinfo 可读但没有命中，交换表读不出：同样是未知。
         assert!(
             matches!(
                 block_occupancy_from(
                     &sysfs,
-                    &mounts,
                     &missing_swaps,
                     std::path::Path::new("/dev/sdz1"),
                     0,
@@ -2024,6 +1967,73 @@ mod tests {
             "交换表读不出时必须是未知，不能当成没有占用"
         );
 
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn block_occupancy_uses_mountinfo_rdev_and_partition_swap_type() {
+        let root = temporary_root("block-mountinfo-only");
+        let sysfs = root.join("sysfs");
+        std::fs::create_dir_all(sysfs.join("devices/sda/holders")).expect("holders 目录可建");
+        std::fs::create_dir_all(sysfs.join("dev/block")).expect("dev/block 可建");
+        std::os::unix::fs::symlink("../../devices/sda", sysfs.join("dev/block/8:0"))
+            .expect("8:0 rdev 链接可建");
+        let target = root.join("disk-node");
+        std::fs::write(&target, vec![0u8; 4096]).expect("目标内容文件可写");
+        let swaps = root.join("swaps");
+        std::fs::write(&swaps, b"Filename Type Size Used Priority\n").expect("空 swap 表可写");
+
+        // mountinfo 来源是容器内不存在的 /dev/vda（253:0）：不影响目标 8:0 的判定。
+        let own = || {
+            Ok(vec![
+                ((253, 0), PathBuf::from("/mnt/other-vda")),
+                ((8, 0), PathBuf::from("/mnt/target-mount")),
+            ])
+        };
+        let mounted = block_occupancy_from(&sysfs, &swaps, &target, 8 << 8, own, || Ok(Vec::new()))
+            .expect("可判定");
+        assert!(
+            matches!(mounted, Occupancy::Mounted { ref evidence } if evidence.contains("/mnt/target-mount")),
+            "mountinfo 中目标 8:0 命中必须判 Mounted：{mounted:?}"
+        );
+
+        // mountinfo 无目标设备号且 swap 为空：sysfs holders 为空，落到 Idle。
+        assert!(matches!(
+            block_occupancy_from(
+                &sysfs,
+                &swaps,
+                &target,
+                8 << 8,
+                || Ok(Vec::new()),
+                || Ok(Vec::new()),
+            )
+            .expect("可判定"),
+            Occupancy::Idle
+        ));
+
+        // Type=partition 的来源路径上是普通文件：内核类型与源形态矛盾，判 Unknown。
+        let fake_partition = root.join("regular-swap-source");
+        std::fs::write(&fake_partition, b"not a block device").expect("普通文件可写");
+        std::fs::write(
+            &swaps,
+            format!(
+                "Filename Type Size Used Priority\n{} partition 4096 0 -2\n",
+                fake_partition.display()
+            ),
+        )
+        .expect("swap 表可写");
+        assert!(matches!(
+            block_occupancy_from(
+                &sysfs,
+                &swaps,
+                &target,
+                8 << 8,
+                || Ok(Vec::new()),
+                || Ok(Vec::new()),
+            )
+            .expect("矛盾结论以 Unknown 表达"),
+            Occupancy::Unknown { .. }
+        ));
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
     fn sysfs_partition_fixture(
@@ -2065,44 +2075,99 @@ mod tests {
     fn partition_occupancy_reads_sysfs_holders_without_a_device_node() {
         let (root, proc, disk_dir, disk) =
             sysfs_partition_fixture("sysfs-part-dm", Some("dm-0"), false);
+        let disk_file = File::open(&disk).expect("整盘可打开");
         assert!(matches!(
-            partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("有 holder 应给结论"),
+            partition_occupancy_in(&proc, &disk, &disk_file, &disk_dir, 1)
+                .expect("有 holder 应给结论"),
             Occupancy::UsedByDeviceMapper { .. }
         ));
+        drop(disk_file);
         std::fs::remove_dir_all(&root).expect("清理临时根");
 
         let (root, proc, disk_dir, disk) =
             sysfs_partition_fixture("sysfs-part-md", Some("md0"), false);
+        let disk_file = File::open(&disk).expect("整盘可打开");
         let Occupancy::Used { evidence } =
-            partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("md holder 应拒绝")
+            partition_occupancy_in(&proc, &disk, &disk_file, &disk_dir, 1)
+                .expect("md holder 应拒绝")
         else {
             panic!("非 dm holder 必须报告 Used");
         };
         assert!(evidence.contains("md0"), "{evidence}");
+        drop(disk_file);
         std::fs::remove_dir_all(&root).expect("清理临时根");
 
         let (root, proc, disk_dir, disk) =
             sysfs_partition_fixture("sysfs-part-unreadable", None, true);
+        let disk_file = File::open(&disk).expect("整盘可打开");
         assert!(
             matches!(
-                partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("读不出应给 Unknown"),
+                partition_occupancy_in(&proc, &disk, &disk_file, &disk_dir, 1)
+                    .expect("读不出应给 Unknown"),
                 Occupancy::Unknown { .. }
             ),
             "holders 读不出不得折叠成空闲"
         );
+        drop(disk_file);
         std::fs::remove_dir_all(&root).expect("清理临时根");
 
         let (root, proc, disk_dir, disk) = sysfs_partition_fixture("sysfs-part-idle", None, false);
+        let disk_file = File::open(&disk).expect("整盘可打开");
         assert!(matches!(
-            partition_occupancy_in(&proc, &disk, &disk_dir, 1).expect("无 holder 且非 btrfs"),
+            partition_occupancy_in(&proc, &disk, &disk_file, &disk_dir, 1)
+                .expect("无 holder 且非 btrfs"),
             Occupancy::Idle
         ));
         assert!(
             matches!(
-                partition_occupancy_in(&proc, &disk, &disk_dir, 9).expect("无此分区应给 Unknown"),
+                partition_occupancy_in(&proc, &disk, &disk_file, &disk_dir, 9)
+                    .expect("无此分区应给 Unknown"),
                 Occupancy::Unknown { .. }
             ),
             "内核拓扑没有该分区时不得假装空闲"
+        );
+        drop(disk_file);
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn btrfs_probe_reads_the_opened_file_not_a_replaced_path() {
+        let root = temporary_root("btrfs-open-fd-identity");
+        let path = root.join("disk-node");
+        let mut bytes = vec![0u8; 0x1_0000 + 4096];
+        let mut superblock = vec![0u8; 4096];
+        superblock[BTRFS_MAGIC_AT].copy_from_slice(BTRFS_MAGIC);
+        superblock[BTRFS_FSID].copy_from_slice(&[0x77u8; BTRFS_UUID_SIZE]);
+        superblock[BTRFS_NUM_DEVICES].copy_from_slice(&2u64.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_DEVID].copy_from_slice(&7u64.to_le_bytes());
+        superblock[BTRFS_DEV_ITEM_UUID].copy_from_slice(&[0x88u8; BTRFS_UUID_SIZE]);
+        bytes[0x1_0000..0x1_0000 + 4096].copy_from_slice(&superblock);
+        std::fs::write(&path, &bytes).expect("写入含多设备 btrfs 超块的文件 A");
+
+        let opened_a = File::open(&path).expect("文件 A 可打开");
+        let moved = root.join("moved-a.img");
+        std::fs::rename(&path, &moved).expect("移走文件 A");
+        std::fs::write(&path, vec![0u8; 0x1_0000 + 4096]).expect("原路径写入全零文件 B");
+
+        let from_fd = btrfs_occupancy_from_source(
+            OccupancySource::File {
+                file: &opened_a,
+                label: &path,
+            },
+            0,
+            "fd probe",
+        )
+        .expect("fd 探测可判定");
+        assert!(
+            matches!(from_fd, Occupancy::MultiDeviceBtrfsMember { ref evidence } if evidence.contains("(device 7)")),
+            "已打开 fd 必须读到原对象 A 的多设备超块：{from_fd:?}"
+        );
+        assert!(
+            matches!(
+                btrfs_occupancy(&path, 0, "path probe").expect("路径探测可判定"),
+                Occupancy::Idle
+            ),
+            "原路径重开读到的是新文件 B（全零非 btrfs），证明路径与 fd 确实分离"
         );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }

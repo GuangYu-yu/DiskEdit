@@ -30,6 +30,8 @@ pub type ToolHook = Arc<dyn Fn(Program, &[String]) -> Option<ToolRun> + Send + S
 
 type CarrierReplies =
     Arc<Mutex<VecDeque<Launched<crate::platform::PlatformResult<crate::platform::OnlineReport>>>>>;
+type OccupancyHook =
+    Arc<dyn Fn(&Path, crate::platform::OccupancyRequest) -> Option<Occupancy> + Send + Sync>;
 
 /// 六角色宿主替身。
 pub(crate) struct FakePlatform {
@@ -118,8 +120,26 @@ pub(crate) struct FakePlatform {
     pub mount_facts_reply: Option<crate::platform::MountFacts>,
     /// 内核分区几何；`None` 时 `kernel_partition` 显式报不支持。
     pub kernel_geometry: Option<(u64, u64)>,
+    /// 内核子分区号枚举结果；`None` 保持未配置时的显式 `not_supported` 错误。
+    pub kernel_partitions_reply: Option<Vec<u32>>,
+    /// 分区挂载状态回答；`None` 保持显式 `not_supported` 错误。
+    pub partition_mount_reply: Option<crate::platform::PartitionMount>,
+    /// 分区活动 swap 回答；`None` 保持显式 `not_supported` 错误。
+    pub swap_active_reply: Option<bool>,
+    /// 分区设备节点定位结果；`None` 保持显式 `not_supported` 错误。
+    pub partition_device_reply: Option<PathBuf>,
     /// 载体回答队列；`Some` 表示配置载体，`None` 表示无载体。
     pub carrier_replies: Option<CarrierReplies>,
+    /// 读写打开时替换句柄的字节缓冲与身份；只影响 `open_target`，不影响只读探针句柄。
+    pub rw_open_override: Option<(Arc<Mutex<Vec<u8>>>, Fingerprint)>,
+    /// 记录写入成功后的测试回调；测试借此在意图落盘后注入占用或 loop 变化。
+    pub after_write_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 绑定句柄占用探测的覆盖回调；返回 `Some` 时直接作为本次探测结论。
+    pub attached_occupancy_hook: Option<OccupancyHook>,
+    /// `filesystem_ready` 的显式回答；`None` 保持默认 `false`。
+    pub filesystem_ready_reply: Option<bool>,
+    /// loop 绑定复核是否放行；`Some` 回调优先于 `loop_verify_ok`。
+    pub loop_verify_hook: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Default for FakePlatform {
@@ -170,7 +190,16 @@ impl Default for FakePlatform {
             device_mount_point: None,
             mount_facts_reply: None,
             kernel_geometry: None,
+            kernel_partitions_reply: None,
+            partition_mount_reply: None,
+            swap_active_reply: None,
+            partition_device_reply: None,
             carrier_replies: None,
+            rw_open_override: None,
+            after_write_record: Mutex::new(None),
+            attached_occupancy_hook: None,
+            filesystem_ready_reply: None,
+            loop_verify_hook: None,
         }
     }
 }
@@ -208,6 +237,12 @@ impl FakePlatform {
             temp: Some(temp),
             ..Self::with_replies(replies)
         }
+    }
+
+    /// 显式配置内核子分区号枚举结果。
+    pub(crate) fn with_kernel_partitions(mut self, numbers: Vec<u32>) -> Self {
+        self.kernel_partitions_reply = Some(numbers);
+        self
     }
 
     /// 显式配置目标占用结论；未配置时占用端口返回 `NotSupported`，不默认空闲。
@@ -305,6 +340,10 @@ impl crate::platform::RecordStore for FakePlatform {
                 path,
                 "injected record directory sync failure",
             ));
+        }
+        let hook = self.after_write_record.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
         }
         Ok(())
     }
@@ -412,13 +451,14 @@ impl crate::platform::ToolRunner for FakePlatform {
 }
 
 impl FakePlatform {
-    fn open_handle(&self) -> PlatformResult<Box<dyn TargetHandle>> {
-        let Some(bytes) = &self.target else {
-            return Err(PlatformError::not_supported("no target in this test"));
-        };
-        Ok(Box::new(FakeTarget {
-            bytes: Arc::clone(bytes),
-            identity: self.handle_identity,
+    fn make_handle(
+        &self,
+        bytes: Arc<Mutex<Vec<u8>>>,
+        identity: Option<Fingerprint>,
+    ) -> Box<dyn TargetHandle> {
+        Box::new(FakeTarget {
+            bytes,
+            identity,
             fail_write_at: Arc::clone(&self.fail_write_at),
             fail_read_at: Arc::clone(&self.fail_read_at),
             fail_barrier_at: Arc::clone(&self.fail_barrier_at),
@@ -427,7 +467,14 @@ impl FakePlatform {
             writes: Arc::new(AtomicUsize::new(0)),
             reads: Arc::new(AtomicUsize::new(0)),
             block_rdev: self.block_rdev,
-        }))
+        })
+    }
+
+    fn open_handle(&self) -> PlatformResult<Box<dyn TargetHandle>> {
+        let Some(bytes) = &self.target else {
+            return Err(PlatformError::not_supported("no target in this test"));
+        };
+        Ok(self.make_handle(Arc::clone(bytes), self.handle_identity))
     }
 }
 
@@ -435,6 +482,9 @@ impl TargetIo for FakePlatform {
     fn open_target(&self, _path: &Path) -> PlatformResult<Box<dyn TargetHandle>> {
         if self.fail_next_open_target.swap(false, Ordering::SeqCst) {
             return Err(PlatformError::parse("injected target open failure"));
+        }
+        if let Some((bytes, identity)) = &self.rw_open_override {
+            return Ok(self.make_handle(Arc::clone(bytes), Some(*identity)));
         }
         self.open_handle()
     }
@@ -498,6 +548,11 @@ impl crate::platform::OccupancyProbe for FakePlatform {
         _handle: &dyn TargetHandle,
         request: crate::platform::OccupancyRequest,
     ) -> PlatformResult<Occupancy> {
+        if let Some(hook) = &self.attached_occupancy_hook
+            && let Some(occupancy) = hook(path, request)
+        {
+            return Ok(occupancy);
+        }
         if let Some(occupancy) = self.attached_occupancy.lock().unwrap().clone() {
             return Ok(occupancy);
         }
@@ -541,7 +596,7 @@ impl crate::platform::OccupancyProbe for FakePlatform {
 
 impl crate::platform::MountControl for FakePlatform {
     fn filesystem_ready(&self, _path: &Path) -> bool {
-        false
+        self.filesystem_ready_reply.unwrap_or(false)
     }
 
     fn mount_facts(&self, _path: &Path) -> PlatformResult<crate::platform::MountFacts> {
@@ -572,15 +627,21 @@ impl crate::platform::MountControl for FakePlatform {
         _disk: &Path,
         _partition: u32,
     ) -> PlatformResult<crate::platform::PartitionMount> {
-        Err(PlatformError::not_supported(
-            "this host does not resolve partition mounts",
-        ))
+        match self.partition_mount_reply.clone() {
+            Some(mount) => Ok(mount),
+            None => Err(PlatformError::not_supported(
+                "this host does not resolve partition mounts",
+            )),
+        }
     }
 
     fn swap_active(&self, _disk: &Path, _partition: u32) -> PlatformResult<bool> {
-        Err(PlatformError::not_supported(
-            "this host does not report active swap",
-        ))
+        match self.swap_active_reply {
+            Some(active) => Ok(active),
+            None => Err(PlatformError::not_supported(
+                "this host does not report active swap",
+            )),
+        }
     }
 
     fn resize_partition_live(
@@ -610,9 +671,12 @@ impl crate::platform::MountControl for FakePlatform {
     }
 
     fn kernel_partitions(&self, _disk: &Path) -> PlatformResult<Vec<u32>> {
-        Err(PlatformError::not_supported(
-            "the shared fake cannot enumerate kernel partitions",
-        ))
+        match self.kernel_partitions_reply.clone() {
+            Some(numbers) => Ok(numbers),
+            None => Err(PlatformError::not_supported(
+                "the shared fake cannot enumerate kernel partitions",
+            )),
+        }
     }
 
     fn bind_loop(&self, _path: &Path, _offset: u64, _len: u64) -> Launched<LoopBindOutcome> {
@@ -630,7 +694,11 @@ impl crate::platform::MountControl for FakePlatform {
         _offset: u64,
         _len: u64,
     ) -> PlatformResult<()> {
-        if self.loop_verify_ok {
+        let ok = match &self.loop_verify_hook {
+            Some(hook) => hook(),
+            None => self.loop_verify_ok,
+        };
+        if ok {
             Ok(())
         } else {
             Err(PlatformError::not_supported(
@@ -667,7 +735,10 @@ impl crate::platform::MountControl for FakePlatform {
     }
 
     fn partition_device(&self, _disk: &Path, _number: u32) -> PlatformResult<PathBuf> {
-        Err(PlatformError::not_supported("no partitions"))
+        match &self.partition_device_reply {
+            Some(path) => Ok(path.clone()),
+            None => Err(PlatformError::not_supported("no partitions")),
+        }
     }
 }
 

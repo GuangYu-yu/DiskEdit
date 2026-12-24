@@ -36,7 +36,8 @@ pub(crate) fn prior_admission(prior: &PriorState, path: impl Fn() -> String) -> 
                 PriorAdmission::Refused(Refusal::RecordForeign {
                     why: "format: the record magic is not the current record format, so the \
                           record is foreign and was not decoded — keep it for manual inspection; \
-                          no write may adopt or overwrite it"
+                          no write may adopt or overwrite it; `diskedit release` archives it as \
+                          `record.<N>.abandoned` without `--discard-replay` to clear the active slot"
                         .to_owned(),
                 })
             } else {
@@ -143,6 +144,84 @@ pub fn admit_prior_plan_with_stage(
         }
         PriorAdmission::Refused(refusal) => Err(refusal),
     }
+}
+
+/// 把写命令自身的拒绝与盘上已有恢复记录的准入事实合并成一条不遮蔽记录的结论。
+///
+/// `prior` 由调用方对同一份已采集快照调用 [`prior_admission`] 求得，本函数只做纯组合，
+/// 不再读盘或重采快照。记录本身不可读、外来或冲突时优先报告记录拒绝；盘上存在
+/// 未收尾记录且命令自身拒绝不是记录类拒绝时，保留原拒绝成因与退出码并附上记录恢复指引。
+pub(crate) fn with_prior_record_context(
+    prior: PriorAdmission,
+    record_bytes: Option<&[u8]>,
+    target_bytes: u64,
+    path: &str,
+    decision: Decision,
+) -> Decision {
+    match prior {
+        PriorAdmission::Fresh => decision,
+        PriorAdmission::Refused(refusal) => match decision {
+            Decision::Refuse(inner) if is_record_refusal(&inner) => Decision::Refuse(inner),
+            Decision::Refuse(_)
+            | Decision::Report { .. }
+            | Decision::Execute { .. }
+            | Decision::Unchanged { .. } => Decision::Refuse(refusal),
+        },
+        PriorAdmission::Resume(record) => match decision {
+            Decision::Refuse(refusal) if !is_record_refusal(&refusal) => {
+                let hint = cursor_resume_hint(&record, record_bytes, target_bytes);
+                Decision::Refuse(Refusal::WithRecordContext {
+                    primary: Box::new(refusal),
+                    path: path.to_owned(),
+                    resume_hint: hint.to_owned(),
+                })
+            }
+            Decision::Refuse(_)
+            | Decision::Report { .. }
+            | Decision::Execute { .. }
+            | Decision::Unchanged { .. } => decision,
+        },
+    }
+}
+
+fn is_record_refusal(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::RecordNotFound { .. }
+            | Refusal::RecordStoreMissing { .. }
+            | Refusal::RecordDirectoryUnresolved { .. }
+            | Refusal::RecordUnreadable { .. }
+            | Refusal::RecordUnavailable { .. }
+            | Refusal::RecordDamaged { .. }
+            | Refusal::RecordForeign { .. }
+            | Refusal::RecordConflict { .. }
+            | Refusal::RecoveryRefused { .. }
+            | Refusal::WithRecordContext { .. }
+    )
+}
+
+/// 游标可续搬移记录沿用统一的恢复分类与重跑指引；其他未收尾记录指引先看 `records show`。
+fn cursor_resume_hint(
+    record: &PriorRecord,
+    record_bytes: Option<&[u8]>,
+    target_bytes: u64,
+) -> &'static str {
+    if !record.table_preimage
+        && record.target.try_strong().is_some()
+        && let Some(bytes) = record_bytes
+    {
+        let disposition = diskedit_core::record::recover(
+            bytes,
+            diskedit_core::record::RecoveryExpectation::new(record.target, target_bytes),
+        );
+        if matches!(
+            diskedit_core::record::recovery_class(&disposition),
+            diskedit_core::record::RecoveryClass::RelocationResume { has_cursor: true }
+        ) {
+            return admission::undo::RELOCATION_CURSOR_RESUME_GUIDANCE;
+        }
+    }
+    "run `diskedit records show` first and follow the recovery guidance for the record before retrying"
 }
 
 pub(crate) use plan::ExecutionShape;

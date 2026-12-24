@@ -6,13 +6,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::platform::unix::occupancy::{
+    SwapEntry, invalid_record, parse_mountinfo, parse_swap_sources, significant_lines,
+};
 use crate::platform::{PlatformError, PlatformResult};
 
-/// 一条挂载记录：设备号与挂载点。
-pub(super) type MountEntry = ((u64, u64), PathBuf);
-
-/// 一个挂载命名空间的记录集。
-pub(super) type NamespaceMounts = (Option<u32>, Vec<MountEntry>);
+pub(super) use crate::platform::unix::occupancy::{MountEntry, NamespaceMounts, unescape_mount};
 
 /// `/proc` 来源与调用方实际路径是否指向同一对象。
 ///
@@ -57,52 +56,8 @@ pub(super) fn is_path_source(text: &str) -> bool {
     Path::new(&unescape_mount(text)).is_absolute()
 }
 
-/// `/proc/self/mounts` 把空格、制表、换行与反斜杠写成八进制转义。
-pub(super) fn unescape_mount(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'\\'
-            && index + 3 < bytes.len()
-            && bytes[index + 1..index + 4]
-                .iter()
-                .all(|byte| (b'0'..=b'7').contains(byte))
-        {
-            let value = (bytes[index + 1] - b'0') * 64
-                + (bytes[index + 2] - b'0') * 8
-                + (bytes[index + 3] - b'0');
-            out.push(value);
-            index += 4;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// `/proc/mounts` 的一条记录：未反转义的来源与已还原的挂载点。
 pub(super) type MountSource = (String, PathBuf);
-
-fn invalid_record(path: &Path, line: usize, why: impl AsRef<str>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "{} contains an invalid record at line {}: {}",
-            path.display(),
-            line,
-            why.as_ref()
-        ),
-    )
-}
-
-fn significant_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.lines().enumerate().filter_map(|(index, line)| {
-        let trimmed = line.trim();
-        (!trimmed.is_empty() && !trimmed.starts_with('#')).then_some((index + 1, line))
-    })
-}
 
 /// `/proc/partitions` 中一条仍注册的块设备记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,36 +119,7 @@ pub(super) fn read_partitions(path: &Path) -> io::Result<Vec<ProcPartition>> {
 /// 不能跳过之后把可能存在的挂载当成不存在。
 pub(super) fn read_mountinfo(path: &Path) -> io::Result<Vec<MountEntry>> {
     let text = std::fs::read_to_string(path)?;
-    let mut entries = Vec::new();
-    for (line_number, line) in significant_lines(&text) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 6 {
-            return Err(invalid_record(
-                path,
-                line_number,
-                "fewer than the six required mountinfo fields",
-            ));
-        }
-        if fields[0].parse::<u64>().is_err() || fields[1].parse::<u64>().is_err() {
-            return Err(invalid_record(
-                path,
-                line_number,
-                "invalid mount or parent ID",
-            ));
-        }
-        let Some((major, minor)) = fields[2].split_once(':') else {
-            return Err(invalid_record(path, line_number, "device number lacks ':'"));
-        };
-        let (Ok(major), Ok(minor)) = (major.parse::<u64>(), minor.parse::<u64>()) else {
-            return Err(invalid_record(
-                path,
-                line_number,
-                "invalid major/minor number",
-            ));
-        };
-        entries.push(((major, minor), PathBuf::from(unescape_mount(fields[4]))));
-    }
-    Ok(entries)
+    parse_mountinfo(&text, path)
 }
 
 /// 读取 `/proc/mounts` 的来源与挂载点；关键字段损坏时按读取失败处理。
@@ -220,39 +146,11 @@ pub(super) fn read_mounts(path: &Path) -> io::Result<Vec<MountSource>> {
     Ok(entries)
 }
 
-/// 读取 `/proc/swaps` 的来源字段，保留 procfs 转义，文件系统访问前用
-/// [`unescape_mount`] 还原。表头之外的每条记录必须有完整五列和合法计数。
-pub(super) fn read_swap_sources(path: &Path) -> io::Result<Vec<String>> {
+/// 读取 `/proc/swaps` 的来源与 Type 字段，来源保留 procfs 转义，文件系统访问前用
+/// [`unescape_mount`] 还原。每条记录必须有完整五列、合法计数与 `partition`/`file` 类型。
+pub(super) fn read_swap_sources(path: &Path) -> io::Result<Vec<SwapEntry>> {
     let text = std::fs::read_to_string(path)?;
-    let mut lines = significant_lines(&text);
-    let Some((header_line, header)) = lines.next() else {
-        return Err(invalid_record(path, 1, "missing the swaps header"));
-    };
-    if header.split_whitespace().next() != Some("Filename") {
-        return Err(invalid_record(
-            path,
-            header_line,
-            "missing the Filename header",
-        ));
-    }
-    let mut sources = Vec::new();
-    for (line_number, line) in lines {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() != 5
-            || !Path::new(&unescape_mount(fields[0])).is_absolute()
-            || fields[2].parse::<u64>().is_err()
-            || fields[3].parse::<u64>().is_err()
-            || fields[4].parse::<i64>().is_err()
-        {
-            return Err(invalid_record(
-                path,
-                line_number,
-                "expected an absolute filename, type, size, used and priority",
-            ));
-        }
-        sources.push(fields[0].to_owned());
-    }
-    Ok(sources)
+    parse_swap_sources(&text, path)
 }
 
 /// `/proc/<pid>/status` 的 `NSpid:` 条目数：初始 PID namespace 恰为 1，每深一层多一项。
@@ -1276,13 +1174,24 @@ mod tests {
             "Filename Type Size Used Priority\n/dev/sda1 partition 1024 0 -2\n",
         )
         .expect("交换表可写");
-        assert_eq!(read_swap_sources(&path).expect("合法记录")[0], "/dev/sda1");
+        let entries = read_swap_sources(&path).expect("合法记录");
+        assert_eq!(entries[0].source, "/dev/sda1");
+        assert_eq!(
+            entries[0].kind,
+            crate::platform::unix::occupancy::SwapKind::Partition
+        );
         std::fs::write(
             &path,
             "Filename Type Size Used Priority\n/dev/sda1 partition nope 0 -2\n",
         )
         .expect("坏记录可写");
         assert!(read_swap_sources(&path).is_err());
+        std::fs::write(
+            &path,
+            "Filename Type Size Used Priority\n/dev/sda1 unknown-type 1024 0 -2\n",
+        )
+        .expect("未知类型记录可写");
+        assert!(read_swap_sources(&path).is_err(), "未知 Type 必须解析失败");
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 

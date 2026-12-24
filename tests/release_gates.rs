@@ -522,4 +522,151 @@ mod cli {
             "释放应把记录移入隔离区"
         );
     }
+
+    #[test]
+    fn four_and_fifteen_byte_foreign_magic_release_archives_on_cli_without_waiver() {
+        for (tag, len) in [("four", 4usize), ("fifteen", 15)] {
+            let root = workspace(&format!("short-foreign-{tag}"));
+            let image = image(&root);
+            let state = root.join("state");
+            let directory = record_dir(&state, &image);
+            std::fs::create_dir_all(&directory).expect("记录目录可建");
+            let record = directory.join("record");
+            let bytes = vec![b'Z'; len];
+            std::fs::write(&record, &bytes).expect("外来记录可写");
+            let target = image.to_str().expect("路径可转字符串");
+
+            let (code, _stdout, stderr) = run(&state, &["undo", target, "--yes"]);
+            assert_eq!(code, 3, "{len}-byte foreign undo 应退 3: {stderr}");
+            assert!(
+                stderr.contains("was not written by this implementation"),
+                "{stderr}"
+            );
+            assert_eq!(std::fs::read(&record).expect("记录仍在"), bytes);
+
+            let (code, _stdout, stderr) = run(&state, &["release", target, "--yes"]);
+            assert_eq!(
+                code, 0,
+                "{len}-byte non-DREC record must release without waiver: {stderr}"
+            );
+            assert!(!record.exists(), "释放后活动记录应消失");
+            assert_eq!(
+                abandoned(&directory),
+                vec!["record.1.abandoned".to_owned()],
+                "外来记录应归档为 record.1.abandoned"
+            );
+            assert_eq!(
+                std::fs::read(directory.join("record.1.abandoned")).expect("归档可读"),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_relocation_release_needs_waiver_on_cli() {
+        use diskedit_core::record::{RelocationSpec, length_generation};
+
+        let root = workspace("cursor-release-waiver");
+        let image = image(&root);
+        let state = root.join("state");
+        let directory = record_dir(&state, &image);
+        std::fs::create_dir_all(&directory).expect("记录目录可建");
+        let record = directory.join("record");
+        let spec = RelocationSpec {
+            resumable: true,
+            source_lba: 64,
+            sectors: 32,
+            dest_lba: 256,
+            chunk: 512,
+            sector_size: 512,
+            disk_len: 4 * 1024 * 1024,
+        };
+        let intent = Frame {
+            seq: 0,
+            kind: FrameKind::Intent,
+            completed: false,
+            irreversible: false,
+            intent: spec.encode(),
+            regions: Vec::new(),
+        };
+        let mut progress = Frame {
+            seq: 1,
+            kind: FrameKind::Progress,
+            completed: true,
+            irreversible: true,
+            intent: 2u64.to_le_bytes().to_vec(),
+            regions: Vec::new(),
+        };
+        progress.intent.extend_from_slice(&[0x5A; 16]);
+        let body = RecordBody {
+            length_generation: length_generation(4 * 1024 * 1024),
+            ..body(fingerprint(&image))
+        };
+        let bytes = encode(&body, &[intent, progress]).expect("记录可编码");
+        std::fs::write(&record, &bytes).expect("记录可写");
+        let target = image.to_str().expect("路径可转字符串");
+
+        let (code, _stdout, stderr) = run(&state, &["release", target, "--yes"]);
+        assert_eq!(code, 3, "游标记录无 waiver release 必须退 3: {stderr}");
+        assert!(stderr.contains("cursor"), "{stderr}");
+        assert!(stderr.contains("discard-replay"), "{stderr}");
+        assert_eq!(std::fs::read(&record).expect("记录仍在"), bytes);
+
+        let (code, _stdout, stderr) =
+            run(&state, &["release", target, "--yes", "--discard-replay"]);
+        assert_eq!(code, 0, "带 waiver release 应退 0: {stderr}");
+        assert_eq!(abandoned(&directory), vec!["record.1.abandoned".to_owned()]);
+    }
+}
+
+#[test]
+fn short_non_drec_magic_is_foreign_for_recover_release_undo_and_replay() {
+    use diskedit::app::decide::admission::replay;
+    use diskedit_core::record::{Disposition, ManualReason, RecoveryExpectation, recover};
+
+    for bytes in [b"ZZZZ".to_vec(), b"ZZZZZZZZZZZZZZZ".to_vec()] {
+        assert_eq!(
+            recover(&bytes, RecoveryExpectation::new(TARGET, 4 * MIB)),
+            Disposition::Foreign { magic: *b"ZZZZ" },
+            "{}-byte non-DREC record must be Foreign",
+            bytes.len()
+        );
+        let released = release_decision(&snapshot(Some(bytes.clone()), None), false);
+        assert!(
+            matches!(released, Decision::Execute { .. }),
+            "foreign record must release without waiver, got {released:?}"
+        );
+        let undo = undo_decision(&snapshot(Some(bytes.clone()), None));
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = undo else {
+            panic!("foreign record undo must give RecoveryRefused, got {undo:?}");
+        };
+        assert!(
+            why.contains("was not written by this implementation"),
+            "{why}"
+        );
+        assert!(!why.contains("shorter than its header"), "{why}");
+        assert!(!why.contains("remove that record file by hand"), "{why}");
+
+        let replayed = replay::decide(&snapshot(Some(bytes), None), &request(Command::Replay));
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = replayed else {
+            panic!("foreign record replay must give RecoveryRefused, got {replayed:?}");
+        };
+        assert!(
+            why.contains("was not written by this implementation"),
+            "{why}"
+        );
+    }
+
+    for too_short in [b"ZZ".to_vec(), b"DREC0000".to_vec()] {
+        assert!(matches!(
+            recover(&too_short, RecoveryExpectation::new(TARGET, 4 * MIB)),
+            Disposition::Manual {
+                why: ManualReason::ShortHeader { .. }
+            }
+        ));
+        assert!(matches!(
+            release_decision(&snapshot(Some(too_short), None), false),
+            Decision::Refuse(Refusal::RecordDamaged { .. })
+        ));
+    }
 }

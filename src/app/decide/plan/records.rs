@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::app::observe::records::has_foreign_magic;
+use diskedit_core::record::has_foreign_magic;
+
 use crate::app::observe::snapshot::{RecordSiteSnapshot, RecordSnapshot};
 
 use super::super::report_value::{
@@ -250,9 +251,28 @@ pub fn show(snapshot: &RecordSiteSnapshot) -> Decision {
             if let Err(refusal) = require_owned(&decoded.body, snapshot.target.identity) {
                 return Decision::Refuse(refusal);
             }
+            let cursor_resumable = match snapshot.target.identity.filter(|identity| {
+                identity.strength() == diskedit_core::fingerprint::Strength::Strong
+            }) {
+                Some(identity) => {
+                    let disposition = diskedit_core::record::recover(
+                        bytes,
+                        diskedit_core::record::RecoveryExpectation::new(
+                            identity,
+                            snapshot.target.bytes,
+                        ),
+                    );
+                    diskedit_core::record::recovery_class(&disposition)
+                        == diskedit_core::record::RecoveryClass::RelocationResume {
+                            has_cursor: true,
+                        }
+                }
+                None => false,
+            };
             RecordVerdict::Present {
                 bytes: bytes.len() as u64,
                 decoded: decode_summary(&decoded.body),
+                cursor_resumable,
             }
         }
         (None, Some(why)) => {
@@ -312,8 +332,8 @@ fn decode_summary(body: &diskedit_core::record::RecordBody) -> String {
     format!("request digest {}", hex(&body.plan_digest))
 }
 
-/// `verify`/`show` 与列表使用同一分类：完整非当前 magic 是外来格式，只有
-/// 当前格式标识记录的结构损坏才是 `RecordDamaged`。
+/// `verify`/`show` 与列表使用同一分类：非当前 magic 是外来格式（含 4 字节以上的短前缀），
+/// 只有当前格式标识记录的结构损坏才是 `RecordDamaged`。
 fn decode_refusal(bytes: &[u8], error: &diskedit_core::record::RecordError) -> Refusal {
     let why = damage(error);
     if has_foreign_magic(bytes) {
@@ -481,12 +501,11 @@ mod tests {
     use diskedit_core::fingerprint::Fingerprint;
     use diskedit_core::record::{
         Disposition, Frame, FrameKind, RecordBody, RecoveryExpectation, RelocationSpec, encode,
-        encode_frame, length_generation, recover,
+        encode_frame, has_foreign_magic, length_generation, recover,
     };
 
     use super::{RecordEntryState, ScannedRecord, record_id, scan_with};
     use crate::app::decide::{Decision, Report};
-    use crate::app::observe::records::has_foreign_magic;
     use crate::app::report::{json, text};
 
     /// 目标总字节数：记录里的长度代次与恢复期期望用同一个值。

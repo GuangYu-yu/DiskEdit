@@ -16,7 +16,7 @@ use crate::platform::{
     MountControl, Occupancy, OccupancyProbe, RecordStore, TargetHandle, TargetIo, ToolRunner,
 };
 
-use super::records::{RecordState, has_foreign_magic};
+use super::records::RecordState;
 use super::snapshot::{
     CaptureError, PartitionUsageFacts, Probe, TargetFacts, open_target, opened_partition_node,
     partition_facts_for_view, record_state,
@@ -52,7 +52,7 @@ pub struct PriorRecord {
     pub relocation_chunk: Option<u64>,
 }
 
-/// 记录无法采用的原因；`foreign` 只由完整非当前格式 magic 判定。
+/// 记录无法采用的原因；`foreign` 由 core 的 `record::has_foreign_magic` 判定：前缀不少于 4 字节且非 `DREC`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriorReadError {
     pub message: String,
@@ -151,7 +151,7 @@ pub fn capture_new<
         Some(Ok(decoded)) => prior_from_decoded(decoded),
         Some(Err(error)) => unreadable(
             error.to_string(),
-            has_foreign_magic(record.bytes.as_deref().unwrap_or_default()),
+            record::has_foreign_magic(record.bytes.as_deref().unwrap_or_default()),
         ),
     };
     let resume_segments = match (&prior, decoded) {
@@ -501,7 +501,7 @@ pub(super) fn prior_state(record: &RecordState) -> PriorState {
     };
     match record::decode(bytes) {
         Ok(decoded) => prior_from_decoded(&decoded),
-        Err(error) => unreadable(error.to_string(), has_foreign_magic(bytes)),
+        Err(error) => unreadable(error.to_string(), record::has_foreign_magic(bytes)),
     }
 }
 

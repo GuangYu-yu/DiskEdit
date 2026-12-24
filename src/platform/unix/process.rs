@@ -4,6 +4,8 @@
 //! 清理的纯判据留在 `platform::execution`。
 
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -18,19 +20,41 @@ pub const TRUSTED_TOOL_DIRS: &[&str] = &[
     "/usr/local/sbin",
 ];
 
-/// 目录是否落在受信前缀内；非绝对路径一律不算受信。
-///
-/// 按 Unix 路径形态做字符串前缀匹配：必须以 `/` 开头，且与受信前缀相等或落在
-/// 其下一级目录内，避免 `/usr/bin.evil` 这类前缀串扰。
-pub fn is_trusted_tool_dir(directory: &Path) -> bool {
-    let text = directory.to_string_lossy();
-    let text = text.as_ref();
-    if !text.starts_with('/') {
-        return false;
+/// 路径必须是绝对路径且不含 `.`/`..` 分量；规范化前先把可穿越形态挡掉。
+fn has_plain_absolute_form(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+        && !path
+            .as_os_str()
+            .as_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|segment| segment == b"." || segment == b"..")
+}
+
+/// 解析受信工具目录：绝对无 `.`/`..` 分量，规范化后落在受信根（同样规范化后）
+/// 的目录边界内，返回不含链接与遍历分量的规范目录路径；不满足时返回 `None`。
+pub fn canonical_trusted_dir(directory: &Path) -> Option<PathBuf> {
+    if !has_plain_absolute_form(directory) {
+        return None;
     }
-    TRUSTED_TOOL_DIRS
-        .iter()
-        .any(|prefix| text == *prefix || text.starts_with(&format!("{prefix}/")))
+    let canonical = std::fs::canonicalize(directory).ok()?;
+    let inside_trusted = TRUSTED_TOOL_DIRS.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|root_canonical| canonical.starts_with(root_canonical))
+    });
+    if !inside_trusted {
+        return None;
+    }
+    let metadata = std::fs::metadata(&canonical).ok()?;
+    metadata.is_dir().then_some(canonical)
+}
+
+/// 目录是否为受信工具目录；以 `canonical_trusted_dir` 为唯一判据。
+pub fn is_trusted_tool_dir(directory: &Path) -> bool {
+    canonical_trusted_dir(directory).is_some()
 }
 
 /// 子进程环境白名单：(变量名, 用途)。其余父进程环境一律不透传给工具。
@@ -50,32 +74,17 @@ pub const ENVIRONMENT_WHITELIST: &[(&str, &str)] = &[
     ("TMPDIR", "工具临时文件落点"),
 ];
 
-/// 过滤父进程 PATH：仅保留规范化后落在受信目录前缀内的条目。
+/// 过滤父进程 PATH：仅保留经 `canonical_trusted_dir` 判定的受信规范目录。
 ///
-/// 每个条目先要求是绝对路径且不含 `.`/`..` 组件（字符串前缀判断会被
-/// `/usr/bin/../tmp` 这类路径绕过），再取 `canonicalize`；规范化失败或规范
-/// 路径不在受信目录内的条目丢弃，结果只放规范化路径并去重。没有受信条目或
-/// 无法拼成路径串时返回 `None`，调用方不向子进程设置 PATH。
+/// 非绝对路径、含 `.`/`..` 分量或规范化后不在受信根边界内的条目一律丢弃；
+/// 结果只放规范化路径并去重。没有受信条目或无法拼成路径串时返回 `None`，
+/// 调用方不向子进程设置 PATH。
 pub fn filtered_path(value: &OsStr) -> Option<OsString> {
     let mut trusted: Vec<PathBuf> = Vec::new();
     for directory in std::env::split_paths(value) {
-        if !directory.is_absolute() {
-            continue;
-        }
-        let relative_component = directory
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
-            || directory
-                .to_string_lossy()
-                .split('/')
-                .any(|segment| segment == "." || segment == "..");
-        if relative_component {
-            continue;
-        }
-        let Ok(canonical) = std::fs::canonicalize(&directory) else {
-            continue;
-        };
-        if is_trusted_tool_dir(&canonical) && !trusted.contains(&canonical) {
+        if let Some(canonical) = canonical_trusted_dir(&directory)
+            && !trusted.contains(&canonical)
+        {
             trusted.push(canonical);
         }
     }
@@ -83,6 +92,42 @@ pub fn filtered_path(value: &OsStr) -> Option<OsString> {
         return None;
     }
     std::env::join_paths(trusted).ok()
+}
+
+/// 校验候选工具路径并返回规范化父目录加原文件名的可执行路径。
+///
+/// 父目录必须经 [`canonical_trusted_dir`] 落在受信目录内；候选文件本身经符号链接
+/// 解析后落点也必须在受信目录内，且是普通文件并带执行位。返回值保留原候选文件名
+/// （如 `pvs` 多调用链接名），而父目录已规范化、不含 `..` 与符号链接。
+pub fn trusted_executable(candidate: &Path) -> Option<PathBuf> {
+    let file_name = candidate.file_name()?;
+    let canonical_parent = canonical_trusted_dir(candidate.parent()?)?;
+    let result = canonical_parent.join(file_name);
+    let resolved = std::fs::canonicalize(&result).ok()?;
+    let resolved_parent = resolved.parent()?;
+    if !is_trusted_tool_dir(resolved_parent) {
+        return None;
+    }
+    let metadata = std::fs::metadata(&resolved).ok()?;
+    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(result)
+}
+
+/// 在给定 PATH 中按受信目录判据查找工具 `name`；返回规范化父目录下的候选路径。
+pub fn locate_in_paths(paths: &OsStr, name: &str) -> Option<PathBuf> {
+    let name_path = Path::new(name);
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name_path.file_name() != Some(OsStr::new(name))
+    {
+        return None;
+    }
+    for directory in std::env::split_paths(paths) {
+        if let Some(executable) = trusted_executable(&directory.join(name)) {
+            return Some(executable);
+        }
+    }
+    None
 }
 
 /// 清空子进程环境，只透传白名单中父进程实际设置的变量。
@@ -126,10 +171,11 @@ pub fn locate_failure_message(name: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static PATH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct PathGuard(Option<OsString>);
 
@@ -148,7 +194,9 @@ mod tests {
 
     #[test]
     fn lock_environment_filters_path_to_trusted_directories() {
-        let _serial = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _serial = PATH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _guard = PathGuard(std::env::var_os("PATH"));
         const INPUT: &str = "/tmp:/usr/bin:relative/bin:/usr/bin.evil:/bin";
         unsafe {
@@ -264,7 +312,9 @@ mod tests {
 
     #[test]
     fn lock_environment_omits_path_when_no_parent_entry_is_trusted() {
-        let _serial = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _serial = PATH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _guard = PathGuard(std::env::var_os("PATH"));
         unsafe {
             std::env::set_var("PATH", "/tmp:/opt/bin:relative/bin");
@@ -283,11 +333,115 @@ mod tests {
     fn only_absolute_trusted_prefix_dirs_are_accepted() {
         assert!(is_trusted_tool_dir(Path::new("/usr/bin")));
         assert!(is_trusted_tool_dir(Path::new("/bin")));
-        assert!(is_trusted_tool_dir(Path::new("/usr/local/sbin")));
+        let local_sbin = Path::new("/usr/local/sbin");
+        assert_eq!(is_trusted_tool_dir(local_sbin), local_sbin.is_dir());
         assert!(!is_trusted_tool_dir(Path::new("./bin")));
         assert!(!is_trusted_tool_dir(Path::new("/opt/bin")));
         assert!(!is_trusted_tool_dir(Path::new("/tmp")));
         assert!(!is_trusted_tool_dir(Path::new("bin")));
+        assert!(!is_trusted_tool_dir(Path::new("/usr")));
+    }
+
+    #[test]
+    fn trusted_tool_dir_rejects_parent_and_current_components() {
+        for path in [
+            "/usr/bin/../../tmp/escape",
+            "/usr/local/bin/../../tmp/escape",
+            "/usr/bin/./../sbin",
+            "/bin/../lib",
+        ] {
+            assert!(
+                !is_trusted_tool_dir(Path::new(path)),
+                "含 .. 或 . 分量的目录不得判为受信工具目录：{path}"
+            );
+        }
+        assert_eq!(
+            filtered_path(OsStr::new("/usr/bin/../../tmp/escape")),
+            None,
+            "只含 .. 穿越条目的 PATH 不得产出受信 PATH"
+        );
+    }
+
+    #[test]
+    fn canonical_trusted_dir_canonicalizes_root_aliases_and_rejects_non_dirs() {
+        assert_eq!(
+            canonical_trusted_dir(Path::new("/bin")),
+            Some(std::fs::canonicalize("/bin").expect("/bin 可规范化"))
+        );
+        assert_eq!(canonical_trusted_dir(Path::new("/usr")), None);
+        assert_eq!(canonical_trusted_dir(Path::new("/usr/bin/true")), None);
+        assert_eq!(canonical_trusted_dir(Path::new("/usr/bin/.")), None);
+        assert_eq!(canonical_trusted_dir(Path::new("/usr/bin//../tmp")), None);
+    }
+
+    #[test]
+    fn trusted_executable_keeps_name_and_canonicalizes_parent() {
+        let expected_echo = canonical_trusted_dir(Path::new("/bin"))
+            .expect("/bin 受信")
+            .join("echo");
+        let got = trusted_executable(Path::new("/bin/echo")).expect("/bin/echo 可用");
+        assert_eq!(got, expected_echo);
+        assert_eq!(got.file_name(), Some(OsStr::new("echo")));
+        assert!(!got.components().any(|c| c == Component::ParentDir));
+
+        // 符号链接别名目录作父目录时返回规范化后的真实受信目录，而非链接别名。
+        let root =
+            std::env::temp_dir().join(format!("diskedit-tool-parent-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).expect("临时目录可建");
+        let alias = root.join("trusted-link");
+        std::os::unix::fs::symlink("/bin", &alias).expect("建立指向 /bin 的链接");
+        let via_alias = alias.join("echo");
+        let found = trusted_executable(&via_alias).expect("指向受信目录的别名父目录解析后可用");
+        assert_eq!(
+            found.parent(),
+            canonical_trusted_dir(Path::new("/bin")).as_deref()
+        );
+        assert_eq!(found.file_name(), Some(OsStr::new("echo")));
+
+        for bad in [
+            "/usr/bin/../../tmp/escape",
+            "/usr/bin/no-such-tool",
+            "bin/echo",
+            "/usr/bin",
+        ] {
+            assert!(
+                trusted_executable(Path::new(bad)).is_none(),
+                "{bad} 必须被拒"
+            );
+        }
+
+        // 不受信目录里的链接即便指向 /bin/echo 也拒绝（父目录不受信）。
+        let outside = root.join("escape-tool");
+        std::os::unix::fs::symlink("/bin/echo", &outside).expect("建外指链接");
+        assert!(trusted_executable(&outside).is_none());
+        std::fs::remove_dir_all(&root).expect("清理临时目录");
+    }
+
+    #[test]
+    fn locate_in_paths_skips_traversal_and_preserves_multicall_name() {
+        let paths = OsStr::new("/bin/../../tmp/escape:/tmp:relative:/bin");
+        let found = locate_in_paths(paths, "echo").expect("受信 /bin 中应找到 echo");
+        assert_eq!(
+            found,
+            canonical_trusted_dir(Path::new("/bin"))
+                .expect("/bin 受信")
+                .join("echo")
+        );
+        assert_eq!(found.file_name(), Some(OsStr::new("echo")));
+        assert_eq!(
+            locate_in_paths(OsStr::new("/bin/../../tmp/escape:/tmp"), "echo"),
+            None
+        );
+        assert_eq!(locate_in_paths(OsStr::new("/bin"), "../bin/echo"), None);
+        assert_eq!(locate_in_paths(OsStr::new("/bin"), "subdir/echo"), None);
+
+        let multi =
+            locate_in_paths(OsStr::new("/bin:/usr/bin"), "sh").expect("sh 必在 /bin 或 /usr/bin");
+        assert_eq!(multi.file_name(), Some(OsStr::new("sh")));
+        let parent = multi.parent().expect("有父目录");
+        assert_eq!(Some(parent.to_path_buf()), canonical_trusted_dir(parent));
+        assert!(is_trusted_tool_dir(parent));
     }
 
     #[test]

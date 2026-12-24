@@ -156,7 +156,7 @@ pub fn finish(
     Decision::Execute { plan, note }
 }
 
-fn record_path(snapshot: &FilesystemSnapshot) -> String {
+pub(super) fn record_path(snapshot: &FilesystemSnapshot) -> String {
     snapshot
         .record
         .file

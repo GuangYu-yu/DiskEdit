@@ -29,10 +29,13 @@ pub struct WindowsPlatform;
 
 impl crate::platform::RecordStore for WindowsPlatform {
     fn state_root(&self) -> Option<PathBuf> {
-        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
-            return Some(PathBuf::from(root).join("diskedit"));
-        }
-        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("diskedit"))
+        let xdg = std::env::var_os("XDG_STATE_HOME");
+        let local = std::env::var_os("LOCALAPPDATA");
+        crate::platform::state_root::resolve_state_root(
+            xdg.as_deref(),
+            local.as_deref(),
+            Path::new("diskedit"),
+        )
     }
 
     fn is_directory(&self, path: &Path) -> bool {

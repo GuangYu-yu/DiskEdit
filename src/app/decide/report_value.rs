@@ -132,6 +132,8 @@ pub enum RecordVerdict {
     Present {
         bytes: u64,
         decoded: String,
+        /// 是否为带已记录游标、尚无表原像的可续跑搬移记录（`release` 无 waiver 不放行）。
+        cursor_resumable: bool,
     },
 }
 

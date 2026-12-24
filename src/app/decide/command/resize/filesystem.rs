@@ -1028,4 +1028,172 @@ mod tests {
             panic!("非 dry-run 的 fs-only 计划应保持原有执行行为");
         };
     }
+
+    fn prior_cursor_record(target: Fingerprint, disk_bytes: u64) -> (PriorState, Vec<u8>) {
+        let spec = diskedit_core::record::RelocationSpec {
+            resumable: true,
+            source_lba: 2048,
+            sectors: 1024,
+            dest_lba: 8192,
+            chunk: 64 * 512,
+            sector_size: 512,
+            disk_len: disk_bytes,
+        };
+        let frames = vec![
+            diskedit_core::record::Frame {
+                seq: 0,
+                kind: diskedit_core::record::FrameKind::Intent,
+                completed: false,
+                irreversible: false,
+                intent: spec.encode(),
+                regions: Vec::new(),
+            },
+            diskedit_core::record::Frame {
+                seq: 1,
+                kind: diskedit_core::record::FrameKind::Progress,
+                completed: true,
+                irreversible: true,
+                intent: diskedit_core::record::encode_relocation_cursor(16, [0xAB; 16]),
+                regions: Vec::new(),
+            },
+        ];
+        let bytes = diskedit_core::record::encode(
+            &diskedit_core::record::RecordBody {
+                target,
+                length_generation: diskedit_core::record::length_generation(disk_bytes),
+                plan_digest: [0x77; 32],
+            },
+            &frames,
+        )
+        .expect("cursor relocation record encodes");
+        (
+            PriorState::Present(crate::app::observe::PriorRecord {
+                target,
+                plan_digest: [0x77; 32],
+                pending: true,
+                intent: Some(spec.encode()),
+                table_preimage: false,
+                create_intent: false,
+                relocation_chunk: Some(64 * 512),
+            }),
+            bytes,
+        )
+    }
+
+    #[test]
+    fn fs_only_unknown_content_keeps_cursor_relocation_record_resume_guidance() {
+        let mut state = snapshot(ContentKind::Unknown, Vec::new());
+        let (prior, bytes) = prior_cursor_record(
+            state.target.identity.expect("target identity"),
+            state.target.bytes,
+        );
+        state.prior = prior;
+        state.record.bytes = Some(bytes);
+        state.record.file = Some(std::path::PathBuf::from("/state/test-prior/record"));
+
+        let decision = super::super::decide_filesystem(
+            &state,
+            &request(Some(PartitionSelector::Number(1)), false),
+        );
+        let Decision::Refuse(refusal) = decision else {
+            panic!("unknown content must still refuse: {decision:?}");
+        };
+        let text = refusal.describe();
+        let next = refusal.next_step();
+        assert!(text.contains("not identified"), "{text}");
+        assert!(
+            text.contains("unfinished recovery record")
+                && text.contains("/state/test-prior/record"),
+            "early refusal must not hide the pending cursor record on disk: {text}"
+        );
+        assert!(
+            next.contains("rerun the same command") || text.contains("rerun the same command"),
+            "cursor-resumable record must guide rerunning the original command: {text} | {next}"
+        );
+        assert_eq!(
+            crate::app::report::exit::exit_of_refusal(&refusal),
+            crate::app::report::exit::REFUSED
+        );
+    }
+
+    #[test]
+    fn fs_only_unknown_content_keeps_non_cursor_pending_record_context() {
+        let mut state = snapshot(ContentKind::Unknown, Vec::new());
+        let identity = state.target.identity.expect("target identity");
+        state.prior = PriorState::Present(crate::app::observe::PriorRecord {
+            target: identity,
+            plan_digest: [0x66; 32],
+            pending: true,
+            intent: Some(b"other-unfinished-work".to_vec()),
+            table_preimage: false,
+            create_intent: false,
+            relocation_chunk: None,
+        });
+        state.record.bytes = None;
+        state.record.file = Some(std::path::PathBuf::from("/state/other-prior/record"));
+
+        let decision = super::super::decide_filesystem(
+            &state,
+            &request(Some(PartitionSelector::Number(1)), false),
+        );
+        let Decision::Refuse(refusal) = decision else {
+            panic!("unknown content must still refuse: {decision:?}");
+        };
+        let text = refusal.describe();
+        let next = refusal.next_step();
+        assert!(text.contains("not identified"), "{text}");
+        assert!(
+            text.contains("unfinished recovery record")
+                && text.contains("/state/other-prior/record"),
+            "non-cursor pending record must not be hidden either: {text}"
+        );
+        assert!(
+            next.contains("diskedit records show") || text.contains("diskedit records show"),
+            "non-cursor record must point at records show: {text} | {next}"
+        );
+        assert_eq!(
+            crate::app::report::exit::exit_of_refusal(&refusal),
+            crate::app::report::exit::REFUSED
+        );
+    }
+
+    #[test]
+    fn mkfs_missing_tool_keeps_cursor_record_context_and_primary_exit_code() {
+        let mut state = snapshot(ContentKind::Filesystem(FsKind::Ext), Vec::new());
+        let (prior, bytes) = prior_cursor_record(
+            state.target.identity.expect("target identity"),
+            state.target.bytes,
+        );
+        state.prior = prior;
+        state.record.bytes = Some(bytes);
+        state.record.file = Some(std::path::PathBuf::from("/state/test-prior/record"));
+        let mkfs_request = Request::new(
+            TargetSpec::new("disk.img", Some(PartitionSelector::Number(1))),
+            Command::Mkfs {
+                partition: Some(PartitionSelector::Number(1)),
+                filesystem: diskedit_core::fs::MkfsKind::Ext4,
+                label: None,
+            },
+        );
+
+        let decision = crate::app::decide::command::mkfs::decide(&state, &mkfs_request);
+        let Decision::Refuse(refusal) = decision else {
+            panic!("missing tool must still refuse: {decision:?}");
+        };
+        let text = refusal.describe();
+        assert!(text.contains("not available"), "{text}");
+        assert!(
+            text.contains("unfinished recovery record")
+                && text.contains("/state/test-prior/record"),
+            "mkfs early refusal must also surface the pending record: {text}"
+        );
+        let primary_exit = crate::app::report::exit::exit_of_refusal(&Refusal::ToolMissing {
+            program: Program::from_kind(ProgramKind::Mke2fs),
+        });
+        assert_eq!(
+            crate::app::report::exit::exit_of_refusal(&refusal),
+            primary_exit,
+            "wrapper refusal must preserve the primary refusal exit code"
+        );
+    }
 }

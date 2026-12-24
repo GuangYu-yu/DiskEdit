@@ -25,9 +25,11 @@ pub enum Access {
 /// LVM 命令在 `--` 之后的位置参数类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LvmPositional {
-    /// 绝对路径或以 `dev/` 开头的设备路径。
+    /// 只读 `pvs` 参数或报表设备字段使用的路径：绝对路径或以 `dev/` 开头的设备路径。
     Device,
-    /// 不含选项前缀与控制字符的 VG/LV 名称或路径。
+    /// 写类工具（`pvresize`/`lvextend`）位置参数或报表 `lv_path` 使用的绝对设备路径。
+    AbsoluteDevice,
+    /// 不含选项前缀、控制字符与路径分隔符的 VG/LV 名称。
     Volume,
 }
 
@@ -60,7 +62,7 @@ impl std::fmt::Display for LvmArgumentError {
             ),
             Self::InvalidDevice(value) => write!(
                 f,
-                "LVM report field device argument is not an absolute or dev/-prefixed device path: {value:?} — refusing to pass it to the tool"
+                "LVM device argument is not a valid device path for its role (expected an absolute device path under the device directory or a dev/-prefixed report device per role): {value:?} — refusing to pass it to the tool"
             ),
         }
     }
@@ -175,6 +177,7 @@ impl LvmPositional {
     pub fn value_is_valid(self, value: &str) -> bool {
         match self {
             Self::Device => valid_device(value),
+            Self::AbsoluteDevice => valid_absolute_device(value),
             Self::Volume => valid_identifier(value),
         }
     }
@@ -206,12 +209,11 @@ impl Program {
         self.0.determinism()
     }
 
-    /// LVM 程序在 `--` 之后接收设备路径还是卷名；其他程序返回 `None`。
+    /// LVM 程序在 `--` 之后接收绝对设备路径、只读设备参数还是卷名；其他程序返回 `None`。
     pub const fn lvm_positional(self) -> Option<LvmPositional> {
         match self.0 {
-            ProgramKind::Pvs | ProgramKind::Pvresize | ProgramKind::Lvextend => {
-                Some(LvmPositional::Device)
-            }
+            ProgramKind::Pvs => Some(LvmPositional::Device),
+            ProgramKind::Pvresize | ProgramKind::Lvextend => Some(LvmPositional::AbsoluteDevice),
             ProgramKind::Lvs | ProgramKind::Vgs => Some(LvmPositional::Volume),
             ProgramKind::E2fsck
             | ProgramKind::Resize2fs
@@ -266,11 +268,14 @@ impl Program {
         for value in positional {
             let valid = match kind {
                 LvmPositional::Device => valid_device(value),
+                LvmPositional::AbsoluteDevice => valid_absolute_device(value),
                 LvmPositional::Volume => valid_identifier(value),
             };
             if !valid {
                 return Err(match kind {
-                    LvmPositional::Device => LvmArgumentError::InvalidDevice(value.clone()),
+                    LvmPositional::Device | LvmPositional::AbsoluteDevice => {
+                        LvmArgumentError::InvalidDevice(value.clone())
+                    }
                     LvmPositional::Volume => LvmArgumentError::UnsafeVolume(value.clone()),
                 });
             }
@@ -304,6 +309,26 @@ fn valid_device(value: &str) -> bool {
         && !trimmed.is_empty()
         && trimmed
             .split(['/', '\\'])
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// 写工具与 `lv_path` 只接受设备目录下的绝对路径，不接受报表省略前导 `/` 的 `dev/` 形态。
+fn valid_absolute_device(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('/') else {
+        return false;
+    };
+    if !rest.starts_with("dev/")
+        || value.chars().any(|character| {
+            character.is_control() || character.is_whitespace() || character == '\\'
+        })
+    {
+        return false;
+    }
+    let path = std::path::Path::new(value);
+    path.is_absolute()
+        && path.file_name().is_some()
+        && rest
+            .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
@@ -454,8 +479,12 @@ mod tests {
 
     #[test]
     fn lvm_positional_kind_and_argument_validation_follow_program_identity() {
-        for program in [Program::Pvs, Program::Pvresize, Program::Lvextend] {
-            assert_eq!(program.lvm_positional(), Some(LvmPositional::Device));
+        assert_eq!(Program::Pvs.lvm_positional(), Some(LvmPositional::Device));
+        for program in [Program::Pvresize, Program::Lvextend] {
+            assert_eq!(
+                program.lvm_positional(),
+                Some(LvmPositional::AbsoluteDevice)
+            );
         }
         for program in [Program::Lvs, Program::Vgs] {
             assert_eq!(program.lvm_positional(), Some(LvmPositional::Volume));
@@ -496,6 +525,11 @@ mod tests {
         }
         assert!(
             Program::Pvresize
+                .validate_lvm_arguments(&["--".to_owned(), "dev/vg0/root".to_owned()])
+                .is_err()
+        );
+        assert!(
+            Program::Pvs
                 .validate_lvm_arguments(&["--".to_owned(), "dev/vg0/root".to_owned()])
                 .is_ok()
         );
@@ -549,5 +583,40 @@ mod tests {
                 "{program:?} has invocations that generate a random identity"
             );
         }
+    }
+
+    #[test]
+    fn lvm_write_tools_refuse_dev_prefixed_positional_targets() {
+        for program in [Program::Pvresize, Program::Lvextend] {
+            for value in ["dev/vg0/root", "dev/sda3", "vg0/root", "data"] {
+                let args = vec!["--".to_owned(), value.to_owned()];
+                assert!(
+                    program.validate_lvm_arguments(&args).is_err(),
+                    "{program:?} must refuse non-absolute positional target {value:?}"
+                );
+            }
+            for value in [
+                "/dev/vg0/root",
+                "/dev/sda3",
+                "/dev//vg0/root",
+                "/dev/",
+                "/dev/../etc/passwd",
+                "/dev/vg0/./root",
+            ] {
+                let args = vec!["--".to_owned(), value.to_owned()];
+                let expected_ok = matches!(value, "/dev/vg0/root" | "/dev/sda3");
+                assert_eq!(
+                    program.validate_lvm_arguments(&args).is_ok(),
+                    expected_ok,
+                    "{program:?} positional {value:?} admission mismatch"
+                );
+            }
+        }
+        assert!(
+            Program::Pvs
+                .validate_lvm_arguments(&["--".to_owned(), "dev/sda3".to_owned()])
+                .is_ok(),
+            "read-only pvs keeps dev/-prefixed report device form"
+        );
     }
 }

@@ -396,18 +396,11 @@ fn emulator(arch: &str) -> Option<(&'static str, &'static str, &'static str, &'s
     }
 }
 
-/// 在受信目录中查找 QEMU：目录受信、落点是真实可执行文件（符号链接解析后核对）。
+/// 在受信目录中查找 QEMU：目录规范化后受信、落点是真实可执行文件，返回规范化父目录路径。
 fn locate(name: &str) -> PlatformResult<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    for directory in std::env::split_paths(&path) {
-        if !unix::process::is_trusted_tool_dir(&directory) {
-            continue;
-        }
-        if let Some(executable) =
-            crate::platform::linux::tools::trusted_executable(&directory.join(name))
-        {
-            return Ok(executable);
-        }
+    if let Some(executable) = unix::process::locate_in_paths(&path, name) {
+        return Ok(executable);
     }
     Err(PlatformError::not_supported(format!(
         "cannot find {name} in PATH; install QEMU or point DISKEDIT_VM_BUNDLE at a usable carrier"

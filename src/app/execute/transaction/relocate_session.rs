@@ -193,8 +193,7 @@ mod tests {
     }
 
     fn progress_frame(seq: u32, cursor: u64) -> Frame {
-        let mut intent = cursor.to_le_bytes().to_vec();
-        intent.extend([0xAB; 16]);
+        let intent = diskedit_core::record::encode_relocation_cursor(cursor, [0xAB; 16]);
         Frame {
             seq,
             kind: FrameKind::Progress,
@@ -609,8 +608,7 @@ mod tests {
             let mut progress = frame(0, FrameKind::Progress);
             progress.completed = true;
             progress.irreversible = true;
-            progress.intent = cursor.to_le_bytes().to_vec();
-            progress.intent.extend([0x5a; 16]);
+            progress.intent = diskedit_core::record::encode_relocation_cursor(cursor, [0x5a; 16]);
             push_next(&mut frames, progress).expect("连续进度帧可接入");
         }
         assert!(frames.len() > MAX_CHECKPOINT_FRAMES);
@@ -618,8 +616,7 @@ mod tests {
         let mut next = frame(0, FrameKind::Progress);
         next.completed = true;
         next.irreversible = true;
-        next.intent = 40u64.to_le_bytes().to_vec();
-        next.intent.extend([0x5b; 16]);
+        next.intent = diskedit_core::record::encode_relocation_cursor(40, [0x5b; 16]);
         let mut compacted = frames_for_encoding(&frames, next).expect("接入新进度并压实");
         assert!(compacted.len() <= 3, "意图、可选原像与最新进度至多三帧");
         for (index, frame) in compacted.iter().enumerate() {
@@ -630,7 +627,12 @@ mod tests {
             .rev()
             .find(|frame| frame.kind == FrameKind::Progress)
             .expect("最新进度必须保留");
-        assert_eq!(super::super::session::progress_of(&progress.intent).0, 40);
+        assert_eq!(
+            diskedit_core::record::decode_relocation_cursor(&progress.intent)
+                .expect("游标进度可解码")
+                .0,
+            40
+        );
 
         push_next(&mut compacted, frame(0, FrameKind::Committed)).expect("提交帧可接入末尾");
         let encoded = record::encode(&body, &compacted).expect("压实后的记录可编码");
@@ -650,6 +652,11 @@ mod tests {
             .rev()
             .find(|frame| frame.kind == FrameKind::Progress)
             .expect("解码后仍保留最新进度");
-        assert_eq!(super::super::session::progress_of(&progress.intent).0, 40);
+        assert_eq!(
+            diskedit_core::record::decode_relocation_cursor(&progress.intent)
+                .expect("游标进度可解码")
+                .0,
+            40
+        );
     }
 }

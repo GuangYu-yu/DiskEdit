@@ -69,7 +69,7 @@ fn execute(
     )
 }
 
-/// 锁内放弃记录：记录先过四道准入，再归档；目标字节不变。
+/// 锁内放弃记录：记录先重跑 `admit_release` 准入，再归档；目标字节不变。
 fn release(
     platform: &dyn Platform,
     directory: &Path,
@@ -79,7 +79,7 @@ fn release(
     discard_replay: bool,
     attempt: &mut ExecutionAttempt,
 ) -> Result<RecoveryCompletion, ExecError> {
-    // 锁内重读的记录可能已不是判定时看到的那一份：四道准入在这里重跑一遍。
+    // 锁内重读的记录可能已不是判定时看到的那一份：释放准入在这里重跑一遍。
     let plan = diskedit_core::record::recover(&bytes, expectation);
     if let Err(block) = crate::app::recovery::admit_release(plan, discard_replay) {
         return Err(ExecError::Record(

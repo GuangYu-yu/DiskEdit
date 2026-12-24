@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::MAGIC;
 
 use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore};
 
@@ -16,11 +15,6 @@ pub enum ScanError {
     NotDirectory,
     Enumerate,
     ReadEntry,
-}
-
-/// 完整 magic 可读且不等于当前格式标识时，记录属于其他格式；不足 4 字节仍按损坏处理。
-pub fn has_foreign_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] != MAGIC
 }
 
 /// 记录文件的文件名。
@@ -153,14 +147,5 @@ mod tests {
             Path::new("/state/images/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a")
         );
         assert_eq!(record_file(&directory), directory.join("record"));
-    }
-
-    #[test]
-    fn foreign_magic_is_measured_against_the_current_magic_constant() {
-        use diskedit_core::record::MAGIC;
-        assert!(!has_foreign_magic(&MAGIC));
-        assert!(has_foreign_magic(b"XREC payload"));
-        assert!(has_foreign_magic(b"ZZZZ"));
-        assert!(!has_foreign_magic(b"DR"));
     }
 }

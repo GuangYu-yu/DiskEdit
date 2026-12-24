@@ -10,13 +10,18 @@
 use std::path::{Path, PathBuf};
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{CleanupPermit, Disposition, Frame, RecoveryExpectation, recover};
+use diskedit_core::record::{
+    CleanupPermit, Disposition, Frame, RecoveryClass, RecoveryExpectation, recover, recovery_class,
+};
 use diskedit_core::region::Region;
 
 use super::attempt::{ExecutionAttempt, RecoveryCompletion};
 use super::transaction::LOCK_FILE;
 use super::{ExecError, Outcome, SettledRecovery};
 use crate::app::decide::ConfirmedPlan;
+use crate::app::decide::admission::undo::{
+    RELOCATION_CURSOR_RESUME_GUIDANCE, TABLE_PREIMAGE_WITHOUT_POSTIMAGE,
+};
 use crate::app::observe::RecoverMode;
 use crate::app::observe::records::{RECORD_FILE, hex16};
 use crate::platform::{Platform, TargetHandle, TargetIo};
@@ -178,7 +183,9 @@ fn rollback(
         identity,
         total_bytes,
     } = recorded;
-    match recover(&bytes, RecoveryExpectation::new(identity, total_bytes)) {
+    let disposition = recover(&bytes, RecoveryExpectation::new(identity, total_bytes));
+    let class = recovery_class(&disposition);
+    match disposition {
         // 文件存在而字节为空：不是"没有记录"，其布局与目标身份都读不出来。
         Disposition::Absent => Err(ExecError::Record(format!(
             "the record at {} is empty — its layout and target cannot be read",
@@ -202,10 +209,21 @@ fn rollback(
             // 走到这里的记录是本计划确认并接手的目标待处理记录：目标可能已被上次
             // 运行改动，后续任何失败都继承这份风险，不能报"未写"。
             attempt.note_record_persisted();
+            if class == (RecoveryClass::RelocationResume { has_cursor: true }) {
+                return Err(ExecError::Record(
+                    RELOCATION_CURSOR_RESUME_GUIDANCE.to_owned(),
+                ));
+            }
             // 已执行过不可逆步骤（外部建卷/改数据区）的记录没有完整原像，`undo`
             // 不能把它当成可回滚：那会把"外部动作已发生"悄悄清掉。彻底放弃走
             // `release`。
-            if mode == RecoverMode::Undo && frames.iter().any(|frame| frame.irreversible) {
+            if mode == RecoverMode::Undo
+                && matches!(
+                    class,
+                    RecoveryClass::TablePreimages { irreversible: true }
+                        | RecoveryClass::NoPreimages { irreversible: true }
+                )
+            {
                 return Err(ExecError::Record(
                     "the record contains an irreversible step; build/format or data writes \
                      cannot be rolled back — use `release` to abandon it explicitly"
@@ -218,7 +236,7 @@ fn rollback(
             // 显式放弃。
             if mode == RecoverMode::ReplayTableOnly
                 && items.is_empty()
-                && frames.iter().any(|frame| frame.irreversible)
+                && matches!(class, RecoveryClass::NoPreimages { irreversible: true })
             {
                 return Err(ExecError::Record(
                     "the move copied data but the record holds no table write to \
@@ -241,9 +259,7 @@ fn rollback(
                 RecoverMode::ReplayTableOnly => {
                     if items.iter().any(|item| item.after.is_empty()) {
                         return Err(ExecError::Record(
-                            "the record holds a table preimage without the bytes this tool \
-                             wrote there; the table write cannot be completed"
-                                .to_owned(),
+                            TABLE_PREIMAGE_WITHOUT_POSTIMAGE.to_owned(),
                         ));
                     }
                     Payload::After

@@ -374,3 +374,34 @@ fn magic_decides_foreign_and_layout_validation_decides_damage_for_list_verify_an
         ));
     }
 }
+
+#[test]
+fn four_and_fifteen_byte_foreign_magic_agree_between_list_verify_show_and_recover() {
+    use diskedit::app::decide::report_value::RecordEntryState;
+    use diskedit_core::record::{Disposition, RecoveryExpectation, recover};
+
+    for len in [4usize, 15] {
+        let bytes = vec![b'Z'; len];
+        assert_eq!(
+            recover(&bytes, RecoveryExpectation::new(TARGET, 4 * 1024 * 1024)),
+            Disposition::Foreign { magic: *b"ZZZZ" },
+            "recover must agree with list/show for {len}-byte non-DREC magic"
+        );
+        let snap = snapshot(Some(bytes.clone()), None);
+        let report = listed(records::list(&snap, Some("state".into())));
+        let Report::Records(report) = report else {
+            panic!("list must report foreign entry");
+        };
+        assert_eq!(report.records[0].state, RecordEntryState::Foreign);
+
+        let id = records::record_id(&bytes);
+        assert!(matches!(
+            records::verify(&snap, &id),
+            Decision::Refuse(Refusal::RecordForeign { .. })
+        ));
+        assert!(matches!(
+            records::show(&site_snapshot(snap.record)),
+            Decision::Refuse(Refusal::RecordForeign { .. })
+        ));
+    }
+}

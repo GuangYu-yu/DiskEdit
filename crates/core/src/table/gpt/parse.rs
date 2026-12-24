@@ -3,13 +3,15 @@
 //! 解析只回答"这一份副本能不能用"；主备回退与分叉判定由 [`classify`] 给出，
 //! 全部是纯函数：输入为已读出的扇区字节与容器几何，不读盘、不看时钟。
 
-use super::super::{ENTRY_MIN_BYTES, PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA, TableError};
-use super::entries::{PartitionEntry, parse_entries, validate_entries, validate_write_shape};
+use super::super::{
+    ENTRY_MIN_BYTES, GPT_MIN_HEADER_SIZE, PRIMARY_ARRAY_LBA, PRIMARY_HEADER_LBA, TableError,
+};
+use super::entries::{
+    PartitionEntry, entry_array_logical_bytes, parse_entries, validate_entries,
+    validate_write_shape,
+};
 use super::header::GptHeader;
 use super::write::array_crc;
-
-/// 条目数组字节总量的下限（规范实现要求至少 16 KiB）。
-const MIN_ARRAY_BYTES: usize = 16_384;
 
 /// 主副本与备份副本。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +31,8 @@ pub enum HeaderIssue {
     BackupUnreadable,
     /// 两份副本各自自洽但陈述不同表。
     CopiesDiverge,
+    /// 声明头长内 `92..header_size` 的未建模扩展字节含非零值；序列化会把该区清零，写盘拒绝。
+    HeaderExtensionNonZero,
     /// 条目步长不是 128 字节的倍数；只读可按原步长报告，写盘拒绝。
     EntrySizeNotMultiple { size: u32 },
 }
@@ -184,21 +188,18 @@ fn parse_copy(
         Err(TableError::MissingSignature) => return ParsedCopy::Absent,
         Err(error) => return ParsedCopy::Damaged(error),
     };
-    let logical = match (header.number_of_partition_entries as usize)
-        .checked_mul(header.size_of_partition_entry as usize)
-    {
-        Some(logical) => logical,
-        None => {
-            return ParsedCopy::Damaged(TableError::InvalidGeometry("entry array size overflow"));
-        }
+    // 条目数组逻辑字节数与 16 KiB 下限在 entries 层单源判定，早于缓冲与 CRC 检查。
+    let logical = match entry_array_logical_bytes(
+        header.number_of_partition_entries,
+        header.size_of_partition_entry,
+    ) {
+        Ok(logical) => logical,
+        Err(error) => return ParsedCopy::Damaged(error),
     };
-    // 条目数组字节总量下限：规范实现（testdisk 等）要求至少 16 KiB。更小的数组
-    // 意味着条目表被截断或被伪造，按几何不成立拒绝，不继续把短数组当完整表读。
-    if logical < MIN_ARRAY_BYTES {
-        return ParsedCopy::Damaged(TableError::InvalidGeometry(
-            "entry array is smaller than 16384 bytes",
-        ));
-    }
+    let header_extension_nonzero = header_sector
+        [GPT_MIN_HEADER_SIZE as usize..header.header_size as usize]
+        .iter()
+        .any(|&byte| byte != 0);
     if logical > array.len() {
         return ParsedCopy::Damaged(TableError::BufferTooSmall {
             needed: logical,
@@ -220,7 +221,7 @@ fn parse_copy(
         Ok(stale) => stale,
         Err(error) => return ParsedCopy::Damaged(error),
     };
-    let issues = collect_issues(stale, &header);
+    let issues = collect_issues(stale, &header, header_extension_nonzero);
     // 备份返回路径把“主不可读”作为附加问题；主副本自身的 stale 已在上面收集。
     ParsedCopy::Usable(GptCopy {
         header,
@@ -229,11 +230,18 @@ fn parse_copy(
     })
 }
 
-/// 把只读布局校验发现的头部陈旧与条目步长问题合成完整问题集合。
-fn collect_issues(stale: Option<HeaderIssue>, header: &GptHeader) -> Vec<HeaderIssue> {
+/// 把只读布局校验发现的头部陈旧、未建模头扩展与条目步长问题合成完整问题集合。
+fn collect_issues(
+    stale: Option<HeaderIssue>,
+    header: &GptHeader,
+    header_extension_nonzero: bool,
+) -> Vec<HeaderIssue> {
     let mut issues = Vec::new();
     if let Some(cause) = stale {
         issues.push(cause);
+    }
+    if header_extension_nonzero {
+        issues.push(HeaderIssue::HeaderExtensionNonZero);
     }
     if !header
         .size_of_partition_entry
@@ -246,7 +254,7 @@ fn collect_issues(stale: Option<HeaderIssue>, header: &GptHeader) -> Vec<HeaderI
     issues
 }
 
-/// 只读布局校验：头几何 + 条目区间/重叠；非 128 倍数步长留作具名问题。
+/// 只读布局校验：数组 16 KiB 下限 + 头几何 + 条目区间/重叠；非 128 倍数步长留作具名问题。
 fn validate_read_layout(
     header: &GptHeader,
     entries: &[PartitionEntry],
@@ -254,6 +262,10 @@ fn validate_read_layout(
     sector_size: u64,
     view: GptCopyKind,
 ) -> Result<Option<HeaderIssue>, TableError> {
+    entry_array_logical_bytes(
+        header.number_of_partition_entries,
+        header.size_of_partition_entry,
+    )?;
     let stale = validate_geometry(header, last_lba, sector_size, view)?;
     if entries.len() != header.number_of_partition_entries as usize {
         return Err(TableError::InvalidGeometry(
@@ -391,6 +403,10 @@ pub fn entry_array_span(count: u32, entry_size: u32, sector_size: u64) -> Result
 }
 
 /// 两份副本是否陈述同一张表：指向各自副本的 LBA 字段不参与比较。
+///
+/// `92..header_size` 的扩展字节未由 `GptHeader` 建模，不在此比较：非零扩展在解析各副本时
+/// 已记入 [`HeaderIssue::HeaderExtensionNonZero`]，由 [`classify`] 汇总到结果副本上，普通表写
+/// 按问题集合拒绝而不是把扩展字节清零规范化；只有全零扩展会按全零逐字写回。
 fn same_table(left: &GptCopy, right: &GptCopy) -> bool {
     left.entries == right.entries
         && left.header.revision == right.header.revision
@@ -419,6 +435,12 @@ pub fn classify(
             ParsedCopy::Usable(backup) => {
                 if !same_table(&copy, &backup) {
                     copy.issues.push(HeaderIssue::CopiesDiverge);
+                }
+                // 只有备份头带非零扩展时，same_table 不感知该区，问题不能随未采纳副本丢失。
+                if backup.issues.contains(&HeaderIssue::HeaderExtensionNonZero)
+                    && !copy.issues.contains(&HeaderIssue::HeaderExtensionNonZero)
+                {
+                    copy.issues.push(HeaderIssue::HeaderExtensionNonZero);
                 }
             }
             ParsedCopy::Absent | ParsedCopy::Damaged(_) => {
@@ -909,5 +931,197 @@ mod tests {
             ),
             "主头缺失且备份头反向指针矛盾时必须是损坏，而不是没有表"
         );
+    }
+
+    #[test]
+    fn entry_array_floor_rejects_short_arrays_in_layout_and_segments() {
+        use crate::table::edit::GptTable;
+
+        let last = 2047;
+        for count in [0u32, 1, 64] {
+            let size = 128u32;
+            let mut header = primary_header(last, last, 0);
+            header.number_of_partition_entries = count;
+            header.size_of_partition_entry = size;
+            let entries = vec![PartitionEntry::EMPTY; count as usize];
+
+            assert_eq!(
+                validate_layout(&header, &entries, last, SS, GptCopyKind::Primary),
+                Err(TableError::InvalidGeometry(
+                    "entry array is smaller than 16384 bytes"
+                )),
+                "validate_layout 必须拒绝不足 16 KiB 的数组 count={count}"
+            );
+
+            let table = GptTable {
+                header,
+                entries: entries.clone(),
+                sector_size: SS,
+                total_bytes: (last + 1) * SS,
+            };
+            assert_eq!(
+                table.segments(&entries).map(|_| ()),
+                Err(TableError::InvalidGeometry(
+                    "entry array is smaller than 16384 bytes"
+                )),
+                "GptTable::segments 必须拒绝不足 16 KiB 的数组 count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_array_floor_admits_16_kib_arrays_and_rejects_excess_count() {
+        use crate::table::{MAX_ENTRIES, edit::GptTable};
+
+        let last = 2047;
+        for (count, size) in [(128u32, 128u32), (64, 256)] {
+            let logical = (count as usize) * (size as usize);
+            assert_eq!(logical, 16_384);
+            let entries = vec![PartitionEntry::EMPTY; count as usize];
+            let array = serialize_entries(&entries, count, size, SECTOR).expect("序列化数组应成功");
+            let mut header = primary_header(last, last, array_crc(&array[..logical]));
+            header.number_of_partition_entries = count;
+            header.size_of_partition_entry = size;
+
+            assert_eq!(
+                validate_layout(&header, &entries, last, SS, GptCopyKind::Primary),
+                Ok(())
+            );
+            let table = GptTable {
+                header: header.clone(),
+                entries: entries.clone(),
+                sector_size: SS,
+                total_bytes: (last + 1) * SS,
+            };
+            assert!(table.segments(&entries).is_ok());
+
+            let sector = header
+                .serialize(SECTOR, &array[..logical])
+                .expect("序列化头应成功");
+            let ParsedCopy::Usable(copy) = parse_primary(&sector, &array, last, SS) else {
+                panic!("16 KiB 数组（count={count}, size={size}）解析应可用");
+            };
+            assert!(copy.issues.is_empty());
+            assert_eq!(copy.entries.len(), count as usize);
+        }
+
+        let mut excessive = primary_header(last, last, 0);
+        excessive.number_of_partition_entries = MAX_ENTRIES + 1;
+        let too_many = vec![PartitionEntry::EMPTY; (MAX_ENTRIES + 1) as usize];
+        assert!(matches!(
+            validate_layout(&excessive, &too_many, last, SS, GptCopyKind::Primary),
+            Err(TableError::TooManyEntries { .. })
+        ));
+    }
+
+    fn sector_with_extension(base: Vec<u8>, header_size: u32, fill: u8) -> Vec<u8> {
+        use crate::table::GPT_MIN_HEADER_SIZE;
+
+        let mut bytes = base;
+        bytes[12..16].copy_from_slice(&header_size.to_le_bytes());
+        for byte in &mut bytes[GPT_MIN_HEADER_SIZE as usize..header_size as usize] {
+            *byte = fill;
+        }
+        bytes[16..20].fill(0);
+        let crc = crc32(&bytes[..header_size as usize]);
+        bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn header_extension_nonzero_bytes_refuse_table_writes() {
+        use crate::policy::gpt::{GptReadiness, PmbrPlan, RepairError};
+        use crate::table::GPT_MIN_HEADER_SIZE;
+
+        let last = 2047;
+        let (primary, array, backup, _) = pair(last);
+        let cases = [
+            ("primary 0xAA / backup 0xBB", 128u32, 0xAA, 0xBB),
+            ("primary 0xAA / backup 0xAA", 128u32, 0xAA, 0xAA),
+            ("primary 0xAA / backup zero", 128u32, 0xAA, 0x00),
+            ("primary zero / backup 0xBB", 128u32, 0x00, 0xBB),
+            ("full-sector header extension", 512u32, 0x5A, 0x00),
+        ];
+        for (name, header_size, primary_fill, backup_fill) in cases {
+            let p = sector_with_extension(primary.clone(), header_size, primary_fill);
+            let b = sector_with_extension(backup.clone(), header_size, backup_fill);
+            let evidence = classify(&p, &array, &b, &array, last, SS);
+            let copy = evidence
+                .usable()
+                .unwrap_or_else(|| panic!("{name}: 两份头 CRC 与几何自洽，应可读"));
+            assert!(
+                copy.issues.contains(&HeaderIssue::HeaderExtensionNonZero),
+                "{name}: 非零扩展必须记入 HeaderExtensionNonZero：{:?}",
+                copy.issues
+            );
+            assert_eq!(
+                copy.issues
+                    .iter()
+                    .filter(|issue| **issue == HeaderIssue::HeaderExtensionNonZero)
+                    .count(),
+                1,
+                "{name}: HeaderExtensionNonZero 不重复记录：{:?}",
+                copy.issues
+            );
+
+            let readiness = GptReadiness::derive(copy, &PmbrPlan::Keep, last, SS);
+            assert_eq!(
+                readiness.table_write_blocker(),
+                Some(RepairError::CopiesDamagedOrDiverge),
+                "{name}: table_write_blocker"
+            );
+            assert_eq!(
+                readiness.refusal_error(),
+                Some(RepairError::CopiesDamagedOrDiverge),
+                "{name}: refusal_error"
+            );
+            assert!(!readiness.table_issues_clean(), "{name}");
+            assert!(!readiness.is_clean(), "{name}");
+            assert_eq!(readiness.new_last_usable(), None, "{name}");
+            assert!(readiness.protective_mbr_bytes().is_none(), "{name}");
+
+            let rewritten = copy
+                .header
+                .serialize(SECTOR, &array[..128 * 128])
+                .expect("序列化");
+            assert!(
+                rewritten[GPT_MIN_HEADER_SIZE as usize..header_size as usize]
+                    .iter()
+                    .all(|&byte| byte == 0),
+                "{name}: 序列化会把扩展区写成全零，故必须在写出前阻断"
+            );
+        }
+    }
+
+    #[test]
+    fn header_extension_all_zero_bytes_are_lossless_and_clean() {
+        use crate::policy::gpt::{GptReadiness, PmbrPlan};
+
+        let last = 2047;
+        let (primary, array, backup, _) = pair(last);
+        let p = sector_with_extension(primary, 128, 0);
+        let b = sector_with_extension(backup, 128, 0);
+        let evidence = classify(&p, &array, &b, &array, last, SS);
+        let copy = evidence.usable().expect("全零扩展的主备头应可读");
+        assert!(
+            copy.issues.is_empty(),
+            "全零扩展不产生问题：{:?}",
+            copy.issues
+        );
+        assert_eq!(copy.header.header_size, 128);
+        assert!(
+            validate_layout(&copy.header, &copy.entries, last, SS, GptCopyKind::Primary).is_ok()
+        );
+        let rewritten = copy
+            .header
+            .serialize(SECTOR, &array[..128 * 128])
+            .expect("序列化");
+        assert_eq!(rewritten, p, "全零扩展序列化与原字节逐字一致");
+
+        let readiness = GptReadiness::derive(copy, &PmbrPlan::Keep, last, SS);
+        assert!(readiness.is_clean());
+        assert!(readiness.table_issues_clean());
+        assert!(readiness.refusal_error().is_none());
+        assert!(readiness.table_write_blocker().is_none());
     }
 }

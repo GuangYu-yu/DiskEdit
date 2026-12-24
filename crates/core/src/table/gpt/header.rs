@@ -19,6 +19,9 @@ const OFFSET_ENTRY_SIZE: usize = 84;
 const OFFSET_ARRAY_CRC: usize = 88;
 
 /// GPT 头中参与解析与重写的全部语义字段。
+///
+/// 固定字段占前 92 字节；`92..header_size` 的扩展字节不在此结构体内建模，由副本解析层
+/// 单独检查非零情况（见 [`crate::table::gpt::parse::HeaderIssue::HeaderExtensionNonZero`]）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GptHeader {
     pub revision: u32,
@@ -36,6 +39,9 @@ pub struct GptHeader {
 
 impl GptHeader {
     /// 解析一个扇区中的 GPT 头；`header_size` 不大于扇区长度。
+    ///
+    /// 只读取固定语义字段并校验 `0..header_size` 的 CRC，不保留 `92..header_size` 的
+    /// 扩展字节；该区间是否全零由调用方在副本解析层检查。
     pub fn parse(sector: &[u8]) -> Result<Self, TableError> {
         if sector.len() < GPT_MIN_HEADER_SIZE as usize {
             return Err(TableError::BufferTooSmall {
@@ -71,7 +77,12 @@ impl GptHeader {
         })
     }
 
-    /// 序列化为 `sector_len` 字节的整扇区，保留区清零，CRC 按 `header_size` 计算。
+    /// 序列化为 `sector_len` 字节的整扇区，`92..header_size` 扩展区与 `header_size` 之后
+    /// 的保留区都写零，CRC 按 `header_size` 计算。
+    ///
+    /// 只有原头扩展区本就全零时序列化结果才与原头逐字一致；非零扩展由解析层记
+    /// [`crate::table::gpt::parse::HeaderIssue::HeaderExtensionNonZero`] 阻断普通表写，
+    /// 不在这里静默清零。
     ///
     /// `entry_array` 是条目数组的逻辑载荷（`count * entry_size` 字节）。条目数组 CRC
     /// 在这里按实际字节重算并写入 `entry_array_crc32`——调用方无须、也不得

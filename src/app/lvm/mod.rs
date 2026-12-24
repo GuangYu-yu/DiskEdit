@@ -138,6 +138,9 @@ fn report_value(value: &str, field: &str, kind: LvmPositional) -> Result<(), Lvm
     }
     let description = match kind {
         LvmPositional::Device => "an absolute device path",
+        LvmPositional::AbsoluteDevice => {
+            "an absolute device path in the device directory (not a dev/-prefixed report path)"
+        }
         LvmPositional::Volume => "a safe volume name",
     };
     Err(LvmError::Failed(format!(
@@ -151,6 +154,10 @@ fn report_name(value: &str, field: &str) -> Result<(), LvmError> {
 
 fn report_device(value: &str, field: &str) -> Result<(), LvmError> {
     report_value(value, field, LvmPositional::Device)
+}
+
+fn report_absolute_device(value: &str, field: &str) -> Result<(), LvmError> {
+    report_value(value, field, LvmPositional::AbsoluteDevice)
 }
 
 /// 所有报表来源的值都只能出现在 `--` 之后；位置参数类别由 core 的程序身份描述给出。
@@ -298,7 +305,7 @@ fn parse_lvs_on_pv(
                 "lvs report row for {name} has no lv_path although the report asked for it — refusing to trust it"
             )));
         };
-        report_device(&path, "lv_path")?;
+        report_absolute_device(&path, "lv_path")?;
         let Some(devices) = row.get("devices").and_then(|value| value.as_str()) else {
             return Err(LvmError::Failed(format!(
                 "lvs report row for {name} has no devices although the report asked for it — refusing to trust it"
@@ -586,7 +593,7 @@ fn parse_lv_rows(stdout: &str) -> Result<Vec<LvRow>, LvmError> {
         }
         report_name(name, "lv_name")?;
         report_name(vg, "vg_name")?;
-        report_device(path, "lv_path")?;
+        report_absolute_device(path, "lv_path")?;
         if attr.len() != 10 || attr.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(LvmError::Failed(format!(
                 "lvs: lv_attr is not the 10-character flag string: {attr:?} in {line:?}"
@@ -975,9 +982,9 @@ mod tests {
     }"#;
     const LVS_JSON: &str = r#"{
       "report": [ { "lv": [
-        {"lv_name":"root","lv_path":"dev/vg0/root","devices":"dev/sda3(0)"},
-        {"lv_name":"data","lv_path":"dev/vg0/data","devices":"dev/sda3(128),dev/sdb1(0)"},
-        {"lv_name":"other","lv_path":"dev/vg0/other","devices":"dev/sdb1(0)"},
+        {"lv_name":"root","lv_path":"/dev/vg0/root","devices":"dev/sda3(0)"},
+        {"lv_name":"data","lv_path":"/dev/vg0/data","devices":"dev/sda3(128),dev/sdb1(0)"},
+        {"lv_name":"other","lv_path":"/dev/vg0/other","devices":"dev/sdb1(0)"},
         {"lv_name":"[pool0]","lv_path":"","devices":"dev/sda3(256)"}
       ] } ]
     }"#;
@@ -1204,8 +1211,8 @@ mod tests {
     #[test]
     fn duplicate_report_rows_collapse() {
         let json = r#"{"report":[
-            {"lv":[{"lv_name":"lv1","lv_path":"dev/vg/lv1","devices":"dev/loop0p1(0)"}]},
-            {"lv":[{"lv_name":"lv1","lv_path":"dev/vg/lv1","devices":"dev/loop0p1(0)"}]}
+            {"lv":[{"lv_name":"lv1","lv_path":"/dev/vg/lv1","devices":"dev/loop0p1(0)"}]},
+            {"lv":[{"lv_name":"lv1","lv_path":"/dev/vg/lv1","devices":"dev/loop0p1(0)"}]}
         ]}"#;
         assert_eq!(
             parse_lvs_on_pv(json, "dev/loop0p1", &exact("dev/loop0p1"))
@@ -1224,8 +1231,9 @@ mod tests {
             assert!(report_device(bad, "pv_name").is_err(), "{bad:?}");
         }
         assert!(report_name("vg-0", "vg_name").is_ok());
-        assert!(report_device("dev/vg0/root", "lv_path").is_ok());
-        assert!(report_device("/dev/vg0/root", "lv_path").is_ok());
+        assert!(report_absolute_device("dev/vg0/root", "lv_path").is_err());
+        assert!(report_absolute_device("/dev/vg0/root", "lv_path").is_ok());
+        assert!(report_device("dev/sda3", "devices").is_ok());
     }
 
     #[test]
@@ -1250,9 +1258,18 @@ mod tests {
 
         let pvresize = Program::from_kind(ProgramKind::Pvresize);
         let device = |value: &str| vec!["--yes".to_string(), "--".to_string(), value.to_owned()];
-        validate_arguments(pvresize, &device("dev/sda3")).expect("既有报表设备形态应通过");
+        assert!(
+            validate_arguments(pvresize, &device("dev/sda3")).is_err(),
+            "pvresize 写目标只收绝对 /dev 路径"
+        );
         validate_arguments(pvresize, &device("/dev/sda3")).expect("绝对设备路径应通过");
         assert!(validate_arguments(pvresize, &device("--setphysicalvolumesize")).is_err());
+
+        let pvs = Program::from_kind(ProgramKind::Pvs);
+        assert!(
+            validate_arguments(pvs, &device("dev/sda3")).is_ok(),
+            "只读 pvs 仍接受 dev/ 报表形态设备"
+        );
 
         let lvextend = Program::from_kind(ProgramKind::Lvextend);
         let args = [
@@ -1260,9 +1277,13 @@ mod tests {
             "+8".to_string(),
             "-r".to_string(),
             "--".to_string(),
-            "dev/vg0/root".to_string(),
+            "/dev/vg0/root".to_string(),
         ];
-        validate_arguments(lvextend, &args).expect("-l 的数值是选项值，LV 路径按设备校验");
+        validate_arguments(lvextend, &args).expect("-l 的数值是选项值，LV 路径按绝对设备校验");
+        assert!(
+            validate_arguments(lvextend, &device("dev/vg0/root")).is_err(),
+            "lvextend 位置参数同样拒绝 dev/ 相对形态"
+        );
     }
 
     #[test]
@@ -1270,5 +1291,26 @@ mod tests {
         assert!(attr_is_active("-wi-a-----"));
         assert!(!attr_is_active("-wi-------"));
         assert!(!attr_is_active(""));
+    }
+
+    #[test]
+    fn lvs_lv_path_requires_absolute_dev_path_while_devices_keeps_dev_prefix() {
+        let relative_lv_path = r#"{"report":[{"lv":[
+            {"lv_name":"root","lv_path":"dev/vg0/root","devices":"dev/sda3(0)"}
+        ]}]}"#;
+        assert!(
+            parse_lvs_on_pv(relative_lv_path, "dev/sda3", &exact("dev/sda3")).is_err(),
+            "lv_path must be an absolute /dev/ path before being passed to lvextend"
+        );
+
+        let absolute_lv_path = r#"{"report":[{"lv":[
+            {"lv_name":"root","lv_path":"/dev/vg0/root","devices":"dev/sda3(0)"}
+        ]}]}"#;
+        let parsed = parse_lvs_on_pv(absolute_lv_path, "dev/sda3", &exact("dev/sda3"))
+            .expect("absolute lv_path with dev/-prefixed devices entry is valid");
+        assert_eq!(
+            parsed,
+            vec![("root".to_owned(), "/dev/vg0/root".to_owned())]
+        );
     }
 }

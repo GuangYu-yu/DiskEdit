@@ -123,145 +123,158 @@ pub enum Refusal {
     TableEdit { why: String },
     /// LVM 链的只读查询失败：设备/报表读不出来，本次尚未写目标字节。
     LvmFailed { why: String },
+    /// 命令自身的准入拒绝同时盘上存在未收尾恢复记录：保留原成因与退出码，并附带记录恢复指引。
+    WithRecordContext {
+        primary: Box<Refusal>,
+        path: String,
+        resume_hint: String,
+    },
 }
 
 impl Refusal {
-    /// 固定的下一步文案。
-    pub fn next_step(&self) -> &'static str {
+    /// 下一步文案；附带记录上下文时同时给出记录恢复指引与原成因的下一步。
+    pub fn next_step(&self) -> String {
         match self {
-            Self::ConfirmationRequired => "rerun with --yes after confirmation",
+            Self::ConfirmationRequired => "rerun with --yes after confirmation".to_owned(),
             Self::IdentityUnprovable { .. } => {
-                "confirm the target is a whole block device, a partition, or an image file, then retry"
+                "confirm the target is a whole block device, a partition, or an image file, then retry".to_owned()
             }
-            Self::IdentityChanged => "target changed after planning; rerun to observe it again",
-            Self::PlanDigestMismatch => "plan mismatch; abandon this run and regenerate the plan",
-            Self::PlanEmpty => "regenerate the plan with at least one executable step",
-            Self::PlanMultipleLvmSteps => "regenerate the plan with a single LVM step",
-            Self::PlanDuplicateStep => "regenerate the plan without repeating a step",
+            Self::IdentityChanged => "target changed after planning; rerun to observe it again".to_owned(),
+            Self::PlanDigestMismatch => "plan mismatch; abandon this run and regenerate the plan".to_owned(),
+            Self::PlanEmpty => "regenerate the plan with at least one executable step".to_owned(),
+            Self::PlanMultipleLvmSteps => "regenerate the plan with a single LVM step".to_owned(),
+            Self::PlanDuplicateStep => "regenerate the plan without repeating a step".to_owned(),
             Self::PlanWriteStepWithoutRegion => {
-                "regenerate the plan with the region each target-write step covers"
+                "regenerate the plan with the region each target-write step covers".to_owned()
             }
             Self::PlanStepOrder { .. } => {
-                "regenerate the plan in the order required by its filesystem, table and kernel stages"
+                "regenerate the plan in the order required by its filesystem, table and kernel stages".to_owned()
             }
             Self::PlanInvalidTableSegments { .. } => {
-                "regenerate the table write with disjoint segments whose bytes match their regions"
+                "regenerate the table write with disjoint segments whose bytes match their regions".to_owned()
             }
             Self::PlanMultipleDataSteps => {
-                "move or copy one partition at a time, then rerun the command"
+                "move or copy one partition at a time, then rerun the command".to_owned()
             }
             Self::PlanMultipleTableSteps
             | Self::PlanMultipleKernelSteps
             | Self::PlanMultipleFilesystemSteps
-            | Self::PlanMultipleRecoverySteps => "regenerate the plan with one action of that kind",
+            | Self::PlanMultipleRecoverySteps => "regenerate the plan with one action of that kind".to_owned(),
             Self::PlanDataTargetOverlap { .. } => {
-                "regenerate the plan with non-overlapping data destinations"
+                "regenerate the plan with non-overlapping data destinations".to_owned()
             }
             Self::PlanRelocationWithShrink => {
-                "shrink without relocation, or move the blocking partition first and rerun the grow"
+                "shrink without relocation, or move the blocking partition first and rerun the grow".to_owned()
             }
             Self::PlanIncompatibleSteps { .. } => {
-                "regenerate the plan through one command so its stages belong to the same execution path"
+                "regenerate the plan through one command so its stages belong to the same execution path".to_owned()
             }
             Self::OccupancyUnknown { .. } => {
-                "unmount or release the usage first, then inspect the usage source and retry"
+                "unmount or release the usage first, then inspect the usage source and retry".to_owned()
             }
             Self::Occupied { .. } => {
-                "unmount or release the usage first, then retry; read-only commands can be used directly"
+                "unmount or release the usage first, then retry; read-only commands can be used directly".to_owned()
             }
             Self::FactUnknown { .. } => {
-                "provide the missing probe conditions and rerun; unknown facts are never treated as defaults"
+                "provide the missing probe conditions and rerun; unknown facts are never treated as defaults".to_owned()
             }
             Self::GeometryUnknown { .. } => {
-                "confirm the target logical block size and capacity, then retry"
+                "confirm the target logical block size and capacity, then retry".to_owned()
             }
             Self::TableMissing => {
-                "create a partition table first, or point the command at a target that already has one"
+                "create a partition table first, or point the command at a target that already has one".to_owned()
             }
             Self::OnlineShrink { .. } => {
-                "use resize to shrink the partition and filesystem together"
+                "use resize to shrink the partition and filesystem together".to_owned()
             }
             Self::TableDamaged { .. } => {
                 "inspect the evidence with read-only commands; for an unfinished record left by \
                  this tool, run `diskedit records show` then `diskedit undo` or `diskedit replay`; \
-                 otherwise leave the table unchanged"
+                 otherwise leave the table unchanged".to_owned()
             }
             Self::GptRequired { .. } => {
-                "use a target whose partition table is GPT, or drop the flag that needs it"
+                "use a target whose partition table is GPT, or drop the flag that needs it".to_owned()
             }
             Self::RecordNotFound { .. } => {
-                "list the records for this target and use one of the reported identifiers"
+                "list the records for this target and use one of the reported identifiers".to_owned()
             }
             Self::RecordStoreMissing { .. } => {
-                "let a writing command create the anchor directory first, or inspect the target on the host that owns it"
+                "let a writing command create the anchor directory first, or inspect the target on the host that owns it".to_owned()
             }
             Self::RecordDirectoryUnresolved { .. } => {
-                "give --alias NAME for a block device without a readable WWN, EUI or serial, or address an image"
+                "give --alias NAME for a block device without a readable WWN, EUI or serial, or address an image".to_owned()
             }
             Self::PartitionMissing { .. } => {
-                "confirm the partition number with a listing command first"
+                "confirm the partition number with a listing command first".to_owned()
             }
             Self::PartitionOverlap { .. } => {
-                "adjust the start and end so they do not overlap existing partitions"
+                "adjust the start and end so they do not overlap existing partitions".to_owned()
             }
-            Self::CapacityInsufficient { .. } => "shrink the requested size or use a larger target",
+            Self::CapacityInsufficient { .. } => "shrink the requested size or use a larger target".to_owned(),
             Self::FilesystemUnknown { .. } => {
-                "identify the partition content kind first, then choose the matching operation"
+                "identify the partition content kind first, then choose the matching operation".to_owned()
             }
             Self::NoFilesystem { .. } => {
-                "create a filesystem in the partition first, or use a command that matches its content"
+                "create a filesystem in the partition first, or use a command that matches its content".to_owned()
             }
             Self::ContentUnsupported { .. } => {
-                "use an operation or external tool supported by this content kind"
+                "use an operation or external tool supported by this content kind".to_owned()
             }
             Self::PropertyRefused { .. } => {
-                "use the filesystem's own utility for this content, or change the request"
+                "use the filesystem's own utility for this content, or change the request".to_owned()
             }
             Self::MinimumSizeUnknown { .. } => {
-                "confirm the filesystem minimum size before shrinking"
+                "confirm the filesystem minimum size before shrinking".to_owned()
             }
             Self::BelowMinimumSize { .. } => {
-                "raise the target size above the filesystem minimum size"
+                "raise the target size above the filesystem minimum size".to_owned()
             }
-            Self::ToolMissing { .. } => "install the required external program and retry",
+            Self::ToolMissing { .. } => "install the required external program and retry".to_owned(),
             Self::PlatformCannotRunTools { .. } => {
-                "retry on a platform that provides the required external programs"
+                "retry on a platform that provides the required external programs".to_owned()
             }
             Self::ArgumentOutOfRange { .. } => {
-                "fix the argument according to the valid range in the help"
+                "fix the argument according to the valid range in the help".to_owned()
             }
             Self::PartitionTypeRequired { .. } => {
-                "rerun add with --type-guid GUID for GPT or --type-guid 0xNN for MBR"
+                "rerun add with --type-guid GUID for GPT or --type-guid 0xNN for MBR".to_owned()
             }
             Self::PartitionNodeTarget { .. } => {
-                "point the command at the whole disk or the image, not at a partition node"
+                "point the command at the whole disk or the image, not at a partition node".to_owned()
             }
             Self::TargetTooSmall { .. } => {
-                "use a larger target, a smaller sector size, or the other table format"
+                "use a larger target, a smaller sector size, or the other table format".to_owned()
             }
             Self::TableOccupied { .. } => {
-                "rerun with --overwrite-data after confirming those bytes may be replaced"
+                "rerun with --overwrite-data after confirming those bytes may be replaced".to_owned()
             }
             Self::PmbrInconsistent { .. } => {
-                "inspect the protective MBR on the owning host; automatic repair is refused"
+                "inspect the protective MBR on the owning host; automatic repair is refused".to_owned()
             }
             Self::RecordUnreadable { .. } | Self::RecordUnavailable { .. } => {
-                "inspect the record site; recover or remove it before writing again"
+                "inspect the record site; recover or remove it before writing again".to_owned()
             }
             Self::RecordDamaged { .. } | Self::RecordForeign { .. } => {
-                "keep the record file for manual inspection; nothing may write to this target until then"
+                "keep the record file for manual inspection; nothing may write to this target until then".to_owned()
             }
             Self::RecordConflict { .. } => {
-                "finish or abandon the existing record with `diskedit undo`, `diskedit replay` or `diskedit release` before starting a different plan"
+                "finish or abandon the existing record with `diskedit undo`, `diskedit replay` or `diskedit release` before starting a different plan".to_owned()
             }
             Self::RecoveryRefused { .. } => {
-                "follow the specific recovery guidance in the error; use `diskedit records show` \
-                 first when a record is present, and do not replay or release a record that is absent"
+                "follow the specific recovery guidance in the error before writing".to_owned()
             }
             Self::TableEdit { .. } => {
-                "inspect the current table and adjust the request so the edit can be placed"
+                "inspect the current table and adjust the request so the edit can be placed".to_owned()
             }
-            Self::LvmFailed { .. } => "inspect the LVM state with pvs/vgs/lvs, then retry",
+            Self::LvmFailed { .. } => "inspect the LVM state with pvs/vgs/lvs, then retry".to_owned(),
+            Self::WithRecordContext {
+                primary,
+                resume_hint,
+                ..
+            } => format!(
+                "{resume_hint}; after handling that record: {}",
+                primary.next_step()
+            ),
         }
     }
 
@@ -394,6 +407,12 @@ impl Refusal {
             Self::RecoveryRefused { why } => why.clone(),
             Self::TableEdit { why } => format!("the table cannot take this change: {why}"),
             Self::LvmFailed { why } => format!("the LVM chain cannot proceed: {why}"),
+            Self::WithRecordContext {
+                primary, path, ..
+            } => format!(
+                "{}; an unfinished recovery record is present at {path}",
+                primary.describe()
+            ),
         }
     }
 }

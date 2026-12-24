@@ -5,8 +5,9 @@
 //! `openat`/`unlinkat`/`renameat` 相对目录 fd 操作，因此父目录在检查之后被换成
 //! 链接也不会把动作引到别处。
 //!
-//! 写入用同目录的临时名（`O_CREAT|O_EXCL`）创建、落盘后 `renameat` 到位；删除
-//! 与改名之后都对目录 fd `fsync`，半成品不会以正式名出现。
+//! 覆盖写用同目录临时名落盘后 `renameat` 到位；独占新建在临时名完整落盘后通过
+//! `linkat` 无覆盖链接到正式名并删除临时名。删除、改名与目录项变更之后都对目录
+//! fd `fsync`，半成品不会以正式名出现。
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -14,11 +15,11 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use diskedit_core::record::{HEADER_LEN, MAX_PAYLOAD_BYTES};
 
 use super::LinuxPlatform;
+use crate::platform::unix::record_io::{self, CreateExclusiveError};
 use crate::platform::{PlatformError, PlatformResult, RecordEntry, RecordStore, StateLock};
 
 /// 记录文件允许的最大字节数：头加上载荷上限。解码端拒绝载荷超过
@@ -34,7 +35,7 @@ pub fn read(path: &Path) -> PlatformResult<RecordEntry> {
 enum RecordError {
     /// 失败发生在正式目录项变更之前，不能据此推断它已经出现或消失。
     Io(io::Error),
-    /// rename/unlink 已成功，随后的父目录同步失败。
+    /// 正式目录项已建立、改名或删除，随后的临时名清理或父目录同步失败。
     StateUncertain(io::Error),
 }
 
@@ -100,10 +101,13 @@ pub fn list(root: &Path, name: &str) -> PlatformResult<crate::platform::RecordLi
 
 impl RecordStore for LinuxPlatform {
     fn state_root(&self) -> Option<PathBuf> {
-        if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
-            return Some(PathBuf::from(root).join("diskedit"));
-        }
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/diskedit"))
+        let xdg = std::env::var_os("XDG_STATE_HOME");
+        let home = std::env::var_os("HOME");
+        crate::platform::state_root::resolve_state_root(
+            xdg.as_deref(),
+            home.as_deref(),
+            Path::new(".local/state/diskedit"),
+        )
     }
 
     fn is_directory(&self, path: &Path) -> bool {
@@ -258,7 +262,7 @@ fn record_too_large(len: u64) -> io::Error {
 
 fn write_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
     let (directory, name) = open_parent(path)?;
-    let (temporary, mut file) = create_temporary(&directory)?;
+    let (temporary, mut file) = record_io::create_temporary(&directory).map_err(RecordError::Io)?;
     let result = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
@@ -267,40 +271,24 @@ fn write_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
     let result =
         result.and_then(|()| rename_in(&directory, &temporary, &name).map_err(RecordError::Io));
     if result.is_err() {
-        drop(unlink_in(&directory, &temporary));
+        drop(record_io::unlink_in(&directory, &temporary));
     }
     result?;
-    sync(&directory).map_err(RecordError::StateUncertain)
+    record_io::sync_dir(&directory).map_err(RecordError::StateUncertain)
 }
 
 fn create_at(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
     let (directory, name) = open_parent(path)?;
-    // O_CREAT|O_EXCL 由内核原子判定目标不存在；已存在或遇到符号链接时直接失败。
-    let raw = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if raw < 0 {
-        return Err(RecordError::Io(io::Error::last_os_error()));
-    }
-    let mut file = unsafe { File::from_raw_fd(raw) };
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(RecordError::Io);
-    drop(file);
-    result?;
-    sync(&directory).map_err(RecordError::StateUncertain)
+    record_io::create_exclusive_at(&directory, &name, bytes).map_err(|error| match error {
+        CreateExclusiveError::BeforeCommit(error) => RecordError::Io(error),
+        CreateExclusiveError::StateUncertain(error) => RecordError::StateUncertain(error),
+    })
 }
 
 fn remove_at(path: &Path) -> Result<(), RecordError> {
     let (directory, name) = open_parent(path)?;
-    match unlink_in(&directory, &name) {
-        Ok(()) => sync(&directory).map_err(RecordError::StateUncertain),
+    match record_io::unlink_in(&directory, &name) {
+        Ok(()) => record_io::sync_dir(&directory).map_err(RecordError::StateUncertain),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(RecordError::Io(error)),
     }
@@ -323,10 +311,10 @@ fn rename_at(from: &Path, to: &Path) -> Result<(), RecordError> {
     }
     // 同一个目录时只需同步一次。
     if from_directory.as_raw_fd() == to_directory.as_raw_fd() {
-        return sync(&from_directory).map_err(RecordError::StateUncertain);
+        return record_io::sync_dir(&from_directory).map_err(RecordError::StateUncertain);
     }
-    sync(&from_directory).map_err(RecordError::StateUncertain)?;
-    sync(&to_directory).map_err(RecordError::StateUncertain)
+    record_io::sync_dir(&from_directory).map_err(RecordError::StateUncertain)?;
+    record_io::sync_dir(&to_directory).map_err(RecordError::StateUncertain)
 }
 
 /// 打开父目录并取出叶子名；父目录的每一级都不跟随符号链接。
@@ -340,31 +328,6 @@ fn open_parent(path: &Path) -> io::Result<(OwnedFd, CString)> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let directory = open_directory(parent)?;
     Ok((directory, c_name(name)?))
-}
-
-/// 在同目录建立一个 0600 的临时文件，名字不与已有文件冲突。
-fn create_temporary(directory: &OwnedFd) -> io::Result<(CString, File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    loop {
-        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".record.{}.{serial}.tmp", std::process::id());
-        let name = CString::new(name).expect("临时名不含 NUL");
-        let raw = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if raw >= 0 {
-            return Ok((name, unsafe { File::from_raw_fd(raw) }));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
 }
 
 fn rename_in(directory: &OwnedFd, from: &CString, to: &CString) -> io::Result<()> {
@@ -382,26 +345,10 @@ fn rename_in(directory: &OwnedFd, from: &CString, to: &CString) -> io::Result<()
     Ok(())
 }
 
-fn unlink_in(directory: &OwnedFd, name: &CString) -> io::Result<()> {
-    let raw = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn sync(directory: &OwnedFd) -> io::Result<()> {
-    let raw = unsafe { libc::fsync(directory.as_raw_fd()) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// 同步一个目录在其父目录中的目录项。
 pub(super) fn sync_parent(path: &Path) -> io::Result<()> {
     let (directory, _) = open_parent(path)?;
-    sync(&directory)
+    record_io::sync_dir(&directory)
 }
 
 /// 逐级打开目录：锚点之后每一级都只接受普通名字并带 `O_NOFOLLOW|O_DIRECTORY`。
@@ -543,6 +490,40 @@ mod tests {
             .read_record(&path)
             .expect_err("超过记录上限的文件必须拒绝");
         assert_eq!(error.kind(), Some(io::ErrorKind::InvalidData), "{error}");
+        std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn create_record_is_exclusive_and_leaves_no_temp_names() {
+        let root = temporary_root("record-create-exclusive");
+        let target = root.join("record.1.abandoned");
+        create(&target, b"first-copy").expect("首次独占新建成功");
+        let error = create(&target, b"second-copy").expect_err("同名归档不得覆盖");
+        assert_eq!(error.kind(), Some(io::ErrorKind::AlreadyExists), "{error}");
+        assert_eq!(std::fs::read(&target).expect("归档可读"), b"first-copy");
+        assert_eq!(
+            RecordError::StateUncertain(io::Error::other("sync failed"))
+                .into_platform(&target)
+                .kind(),
+            None,
+            "StateUncertain 不得带 AlreadyExists 等普通 I/O kind"
+        );
+        assert!(matches!(
+            RecordError::StateUncertain(io::Error::other("sync failed")).into_platform(&target),
+            PlatformError::RecordStateUncertain { .. }
+        ));
+        let tmp_left: Vec<_> = std::fs::read_dir(&root)
+            .expect("目录可列")
+            .map(|entry| {
+                entry
+                    .expect("目录项可读")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(tmp_left.is_empty(), "不得残留临时名：{tmp_left:?}");
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 }

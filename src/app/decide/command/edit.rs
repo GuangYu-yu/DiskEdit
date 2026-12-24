@@ -2843,6 +2843,172 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nonzero_header_extension_blocks_table_writes_and_reports_layout_damaged() {
+        use crate::app::decide::command::layout;
+        use crate::app::decide::report_value::Report;
+        use crate::app::observe::{AddRequest, Alignment, capture};
+        use crate::platform::testing::FakePlatform;
+
+        let base = real_ext_gpt_bytes();
+        let last_lba = base.len() / 512 - 1;
+        let backup_header = last_lba * 512;
+
+        let with_extension = |primary_fill: u8, backup_fill: u8| {
+            let mut bytes = base.clone();
+            for (at, fill) in [(512usize, primary_fill), (backup_header, backup_fill)] {
+                bytes[at + 12..at + 16].copy_from_slice(&128u32.to_le_bytes());
+                bytes[at + 92..at + 128].fill(fill);
+                repair_fixture_header_crc(&mut bytes, at);
+            }
+            bytes
+        };
+
+        // 正例：扩展全零时 128 字节头可正常规划表写，layout 不报 damaged。
+        let clean_ext = with_extension(0x00, 0x00);
+        let clean_platform = FakePlatform::with_target(clean_ext.clone())
+            .with_occupancy(crate::platform::Occupancy::Idle)
+            .with_content_occupancy(crate::platform::Occupancy::Idle);
+        let sel1 = PartitionSelector::Number(1);
+        let clean_add = Request::new(
+            TargetSpec::new("memory", None),
+            Command::Add(AddRequest {
+                size: 32 * 512,
+                start: Some(StartSpec::Lba(8192)),
+                align: Alignment::None,
+                part_number: None,
+                name: None,
+                type_guid: Some(TypeSelector::Guid(
+                    Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap(),
+                )),
+                dry_run: true,
+            }),
+        )
+        .with_sector_size(Some(512))
+        .with_confirmation(true);
+        let clean_snap = crate::app::observe::capture_edit(&clean_platform, &clean_add)
+            .expect("capture clean extended header");
+        assert!(
+            !matches!(super::add(&clean_snap, &clean_add), Decision::Refuse(_)),
+            "全零扩展的 128 字节头不应被拒绝"
+        );
+        let layout_req = Request::new(
+            TargetSpec::new("memory", None),
+            Command::Layout { json: true },
+        )
+        .with_sector_size(Some(512));
+        let clean_layout_snap =
+            capture(&clean_platform, &layout_req).expect("capture clean layout");
+        let Decision::Report {
+            report: Report::Layout(report),
+            ..
+        } = layout::decide(&clean_layout_snap, &layout_req)
+        else {
+            panic!("全零扩展 layout 应产出 Layout 报告");
+        };
+        assert!(!report.damaged, "全零扩展 layout damaged 应为 false");
+        assert_eq!(report.partitions.len(), 1);
+
+        for (name, bytes) in [
+            ("primary 0xAA / backup 0xBB", with_extension(0xAA, 0xBB)),
+            ("primary 0xAA / backup zero", with_extension(0xAA, 0x00)),
+            ("primary zero / backup 0xBB", with_extension(0x00, 0xBB)),
+        ] {
+            let platform = FakePlatform::with_target(bytes.clone())
+                .with_occupancy(crate::platform::Occupancy::Idle)
+                .with_content_occupancy(crate::platform::Occupancy::Idle);
+
+            let layout_req = Request::new(
+                TargetSpec::new("memory", None),
+                Command::Layout { json: true },
+            )
+            .with_sector_size(Some(512));
+            let layout_snap = capture(&platform, &layout_req).expect("capture layout");
+            let Decision::Report {
+                report: Report::Layout(report),
+                ..
+            } = layout::decide(&layout_snap, &layout_req)
+            else {
+                panic!("{name}: layout 应报告可读副本而不是 Refuse");
+            };
+            assert!(report.damaged, "{name}: layout damaged 必须为 true");
+            assert_eq!(
+                report.partitions.len(),
+                1,
+                "{name}: layout 仍列出可读副本的分区"
+            );
+
+            for dry_run in [false, true] {
+                let add_req = Request::new(
+                    TargetSpec::new("memory", None),
+                    Command::Add(AddRequest {
+                        size: 32 * 512,
+                        start: Some(StartSpec::Lba(8192)),
+                        align: Alignment::None,
+                        part_number: None,
+                        name: None,
+                        type_guid: Some(TypeSelector::Guid(
+                            Guid::parse("0FC63DAF-8483-4772-8E79-3D69D8477DE4").unwrap(),
+                        )),
+                        dry_run,
+                    }),
+                )
+                .with_sector_size(Some(512))
+                .with_confirmation(true);
+                let snap =
+                    crate::app::observe::capture_edit(&platform, &add_req).expect("capture add");
+                assert_refused_table_damaged(
+                    super::add(&snap, &add_req),
+                    &format!("{name} add {dry_run}"),
+                );
+            }
+
+            let delete_req = edit_request("memory", sel1, Command::Delete { partition: sel1 });
+            let snap =
+                crate::app::observe::capture_edit(&platform, &delete_req).expect("capture delete");
+            assert_refused_table_damaged(
+                super::delete(&snap, &delete_req),
+                &format!("{name} delete"),
+            );
+
+            for (key, value, state) in [
+                (SetKey::Name, "renamed".to_owned(), String::new()),
+                (SetKey::Flag, "boot".to_owned(), "on".to_owned()),
+                (SetKey::Label, "NEWLABEL".to_owned(), String::new()),
+                (
+                    SetKey::Uuid,
+                    "4d4f4e4b-0000-4000-8000-000000000000".to_owned(),
+                    String::new(),
+                ),
+            ] {
+                let set_req = edit_request(
+                    "memory",
+                    sel1,
+                    Command::Set(SetRequest {
+                        partition: sel1,
+                        key,
+                        value,
+                        state,
+                        random: false,
+                        type_guid: None,
+                    }),
+                );
+                let snap =
+                    crate::app::observe::capture_edit(&platform, &set_req).expect("capture set");
+                assert_refused_table_damaged(
+                    super::set(&snap, &set_req),
+                    &format!("{name} set {key:?}"),
+                );
+            }
+
+            assert_eq!(
+                platform.target_bytes(),
+                bytes,
+                "{name}: 所有拒绝都必须保持目标字节逐字不变"
+            );
+        }
+    }
+
     fn repair_regression_gpt_bytes() -> Vec<u8> {
         use diskedit_core::table::Guid;
         use diskedit_core::table::create::{gpt_content, protective_mbr_image};

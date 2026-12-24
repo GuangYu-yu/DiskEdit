@@ -120,6 +120,18 @@ impl Preimage {
         }
         Ok(())
     }
+
+    /// 本区间的写后字节；未登记（`after` 为空）时返回 `None`。
+    ///
+    /// 向前回放要求每段表区原像都有非空写后字节，空写后判据只在这里定义；
+    /// 回滚写原始 `data`，不依赖写后字节。
+    pub fn postimage(&self) -> Option<&[u8]> {
+        if self.after.is_empty() {
+            None
+        } else {
+            Some(&self.after)
+        }
+    }
 }
 
 /// 一帧记录。
@@ -442,6 +454,15 @@ mod tests {
         let (parsed, _) = Frame::parse(&bytes).expect("解析应成立");
         assert_eq!(parsed.regions[0].after, vec![0xcd; 4096]);
         assert!(parsed.regions[1].after.is_empty());
+    }
+
+    #[test]
+    fn postimage_accessor_is_some_only_for_non_empty_after() {
+        let mut region = filled(512, 16, 0x11);
+        assert_eq!(region.postimage(), None);
+        region.after = vec![0x22; 16];
+        assert_eq!(region.postimage(), Some(&[0x22; 16][..]));
+        assert!(region.verify().is_ok());
     }
 
     #[test]

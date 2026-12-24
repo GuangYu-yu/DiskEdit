@@ -154,6 +154,41 @@ pub fn resumable_relocation_chunk(frames: &[Frame]) -> Option<u64> {
         .and_then(|spec| spec.resumable.then_some(spec.chunk))
 }
 
+/// 搬移游标进度帧 `intent` 的字节数：u64 小端块游标加 16 字节已写前缀摘要。
+pub const RELOCATION_CURSOR_BYTES: usize = 8 + 16;
+
+/// 编码搬移游标进度帧的 `intent` 载荷。
+pub fn encode_relocation_cursor(cursor: u64, digest: [u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RELOCATION_CURSOR_BYTES);
+    out.extend_from_slice(&cursor.to_le_bytes());
+    out.extend_from_slice(&digest);
+    out
+}
+
+/// 解码搬移游标进度帧的 `intent` 载荷；长度不是 [`RELOCATION_CURSOR_BYTES`] 时返回 `None`。
+pub fn decode_relocation_cursor(intent: &[u8]) -> Option<(u64, [u8; 16])> {
+    if intent.len() != RELOCATION_CURSOR_BYTES {
+        return None;
+    }
+    let cursor = u64::from_le_bytes(intent[..8].try_into().ok()?);
+    let digest = intent[8..].try_into().ok()?;
+    Some((cursor, digest))
+}
+
+/// 帧序列里最近一条合法游标进度帧的游标与前缀摘要；没有游标时返回 `None`。
+///
+/// 搬移会话接手记录与恢复分类共用这一读取判据：只从 `Progress` 帧里倒序找第一个
+/// 长度合法的游标载荷。
+pub fn last_relocation_cursor(frames: &[Frame]) -> Option<(u64, [u8; 16])> {
+    frames.iter().rev().find_map(|frame| {
+        if frame.kind == FrameKind::Progress {
+            decode_relocation_cursor(&frame.intent)
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +351,37 @@ mod tests {
         let one_shot = vec![intent(false), frame(1, FrameKind::Progress)];
         assert_eq!(resumable_relocation_chunk(&one_shot), None);
         assert_eq!(resumable_relocation_chunk(&[]), None);
+    }
+
+    #[test]
+    fn cursor_codec_round_trips_and_rejects_wrong_lengths() {
+        let encoded = encode_relocation_cursor(7, [0x5A; 16]);
+        assert_eq!(encoded.len(), RELOCATION_CURSOR_BYTES);
+        assert_eq!(decode_relocation_cursor(&encoded), Some((7, [0x5A; 16])));
+        for bad in [&encoded[..RELOCATION_CURSOR_BYTES - 1], &[][..]] {
+            assert_eq!(decode_relocation_cursor(bad), None);
+        }
+        let mut too_long = encoded.clone();
+        too_long.push(0);
+        assert_eq!(decode_relocation_cursor(&too_long), None);
+    }
+
+    #[test]
+    fn last_relocation_cursor_reads_progress_frames_only() {
+        let mut intent_with_24_bytes = intent(true);
+        intent_with_24_bytes.intent = encode_relocation_cursor(99, [0x99; 16]);
+        let mut first = frame(1, FrameKind::Progress);
+        first.intent = encode_relocation_cursor(1, [0x11; 16]);
+        let mut wrong_len = frame(2, FrameKind::Progress);
+        wrong_len.intent = 2u64.to_le_bytes().to_vec();
+        let mut second = frame(3, FrameKind::Progress);
+        second.intent = encode_relocation_cursor(2, [0x22; 16]);
+        let frames = [intent_with_24_bytes, first, second, wrong_len];
+        assert_eq!(
+            last_relocation_cursor(&frames),
+            Some((2, [0x22; 16])),
+            "倒序跳过非 24 字节进度帧，且不读意图帧"
+        );
+        assert_eq!(last_relocation_cursor(&frames[..1]), None);
     }
 }

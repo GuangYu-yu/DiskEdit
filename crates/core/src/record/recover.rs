@@ -27,6 +27,53 @@ pub enum Disposition {
     Manual { why: ManualReason },
 }
 
+/// 恢复记录的唯一分类：由 [`recover`] 结论派生，供回滚、回放、释放与展示共同消费。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryClass {
+    /// 已提交终态：可凭 [`CleanupPermit`] 直接删除记录文件。
+    CommittedCleanup,
+    /// 非本实现 magic 的外来格式：不读取其帧，由 `release` 免 waiver 归档。
+    Foreign,
+    /// 携带表区可回滚原像的记录。
+    TablePreimages {
+        /// 是否含不可逆步骤（数据区或内容步）。
+        irreversible: bool,
+    },
+    /// 带非不可逆可续跑 `RelocationSpec` 意图且尚无表区原像的搬移数据阶段记录。
+    RelocationResume {
+        /// 是否已有可解码的 24 字节游标进度帧（与搬移会话接手所读的游标同一判据）。
+        has_cursor: bool,
+    },
+    /// 无表区可回滚原像、也不是可续跑搬移意图的其他未终结帧序列。
+    NoPreimages {
+        /// 是否含不可逆步骤。
+        irreversible: bool,
+    },
+    /// 需人工处理的结论，或空文件。
+    Manual,
+}
+
+/// 由 [`recover`] 的处置结论推出恢复类别。
+pub fn recovery_class(disposition: &Disposition) -> RecoveryClass {
+    match disposition {
+        Disposition::Discard { .. } => RecoveryClass::CommittedCleanup,
+        Disposition::Foreign { .. } => RecoveryClass::Foreign,
+        Disposition::Absent | Disposition::Manual { .. } => RecoveryClass::Manual,
+        Disposition::Restore { frames } | Disposition::Resume { frames } => {
+            let irreversible = frames.iter().any(|frame| frame.irreversible);
+            if frames.iter().any(Frame::is_restorable_preimage) {
+                RecoveryClass::TablePreimages { irreversible }
+            } else if super::resumable_relocation_chunk(frames).is_some() {
+                RecoveryClass::RelocationResume {
+                    has_cursor: super::last_relocation_cursor(frames).is_some(),
+                }
+            } else {
+                RecoveryClass::NoPreimages { irreversible }
+            }
+        }
+    }
+}
+
 /// 可以在不回写目标的情况下删除记录的凭据。
 ///
 /// 字段私有，只有 [`recover`] 看到完整提交终态时才能构造。调用方拿不到构造入口，
@@ -905,5 +952,75 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn recovery_class_separates_cursor_relocation_table_preimages_and_terminal_states() {
+        let mut progress = progress_frame(1);
+        progress.intent = super::super::encode_relocation_cursor(1, [0xAB; 16]);
+        let cursor_bytes = bytes_with(&[intent_frame(resumable_spec()), progress]);
+        let cursor_disposition = recover(&cursor_bytes, expectation(TARGET));
+        assert_eq!(
+            recovery_class(&cursor_disposition),
+            crate::record::RecoveryClass::RelocationResume { has_cursor: true }
+        );
+
+        let intent_only = bytes_with(&[intent_frame(resumable_spec())]);
+        assert_eq!(
+            recovery_class(&recover(&intent_only, expectation(TARGET))),
+            crate::record::RecoveryClass::RelocationResume { has_cursor: false }
+        );
+
+        let mut table = frame(2, FrameKind::Preimage, true);
+        table.regions[0].after = vec![0x77; 1024];
+        let with_table = bytes_with(&[
+            intent_frame(resumable_spec()),
+            {
+                let mut p = progress_frame(1);
+                p.intent = super::super::encode_relocation_cursor(1, [0xAB; 16]);
+                p
+            },
+            table,
+        ]);
+        assert_eq!(
+            recovery_class(&recover(&with_table, expectation(TARGET))),
+            crate::record::RecoveryClass::TablePreimages { irreversible: true },
+            "一旦登记表原像就不属于数据阶段游标续跑类"
+        );
+
+        let committed = bytes_with(&all_frames());
+        assert_eq!(
+            recovery_class(&recover(&committed, expectation(TARGET))),
+            crate::record::RecoveryClass::CommittedCleanup
+        );
+        assert_eq!(
+            recovery_class(&Disposition::Foreign { magic: *b"ZZZZ" }),
+            crate::record::RecoveryClass::Foreign
+        );
+    }
+
+    #[test]
+    fn short_non_drec_prefixes_recover_as_foreign_while_drec_prefixes_stay_manual() {
+        for len in [4usize, 15] {
+            assert_eq!(
+                recover(&vec![b'Z'; len], expectation(TARGET)),
+                Disposition::Foreign { magic: *b"ZZZZ" }
+            );
+        }
+        for len in 1..4 {
+            assert!(matches!(
+                recover(&vec![b'D'; len], expectation(TARGET)),
+                Disposition::Manual {
+                    why: ManualReason::ShortHeader { actual, .. }
+                } if actual == len
+            ));
+        }
+        let drec_partial = &b"DREC00000000"[..10];
+        assert!(matches!(
+            recover(drec_partial, expectation(TARGET)),
+            Disposition::Manual {
+                why: ManualReason::ShortHeader { actual: 10, .. }
+            }
+        ));
     }
 }

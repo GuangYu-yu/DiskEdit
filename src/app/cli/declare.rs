@@ -198,7 +198,7 @@ pub const OPTIONS: &[OptionDef] = &[
     OptionDef {
         name: "--discard-replay",
         domain: Domain::Switch,
-        description: "waive the refusal raised when the record still has a replayable or unknown range; it does not delete the archive or erase the target",
+        description: "waive the refusal raised when the record still has a replayable or unknown range or holds an unfinished move cursor; waiving a cursor abandons automatic cursor resume, so after waiving inspect the target before any rerun and never restart a self-overlapping move blindly from zero; it does not delete the archive or erase the target",
     },
     OptionDef {
         name: "--dry-run",
@@ -645,7 +645,7 @@ pub const COMMANDS: &[CommandDef] = &[
         effect: Effect::ReadOnly,
         constraints: &[],
         notes: &[
-            "The report names the suggested next step (`undo`, `replay` or `release`) when one applies. `--alias NAME` must be the same declared name used to address a target without an identity of its own.",
+            "The report's verdict follows the record's recovery guidance (`undo`, `replay`, `release` or rerunning the original command for an unfinished move cursor with a recorded chunk cursor); follow that verdict before writing. `--alias NAME` must be the same declared name used to address a target without an identity of its own.",
         ],
     },
     CommandDef {
@@ -718,7 +718,7 @@ pub const COMMANDS: &[CommandDef] = &[
         constraints: &[],
         notes: &[
             "On success the target bytes are unchanged and the record is archived in the same directory as `record.<N>.abandoned`; an archived record is no longer an active record for `undo`, `replay` or `release`.",
-            "`--discard-replay` waives only the refusal raised while the record still has a replayable or unknown range; it does not delete the archive or erase the target.",
+            "`--discard-replay` waives only the refusal raised while the record still has a replayable or unknown range or holds an unfinished move cursor; waiving a cursor abandons automatic cursor resume, so after waiving inspect the target before any rerun and never restart a self-overlapping move blindly from zero. It does not delete the archive or erase the target.",
         ],
     },
     CommandDef {

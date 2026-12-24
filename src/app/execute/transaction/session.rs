@@ -605,13 +605,7 @@ impl<'a> RecordSession<'a> {
                     "the record's relocation geometry does not match this request".to_owned(),
                 ));
             }
-            let resume = decoded.frames.iter().rev().find_map(|frame| {
-                if frame.kind == FrameKind::Progress && frame.intent.len() == 24 {
-                    Some(progress_of(&frame.intent))
-                } else {
-                    None
-                }
-            });
+            let resume = diskedit_core::record::last_relocation_cursor(&decoded.frames);
             let table_registered = decoded
                 .frames
                 .iter()
@@ -1339,9 +1333,7 @@ impl<'a> RecordSession<'a> {
         cursor: u64,
         digest: [u8; 16],
     ) -> Result<(), ExecError> {
-        let mut intent = Vec::with_capacity(24);
-        intent.extend_from_slice(&cursor.to_le_bytes());
-        intent.extend_from_slice(&digest);
+        let intent = diskedit_core::record::encode_relocation_cursor(cursor, digest);
         self.record_frame(attempt, FrameKind::Progress, true, true, intent)
     }
 
@@ -1672,12 +1664,4 @@ impl<'a> RecordSession<'a> {
             Err(error) => Commit::RecordLeft(error),
         }
     }
-}
-
-pub(super) fn progress_of(intent: &[u8]) -> (u64, [u8; 16]) {
-    let mut cursor = [0u8; 8];
-    cursor.copy_from_slice(&intent[..8]);
-    let mut digest = [0u8; 16];
-    digest.copy_from_slice(&intent[8..24]);
-    (u64::from_le_bytes(cursor), digest)
 }

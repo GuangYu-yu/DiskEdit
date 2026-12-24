@@ -18,6 +18,14 @@ pub const MAGIC: [u8; 4] = *b"DREC";
 /// 记录头长度，字节。
 pub const HEADER_LEN: usize = 16;
 
+/// 字节前缀是否携带非当前格式标识的完整 magic。
+///
+/// 至少 `MAGIC.len()` 字节且前缀不等于 `MAGIC` 时为外来格式，与后续头字段或长度无关；
+/// 不足 `MAGIC.len()` 字节时归属不可证，返回 `false`。
+pub fn has_foreign_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] != MAGIC
+}
+
 /// 头 CRC 覆盖的字节范围。
 const HEADER_CRC_RANGE: std::ops::Range<usize> = 0..12;
 
@@ -60,16 +68,20 @@ impl RecordHeader {
     }
 
     /// 解析头；返回的 `header_crc` 与 `payload_len` 已通过自洽校验。
+    ///
+    /// 先判外来 magic 再判头长：只要前缀不少于 `MAGIC.len()` 字节且非 `MAGIC`，
+    /// 即使不足完整头长也报 `ForeignFormat` 而不是 `TooShort`。
     pub fn parse(bytes: &[u8]) -> Result<Self, HeaderError> {
+        if has_foreign_magic(bytes) {
+            return Err(HeaderError::ForeignFormat {
+                magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
+            });
+        }
         if bytes.len() < HEADER_LEN {
             return Err(HeaderError::TooShort {
                 needed: HEADER_LEN,
                 actual: bytes.len(),
             });
-        }
-        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        if magic != MAGIC {
-            return Err(HeaderError::ForeignFormat { magic });
         }
         let stored = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         if crc32(&bytes[HEADER_CRC_RANGE]) != stored {
@@ -175,12 +187,69 @@ mod tests {
 
     #[test]
     fn short_header_is_rejected() {
-        assert_eq!(
-            RecordHeader::parse(&[0u8; 4]),
-            Err(HeaderError::TooShort {
-                needed: HEADER_LEN,
-                actual: 4
-            })
-        );
+        for prefix in [&b"D"[..], b"DR", b"DRE"] {
+            assert_eq!(
+                RecordHeader::parse(prefix),
+                Err(HeaderError::TooShort {
+                    needed: HEADER_LEN,
+                    actual: prefix.len(),
+                })
+            );
+        }
+        for actual in 4..HEADER_LEN {
+            let mut prefix = MAGIC.to_vec();
+            prefix.resize(actual, 0);
+            assert_eq!(
+                RecordHeader::parse(&prefix),
+                Err(HeaderError::TooShort {
+                    needed: HEADER_LEN,
+                    actual
+                })
+            );
+        }
+        for actual in [4usize, 15] {
+            let foreign = vec![b'Z'; actual];
+            assert_eq!(
+                RecordHeader::parse(&foreign),
+                Err(HeaderError::ForeignFormat { magic: *b"ZZZZ" })
+            );
+        }
+        assert!(has_foreign_magic(b"ZZZZ"));
+        assert!(has_foreign_magic(b"ZZZZZZZZZZZZZZZ"));
+        assert!(!has_foreign_magic(&MAGIC));
+        assert!(!has_foreign_magic(b"DRE"));
+        assert!(!has_foreign_magic(b""));
+    }
+
+    #[test]
+    fn non_drec_magic_of_four_bytes_or_more_is_foreign_before_header_length() {
+        for actual in [4usize, 15] {
+            let bytes = vec![b'Z'; actual];
+            assert_eq!(
+                RecordHeader::parse(&bytes),
+                Err(HeaderError::ForeignFormat { magic: *b"ZZZZ" }),
+                "{actual}-byte non-DREC magic must be foreign"
+            );
+        }
+        for prefix in [&b"D"[..], b"DR", b"DRE"] {
+            assert_eq!(
+                RecordHeader::parse(prefix),
+                Err(HeaderError::TooShort {
+                    needed: HEADER_LEN,
+                    actual: prefix.len(),
+                })
+            );
+        }
+        for actual in [4usize, 8, 15] {
+            let mut bytes = b"DREC".to_vec();
+            bytes.resize(actual, 0);
+            assert_eq!(
+                RecordHeader::parse(&bytes),
+                Err(HeaderError::TooShort {
+                    needed: HEADER_LEN,
+                    actual,
+                })
+            );
+        }
     }
 }

@@ -130,6 +130,7 @@ pub fn failure_prefix(code: u8) -> &'static str {
 /// 一次拒绝对应的退出码。
 pub fn exit_of_refusal(refusal: &Refusal) -> u8 {
     match refusal {
+        Refusal::WithRecordContext { primary, .. } => exit_of_refusal(primary),
         Refusal::ConfirmationRequired | Refusal::ArgumentOutOfRange { .. } => USAGE,
         Refusal::PlanDigestMismatch
         | Refusal::PlanEmpty

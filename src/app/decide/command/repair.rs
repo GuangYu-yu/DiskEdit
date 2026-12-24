@@ -4,7 +4,8 @@
 //! 规范位置写入，保护 MBR 段直接取 readiness 携带的
 //! [`diskedit_core::policy::gpt::PmbrPlan`] 结果。这样"先维护表位置
 //! 再执行命令"之间的中间态不存在，写事务的原像与回滚覆盖整张新表。
-//! 主备头不可读、规范位置备份损坏或主备副本分歧的既有表不在此维护，由 `adopt` 拒绝。
+//! 主备头不可读、规范位置备份损坏、主备副本分歧或声明头长内扩展字节非零的既有表不在此
+//! 维护，由 `adopt` 拒绝。
 
 use diskedit_core::policy::gpt::GptReadiness;
 use diskedit_core::region::Region;
@@ -21,7 +22,8 @@ pub struct Repaired {
 /// 消费观察层派生的表写就绪结论，并把重算后的 `last_usable_lba` 落进表头。
 ///
 /// `Refused`（保护 MBR 不自洽/不纯、主备头不可读或规范位置备份损坏、主备副本分歧、
-/// 容器容不下备份元数据、分区越出新上界、条目步长非 128 倍数）都归 `TableDamaged`
+/// 声明头长内 `92..header_size` 扩展字节非零、容器容不下备份元数据、分区越出新上界、
+/// 条目步长非 128 倍数）都归 `TableDamaged`
 /// 拒绝，且不改动 `table` 的任何字段。这里只按结论做事，不重扫问题集合，也不重新
 /// 调用保护 MBR 字节谓词——PMBR 字节已在
 /// [`diskedit_core::policy::gpt::PmbrPlan`] 判定期固化。

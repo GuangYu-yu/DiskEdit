@@ -136,9 +136,15 @@ pub mod seal {
 
 pub use codec::{DecodedRecord, RecordError, decode, encode, encode_frame, push_frame};
 pub use frame::{Frame, FrameKind, Preimage};
-pub use header::{HEADER_LEN, MAGIC, RecordHeader};
-pub use recover::{CleanupPermit, Disposition, ManualReason, RecoveryExpectation, recover};
-pub use relocation::{RelocationGeometryError, RelocationSpec, resumable_relocation_chunk};
+pub use header::{HEADER_LEN, MAGIC, RecordHeader, has_foreign_magic};
+pub use recover::{
+    CleanupPermit, Disposition, ManualReason, RecoveryClass, RecoveryExpectation, recover,
+    recovery_class,
+};
+pub use relocation::{
+    RELOCATION_CURSOR_BYTES, RelocationGeometryError, RelocationSpec, decode_relocation_cursor,
+    encode_relocation_cursor, last_relocation_cursor, resumable_relocation_chunk,
+};
 
 use crate::fingerprint::Fingerprint;
 

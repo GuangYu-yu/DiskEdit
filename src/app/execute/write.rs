@@ -1,8 +1,9 @@
 //! 唯一写通道：把本步的写入限制在本步声明的区间内。
 //!
 //! 普通步骤的写入要求 [`Recorded`] 令牌，恢复写入由记录原像授权；两种构造都
-//! 要求写前闸凭据。通道检查区间被声明集合覆盖、长度与区间一致，并记住"写了
-//! 哪段、写下去的摘要是什么"，后置核对据此回读比对。原始写原语只在通道内部调用。
+//! 要求写前闸凭据。通道核对实际写入句柄与凭据见证的句柄设备号及强身份一致、
+//! 区间被声明集合覆盖、长度与区间一致，并记住"写了哪段、写下去的摘要是什么"，
+//! 后置核对据此回读比对。原始写原语只在通道内部调用。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -116,6 +117,7 @@ impl<'a> WriteChannel<'a> {
                 "the gate pass does not match the record session's bound identity".to_owned(),
             ));
         }
+        pass.verify_witnessed_handle(target)?;
         if token.session() != session {
             return Err(ExecError::InvalidPlan(
                 "the write token was minted by a different record session".to_owned(),
@@ -187,6 +189,7 @@ impl<'a> WriteChannel<'a> {
                 "the recovery gate pass does not match the record's bound identity".to_owned(),
             ));
         }
+        pass.verify_witnessed_handle(target)?;
         Ok(Self {
             target,
             attempt,
@@ -1418,5 +1421,213 @@ mod tests {
             error.to_string().contains("zero progress"),
             "实际错误：{error}"
         );
+    }
+
+    struct DistinctHandle {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        identity: Fingerprint,
+    }
+
+    impl TargetHandle for DistinctHandle {
+        fn path(&self) -> &Path {
+            Path::new("distinct-handle")
+        }
+
+        fn len(&self) -> u64 {
+            self.bytes.lock().unwrap().len() as u64
+        }
+
+        fn kind(&self) -> TargetKind {
+            TargetKind::File
+        }
+
+        fn identity(&self) -> PlatformResult<Fingerprint> {
+            Ok(self.identity)
+        }
+
+        fn sector_size(&self) -> Option<u64> {
+            Some(512)
+        }
+
+        fn raw_fd(&self) -> Option<i32> {
+            None
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> PlatformResult<usize> {
+            let bytes = self.bytes.lock().unwrap();
+            let start = offset as usize;
+            if start >= bytes.len() {
+                return Ok(0);
+            }
+            let len = buf.len().min(bytes.len() - start);
+            buf[..len].copy_from_slice(&bytes[start..start + len]);
+            Ok(len)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> PlatformResult<usize> {
+            let mut bytes = self.bytes.lock().unwrap();
+            let start = offset as usize;
+            let end = start + buf.len();
+            if end > bytes.len() {
+                return Err(crate::platform::PlatformError::parse("write past end"));
+            }
+            bytes[start..end].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn barrier(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+
+        fn refresh_partitions(&mut self) -> PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    fn fs_gate_plan(target: &[u8]) -> crate::app::decide::ConfirmedPlan {
+        let identity = Fingerprint::strong([0x42; 32]);
+        let stamp_region = Region::sized(0, 512).expect("stamp region");
+        let stamp =
+            diskedit_core::table::TableSnapshot::from_parts(vec![stamp_region], &[&target[..512]]);
+        let region = Region::sized(1024, 1024).expect("fs region");
+        let step = crate::app::decide::Step::new(
+            crate::app::decide::StepKind::GrowFilesystem {
+                partition: 1,
+                filesystem: diskedit_core::fs::FsKind::Ext,
+                bytes: 1024,
+            },
+            vec![region],
+        );
+        let context = crate::app::decide::WriteContext::new(
+            stamp,
+            crate::app::decide::OccupancySnapshot {
+                scope: crate::app::decide::OccupancyScope::Target,
+                occupancy: crate::platform::Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            crate::app::decide::GeometryExpectation::NotApplicable(512),
+        );
+        let plan = crate::app::decide::Plan::write(
+            vec![step],
+            identity.try_strong().expect("strong identity"),
+            context,
+        )
+        .expect("plan");
+        crate::app::decide::confirm(
+            plan,
+            true,
+            &diskedit_core::evidence::Observation::known(
+                identity,
+                diskedit_core::evidence::Source::new("test"),
+            ),
+        )
+        .expect("confirmed plan")
+    }
+
+    #[test]
+    fn gate_pass_for_handle_a_cannot_open_write_channel_on_handle_b() {
+        use crate::platform::testing::FakePlatform;
+
+        let identity = Fingerprint::strong([0x42; 32]);
+        let platform = FakePlatform::with_target(vec![0x11u8; 4096])
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        let plan = fs_gate_plan(&vec![0x11u8; 4096]);
+        let handle_a = platform
+            .open_target(Path::new("memory"))
+            .expect("handle A opens");
+        let pass = super::super::preflight::gate_for_step(
+            &platform,
+            Path::new("memory"),
+            &plan,
+            0,
+            handle_a.as_ref(),
+            None,
+            super::super::preflight::Phase::TableAndData,
+        )
+        .expect("gate passes on handle A");
+        assert!(identity.matches(pass.identity()));
+
+        let b_bytes = Arc::new(std::sync::Mutex::new(vec![0xC3u8; 4096]));
+        let mut handle_b = DistinctHandle {
+            bytes: Arc::clone(&b_bytes),
+            identity: Fingerprint::strong([0x99; 32]),
+        };
+        let declared = [Region::sized(1024, 1024).expect("declared")];
+        let session = SessionId::next();
+        let mut attempt = ExecutionAttempt::for_test();
+        let channel = WriteChannel::new(
+            &mut handle_b,
+            &mut attempt,
+            &pass,
+            WriteGrant::new(
+                session,
+                pass.identity(),
+                token(session, 0, &declared),
+                0,
+                &declared,
+            ),
+        );
+        let refused = channel.is_err();
+        drop(channel);
+        assert!(
+            refused,
+            "write channel must refuse a handle that differs from the handle witnessed by GatePass"
+        );
+        assert_eq!(
+            *b_bytes.lock().unwrap(),
+            vec![0xC3u8; 4096],
+            "refused handle must not have any byte modified"
+        );
+    }
+
+    #[test]
+    fn gate_pass_still_writes_a_handle_matching_its_witnessed_identity() {
+        use crate::platform::testing::FakePlatform;
+
+        let identity = Fingerprint::strong([0x42; 32]);
+        let platform = FakePlatform::with_target(vec![0x11u8; 4096])
+            .with_occupancy(crate::platform::Occupancy::Idle);
+        let plan = fs_gate_plan(&vec![0x11u8; 4096]);
+        let handle_a = platform
+            .open_target(Path::new("memory"))
+            .expect("handle A opens");
+        let pass = super::super::preflight::gate_for_step(
+            &platform,
+            Path::new("memory"),
+            &plan,
+            0,
+            handle_a.as_ref(),
+            None,
+            super::super::preflight::Phase::TableAndData,
+        )
+        .expect("gate passes on handle A");
+
+        let same_bytes = Arc::new(std::sync::Mutex::new(vec![0x11u8; 4096]));
+        let mut handle_same = DistinctHandle {
+            bytes: Arc::clone(&same_bytes),
+            identity,
+        };
+        let declared = [Region::sized(1024, 1024).expect("declared")];
+        let session = SessionId::next();
+        let mut attempt = ExecutionAttempt::for_test();
+        let mut channel = WriteChannel::new(
+            &mut handle_same,
+            &mut attempt,
+            &pass,
+            WriteGrant::new(
+                session,
+                pass.identity(),
+                token(session, 0, &declared),
+                0,
+                &declared,
+            ),
+        )
+        .expect("matching handle opens channel");
+        channel
+            .write(declared[0], &[0x5A; 1024])
+            .expect("write succeeds on matching handle");
+        channel.finish().expect("readback matches");
+        assert_eq!(&same_bytes.lock().unwrap()[1024..2048], &[0x5A; 1024]);
     }
 }

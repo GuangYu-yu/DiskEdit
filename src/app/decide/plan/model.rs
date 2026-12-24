@@ -325,8 +325,9 @@ pub enum GeometryExpectation {
     NewTable(u64),
     /// superfloppy、整盘内容或在线挂载点：写的是分区内容，不涉及表项几何。
     NotApplicable(u64),
-    /// 内容步骤续跑：表摘要不参与核对；当前表已满足的几何仍逐项核对，
-    /// 防止判定后表被再次改动。
+    /// 内容步骤续跑：计划内只含内容步骤，不含表写步骤，扇区大小与几何列表均非空。
+    /// 内容步闸（`step_index` 为 `Some`）跳过计划表摘要并逐项核对当前表几何；
+    /// 表级闸（`step_index` 为 `None`）仍核对表摘要。
     TableAlreadySatisfied(u64, Vec<PartitionGeometry>),
 }
 
@@ -474,6 +475,32 @@ impl Plan {
             if geometry.is_empty() {
                 return Err(Refusal::GeometryUnknown {
                     why: "a compared geometry snapshot contains no partition".to_owned(),
+                });
+            }
+        }
+        if let Some(WriteContext {
+            geometry: GeometryExpectation::TableAlreadySatisfied(sector_size, geometry),
+            ..
+        }) = &context
+        {
+            if *sector_size == 0 {
+                return Err(Refusal::GeometryUnknown {
+                    why: "a satisfied-table geometry snapshot has no logical sector size"
+                        .to_owned(),
+                });
+            }
+            if geometry.is_empty() {
+                return Err(Refusal::GeometryUnknown {
+                    why: "a satisfied-table geometry snapshot contains no partition".to_owned(),
+                });
+            }
+            if steps
+                .iter()
+                .any(|step| matches!(step.kind, StepKind::WriteTable { .. }))
+            {
+                return Err(Refusal::PlanIncompatibleSteps {
+                    why: "a plan whose table is already satisfied cannot carry a table write step"
+                        .to_owned(),
                 });
             }
         }
@@ -1895,5 +1922,107 @@ mod tests {
         let recovered =
             Plan::recover_write(vec![recovery], identity(), test_binding()).expect("恢复写计划");
         assert!(recovered.context().is_none());
+    }
+
+    fn satisfied_context(sector_size: u64, geometry: Vec<PartitionGeometry>) -> WriteContext {
+        WriteContext::new(
+            test_snapshot(),
+            OccupancySnapshot {
+                scope: OccupancyScope::Target,
+                occupancy: crate::platform::Occupancy::Idle,
+                partition: None,
+                extra_partitions: Vec::new(),
+            },
+            GeometryExpectation::TableAlreadySatisfied(sector_size, geometry),
+        )
+    }
+
+    #[test]
+    fn table_already_satisfied_refuses_table_steps_and_invalid_geometry() {
+        let geometry = vec![PartitionGeometry {
+            number: 1,
+            start_lba: 8,
+            sectors: 1,
+        }];
+        let write_table = table_step(Region::sized(0, 512).expect("表区"), vec![0; 512]);
+
+        let table_plan = Plan::write(
+            vec![write_table.clone()],
+            identity(),
+            satisfied_context(512, geometry.clone()),
+        );
+        assert!(
+            table_plan.is_err(),
+            "TableAlreadySatisfied must not admit a WriteTable step"
+        );
+
+        let stage_digest = crate::app::decide::plan::digest::stage_request_digest(
+            identity().inner(),
+            std::slice::from_ref(&write_table),
+        );
+        let stage_table_plan = Plan::write_stage_resume(
+            vec![write_table],
+            identity(),
+            satisfied_context(512, geometry.clone()),
+            [0x31; 32],
+            stage_digest,
+        );
+        assert!(
+            stage_table_plan.is_err(),
+            "write_stage_resume must reject WriteTable with TableAlreadySatisfied"
+        );
+
+        assert!(
+            Plan::write(
+                vec![grow_step()],
+                identity(),
+                satisfied_context(0, geometry.clone()),
+            )
+            .is_err(),
+            "TableAlreadySatisfied sector size zero must be refused"
+        );
+        assert!(
+            Plan::write(
+                vec![grow_step()],
+                identity(),
+                satisfied_context(512, Vec::new()),
+            )
+            .is_err(),
+            "TableAlreadySatisfied empty geometry must be refused"
+        );
+        let content_step = grow_step();
+        let stage_digest = crate::app::decide::plan::digest::stage_request_digest(
+            identity().inner(),
+            std::slice::from_ref(&content_step),
+        );
+        assert!(
+            Plan::write_stage_resume(
+                vec![content_step],
+                identity(),
+                satisfied_context(512, Vec::new()),
+                [0x31; 32],
+                stage_digest,
+            )
+            .is_err(),
+            "write_stage_resume must refuse empty TableAlreadySatisfied geometry"
+        );
+    }
+
+    #[test]
+    fn table_already_satisfied_admits_single_content_step_with_geometry() {
+        let geometry = vec![PartitionGeometry {
+            number: 1,
+            start_lba: 8,
+            sectors: 1,
+        }];
+        assert!(
+            Plan::write(
+                vec![grow_step()],
+                identity(),
+                satisfied_context(512, geometry),
+            )
+            .is_ok(),
+            "single content step with satisfied table geometry and non-zero sector remains valid"
+        );
     }
 }

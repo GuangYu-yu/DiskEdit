@@ -1891,11 +1891,19 @@ fn captured_swap_without_prior_keeps_plain_grow_table_edit_and_grow_to_end_recov
             let diskedit::app::decide::Decision::Refuse(refusal) = decision else {
                 panic!("grow_to_end 的无 prior swap 必须拒绝：{decision:?}");
             };
+            let text = refusal.describe();
             let next = refusal.next_step();
             assert!(
-                next.contains("use `diskedit records show` first when a record is present")
-                    && next.contains("do not replay or release a record that is absent"),
-                "无在场记录时不得指示 replay/release 缺席记录，应先查看记录现场：{next}"
+                text.contains("no recovery record is present")
+                    && text.contains("do not replay or release an absent record"),
+                "无在场记录的具体成因须说明无记录且不得对缺席记录 replay/release：{text}"
+            );
+            assert!(
+                next.contains("follow the specific recovery guidance in the error before writing")
+                    && !next.contains("records show")
+                    && !next.contains("replay")
+                    && !next.contains("release"),
+                "次行须指向错误内的具体恢复指引，不得指示 replay/release 缺席记录：{next}"
             );
         }
         assert!(platform.calls().is_empty(), "不得启动 mkswap 或其他写工具");
@@ -2165,11 +2173,18 @@ fn swap_at_satisfied_table_without_prior_is_not_rebuilt_or_reported_unchanged() 
     assert!(why.contains("explicitly"), "{why}");
     assert!(!why.contains("existing record"), "{why}");
     assert!(!why.contains("diskedit release"), "{why}");
+    assert!(
+        why.contains("no recovery record is present")
+            && why.contains("do not replay or release an absent record"),
+        "无 prior 的具体成因须说明无在场记录且不得对缺席记录 replay/release：{why}"
+    );
     let next = refusal.next_step();
     assert!(
-        next.contains("use `diskedit records show` first when a record is present")
-            && next.contains("do not replay or release a record that is absent"),
-        "无 prior 的下一步文案应先确认记录是否存在，且不得对缺席记录给出 replay/release 指令：{next}"
+        next.contains("follow the specific recovery guidance in the error before writing")
+            && !next.contains("records show")
+            && !next.contains("replay")
+            && !next.contains("release"),
+        "无 prior 的下一步文案须指向错误内指引，不得给出 records show/replay/release 指令：{next}"
     );
 }
 

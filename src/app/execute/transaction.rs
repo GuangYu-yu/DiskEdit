@@ -665,11 +665,8 @@ mod tests {
                 .rev()
                 .find(|frame| frame.kind == FrameKind::Progress)
                 .expect("最新进度帧应在压实后保留");
-            let recorded_cursor = u64::from_le_bytes(
-                progress.intent[..8]
-                    .try_into()
-                    .expect("进度帧必须携带块游标"),
-            );
+            let (recorded_cursor, _) =
+                record::decode_relocation_cursor(&progress.intent).expect("进度帧必须携带块游标");
             assert_eq!(recorded_cursor, cursor, "必须保留最新块游标");
         }
 
@@ -709,11 +706,8 @@ mod tests {
             .rev()
             .find(|frame| frame.kind == FrameKind::Progress)
             .expect("提交前的最新进度必须保留");
-        let recorded_cursor = u64::from_le_bytes(
-            progress.intent[..8]
-                .try_into()
-                .expect("进度帧必须携带块游标"),
-        );
+        let (recorded_cursor, _) =
+            record::decode_relocation_cursor(&progress.intent).expect("进度帧必须携带块游标");
         assert_eq!(recorded_cursor, checkpoints - 1);
     }
 

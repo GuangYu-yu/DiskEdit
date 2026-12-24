@@ -8,7 +8,9 @@
 //! 复用这里的闸门。
 
 use diskedit_core::fingerprint::Fingerprint;
-use diskedit_core::record::{Disposition, Frame, RecoveryExpectation, recover};
+use diskedit_core::record::{
+    Disposition, Frame, RecoveryClass, RecoveryExpectation, recover, recovery_class,
+};
 use diskedit_core::region::Region;
 
 use crate::app::observe::{
@@ -19,6 +21,15 @@ use crate::platform::Occupancy;
 use super::super::plan::step::{Step, StepKind};
 use super::super::{Decision, OccupancyScope, OccupancySnapshot, Plan, RecordBinding, Refusal};
 use super::usage::{UsageBlock, admit_partition_usage, admit_whole_occupancy};
+
+/// 表前进原像缺少写后字节时的共享拒绝文案：判定层与执行层锁内兜底引用同一常量。
+pub const TABLE_PREIMAGE_WITHOUT_POSTIMAGE: &str = "the record holds a table preimage without the bytes this tool wrote there; the table write cannot be completed";
+
+/// 持有已记录搬移游标但尚无表原像的记录对 `undo`/`replay` 的共享拒绝文案：
+/// 唯一行动是按原命令续跑，由游标核对已写前缀后接着搬移。
+pub const RELOCATION_CURSOR_RESUME_GUIDANCE: &str = "the record holds an unfinished move cursor and no table preimage; rerun the same command to \
+     finish it — rerunning verifies the already-written prefix against the recorded cursor and \
+     continues from it";
 
 /// 判定 `undo` 的一次调用。
 pub fn decide(snapshot: &RecoverSnapshot, request: &Request) -> Decision {
@@ -140,6 +151,7 @@ fn rollback(
         target_bytes,
         command,
     } = usage;
+    let class = recovery_class(&disposition);
     match disposition {
         Disposition::Absent => Decision::Refuse(Refusal::RecoveryRefused {
             why: format!("no recovery record at {path} — nothing to {command}"),
@@ -162,7 +174,18 @@ fn rollback(
         // `Resume` 与 `Restore` 的回写路径相同，都只消费记录里的完整前缀；
         // 分类保留给 `records show` 表达"可续跑"与"只能回滚"的差别。
         Disposition::Restore { frames, .. } | Disposition::Resume { frames, .. } => {
-            if mode == RecoverMode::Undo && data_may_have_moved(&frames) {
+            if class == (RecoveryClass::RelocationResume { has_cursor: true }) {
+                return Decision::Refuse(Refusal::RecoveryRefused {
+                    why: RELOCATION_CURSOR_RESUME_GUIDANCE.to_owned(),
+                });
+            }
+            if mode == RecoverMode::Undo
+                && matches!(
+                    class,
+                    RecoveryClass::TablePreimages { irreversible: true }
+                        | RecoveryClass::NoPreimages { irreversible: true }
+                )
+            {
                 return Decision::Refuse(Refusal::RecoveryRefused {
                     why: "the record holds data-region steps that may already have moved; \
                           use `diskedit replay` to finish the partition table write"
@@ -197,6 +220,17 @@ fn rollback(
                         ),
                     });
                 }
+            }
+            if mode == RecoverMode::ReplayTableOnly
+                && frames
+                    .iter()
+                    .filter(|frame| frame.is_restorable_preimage())
+                    .flat_map(|frame| &frame.regions)
+                    .any(|preimage| preimage.postimage().is_none())
+            {
+                return Decision::Refuse(Refusal::RecoveryRefused {
+                    why: TABLE_PREIMAGE_WITHOUT_POSTIMAGE.to_owned(),
+                });
             }
             // 回写会替换内核可见的表项：目标整体或任一分区在用、状态未知时保守
             // 拒绝，避免回滚后的表与内核缓存不一致。
@@ -283,12 +317,6 @@ fn external_cleanup(
         },
         Err(refusal) => Decision::Refuse(refusal),
     }
-}
-
-/// 记录里是否已有不可回滚的步骤：只要出现不可逆帧（无论是否已完成），
-/// `undo` 都不能把目标当成可完整撤销。
-fn data_may_have_moved(frames: &[Frame]) -> bool {
-    frames.iter().any(|frame| frame.irreversible)
 }
 
 /// 从记录帧里取出可回写的表区区间。
@@ -388,7 +416,7 @@ mod tests {
                     len: data.len() as u64,
                     digest: diskedit_core::record::seal::content_digest16(data),
                     data: data.to_vec(),
-                    after: Vec::new(),
+                    after: data.to_vec(),
                 }]
             },
         }
@@ -666,5 +694,94 @@ mod tests {
             panic!("expected a recovery refusal, got {error:?}");
         };
         assert!(why.contains("digest does not match"), "{why}");
+    }
+
+    #[test]
+    fn replay_refuses_table_preimages_missing_postimage_while_undo_rolls_back() {
+        let preimage = Frame {
+            seq: 1,
+            kind: FrameKind::Preimage,
+            completed: true,
+            irreversible: false,
+            intent: Vec::new(),
+            regions: vec![Preimage {
+                offset: 512,
+                len: 4,
+                digest: diskedit_core::record::seal::content_digest16(&[0xAA; 4]),
+                data: vec![0xAA; 4],
+                after: Vec::new(),
+            }],
+        };
+        let bytes = encode(
+            &body(MIB),
+            &[frame(0, FrameKind::Intent, false, false, &[]), preimage],
+        )
+        .unwrap();
+        let snap = snapshot(Some(bytes), Occupancy::Idle);
+        let replay = super::super::replay::decide(&snap, &request(Command::Replay));
+        assert!(
+            matches!(replay, Decision::Refuse(Refusal::RecoveryRefused { .. })),
+            "replay with an empty postimage must be refused at admission, got {replay:?}"
+        );
+        let undo = decide(&snap, &request(Command::Undo));
+        assert!(
+            matches!(undo, Decision::Execute { .. }),
+            "undo writes the original bytes and does not need a postimage: {undo:?}"
+        );
+    }
+
+    fn cursor_relocation_bytes(include_table_preimage: bool) -> Vec<u8> {
+        let spec = diskedit_core::record::RelocationSpec {
+            resumable: true,
+            source_lba: 2048,
+            sectors: 1024,
+            dest_lba: 8192,
+            chunk: 64 * 512,
+            sector_size: 512,
+            disk_len: MIB,
+        };
+        let mut intent = frame(0, FrameKind::Intent, false, false, &[]);
+        intent.intent = spec.encode();
+        let mut progress = frame(1, FrameKind::Progress, true, true, &[]);
+        progress.intent = 1u64.to_le_bytes().to_vec();
+        progress.intent.extend_from_slice(&[0xAB; 16]);
+        let mut frames = vec![intent, progress];
+        if include_table_preimage {
+            let mut table = frame(2, FrameKind::Preimage, true, false, &[0xAA; 4]);
+            table.regions[0].after = vec![0xBB; 4];
+            frames.push(table);
+        }
+        encode(&body(MIB), &frames).unwrap()
+    }
+
+    #[test]
+    fn cursor_relocation_without_table_preimages_is_refused_with_rerun_guidance() {
+        let snap = snapshot(Some(cursor_relocation_bytes(false)), Occupancy::Idle);
+        let undo = decide(&snap, &request(Command::Undo));
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = undo else {
+            panic!("undo on a cursor relocation record must refuse, got {undo:?}");
+        };
+        assert!(why.contains("rerun the same command"), "{why}");
+        assert!(!why.contains("diskedit replay"), "{why}");
+        assert!(!why.contains("release"), "{why}");
+        assert!(!why.contains("abandon"), "{why}");
+
+        let replay = super::super::replay::decide(&snap, &request(Command::Replay));
+        let Decision::Refuse(Refusal::RecoveryRefused { why }) = replay else {
+            panic!("replay on a cursor relocation record must refuse, got {replay:?}");
+        };
+        assert!(why.contains("rerun the same command"), "{why}");
+        assert!(!why.contains("release"), "{why}");
+        assert!(!why.contains("abandon"), "{why}");
+    }
+
+    #[test]
+    fn relocation_with_table_preimages_still_allows_table_replay() {
+        let snap = snapshot(Some(cursor_relocation_bytes(true)), Occupancy::Idle);
+        let replay = super::super::replay::decide(&snap, &request(Command::Replay));
+        assert!(
+            matches!(replay, Decision::Execute { .. }),
+            "a record with table preimages must keep table replay admission: {replay:?}"
+        );
     }
 }

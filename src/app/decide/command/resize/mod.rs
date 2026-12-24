@@ -24,8 +24,35 @@ mod relocation;
 mod resume;
 mod table;
 
-pub use filesystem::decide_filesystem;
-pub use table::decide;
+/// 判定 `resize`；内容或几何的早期准入拒绝不隐去盘上已有的未收尾恢复记录。
+pub fn decide(snapshot: &ResizeSnapshot, request: &crate::app::observe::Request) -> Decision {
+    let prior = super::super::prior_admission(&snapshot.prior, || record_path(snapshot));
+    let decision = table::decide(snapshot, request);
+    super::super::with_prior_record_context(
+        prior,
+        snapshot.record.bytes.as_deref(),
+        snapshot.target.bytes,
+        &record_path(snapshot),
+        decision,
+    )
+}
+
+/// 判定 `resize --fs-only` 与挂载文件系统；同样附带未收尾记录上下文。
+pub fn decide_filesystem(
+    snapshot: &crate::app::observe::FilesystemSnapshot,
+    request: &crate::app::observe::Request,
+) -> Decision {
+    let path = super::filesystem::record_path(snapshot);
+    let prior = super::super::prior_admission(&snapshot.prior, || path.clone());
+    let decision = filesystem::decide_filesystem(snapshot, request);
+    super::super::with_prior_record_context(
+        prior,
+        snapshot.record.bytes.as_deref(),
+        snapshot.target.bytes,
+        &path,
+        decision,
+    )
+}
 
 /// 与表形态直接相关的拒绝；任何 resize 分支（含 superfloppy）都先经过这里。
 ///

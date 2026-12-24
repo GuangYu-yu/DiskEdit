@@ -218,8 +218,9 @@ pub fn recovery_result(result: RecoveryResult, reason: Option<&str>) -> String {
         RecoveryResult::Released { discard_replay } => {
             if discard_replay {
                 "released the recovery record and archived it without touching the target; \
-                 --discard-replay waived the refusal for replayable or unknown ranges; the \
-                 current write is preserved and the archive is not a hidden deletion"
+                 --discard-replay waived the refusal for replayable or unknown ranges or a \
+                 recorded relocation cursor; the current write is preserved and the archive \
+                 is not a hidden deletion"
                     .to_owned()
             } else {
                 "released the recovery record and archived it without touching the target; the \
@@ -276,6 +277,15 @@ fn verdict(record: &RecordVerdict, occupancy: &Occupancy) -> &'static str {
         (_, Occupancy::Unknown { .. }) => {
             "occupancy cannot be decided; treat the target as occupied"
         }
+        (
+            RecordVerdict::Present {
+                cursor_resumable: true,
+                ..
+            },
+            Occupancy::Idle,
+        ) => {
+            "record present; rerun the original command to finish the move before writing anything else"
+        }
         (RecordVerdict::Present { .. }, _) => "record present; run undo before writing",
         (RecordVerdict::Absent, Occupancy::Idle) => "no record and no usage; target is idle",
     }
@@ -313,6 +323,8 @@ mod tests {
         );
         assert!(waived.contains("--discard-replay"), "{waived}");
         assert!(waived.contains("waived"), "{waived}");
+        assert!(waived.contains("replayable or unknown ranges"), "{waived}");
+        assert!(waived.contains("recorded relocation cursor"), "{waived}");
 
         let absent = recovery_result(RecoveryResult::Absent, Some("not executed: gone"));
         assert!(absent.contains("not executed"), "{absent}");
@@ -367,6 +379,7 @@ mod tests {
         let present = RecordVerdict::Present {
             bytes: 128,
             decoded: "request digest".to_owned(),
+            cursor_resumable: false,
         };
         let text = verdict(&present, &Occupancy::Idle);
         assert!(text.contains("run undo"), "{text}");
@@ -383,5 +396,32 @@ mod tests {
         let blocked = verdict(&present, &unknown);
         assert!(blocked.contains("cannot be decided"), "{blocked}");
         assert!(!blocked.contains("run undo"), "{blocked}");
+    }
+
+    #[test]
+    fn a_cursor_resumable_record_points_at_rerunning_the_move_when_idle() {
+        let cursor = RecordVerdict::Present {
+            bytes: 128,
+            decoded: "request digest".to_owned(),
+            cursor_resumable: true,
+        };
+        let idle = verdict(&cursor, &Occupancy::Idle);
+        assert!(idle.contains("rerun the original command"), "{idle}");
+        assert!(!idle.contains("run undo"), "{idle}");
+
+        let unknown = verdict(
+            &cursor,
+            &Occupancy::Unknown {
+                why: "holders unreadable".to_owned(),
+            },
+        );
+        assert!(unknown.contains("cannot be decided"), "{unknown}");
+        let mounted = verdict(
+            &cursor,
+            &Occupancy::Mounted {
+                evidence: "mounted at /mnt".to_owned(),
+            },
+        );
+        assert!(mounted.contains("target is in use"), "{mounted}");
     }
 }

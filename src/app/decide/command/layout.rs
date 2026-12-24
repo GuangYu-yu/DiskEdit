@@ -136,6 +136,20 @@ mod tests {
     }
 
     #[test]
+    fn header_extension_nonzero_marks_gpt_layout_damaged() {
+        use diskedit_core::policy::gpt::{PmbrError, PmbrPlan};
+        use diskedit_core::table::gpt::HeaderIssue;
+
+        for pmbr in [PmbrPlan::Keep, PmbrPlan::Refuse(PmbrError::Inconsistent)] {
+            assert!(gpt_table_damaged(
+                vec![HeaderIssue::HeaderExtensionNonZero],
+                pmbr,
+                false
+            ));
+        }
+    }
+
+    #[test]
     fn gpt_damaged_follows_table_issues_not_protective_mbr_plan() {
         use diskedit_core::policy::gpt::{PmbrError, PmbrPlan};
         use diskedit_core::table::gpt::HeaderIssue;
