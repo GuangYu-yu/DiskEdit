@@ -379,7 +379,17 @@ mod tests {
         let expected_echo = canonical_trusted_dir(Path::new("/bin"))
             .expect("/bin 受信")
             .join("echo");
-        let got = trusted_executable(Path::new("/bin/echo")).expect("/bin/echo 可用");
+        let canon_p = canonical_trusted_dir(Path::new("/bin/echo").parent().unwrap());
+        assert!(canon_p.is_some(), "step1 canon_parent None: {:?}", canonical_trusted_dir(Path::new("/bin/echo").parent().unwrap()));
+        let joined = canon_p.unwrap().join("echo");
+        let res = std::fs::canonicalize(&joined);
+        assert!(res.is_ok(), "step2 canonicalize failed for {joined:?}: {res:?}");
+        let res = res.unwrap();
+        let rp_trusted = is_trusted_tool_dir(res.parent().unwrap());
+        assert!(rp_trusted, "step3 resolved_parent not trusted: resolved={res:?} rp={:?}", res.parent());
+        let m = std::fs::metadata(&res).unwrap();
+        assert!(m.is_file() && m.permissions().mode() & 0o111 != 0, "step4 not executable: mode={:o} is_file={}", m.permissions().mode(), m.is_file());
+        let got = trusted_executable(Path::new("/bin/echo")).expect("all substeps passed yet trusted_executable returned None");
         assert_eq!(got, expected_echo);
         assert_eq!(got.file_name(), Some(OsStr::new("echo")));
         assert!(!got.components().any(|c| c == Component::ParentDir));
