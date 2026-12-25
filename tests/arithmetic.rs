@@ -24,6 +24,8 @@ mod support;
 use support::code_only;
 /// 受守卫的判定层：判定与它直接消费的 LVM 决策代码。
 const LAYERS: [&str; 2] = ["src/app/decide", "src/app/lvm/mod.rs"];
+/// 守卫至少应看到的 Rust 文件数；目录或路径失效导致空扫时直接失败。
+const MIN_GUARDED_FILES: usize = 20;
 
 /// 判定层禁止的写法。
 const BANNED: [&str; 6] = [
@@ -61,13 +63,72 @@ fn offences(root: &Path) -> Vec<String> {
     found
 }
 
+fn guarded_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for layer in LAYERS {
+        let path = root.join(layer);
+        if !path.exists() {
+            return Err(format!("受守卫目录或文件不存在：{}", path.display()));
+        }
+        let found = support::collect_paths(&[path], &support::WalkOptions::rust_paths())
+            .map_err(|errors| format!("源码遍历失败：{}", errors.join("; ")))?;
+        if found.is_empty() {
+            return Err(format!("受守卫路径没有发现 Rust 文件：{layer}"));
+        }
+        files.extend(found);
+    }
+    if files.len() < MIN_GUARDED_FILES {
+        return Err(format!(
+            "受守卫文件数异常缩水：只扫描到 {} 个，至少应有 {MIN_GUARDED_FILES} 个",
+            files.len()
+        ));
+    }
+    Ok(files)
+}
+
+fn offences_in(files: &[PathBuf]) -> Vec<String> {
+    let mut found = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(file).expect("逻辑层源文件可读");
+        let code = code_only(&text);
+        for needle in BANNED {
+            if code.contains(needle) {
+                found.push(format!("{}: {needle}", file.display()));
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn the_decision_layer_uses_explicit_checked_arithmetic() {
-    let found = offences(&repo_root());
+    let files = guarded_files(&repo_root()).unwrap_or_else(|error| panic!("{error}"));
+    let found = offences_in(&files);
     assert!(
         found.is_empty(),
         "判定层出现了静默截断算术，改为显式检查并给出拒绝：{found:#?}"
     );
+}
+
+#[test]
+fn the_arithmetic_guard_fails_when_a_guarded_layer_is_missing() {
+    let root = PathBuf::from("target/fixtures/arithmetic-guard-missing");
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(root.join("src/app/decide")).expect("夹具目录可建");
+    let error = guarded_files(&root).expect_err("缺失的受守卫层不得静默按空扫描通过");
+    assert!(error.contains("受守卫"), "{error}");
+}
+
+#[test]
+fn the_arithmetic_guard_fails_when_the_guarded_file_floor_is_not_met() {
+    let root = PathBuf::from("target/fixtures/arithmetic-guard-short");
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(root.join("src/app/decide")).expect("夹具目录可建");
+    std::fs::write(root.join("src/app/decide/one.rs"), "fn f() {}\n").expect("夹具文件可写");
+    std::fs::create_dir_all(root.join("src/app/lvm")).expect("夹具目录可建");
+    std::fs::write(root.join("src/app/lvm/mod.rs"), "fn g() {}\n").expect("夹具文件可写");
+    let error = guarded_files(&root).expect_err("受守卫文件数低于下限必须失败");
+    assert!(error.contains("缩水"), "{error}");
 }
 
 #[test]

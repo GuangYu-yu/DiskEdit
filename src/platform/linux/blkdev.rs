@@ -732,7 +732,6 @@ pub(super) fn block_identity(file: &File, metadata: &std::fs::Metadata) -> Finge
     block_identity_at(
         Path::new(SYSFS),
         metadata.rdev(),
-        metadata.len(),
         block_size_bytes(file),
         || loop_status(file),
     )
@@ -741,28 +740,32 @@ pub(super) fn block_identity(file: &File, metadata: &std::fs::Metadata) -> Finge
 fn block_identity_at(
     sysfs: &Path,
     rdev: u64,
-    len: u64,
     device_bytes: Option<u64>,
     read_status: impl FnOnce() -> io::Result<Option<LoopStatus>>,
 ) -> Fingerprint {
     let Ok(topology) = block_topology(sysfs, rdev) else {
         return Fingerprint::unusable([0u8; 32]);
     };
+    // 块设备节点的 st_size 恒为 0；真实容量只来自 BLKGETSIZE64，读不到就失败关闭，
+    // 不把缺失容量当成 0 参与身份。
+    let Some(device_bytes) = device_bytes else {
+        return Fingerprint::unusable([0u8; 32]);
+    };
     // 分区身份必须带上所在整盘与分区自身的位置：同一块盘的不同分区是不同的目标。
-    if let Some(fingerprint) = hardware_identity(&topology, len) {
+    if let Some(fingerprint) = hardware_identity(&topology, device_bytes) {
         return fingerprint;
     }
     // loop 设备没有 WWN/EUI/序列号，但它的内核映射快照是稳定事实：承载文件身份 +
     // 映射偏移/限长 + 设备容量 + 分区起点与长度足以跨次识别同一目标。
     let status = read_status().ok().flatten();
-    if let Some(fingerprint) = loop_identity(&topology, device_bytes, status) {
+    if let Some(fingerprint) = loop_identity(&topology, Some(device_bytes), status) {
         return fingerprint;
     }
     Fingerprint::unusable([0u8; 32])
 }
 
-/// 设备自身给出的稳定身份：WWN、序列号、dm/uuid、md/uuid。
-fn hardware_identity(topology: &Topology, len: u64) -> Option<Fingerprint> {
+/// 设备自身给出的稳定身份：WWN、序列号、dm/uuid、md/uuid 与真实设备容量。
+fn hardware_identity(topology: &Topology, device_bytes: u64) -> Option<Fingerprint> {
     let base = &topology.disk;
     let mut hasher = Sha256::new();
     if let Some(wwid) = sysfs_text(&base.join("device/wwid")) {
@@ -786,7 +789,7 @@ fn hardware_identity(topology: &Topology, len: u64) -> Option<Fingerprint> {
             .to_le_bytes(),
     );
     hasher.update(topology.partition.map_or(0, |(_, size)| size).to_le_bytes());
-    hasher.update(len.to_le_bytes());
+    hasher.update(device_bytes.to_le_bytes());
     Some(Fingerprint::strong(hasher.finalize().into()))
 }
 
@@ -1616,10 +1619,22 @@ mod tests {
         let topology = block_topology(&sysfs, make_dev(259, 7)).expect("按 rdev 可定位");
         assert_eq!(topology.disk, node);
         assert_eq!(topology.partition, None);
-        let identity = block_identity_at(&sysfs, make_dev(259, 7), 4096, None, || Ok(None));
+        let identity = block_identity_at(&sysfs, make_dev(259, 7), Some(4096), || Ok(None));
         assert_eq!(
             identity.strength(),
             diskedit_core::fingerprint::Strength::Strong
+        );
+        let larger = block_identity_at(&sysfs, make_dev(259, 7), Some(8192), || Ok(None));
+        assert_eq!(
+            larger.strength(),
+            diskedit_core::fingerprint::Strength::Strong
+        );
+        assert!(!identity.matches(larger), "硬件身份必须包含真实设备容量");
+        let missing_capacity = block_identity_at(&sysfs, make_dev(259, 7), None, || Ok(None));
+        assert_eq!(
+            missing_capacity.strength(),
+            diskedit_core::fingerprint::Strength::Unusable,
+            "容量读不到时必须失败关闭，不能按 0 拼身份"
         );
 
         // class 回退同样读取 dev 属性；目录名与调用方可能使用的名字无关。
@@ -1647,7 +1662,7 @@ mod tests {
         std::fs::create_dir_all(misleading.join("device")).expect("误导节点可建立");
         std::fs::write(misleading.join("dev"), "8:0\n").expect("别人的 dev 可写");
         std::fs::write(misleading.join("device/wwid"), "not-this-target\n").expect("wwid 可写");
-        let missing = block_identity_at(&wrong, make_dev(8, 1), 4096, None, || Ok(None));
+        let missing = block_identity_at(&wrong, make_dev(8, 1), Some(4096), || Ok(None));
         assert_eq!(
             missing.strength(),
             diskedit_core::fingerprint::Strength::Unusable
@@ -1801,6 +1816,39 @@ mod tests {
         let file = File::open(&path).expect("普通文件可打开");
         assert_eq!(block_size_bytes(&file), None);
         std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn non_root_loop_status_queries_a_real_loop_node_when_ci_configures_it() {
+        let required = std::env::var("DISKEDIT_REQUIRE_LOOP_RUNTIME").as_deref() == Ok("1");
+        let Some(node) = std::env::var_os("DISKEDIT_LOOP_RUNTIME_NODE") else {
+            assert!(
+                !required,
+                "DISKEDIT_REQUIRE_LOOP_RUNTIME=1 requires DISKEDIT_LOOP_RUNTIME_NODE"
+            );
+            eprintln!(
+                "NoEnvironment: set DISKEDIT_LOOP_RUNTIME_NODE to a readable /dev/loop* node to exercise LOOP_GET_STATUS64 without root"
+            );
+            return;
+        };
+        use std::os::unix::fs::FileTypeExt;
+        let path = PathBuf::from(node);
+        let file = File::open(&path)
+            .unwrap_or_else(|error| panic!("cannot open {} as non-root: {error}", path.display()));
+        let metadata = file
+            .metadata()
+            .unwrap_or_else(|error| panic!("cannot stat {}: {error}", path.display()));
+        assert!(
+            metadata.file_type().is_block_device(),
+            "{} is not a loop block device",
+            path.display()
+        );
+        loop_status(&file).unwrap_or_else(|error| {
+            panic!(
+                "LOOP_GET_STATUS64 on {} failed without root: {error}",
+                path.display()
+            )
+        });
     }
 
     #[test]

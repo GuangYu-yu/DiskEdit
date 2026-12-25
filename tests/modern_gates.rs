@@ -3,7 +3,7 @@
 //! 这些规则针对“同一形态再出现一次”的风险，而不是某个具体文件；新增违规会
 //! 直接让对应的类级用例变红，不需要再补一条实例测试。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::visit::Visit as _;
 
@@ -400,13 +400,73 @@ fn production_code_does_not_transmute() {
     );
 }
 
-/// 按 AST 调用形态识别持久写原语；不受空白、注释或字符串字面量干扰。
+/// 按 AST 调用形态识别持久写原语；不受空白、注释、字符串字面量、`fs` 别名、
+/// `File::create` 或 `OpenOptions` 布尔构造器干扰。
 fn write_primitive_calls(file: &syn::File) -> usize {
-    const FS_METHODS: &[&str] = &["write", "rename", "remove_file", "remove_dir_all"];
+    const FS_METHODS: &[&str] = &["write", "rename", "remove_file", "remove_dir_all", "copy"];
     struct Writes {
         count: usize,
+        fs_aliases: BTreeSet<String>,
+        fs_imports: BTreeSet<String>,
+        file_aliases: BTreeSet<String>,
+    }
+    impl Writes {
+        fn record_use_tree(&mut self, tree: &syn::UseTree, under_std: bool, under_fs: bool) {
+            match tree {
+                syn::UseTree::Path(path) => {
+                    let next_std = under_std || path.ident == "std";
+                    let next_fs = under_fs || (next_std && path.ident == "fs");
+                    self.record_use_tree(&path.tree, next_std, next_fs);
+                }
+                syn::UseTree::Name(name) => {
+                    let ident = name.ident.to_string();
+                    if under_fs {
+                        if FS_METHODS.contains(&ident.as_str()) {
+                            self.fs_imports.insert(ident);
+                        } else if ident == "File" {
+                            self.file_aliases.insert("File".to_owned());
+                        } else if ident == "self" {
+                            self.fs_aliases.insert("fs".to_owned());
+                        }
+                    } else if under_std && ident == "fs" {
+                        self.fs_aliases.insert("fs".to_owned());
+                    }
+                }
+                syn::UseTree::Rename(rename) => {
+                    let ident = rename.ident.to_string();
+                    if under_fs {
+                        if FS_METHODS.contains(&ident.as_str()) {
+                            self.fs_imports.insert(rename.rename.to_string());
+                        } else if ident == "File" {
+                            self.file_aliases.insert(rename.rename.to_string());
+                        } else if ident == "self" {
+                            self.fs_aliases.insert(rename.rename.to_string());
+                        }
+                    } else if under_std && ident == "fs" {
+                        self.fs_aliases.insert(rename.rename.to_string());
+                    }
+                }
+                syn::UseTree::Group(group) => {
+                    for item in &group.items {
+                        self.record_use_tree(item, under_std, under_fs);
+                    }
+                }
+                syn::UseTree::Glob(_) => {
+                    if under_fs {
+                        self.fs_imports
+                            .extend(FS_METHODS.iter().map(|name| (*name).to_owned()));
+                    } else if under_std {
+                        self.fs_aliases.insert("fs".to_owned());
+                    }
+                }
+            }
+        }
     }
     impl<'ast> syn::visit::Visit<'ast> for Writes {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            self.record_use_tree(&item.tree, false, false);
+            syn::visit::visit_item_use(self, item);
+        }
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
             if let syn::Expr::Path(path) = &*call.func {
                 let segments: Vec<String> = path
@@ -415,12 +475,21 @@ fn write_primitive_calls(file: &syn::File) -> usize {
                     .iter()
                     .map(|seg| seg.ident.to_string())
                     .collect();
-                if segments.len() >= 2
-                    && segments[segments.len() - 2] == "fs"
+                let fs_call = segments.len() >= 2
+                    && self.fs_aliases.contains(&segments[segments.len() - 2])
                     && segments
                         .last()
-                        .is_some_and(|last| FS_METHODS.contains(&last.as_str()))
-                {
+                        .is_some_and(|last| FS_METHODS.contains(&last.as_str()));
+                let imported_fs_call = segments.len() == 1
+                    && segments
+                        .first()
+                        .is_some_and(|name| self.fs_imports.contains(name));
+                let creates_file = segments.len() >= 2
+                    && self.file_aliases.contains(&segments[segments.len() - 2])
+                    && segments
+                        .last()
+                        .is_some_and(|last| last == "create" || last == "create_new");
+                if fs_call || imported_fs_call || creates_file {
                     self.count += 1;
                 }
             }
@@ -428,21 +497,50 @@ fn write_primitive_calls(file: &syn::File) -> usize {
         }
 
         fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            let is_create_new_true = call.method == "create_new"
-                && call.args.len() == 1
+            let true_bool_argument = call.args.len() == 1
                 && matches!(
                     call.args.first(),
                     Some(syn::Expr::Lit(lit)) if matches!(&lit.lit, syn::Lit::Bool(b) if b.value)
                 );
-            if call.method == "set_len" || is_create_new_true {
+            let is_create_new_true = call.method == "create_new" && true_bool_argument;
+            let is_open_options_write = matches!(
+                call.method.to_string().as_str(),
+                "write" | "append" | "create"
+            ) && true_bool_argument;
+            if call.method == "set_len" || is_create_new_true || is_open_options_write {
                 self.count += 1;
             }
             syn::visit::visit_expr_method_call(self, call);
         }
     }
-    let mut visitor = Writes { count: 0 };
+    let mut visitor = Writes {
+        count: 0,
+        fs_aliases: ["fs".to_owned()].into_iter().collect(),
+        fs_imports: BTreeSet::new(),
+        file_aliases: ["File".to_owned()].into_iter().collect(),
+    };
     syn::visit::Visit::visit_file(&mut visitor, file);
     visitor.count
+}
+
+#[test]
+fn persistent_write_ast_guard_catches_alias_and_create_forms() {
+    for source in [
+        "use std::fs as files; fn f() { files::write(p, b); }",
+        "use std::fs::{self as files}; fn f() { files::write(p, b); }",
+        "use std::fs::{copy}; fn f() { copy(a, b); }",
+        "fn f() { File::create(p); }",
+        "use std::fs::File as F; fn f(p: &Path) { F::create(p); }",
+        "fn f() { OpenOptions::new().write(true).open(p); }",
+        "fn f() { OpenOptions::new().append(true).open(p); }",
+        "fn f() { handle.set_len(0); }",
+    ] {
+        let file = syn::parse_file(source).expect("synthetic source parses");
+        assert!(
+            write_primitive_calls(&file) > 0,
+            "persistent write gate must catch: {source}"
+        );
+    }
 }
 
 #[test]
@@ -1355,30 +1453,165 @@ fn backing_file_literal_budget(relative: &str) -> usize {
 
 /// 生产代码不得把 sysfs `backing_file` 路径文本当绑定身份，也不得用 `libc::access` 猜目录可写。
 fn forbidden_backing_and_access_problems(relative: &str, source: &str) -> Vec<String> {
-    let production = non_test_code(source);
-    let (literals, _) = literal_text(&production);
-    let code: String = code_only(&production)
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
     let mut problems = Vec::new();
-    let occurrences = literals.matches("backing_file").count();
-    let budget = backing_file_literal_budget(relative);
-    if occurrences > budget {
-        problems.push(format!(
-            "{relative}: backing_file literal appears {occurrences} time(s), budget is {budget}; loop binding identity must come from LOOP_GET_STATUS64 and only the zero-byte unbound probe may read the raw attribute"
-        ));
+    match backing_file_literal_occurrences(source) {
+        Ok(occurrences) => {
+            let budget = backing_file_literal_budget(relative);
+            if occurrences > budget {
+                problems.push(format!(
+                    "{relative}: backing_file literal appears {occurrences} time(s), budget is {budget}; loop binding identity must come from LOOP_GET_STATUS64 and only the zero-byte unbound probe may read the raw attribute"
+                ));
+            }
+        }
+        Err(error) => problems.push(format!("{relative}: {error}")),
     }
-    if code.contains("libc::access(")
-        || code.contains("faccessat(")
-        || code.contains("use libc::access")
-        || code.contains("access as ")
-    {
-        problems.push(format!(
-            "{relative}: checks directory writability through access(; directory writability must not be guessed from a path check"
-        ));
+    match access_probe_problem(source) {
+        Ok(Some(problem)) => problems.push(format!("{relative}: {problem}")),
+        Ok(None) => {}
+        Err(error) => problems.push(format!("{relative}: {error}")),
     }
     problems
+}
+
+/// 统计生产代码字符串里出现的 `backing_file`，同时识别 `concat!` 拆字面量拼接。
+fn backing_file_literal_occurrences(source: &str) -> Result<usize, String> {
+    let production = non_test_code(source);
+    let (literals, _) = literal_text(&production);
+    let mut count = literals.matches("backing_file").count();
+    let parsed = syn::parse_file(&production)
+        .map_err(|error| format!("cannot parse production source: {error}"))?;
+    struct ConcatAudit {
+        count: usize,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for ConcatAudit {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("concat") {
+                let parser =
+                    syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated;
+                if let Ok(parts) = mac.parse_body_with(parser) {
+                    let joined: String = parts.iter().map(syn::LitStr::value).collect();
+                    if joined.contains("backing_file") {
+                        self.count += 1;
+                    }
+                }
+            }
+            syn::visit::visit_macro(self, mac);
+        }
+    }
+    let mut audit = ConcatAudit { count: 0 };
+    syn::visit::Visit::visit_file(&mut audit, &parsed);
+    count += audit.count;
+    Ok(count)
+}
+
+/// 禁止任何 `access` / `faccessat` / `faccessat2` 导入或调用，包括别名导入。
+fn access_probe_problem(source: &str) -> Result<Option<String>, String> {
+    let production = non_test_code(source);
+    let parsed = syn::parse_file(&production)
+        .map_err(|error| format!("cannot parse production source: {error}"))?;
+    const FORBIDDEN: [&str; 3] = ["access", "faccessat", "faccessat2"];
+    struct AccessAudit {
+        aliases: BTreeSet<String>,
+        libc_aliases: BTreeSet<String>,
+        glob_imported: bool,
+        found: Vec<String>,
+    }
+    impl AccessAudit {
+        fn is_forbidden(&self, name: &str) -> bool {
+            FORBIDDEN.contains(&name)
+        }
+        fn record_use_tree(&mut self, tree: &syn::UseTree, under_libc: bool) {
+            match tree {
+                syn::UseTree::Path(path) => {
+                    let next_libc = under_libc || path.ident == "libc";
+                    self.record_use_tree(&path.tree, next_libc);
+                }
+                syn::UseTree::Name(name) => {
+                    let ident = name.ident.to_string();
+                    if under_libc {
+                        if self.is_forbidden(&ident) {
+                            self.found.push(format!("imports {ident}"));
+                            self.aliases.insert(ident);
+                        } else if ident == "self" {
+                            self.libc_aliases.insert("libc".to_owned());
+                        }
+                    } else if ident == "libc" {
+                        self.libc_aliases.insert(ident);
+                    }
+                }
+                syn::UseTree::Rename(rename) => {
+                    let ident = rename.ident.to_string();
+                    if under_libc {
+                        if self.is_forbidden(&ident) {
+                            self.found
+                                .push(format!("imports {ident} as {}", rename.rename));
+                            self.aliases.insert(rename.rename.to_string());
+                        } else if ident == "self" {
+                            self.libc_aliases.insert(rename.rename.to_string());
+                        }
+                    } else if ident == "libc" {
+                        self.libc_aliases.insert(rename.rename.to_string());
+                    }
+                }
+                syn::UseTree::Group(group) => {
+                    for item in &group.items {
+                        self.record_use_tree(item, under_libc);
+                    }
+                }
+                syn::UseTree::Glob(_) => {
+                    if under_libc {
+                        self.glob_imported = true;
+                    }
+                }
+            }
+        }
+        fn path_is_forbidden(&self, path: &syn::Path) -> Option<String> {
+            let last = path.segments.last()?;
+            let ident = last.ident.to_string();
+            if path.segments.len() > 1 {
+                let first = path.segments.first()?.ident.to_string();
+                if self.libc_aliases.contains(&first) && self.is_forbidden(&ident) {
+                    return Some(ident);
+                }
+            } else if self.aliases.contains(&ident)
+                || (self.glob_imported && self.is_forbidden(&ident))
+            {
+                return Some(ident);
+            }
+            None
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for AccessAudit {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            self.record_use_tree(&item.tree, false);
+            syn::visit::visit_item_use(self, item);
+        }
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = call.func.as_ref()
+                && let Some(ident) = self.path_is_forbidden(&path.path)
+            {
+                self.found.push(format!("calls {ident}"));
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            if let Some(ident) = self.path_is_forbidden(&path.path) {
+                self.found.push(format!("references {ident}"));
+            }
+            syn::visit::visit_expr_path(self, path);
+        }
+    }
+    let mut audit = AccessAudit {
+        aliases: BTreeSet::new(),
+        libc_aliases: ["libc".to_owned()].into_iter().collect(),
+        glob_imported: false,
+        found: Vec::new(),
+    };
+    syn::visit::Visit::visit_file(&mut audit, &parsed);
+    Ok(audit
+        .found
+        .first()
+        .map(|why| format!("checks directory writability through access( ({why})")))
 }
 
 #[test]
@@ -1402,6 +1635,23 @@ fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
         forbidden_backing_and_access_problems("injected.rs", injected_accessat).len(),
         1,
         "accessat probe must be rejected"
+    );
+    for source in [
+        "use libc::access as can; fn f(p: *const i8) { unsafe { can(p, libc::W_OK); } }",
+        "use libc::{faccessat as can}; fn f() { unsafe { can(0, p, 2, 0); } }",
+        "use libc::{self as c}; fn f(p: *const i8) { unsafe { c::access(p, libc::W_OK); } }",
+        "fn f() { unsafe { libc::faccessat2(0, p, 2, 0); } }",
+    ] {
+        assert!(
+            !forbidden_backing_and_access_problems("injected.rs", source).is_empty(),
+            "aliased or faccessat2 access probe must be rejected: {source}"
+        );
+    }
+    let split_literal =
+        r#"fn f() { let _ = concat!("/sys/block/loop0/loop/", "backing_", "file"); }"#;
+    assert!(
+        !forbidden_backing_and_access_problems("injected.rs", split_literal).is_empty(),
+        "concatenated backing_file literal must be rejected"
     );
     assert!(
         forbidden_backing_and_access_problems("commented.rs", commented_out).is_empty(),
@@ -1566,14 +1816,144 @@ fn observe_backing_call_problem(source: &str) -> Option<String> {
     }
 }
 
+/// 原始 sysfs 观测只能作为传给 `image_occupancy_source` 的闭包参数出现，生产代码里
+/// 任何分支都不得直接调用 `observe_sysfs_backing`，也不能通过别名导入绕过。
+#[derive(Debug)]
+struct RawObserverAudit {
+    definition: usize,
+    allowed: usize,
+    bad: Vec<String>,
+}
+
+fn raw_sysfs_observer_audit(source: &str) -> Result<RawObserverAudit, String> {
+    let production = non_test_code(source);
+    let parsed = syn::parse_file(&production)
+        .map_err(|error| format!("cannot parse production source: {error}"))?;
+    struct Audit {
+        definition: usize,
+        allowed: usize,
+        inside_observer_argument: bool,
+        current_fn: Option<String>,
+        bad: Vec<String>,
+    }
+    fn use_tree_mentions_raw(tree: &syn::UseTree) -> bool {
+        match tree {
+            syn::UseTree::Path(path) => use_tree_mentions_raw(&path.tree),
+            syn::UseTree::Name(name) => name.ident == "observe_sysfs_backing",
+            syn::UseTree::Rename(rename) => rename.ident == "observe_sysfs_backing",
+            syn::UseTree::Group(group) => group.items.iter().any(use_tree_mentions_raw),
+            syn::UseTree::Glob(_) => false,
+        }
+    }
+    fn path_ends_with_raw(path: &syn::Path) -> bool {
+        path.segments
+            .last()
+            .is_some_and(|segment| segment.ident == "observe_sysfs_backing")
+    }
+    const ADAPTER_METHODS: [&str; 3] = ["occupancy", "occupancy_for_lvm", "occupancy_attached_to"];
+    impl Audit {
+        fn in_adapter_method(&self) -> bool {
+            self.current_fn
+                .as_deref()
+                .is_some_and(|name| ADAPTER_METHODS.contains(&name))
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Audit {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            let is_raw = item.sig.ident == "observe_sysfs_backing";
+            if is_raw {
+                self.definition += 1;
+                if !matches!(item.vis, syn::Visibility::Inherited) {
+                    self.bad
+                        .push("observe_sysfs_backing must stay private to occupancy.rs".to_owned());
+                }
+            }
+            let previous = self.current_fn.replace(item.sig.ident.to_string());
+            syn::visit::visit_item_fn(self, item);
+            self.current_fn = previous;
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            let previous = self.current_fn.replace(item.sig.ident.to_string());
+            syn::visit::visit_impl_item_fn(self, item);
+            self.current_fn = previous;
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            if use_tree_mentions_raw(&item.tree) {
+                self.bad
+                    .push("imports observe_sysfs_backing instead of using it only as the observer closure".to_owned());
+            }
+            syn::visit::visit_item_use(self, item);
+        }
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            let occupancy_call = if let syn::Expr::Path(path) = call.func.as_ref() {
+                path.path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "image_occupancy_source")
+            } else {
+                false
+            };
+            let allowed_adapter = occupancy_call && self.in_adapter_method();
+            for argument in &call.args {
+                let allow = allowed_adapter && matches!(argument, syn::Expr::Closure(_));
+                let previous = self.inside_observer_argument;
+                self.inside_observer_argument = allow;
+                self.visit_expr(argument);
+                self.inside_observer_argument = previous;
+            }
+            self.visit_expr(&call.func);
+        }
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            if path_ends_with_raw(&path.path) {
+                if self.inside_observer_argument {
+                    self.allowed += 1;
+                } else {
+                    self.bad.push(
+                        "calls or references observe_sysfs_backing outside an adapter-method image_occupancy_source observer closure"
+                            .to_owned(),
+                    );
+                }
+            }
+            syn::visit::visit_expr_path(self, path);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.tokens.to_string().contains("observe_sysfs_backing") {
+                self.bad.push(
+                    "macro tokens reference observe_sysfs_backing outside the audited observer closure"
+                        .to_owned(),
+                );
+            }
+            syn::visit::visit_macro(self, mac);
+        }
+    }
+    let mut audit = Audit {
+        definition: 0,
+        allowed: 0,
+        inside_observer_argument: false,
+        current_fn: None,
+        bad: Vec::new(),
+    };
+    syn::visit::Visit::visit_file(&mut audit, &parsed);
+    Ok(RawObserverAudit {
+        definition: audit.definition,
+        allowed: audit.allowed,
+        bad: audit.bad,
+    })
+}
+
 #[test]
 fn observe_backing_is_only_consulted_inside_the_unopenable_loop_arm() {
     let accepted = "fn image_occupancy_source() { match x { Ok(Unbound) => {}, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
-    let injected = "fn image_occupancy_source() { match x { Err(LoopBackingError::Status(e)) => { let _ = observe_backing(&name); return Unknown; }, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
+    let status_only = "fn image_occupancy_source() { match x { Err(LoopBackingError::Status(e)) => { let _ = observe_backing(&name); } } }";
+    let duplicated = "fn image_occupancy_source() { match x { Err(LoopBackingError::Status(e)) => { let _ = observe_backing(&name); return Unknown; }, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
     let after_arm = "fn image_occupancy_source() { let x = match y { Err(LoopBackingError::NodeUnopenable(e)) => {} }; let _ = observe_backing(&name); }";
     assert!(observe_backing_call_problem(accepted).is_none());
     assert!(
-        observe_backing_call_problem(injected).is_some(),
+        observe_backing_call_problem(status_only).is_some(),
+        "an observe_backing call only in the Status arm must be rejected by the branch boundary"
+    );
+    assert!(
+        observe_backing_call_problem(duplicated).is_some(),
         "an extra observe_backing call in the Status arm must be rejected"
     );
     assert!(
@@ -1584,6 +1964,54 @@ fn observe_backing_is_only_consulted_inside_the_unopenable_loop_arm() {
         .expect("occupancy source readable");
     if let Some(problem) = observe_backing_call_problem(&source) {
         panic!("{problem}");
+    }
+}
+
+#[test]
+fn raw_sysfs_probe_is_only_passed_as_the_unopenable_observer_closure() {
+    let accepted = "fn observe_sysfs_backing() {}\nfn image_occupancy_source(f: impl Fn()) { f(); }\nfn occupancy() { image_occupancy_source(|name| observe_sysfs_backing(name)); }";
+    let direct_status_call = "fn observe_sysfs_backing() {}\nfn image_occupancy_source(x: u8) { match x { 1 => { observe_sysfs_backing(); } _ => {} } }";
+    let direct_after_arm =
+        "fn observe_sysfs_backing() {}\nfn image_occupancy_source() { observe_sysfs_backing(); }";
+    let aliased = "use self::observe_sysfs_backing as raw;\nfn observe_sysfs_backing() {}\nfn occupancy(x: u8) { if x == 1 { raw(); } }";
+    let recursive_adapter = "fn observe_sysfs_backing() {}\nfn image_occupancy_source(f: impl Fn()) { match 1 { 1 => { image_occupancy_source(|name| observe_sysfs_backing(name)); } _ => {} } }";
+    let public_raw = "pub(super) fn observe_sysfs_backing() {}\nfn occupancy() { image_occupancy_source(|name| observe_sysfs_backing(name)); }";
+    let macro_raw = "fn observe_sysfs_backing() {}\nmacro_rules! probe { ($n:expr) => { observe_sysfs_backing($n) }; }\nfn occupancy(name: &str) { probe!(name); }";
+    for (label, source, bad) in [
+        ("Status arm direct call", direct_status_call, true),
+        ("call outside observer closure", direct_after_arm, true),
+        ("aliased raw probe", aliased, true),
+        (
+            "recursive adapter call inside source",
+            recursive_adapter,
+            true,
+        ),
+        ("public raw observer", public_raw, true),
+        ("macro raw probe", macro_raw, true),
+        ("observer closure only", accepted, false),
+    ] {
+        let audit =
+            raw_sysfs_observer_audit(source).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(!audit.bad.is_empty(), bad, "{label}: {audit:?}");
+    }
+    let source = std::fs::read_to_string(base().join("src/platform/linux/occupancy.rs"))
+        .expect("occupancy source readable");
+    let audit = raw_sysfs_observer_audit(&source).expect("occupancy production source parses");
+    assert_eq!(audit.definition, 1, "{audit:?}");
+    assert_eq!(
+        audit.allowed, 3,
+        "expected three observer closure adapters in OccupancyProbe: {audit:?}"
+    );
+    assert!(audit.bad.is_empty(), "{audit:?}");
+    for (relative, text) in production_sources() {
+        if relative == "src/platform/linux/occupancy.rs" {
+            continue;
+        }
+        let production = code_only(&non_test_code(&text));
+        assert!(
+            !production.contains("observe_sysfs_backing"),
+            "{relative} must not reference the private raw sysfs observer"
+        );
     }
 }
 
@@ -1610,6 +2038,40 @@ fn ci_and_docs_align_with_the_loop_authority_contract() {
         cargo_test_job.contains("chmod o+r /dev/loop*"),
         "the non-root cargo-test job must grant read access to /dev/loop* so LOOP_GET_STATUS64 is reachable"
     );
+    for required in [
+        "DISKEDIT_LOOP_RUNTIME_NODE",
+        "DISKEDIT_REQUIRE_LOOP_RUNTIME",
+        "exit 1",
+    ] {
+        assert!(
+            cargo_test_job.contains(required),
+            "the non-root cargo-test job must fail closed and pass a readable loop node to runtime tests: missing {required}"
+        );
+    }
+    let blkdev = std::fs::read_to_string(base().join("src/platform/linux/blkdev.rs"))
+        .expect("blkdev source readable");
+    let runtime_test = "fn non_root_loop_status_queries_a_real_loop_node_when_ci_configures_it";
+    let position = blkdev.find(runtime_test).unwrap_or_else(|| {
+        panic!("the non-root loop runtime test must exist under {runtime_test}")
+    });
+    let attributes: String = blkdev[..position]
+        .rsplit('\n')
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !attributes.contains("#[ignore") && !attributes.contains("ignore)"),
+        "the non-root loop runtime test must not be ignored"
+    );
+    for required in [
+        "DISKEDIT_LOOP_RUNTIME_NODE",
+        "DISKEDIT_REQUIRE_LOOP_RUNTIME",
+    ] {
+        assert!(
+            blkdev.contains(required),
+            "the non-root loop runtime test must read {required}"
+        );
+    }
     let english = std::fs::read_to_string(base().join("docs/en/internals.md"))
         .expect("English internals readable");
     let chinese = std::fs::read_to_string(base().join("docs/zh/internals.md"))
@@ -1622,6 +2084,18 @@ fn ci_and_docs_align_with_the_loop_authority_contract() {
         chinese.contains("0 字节的 `backing_file`"),
         "Chinese internals must state that only a zero-byte backing_file proves an unbound loop"
     );
+    for (language, text) in [("English", &english), ("Chinese", &chinese)] {
+        for required in [
+            "BLKGETSIZE64",
+            "LOOP_GET_STATUS64",
+            "DISKEDIT_REQUIRE_LOOP_RUNTIME=1",
+        ] {
+            assert!(
+                text.contains(required),
+                "{language} internals must state the block/loop identity capacity contract: missing {required}"
+            );
+        }
+    }
     for (language, text) in [("English", &english), ("Chinese", &chinese)] {
         for legacy in [
             "user-unmanipulable directory chain",
