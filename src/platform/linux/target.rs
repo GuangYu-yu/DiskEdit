@@ -82,14 +82,24 @@ impl TargetIo for LinuxPlatform {
     }
 
     fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
-        let file = std::fs::File::open(path).map_err(|error| PlatformError::io(path, error))?;
-        let metadata = file
+        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        if !metadata.file_type().is_block_device() {
+            return Ok(file_fingerprint(&metadata));
+        }
+        // 只有块设备需要打开句柄查询内核 loop 状态；O_NONBLOCK 防止路径在
+        // metadata 与 open 之间被替换成 FIFO 时阻塞，形态校验仍由调用方给出。
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| PlatformError::io(path, error))?;
+        let opened = file
             .metadata()
             .map_err(|error| PlatformError::io(path, error))?;
-        if metadata.file_type().is_block_device() {
-            return Ok(block_identity(&file, &metadata));
+        if !opened.file_type().is_block_device() {
+            return Ok(file_fingerprint(&opened));
         }
-        Ok(file_fingerprint(&metadata))
+        Ok(block_identity(&file, &opened))
     }
 
     fn compare_devices(&self, target: &Path, reported: &Path) -> DeviceMatch {

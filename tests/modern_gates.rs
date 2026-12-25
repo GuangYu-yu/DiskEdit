@@ -1518,23 +1518,46 @@ fn observe_backing_call_problem(source: &str) -> Option<String> {
     let Some(arm_at) = body.find("LoopBackingError::NodeUnopenable") else {
         return Some("NodeUnopenable arm was not found".to_owned());
     };
-    if call_at < arm_at {
-        return Some(
-            "observe_backing is called before the NodeUnopenable arm; Status, Unbound and Identity arms must not consult sysfs"
-                .to_owned(),
-        );
+    let Some(open_rel) = body[arm_at..].find('{') else {
+        return Some("NodeUnopenable arm has no block body".to_owned());
+    };
+    let arm_open = arm_at + open_rel;
+    let mut depth = 0i32;
+    let mut arm_end = None;
+    for (offset, byte) in body.as_bytes()[arm_open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    arm_end = Some(arm_open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
     }
-    None
+    match arm_end {
+        Some(end) if arm_open < call_at && call_at < end => None,
+        _ => Some(format!(
+            "observe_backing must be called inside the NodeUnopenable arm block; Status, Unbound and Identity arms must not consult sysfs (arm_open={arm_open}, call_at={call_at}, arm_end={arm_end:?})"
+        )),
+    }
 }
 
 #[test]
 fn observe_backing_is_only_consulted_inside_the_unopenable_loop_arm() {
     let accepted = "fn image_occupancy_source() { match x { Ok(Unbound) => {}, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
     let injected = "fn image_occupancy_source() { match x { Err(LoopBackingError::Status(e)) => { let _ = observe_backing(&name); return Unknown; }, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
+    let after_arm = "fn image_occupancy_source() { let x = match y { Err(LoopBackingError::NodeUnopenable(e)) => {} }; let _ = observe_backing(&name); }";
     assert!(observe_backing_call_problem(accepted).is_none());
     assert!(
         observe_backing_call_problem(injected).is_some(),
         "an extra observe_backing call in the Status arm must be rejected"
+    );
+    assert!(
+        observe_backing_call_problem(after_arm).is_some(),
+        "an observe_backing call after the NodeUnopenable arm must be rejected"
     );
     let source = std::fs::read_to_string(base().join("src/platform/linux/occupancy.rs"))
         .expect("occupancy source readable");
@@ -1547,9 +1570,24 @@ fn observe_backing_is_only_consulted_inside_the_unopenable_loop_arm() {
 fn ci_and_docs_align_with_the_loop_authority_contract() {
     let workflow = std::fs::read_to_string(base().join(".github/workflows/tests.yml"))
         .expect("tests workflow readable");
+    let mut in_cargo_test = false;
+    let mut cargo_test_job = String::new();
+    for line in workflow.lines() {
+        if line == "  cargo-test:" {
+            in_cargo_test = true;
+            continue;
+        }
+        if in_cargo_test {
+            if line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':') {
+                break;
+            }
+            cargo_test_job.push_str(line);
+            cargo_test_job.push('\n');
+        }
+    }
     assert!(
-        workflow.contains("chmod o+r /dev/loop*"),
-        "the non-root test job must grant read access to /dev/loop* so LOOP_GET_STATUS64 is reachable"
+        cargo_test_job.contains("chmod o+r /dev/loop*"),
+        "the non-root cargo-test job must grant read access to /dev/loop* so LOOP_GET_STATUS64 is reachable"
     );
     let english = std::fs::read_to_string(base().join("docs/en/internals.md"))
         .expect("English internals readable");
@@ -1572,7 +1610,7 @@ fn ci_and_docs_align_with_the_loop_authority_contract() {
         ] {
             assert!(
                 !text.contains(legacy),
-                "{language} internals still describe the removed path-identity fallback: {legacy}"
+                "{language} internals still describe a path-identity fallback: {legacy}"
             );
         }
     }

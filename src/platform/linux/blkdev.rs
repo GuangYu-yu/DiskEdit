@@ -718,17 +718,31 @@ pub(super) fn loop_status(file: &File) -> io::Result<Option<LoopStatus>> {
     }
 }
 
+/// 块设备的字节容量；块设备节点的 `st_size` 恒为 0，必须由 ioctl 取真实值。
+fn block_size_bytes(file: &File) -> Option<u64> {
+    const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
+    let mut value: u64 = 0;
+    // SAFETY: BLKGETSIZE64 把字节容量写入 u64；fd 由打开的句柄保证有效。
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut value) };
+    (result == 0 && value > 0).then_some(value)
+}
+
 /// 块设备的稳定身份：硬件标识、loop 承载文件，或明确不可用。
 pub(super) fn block_identity(file: &File, metadata: &std::fs::Metadata) -> Fingerprint {
-    block_identity_at(Path::new(SYSFS), metadata.rdev(), metadata.len(), || {
-        loop_status(file)
-    })
+    block_identity_at(
+        Path::new(SYSFS),
+        metadata.rdev(),
+        metadata.len(),
+        block_size_bytes(file),
+        || loop_status(file),
+    )
 }
 
 fn block_identity_at(
     sysfs: &Path,
     rdev: u64,
     len: u64,
+    device_bytes: Option<u64>,
     read_status: impl FnOnce() -> io::Result<Option<LoopStatus>>,
 ) -> Fingerprint {
     let Ok(topology) = block_topology(sysfs, rdev) else {
@@ -739,9 +753,9 @@ fn block_identity_at(
         return fingerprint;
     }
     // loop 设备没有 WWN/EUI/序列号，但它的内核映射快照是稳定事实：承载文件身份 +
-    // 映射偏移/限长 + 分区起点与长度足以跨次识别同一目标。
+    // 映射偏移/限长 + 设备容量 + 分区起点与长度足以跨次识别同一目标。
     let status = read_status().ok().flatten();
-    if let Some(fingerprint) = loop_identity(&topology, len, status) {
+    if let Some(fingerprint) = loop_identity(&topology, device_bytes, status) {
         return fingerprint;
     }
     Fingerprint::unusable([0u8; 32])
@@ -783,23 +797,24 @@ fn stable_serial(path: &Path) -> Option<String> {
     (first == second).then_some(first)
 }
 
-/// loop 设备：内核映射快照 + 目标长度 + 分区位置。
+/// loop 设备：内核映射快照 + 设备容量 + 分区位置。
 ///
-/// 映射快照缺失或 ioctl 失败时返回 `None`，不按 0 猜；承载文件身份取自
+/// 映射快照或设备容量缺失时返回 `None`，不按 0 猜；承载文件身份取自
 /// `LOOP_GET_STATUS64` 同一快照的 `(lo_device, lo_inode)`，不读路径文本。
 fn loop_identity(
     topology: &Topology,
-    target_len: u64,
+    device_bytes: Option<u64>,
     status: Option<LoopStatus>,
 ) -> Option<Fingerprint> {
     let status = status?;
+    let device_bytes = device_bytes?;
     let mut hasher = Sha256::new();
     hasher.update(b"loop-ioctl\0");
     hasher.update(status.device.to_le_bytes());
     hasher.update(status.inode.to_le_bytes());
     hasher.update(status.offset.to_le_bytes());
     hasher.update(status.sizelimit.to_le_bytes());
-    hasher.update(target_len.to_le_bytes());
+    hasher.update(device_bytes.to_le_bytes());
     let (start, size) = topology.partition.unwrap_or((0, 0));
     hasher.update(start.to_le_bytes());
     hasher.update(size.to_le_bytes());
@@ -1601,7 +1616,7 @@ mod tests {
         let topology = block_topology(&sysfs, make_dev(259, 7)).expect("按 rdev 可定位");
         assert_eq!(topology.disk, node);
         assert_eq!(topology.partition, None);
-        let identity = block_identity_at(&sysfs, make_dev(259, 7), 4096, || Ok(None));
+        let identity = block_identity_at(&sysfs, make_dev(259, 7), 4096, None, || Ok(None));
         assert_eq!(
             identity.strength(),
             diskedit_core::fingerprint::Strength::Strong
@@ -1632,7 +1647,7 @@ mod tests {
         std::fs::create_dir_all(misleading.join("device")).expect("误导节点可建立");
         std::fs::write(misleading.join("dev"), "8:0\n").expect("别人的 dev 可写");
         std::fs::write(misleading.join("device/wwid"), "not-this-target\n").expect("wwid 可写");
-        let missing = block_identity_at(&wrong, make_dev(8, 1), 4096, || Ok(None));
+        let missing = block_identity_at(&wrong, make_dev(8, 1), 4096, None, || Ok(None));
         assert_eq!(
             missing.strength(),
             diskedit_core::fingerprint::Strength::Unusable
@@ -1721,8 +1736,8 @@ mod tests {
             offset: 4096,
             sizelimit: 1_048_576,
         };
-        let fingerprint =
-            loop_identity(&topology, 1_048_576, Some(base)).expect("内核状态快照应给出强身份");
+        let fingerprint = loop_identity(&topology, Some(1_048_576), Some(base))
+            .expect("内核状态快照应给出强身份");
         assert_eq!(
             fingerprint.strength(),
             diskedit_core::fingerprint::Strength::Strong
@@ -1742,24 +1757,28 @@ mod tests {
                 ..base
             },
         ] {
-            let other =
-                loop_identity(&topology, 1_048_576, Some(changed)).expect("字段变化仍应给出身份");
+            let other = loop_identity(&topology, Some(1_048_576), Some(changed))
+                .expect("字段变化仍应给出身份");
             assert!(
                 !fingerprint.matches(other),
                 "承载文件身份与映射范围任一字段变化都必须得到不同指纹: {changed:?}"
             );
         }
-        let longer = loop_identity(&topology, 2_097_152, Some(base)).expect("目标长度变化");
+        let longer = loop_identity(&topology, Some(2_097_152), Some(base)).expect("设备容量变化");
         assert!(!fingerprint.matches(longer));
         let partitioned = Topology {
             disk: topology.disk.clone(),
             partition: Some((2048, 4096)),
         };
-        let partition = loop_identity(&partitioned, 1_048_576, Some(base)).expect("分区快照");
+        let partition = loop_identity(&partitioned, Some(1_048_576), Some(base)).expect("分区快照");
         assert!(!fingerprint.matches(partition));
         assert!(
-            loop_identity(&topology, 1_048_576, None).is_none(),
+            loop_identity(&topology, Some(1_048_576), None).is_none(),
             "缺少内核状态时不得按 0 拼出身份"
+        );
+        assert!(
+            loop_identity(&topology, None, Some(base)).is_none(),
+            "缺少设备容量时不得按 0 拼出身份"
         );
     }
 

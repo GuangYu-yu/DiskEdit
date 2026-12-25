@@ -67,7 +67,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: 授予非 root 查询 loop 状态所需读权限
         # LOOP_GET_STATUS64 不需要 CAP_SYS_ADMIN，只需 /dev/loopN 节点读权限；
-        # 生产代码已删除 sysfs backing_file 路径猜测回退，这里让真实内核查询可达。
+        # 生产代码只以该内核查询作为 loop 绑定身份，这里让非 root 真实查询可达。
         run: |
           if compgen -G "/dev/loop*" > /dev/null; then
             sudo chmod o+r /dev/loop*

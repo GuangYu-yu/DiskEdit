@@ -437,7 +437,7 @@ fn loop_backing_identity(name: &str) -> Result<LoopBacking, LoopBackingError> {
 /// 读取节点不可打开 loop 的 sysfs `backing_file` 原始字节并交给纯策略判定。
 ///
 /// 只把内核写出的原始字节交给 `classify_unopenable_loop_backing`：0 字节是未绑定的
-/// 唯一证据，任何非空内容都不再解析为路径，也不重新打开它。
+/// 唯一证据，任何非空内容都不解析为路径，也不重新打开它。
 fn observe_sysfs_backing(sysfs: &std::path::Path, name: &str) -> LoopFallback {
     let observed = std::fs::read(
         sysfs
@@ -571,19 +571,22 @@ fn image_occupancy_source(
                     ),
                 });
             }
-            Err(LoopBackingError::NodeUnopenable(error)) => match observe_backing(&name) {
-                LoopFallback::Unbound => continue,
-                LoopFallback::Unknown(reason) => {
-                    return Ok(Occupancy::Unknown {
-                        why: format!(
-                            "loop {name} cannot be opened ({error}) and occupancy of {} \
-                             cannot be ruled out: {}",
-                            path.display(),
-                            reason.phrase()
-                        ),
-                    });
+            Err(LoopBackingError::NodeUnopenable(error)) => {
+                let fallback = observe_backing(&name);
+                match fallback {
+                    LoopFallback::Unbound => continue,
+                    LoopFallback::Unknown(reason) => {
+                        return Ok(Occupancy::Unknown {
+                            why: format!(
+                                "loop {name} cannot be opened ({error}) and occupancy of {} \
+                                 cannot be ruled out: {}",
+                                path.display(),
+                                reason.phrase()
+                            ),
+                        });
+                    }
                 }
-            },
+            }
         }
         for swap in &swaps {
             let source_path = unescape_mount(&swap.source);
