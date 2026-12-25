@@ -204,8 +204,10 @@ fn the_guard_flags_a_synthetic_bypass_outside_the_platform() {
         "fn f(handle: &mut H) { H::write_at(handle, 0, &[]); }\n",
     )
     .expect("夹具可写");
+    let mut offenders = scan(&root).offenders;
+    offenders.sort();
     assert_eq!(
-        scan(&root).offenders,
+        offenders,
         vec![
             "src/app/decide/bypass.rs".to_owned(),
             "src/app/decide/ufcs_bypass.rs".to_owned()
