@@ -38,6 +38,14 @@ The design principles behind most of the code are in [docs/policy.md](docs/polic
   does, stop and resolve that first rather than adding code and assigning ownership later.
   Before starting work on a goal, name the check that fails now, the gate that will hold
   it green, and the path that will be replaced or deleted.
+- **Repeated symptoms point at the model.** When the same class of failure returns, or
+  each fix needs another guard, replace the mistaken mechanism, representation, or
+  authority rather than adding conditions. A class-level fix sweeps every entry point and
+  representation of the same rule across the repository before closing, and records the
+  root: what allowed the bad state, the enforcement that now prevents it (a type, a
+  constructor, a single write point, or a gate), a negative case that fails if the old
+  shape returns, and an independent verifier. If the root cannot be closed, record the gap
+  and what would reopen it; do not present the symptom as fixed.
 - **Remove what is replaced.** Do not keep dead branches, superseded implementations,
   compatibility shims, or unused fields as leftovers. A replaced path is deleted, and its
   callers, tests, declarations, and docs move to the single surviving path. Add no
@@ -195,6 +203,12 @@ remove a shared state directory or unknown process.
 - A wrapper around a check must forward the real exit status and report a countable number
   of passed cases; an announcement of success, or a status taken from the last stage of a
   pipeline, is not evidence.
+- Every fix names the check that fails before it and passes after it, and asks why the
+  existing tests, gates, or review missed the defect; repair the owning check or invariant
+  as part of the fix. Evidence records the revision and tree state, command, exit status,
+  test counts, and any artifact hash needed to recompute it. A red produced by a compile
+  error, a missing script, or a filtered run is not evidence about the behaviour under
+  test, and a green check proves only the property it measures.
 - Use the shared constructors in `tests/support/` for child processes, isolated
   directories, and environment setup instead of ad-hoc process or temporary-path code.
 - For fixes involving writes, recovery, or table editing, add a regression test that fails
@@ -214,7 +228,16 @@ remove a shared state directory or unknown process.
 - The reviewer should be independent of the implementation and read the raw diff first,
   opening surrounding source only to verify context. Each finding needs a concrete code
   location, trigger, observable impact, and its strongest counterexample; vague style
-  preferences do not block a change.
+  preferences do not block a change. Review structural causes as well as local behaviour:
+  whether the change adds a guard to an unsound model, duplicates an existing authority,
+  leaves another entry point of the same rule, or makes an invalid state easier to
+  construct. Give the reviewer the raw change, locations, claim, and criteria rather than
+  the implementer's reasoning; a reader who sees only the artifacts and the object under
+  review receives no process notes or summary of the author's intent.
+- Before a substantive review, freeze the revision, files, and exclusions. Every in-scope
+  item ends as judged, explicitly undecidable, or excluded with a reason. A completed
+  review record certifies only that the in-scope questions were answered, not that the
+  change is correct.
 - State whether a review was self-review or independent; that label is a declaration, not
   something a tool or gate verifies.
 - Fix substantive findings and re-review the resulting diff until the reviewer has no
@@ -229,9 +252,10 @@ remove a shared state directory or unknown process.
 - Keep evidence and handoffs honest and tied to one tree state: identify the revision and
   command, distinguish "actually executed here" from "static reading" and "not verified in
   this environment", and draw untested boundaries explicitly (real block devices, QEMU
-  guests, power loss, other operating systems). Any new commit, including an empty or
-  record-only one, makes earlier evidence stale until the check is rerun against the
-  current tree. Never upgrade a static conclusion to a reproduction, never describe an
+  guests, power loss, other operating systems). Separate direct observation, execution, or
+  reproduction from inference and from second-hand reports. Any new commit, including an
+  empty or record-only one, makes earlier evidence stale until the check is rerun against
+  the current tree. Never upgrade a static conclusion to a reproduction, never describe an
   unrun, skipped, or filtered check as passing, and state the exact scope that passed:
   unqualified "passing" is reserved for the full claimed scope.
 - Keep scratch review notes and logs out of the versioned tree.
