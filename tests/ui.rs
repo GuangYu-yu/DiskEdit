@@ -258,14 +258,14 @@ fn prepare_project(root: &Path, ui: &Path) -> PathBuf {
         ));
     }
     std::fs::write(project.join("Cargo.toml"), manifest).expect("写入 UI 检查清单");
-    // 临时工程复用外层已解析、验证过的依赖版本。根 lock 含外层 dev-deps，
-    // 且没有 ui-contract 根包条目；先离线规范化这两项，不升级任何共享版本，
-    // 随后真正的 cargo check 以 --locked 禁止重新选版。
+    // 临时工程复用外层已解析的依赖版本。根 lock 作为版本种子拷入；cargo tree 依据索引摘要
+    // 解析并写出规范化 lock（补临时根包条目、按保留锁定版本收敛），不像 cargo metadata 那样
+    // 下载解析图中未被外层构建编译过的 lock 包 .crate 文件。随后 check --locked 禁止再改选版。
     std::fs::copy(root.join("Cargo.lock"), project.join("Cargo.lock"))
         .expect("复制仓库 Cargo.lock 到 UI 检查工程");
-    let resolve = support::process::cargo("ui-contract-metadata")
+    let resolve = support::process::cargo("ui-contract-tree")
         .current_dir(&project)
-        .args(["metadata", "--offline", "--format-version=1"])
+        .args(["tree", "--offline", "--prefix", "none"])
         .env("CARGO_NET_OFFLINE", "true")
         .output()
         .expect("离线规范化 UI 检查工程 lock");
