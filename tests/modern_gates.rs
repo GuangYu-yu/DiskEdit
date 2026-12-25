@@ -1369,9 +1369,13 @@ fn forbidden_backing_and_access_problems(relative: &str, source: &str) -> Vec<St
             "{relative}: backing_file literal appears {occurrences} time(s), budget is {budget}; loop binding identity must come from LOOP_GET_STATUS64 and only the zero-byte unbound probe may read the raw attribute"
         ));
     }
-    if code.contains("libc::access(") {
+    if code.contains("libc::access(")
+        || code.contains("faccessat(")
+        || code.contains("use libc::access")
+        || code.contains("access as ")
+    {
         problems.push(format!(
-            "{relative}: calls libc::access(; directory writability must not be guessed from a path check"
+            "{relative}: checks directory writability through access(; directory writability must not be guessed from a path check"
         ));
     }
     problems
@@ -1381,6 +1385,7 @@ fn forbidden_backing_and_access_problems(relative: &str, source: &str) -> Vec<St
 fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
     let injected_literal = r#"fn f() { let _ = "/sys/block/loop0/loop/backing_file"; }"#;
     let injected_access = "fn f() { unsafe { libc::access(p, libc::W_OK); } }";
+    let injected_accessat = "fn f() { unsafe { libc::faccessat(0, p, 2, 0); } }";
     let commented_out = "// backing_file and libc::access( in a comment\nfn f() {}\n";
     let cfg_test_only = "#[cfg(test)]\nfn f() { let _ = \"backing_file\"; unsafe { libc::access(p, 0); } }\nfn g() {}\n";
     assert_eq!(
@@ -1392,6 +1397,11 @@ fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
         forbidden_backing_and_access_problems("injected.rs", injected_access).len(),
         1,
         "access probe must be rejected"
+    );
+    assert_eq!(
+        forbidden_backing_and_access_problems("injected.rs", injected_accessat).len(),
+        1,
+        "accessat probe must be rejected"
     );
     assert!(
         forbidden_backing_and_access_problems("commented.rs", commented_out).is_empty(),
@@ -1415,9 +1425,13 @@ fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
         1,
         "a second backing_file literal in occupancy must be rejected"
     );
-    let sources = production_sources();
+    let base = base();
+    let sources: Vec<(String, String)> = production_sources()
+        .into_iter()
+        .filter(|(relative, _)| !support::is_cfg_test_module(&base.join(relative)))
+        .collect();
     assert!(
-        sources.len() >= 150,
+        sources.len() >= 145,
         "production source traversal shrank unexpectedly: {}",
         sources.len()
     );
@@ -1434,7 +1448,10 @@ fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
 
 /// 解析 `LoopFallback` 的变体集合并要求恰好只有 `Unbound` 与 `Unknown`。
 fn loop_fallback_variant_problem(source: &str) -> Option<String> {
-    let parsed = syn::parse_file(source).ok()?;
+    let parsed = match syn::parse_file(source) {
+        Ok(parsed) => parsed,
+        Err(error) => return Some(format!("LoopFallback source does not parse: {error}")),
+    };
     for item in parsed.items {
         let syn::Item::Enum(enumeration) = item else {
             continue;
@@ -1467,6 +1484,10 @@ fn loop_fallback_type_only_provides_unbound_or_unknown() {
     assert!(
         loop_fallback_variant_problem(rejected).is_some(),
         "a synthetic Identity variant must be rejected"
+    );
+    assert!(
+        loop_fallback_variant_problem("not valid rust").is_some(),
+        "a parse failure must be reported instead of passing"
     );
     let path = base().join("crates/core/src/policy/loop_backing.rs");
     let source = std::fs::read_to_string(&path)

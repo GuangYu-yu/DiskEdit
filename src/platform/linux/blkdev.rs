@@ -1787,7 +1787,20 @@ mod tests {
         assert_eq!(std::mem::size_of::<LoopInfo64>(), 232);
         assert_eq!(std::mem::offset_of!(LoopInfo64, lo_device), 0);
         assert_eq!(std::mem::offset_of!(LoopInfo64, lo_inode), 8);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_rdevice), 16);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_offset), 24);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_sizelimit), 32);
         assert_eq!(std::mem::offset_of!(LoopInfo64, lo_file_name), 56);
+    }
+
+    #[test]
+    fn block_size_bytes_is_not_guessed_for_a_non_block_file() {
+        let root = temporary_root("block-size-non-block");
+        let path = root.join("ordinary-file");
+        std::fs::write(&path, b"not a block device").expect("普通文件可写");
+        let file = File::open(&path).expect("普通文件可打开");
+        assert_eq!(block_size_bytes(&file), None);
+        std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 
     #[test]
