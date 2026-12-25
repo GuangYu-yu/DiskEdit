@@ -192,11 +192,11 @@ pub(super) fn own_mountinfo() -> PlatformResult<Vec<MountEntry>> {
 
 /// 其他可读挂载命名空间的 `mountinfo`。
 ///
-/// 进程在枚举与读取之间退出时，`procfs` 可能返回 `NotFound`，也可能对退出中的
-/// 进程返回 `InvalidInput`。读取失败后重新检查进程状态：已经消失或成为僵尸的进程
-/// 跳过；仍存活却读不出来是"查询失败"，上抛为错误，由调用方转成 `Unknown`——
-/// 不能静默跳过，否则跨命名空间的占用会被读成空闲。消失类错误与"进程未退出"
-/// 并存的矛盾按 [`other_mountinfo_at`] 的整轮重扫处理。
+/// 进程在枚举与读取之间退出时，`procfs` 可能返回 `NotFound`、`InvalidInput`
+/// （退出任务已清空 `nsproxy`）或 `ESRCH`。读取失败后重新检查进程状态：已经消失或
+/// 成为僵尸的进程跳过；仍存活却读不出来是"查询失败"，按整轮重扫处理，重扫耗尽后
+/// 上抛为错误，由调用方转成 `Unknown`——不能静默跳过，否则跨命名空间的占用会被读成
+/// 空闲。
 pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
     other_mountinfo_at(Path::new("/proc"), std::process::id())
 }
@@ -207,9 +207,10 @@ pub(super) fn other_mountinfo() -> PlatformResult<Vec<NamespaceMounts>> {
 /// 相同的记录，若当成 other 就会把本命名空间的挂载误报成 Elsewhere。测试用临时
 /// proc 根中的普通文件及其硬链接表示相同的 ns 身份。
 ///
-/// 目标 pid 目录、`ns/mnt` 或 `mountinfo` 的读取得到消失类错误（`NotFound` 或
-/// `ESTALE`）而进程并未退出时，无法区分"进程刚退出"与"PID 已被复用"，本轮作废
-/// 并整体重扫；重扫有界，耗尽后按最后一次底层错误上抛，仍按活进程读取失败对待。
+/// 目标 pid 目录、`ns/mnt` 或 `mountinfo` 的读取得到消失类错误（`NotFound`、
+/// `InvalidInput`、`ESTALE` 或 `ESRCH`）而进程并未退出时，无法区分"进程刚退出"与
+/// "PID 已被复用/正在退出"，本轮作废并整体重扫；重扫有界，耗尽后按最后一次底层错误
+/// 上抛，仍按活进程读取失败对待。
 pub(super) fn other_mountinfo_at(
     proc_root: &Path,
     self_pid: u32,
@@ -252,9 +253,13 @@ enum ScanRound {
     Fatal(PlatformError),
 }
 
-/// 进程目录、`ns/mnt` 或 `mountinfo` 读取得到的消失类错误：对象刚被内核移除。
+/// 进程目录、`ns/mnt` 或 `mountinfo` 读取得到的消失类错误：对象刚被内核移除，或
+/// 退出中的任务已清空可查询状态。
 fn is_vanishing_error(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESTALE)
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+    ) || matches!(error.raw_os_error(), Some(libc::ESTALE) | Some(libc::ESRCH))
 }
 
 /// 枚举一轮 `proc_root` 下的 pid；消失类错误与未退出并存时终止本轮。
@@ -1078,6 +1083,31 @@ mod tests {
         );
         assert_eq!(visits.get(), SCAN_ROUNDS, "重扫应有界并重试到上限");
         std::fs::remove_dir_all(&root).expect("清理临时根");
+    }
+
+    #[test]
+    fn exit_race_errors_are_rechecked_instead_of_treated_as_fatal() {
+        for error in [
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from_raw_os_error(libc::EINVAL),
+            io::Error::from_raw_os_error(libc::ESTALE),
+            io::Error::from_raw_os_error(libc::ESRCH),
+        ] {
+            assert!(
+                is_vanishing_error(&error),
+                "exit-race error must trigger the bounded recheck: {error:?}"
+            );
+        }
+        for error in [
+            io::Error::from_raw_os_error(libc::EACCES),
+            io::Error::from_raw_os_error(libc::EIO),
+            io::Error::from_raw_os_error(libc::EISDIR),
+        ] {
+            assert!(
+                !is_vanishing_error(&error),
+                "non-exit error must stay fatal: {error:?}"
+            );
+        }
     }
 
     #[test]
