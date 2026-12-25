@@ -10,7 +10,9 @@ use syn::visit::Visit as _;
 mod support;
 
 use support::process_command::{command_new_calls, process_command_imports};
-use support::{WalkOptions, code_only, comments_only, non_test_code, relative_path, rust_sources};
+use support::{
+    WalkOptions, code_only, comments_only, literal_text, non_test_code, relative_path, rust_sources,
+};
 
 /// 允许出现的 `allow` 属性：文件、属性文本与理由。
 const ALLOWED: &[(&str, &str, &str)] = &[
@@ -1340,4 +1342,237 @@ fn a_doc_comment_above_the_test_attribute_is_removed_with_the_item() {
     assert!(production.contains("pub fn also_keep"), "{production}");
     assert!(!production.contains("for_test"), "{production}");
     assert!(!production.contains("仅供测试模块构造"), "{production}");
+}
+
+/// 唯一允许出现的 sysfs 属性名字面量：只用于读取原始字节判断是否 0 字节未绑定。
+fn backing_file_literal_budget(relative: &str) -> usize {
+    if relative == "src/platform/linux/occupancy.rs" {
+        1
+    } else {
+        0
+    }
+}
+
+/// 生产代码不得把 sysfs `backing_file` 路径文本当绑定身份，也不得用 `libc::access` 猜目录可写。
+fn forbidden_backing_and_access_problems(relative: &str, source: &str) -> Vec<String> {
+    let production = non_test_code(source);
+    let (literals, _) = literal_text(&production);
+    let code: String = code_only(&production)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let mut problems = Vec::new();
+    let occurrences = literals.matches("backing_file").count();
+    let budget = backing_file_literal_budget(relative);
+    if occurrences > budget {
+        problems.push(format!(
+            "{relative}: backing_file literal appears {occurrences} time(s), budget is {budget}; loop binding identity must come from LOOP_GET_STATUS64 and only the zero-byte unbound probe may read the raw attribute"
+        ));
+    }
+    if code.contains("libc::access(") {
+        problems.push(format!(
+            "{relative}: calls libc::access(; directory writability must not be guessed from a path check"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
+    let injected_literal = r#"fn f() { let _ = "/sys/block/loop0/loop/backing_file"; }"#;
+    let injected_access = "fn f() { unsafe { libc::access(p, libc::W_OK); } }";
+    let commented_out = "// backing_file and libc::access( in a comment\nfn f() {}\n";
+    let cfg_test_only = "#[cfg(test)]\nfn f() { let _ = \"backing_file\"; unsafe { libc::access(p, 0); } }\nfn g() {}\n";
+    assert_eq!(
+        forbidden_backing_and_access_problems("injected.rs", injected_literal).len(),
+        1,
+        "string literal probe must be rejected"
+    );
+    assert_eq!(
+        forbidden_backing_and_access_problems("injected.rs", injected_access).len(),
+        1,
+        "access probe must be rejected"
+    );
+    assert!(
+        forbidden_backing_and_access_problems("commented.rs", commented_out).is_empty(),
+        "comments must not trigger the gate"
+    );
+    assert!(
+        forbidden_backing_and_access_problems("test_only.rs", cfg_test_only).is_empty(),
+        "cfg(test) items must not trigger the production gate"
+    );
+    let single_probe = r#"fn probe() { let _ = std::fs::read(sysfs.join("blocking").join("backing_file")); }"#;
+    let duplicated_probe = r#"fn probe() { let _ = "backing_file"; let _ = "backing_file"; }"#;
+    assert!(
+        forbidden_backing_and_access_problems("src/platform/linux/occupancy.rs", single_probe)
+            .is_empty(),
+        "the single zero-byte attribute probe in occupancy is allowed"
+    );
+    assert_eq!(
+        forbidden_backing_and_access_problems("src/platform/linux/occupancy.rs", duplicated_probe)
+            .len(),
+        1,
+        "a second backing_file literal in occupancy must be rejected"
+    );
+    let sources = production_sources();
+    assert!(
+        sources.len() >= 150,
+        "production source traversal shrank unexpectedly: {}",
+        sources.len()
+    );
+    let hits: Vec<String> = sources
+        .iter()
+        .flat_map(|(relative, source)| forbidden_backing_and_access_problems(relative, source))
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "production code must not read sysfs backing_file or call libc::access:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// 解析 `LoopFallback` 的变体集合并要求恰好只有 `Unbound` 与 `Unknown`。
+fn loop_fallback_variant_problem(source: &str) -> Option<String> {
+    let parsed = syn::parse_file(source).ok()?;
+    for item in parsed.items {
+        let syn::Item::Enum(enumeration) = item else {
+            continue;
+        };
+        if enumeration.ident != "LoopFallback" {
+            continue;
+        }
+        let variants: Vec<String> = enumeration
+            .variants
+            .iter()
+            .map(|variant| variant.ident.to_string())
+            .collect();
+        let mut sorted = variants.clone();
+        sorted.sort();
+        if sorted == ["Unbound", "Unknown"] {
+            return None;
+        }
+        return Some(format!(
+            "LoopFallback variants must be exactly Unbound and Unknown, found {variants:?}"
+        ));
+    }
+    Some("LoopFallback enum not found".to_owned())
+}
+
+#[test]
+fn loop_fallback_type_only_provides_unbound_or_unknown() {
+    let acceptable = "enum LoopFallback { Unbound, Unknown(LoopUnknownReason) }";
+    let rejected = "enum LoopFallback { Unbound, Identity(u64, u64), Unknown(LoopUnknownReason) }";
+    assert!(loop_fallback_variant_problem(acceptable).is_none());
+    assert!(
+        loop_fallback_variant_problem(rejected).is_some(),
+        "a synthetic Identity variant must be rejected"
+    );
+    let path = base().join("crates/core/src/policy/loop_backing.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let production = non_test_code(&source);
+    if let Some(problem) = loop_fallback_variant_problem(&production) {
+        panic!("{problem}");
+    }
+}
+
+/// 取生产代码中指定函数签名的整段花括号体。
+fn function_body<'a>(code: &'a str, signature: &str) -> Option<&'a str> {
+    let start = code.find(signature)?;
+    let bytes = code.as_bytes();
+    let mut depth = 0i32;
+    let mut opened = false;
+    for (offset, byte) in bytes[start..].iter().enumerate() {
+        match byte {
+            b'{' => {
+                depth += 1;
+                opened = true;
+            }
+            b'}' => {
+                depth -= 1;
+                if opened && depth == 0 {
+                    return Some(&code[start..=start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `observe_backing` 只能在内核 `NodeUnopenable` 分支调用一次；其它分支不得咨询 sysfs。
+fn observe_backing_call_problem(source: &str) -> Option<String> {
+    let production = non_test_code(source);
+    let code = code_only(&production);
+    let Some(body) = function_body(&code, "fn image_occupancy_source") else {
+        return Some("image_occupancy_source was not found".to_owned());
+    };
+    let calls = body.match_indices("observe_backing(").count();
+    if calls != 1 {
+        return Some(format!(
+            "observe_backing must be called exactly once inside image_occupancy_source, found {calls}"
+        ));
+    }
+    let call_at = body.find("observe_backing(").expect("count checked");
+    let Some(arm_at) = body.find("LoopBackingError::NodeUnopenable") else {
+        return Some("NodeUnopenable arm was not found".to_owned());
+    };
+    if call_at < arm_at {
+        return Some(
+            "observe_backing is called before the NodeUnopenable arm; Status, Unbound and Identity arms must not consult sysfs"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+#[test]
+fn observe_backing_is_only_consulted_inside_the_unopenable_loop_arm() {
+    let accepted = "fn image_occupancy_source() { match x { Ok(Unbound) => {}, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
+    let injected = "fn image_occupancy_source() { match x { Err(LoopBackingError::Status(e)) => { let _ = observe_backing(&name); return Unknown; }, Err(LoopBackingError::NodeUnopenable(e)) => { let _ = observe_backing(&name); } } }";
+    assert!(observe_backing_call_problem(accepted).is_none());
+    assert!(
+        observe_backing_call_problem(injected).is_some(),
+        "an extra observe_backing call in the Status arm must be rejected"
+    );
+    let source = std::fs::read_to_string(base().join("src/platform/linux/occupancy.rs"))
+        .expect("occupancy source readable");
+    if let Some(problem) = observe_backing_call_problem(&source) {
+        panic!("{problem}");
+    }
+}
+
+#[test]
+fn ci_and_docs_align_with_the_loop_authority_contract() {
+    let workflow = std::fs::read_to_string(base().join(".github/workflows/tests.yml"))
+        .expect("tests workflow readable");
+    assert!(
+        workflow.contains("chmod o+r /dev/loop*"),
+        "the non-root test job must grant read access to /dev/loop* so LOOP_GET_STATUS64 is reachable"
+    );
+    let english = std::fs::read_to_string(base().join("docs/en/internals.md"))
+        .expect("English internals readable");
+    let chinese = std::fs::read_to_string(base().join("docs/zh/internals.md"))
+        .expect("Chinese internals readable");
+    assert!(
+        english.contains("zero-byte `backing_file`"),
+        "English internals must state that only a zero-byte backing_file proves an unbound loop"
+    );
+    assert!(
+        chinese.contains("0 字节的 `backing_file`"),
+        "Chinese internals must state that only a zero-byte backing_file proves an unbound loop"
+    );
+    for (language, text) in [("English", &english), ("Chinese", &chinese)] {
+        for legacy in [
+            "user-unmanipulable directory chain",
+            "PathReplaceability",
+            "replaceable",
+            "用户不可操纵",
+        ] {
+            assert!(
+                !text.contains(legacy),
+                "{language} internals still describe the removed path-identity fallback: {legacy}"
+            );
+        }
+    }
 }
