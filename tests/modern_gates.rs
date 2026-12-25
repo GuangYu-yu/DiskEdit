@@ -1401,7 +1401,8 @@ fn production_code_never_reads_sysfs_backing_file_or_guesses_permissions() {
         forbidden_backing_and_access_problems("test_only.rs", cfg_test_only).is_empty(),
         "cfg(test) items must not trigger the production gate"
     );
-    let single_probe = r#"fn probe() { let _ = std::fs::read(sysfs.join("blocking").join("backing_file")); }"#;
+    let single_probe =
+        r#"fn probe() { let _ = std::fs::read(sysfs.join("blocking").join("backing_file")); }"#;
     let duplicated_probe = r#"fn probe() { let _ = "backing_file"; let _ = "backing_file"; }"#;
     assert!(
         forbidden_backing_and_access_problems("src/platform/linux/occupancy.rs", single_probe)

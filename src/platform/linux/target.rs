@@ -82,9 +82,12 @@ impl TargetIo for LinuxPlatform {
     }
 
     fn identity(&self, path: &Path) -> PlatformResult<Fingerprint> {
-        let metadata = std::fs::metadata(path).map_err(|error| PlatformError::io(path, error))?;
+        let file = std::fs::File::open(path).map_err(|error| PlatformError::io(path, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| PlatformError::io(path, error))?;
         if metadata.file_type().is_block_device() {
-            return Ok(block_identity(&metadata));
+            return Ok(block_identity(&file, &metadata));
         }
         Ok(file_fingerprint(&metadata))
     }
@@ -229,7 +232,7 @@ impl TargetHandle for LinuxHandle {
             .metadata()
             .map_err(|error| PlatformError::io(&self.path, error))?;
         if metadata.file_type().is_block_device() {
-            Ok(block_identity(&metadata))
+            Ok(block_identity(&self.file, &metadata))
         } else {
             Ok(file_fingerprint(&metadata))
         }

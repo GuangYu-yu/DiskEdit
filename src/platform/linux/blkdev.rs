@@ -658,12 +658,79 @@ pub(super) fn partition_below_disk(disk: &Path, partition: &VerifiedPartition) -
     partition.directory.parent() == Some(disk)
 }
 
-/// 块设备的稳定身份：硬件标识、loop 承载文件，或明确不可用。
-pub(super) fn block_identity(metadata: &std::fs::Metadata) -> Fingerprint {
-    block_identity_at(Path::new(SYSFS), metadata.rdev(), metadata.len())
+/// `struct loop_info64` 的完整 UAPI 布局；ioctl 会写入整个结构。
+#[repr(C)]
+struct LoopInfo64 {
+    lo_device: u64,
+    lo_inode: u64,
+    lo_rdevice: u64,
+    lo_offset: u64,
+    lo_sizelimit: u64,
+    lo_number: u32,
+    lo_encrypt_type: u32,
+    lo_encrypt_key_size: u32,
+    lo_flags: u32,
+    lo_file_name: [u8; 64],
+    lo_crypt_name: [u8; 64],
+    lo_encrypt_key: [u8; 32],
+    lo_init: [u64; 2],
 }
 
-fn block_identity_at(sysfs: &Path, rdev: u64, len: u64) -> Fingerprint {
+const LOOP_GET_STATUS64: libc::Ioctl = 0x4c05;
+
+/// 已打开 loop 节点一次 `LOOP_GET_STATUS64` 快照里的绑定身份字段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoopStatus {
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) offset: u64,
+    pub(super) sizelimit: u64,
+}
+
+/// 读取已打开 loop 节点的活动映射；`ENXIO` 表示尚未绑定。
+///
+/// 非 `ENXIO` 的 ioctl 失败直接透传原 `io::Error`，保留 `raw_os_error()` 供调用方
+/// 区分错误来源。内核 `lo_ioctl` 处理 `LOOP_GET_STATUS64` 不需要 `CAP_SYS_ADMIN`，
+/// 唯一前提是能打开 `/dev/loopN` 并取得句柄。
+pub(super) fn loop_status(file: &File) -> io::Result<Option<LoopStatus>> {
+    let mut info: LoopInfo64 = unsafe { std::mem::zeroed() };
+    // SAFETY: info 是完整的 loop_info64 UAPI 结构，指针在 ioctl 期间有效，fd 来自已打开节点。
+    let result = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            LOOP_GET_STATUS64,
+            std::ptr::addr_of_mut!(info),
+        )
+    };
+    if result == 0 {
+        return Ok(Some(LoopStatus {
+            device: info.lo_device,
+            inode: info.lo_inode,
+            offset: info.lo_offset,
+            sizelimit: info.lo_sizelimit,
+        }));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENXIO) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+/// 块设备的稳定身份：硬件标识、loop 承载文件，或明确不可用。
+pub(super) fn block_identity(file: &File, metadata: &std::fs::Metadata) -> Fingerprint {
+    block_identity_at(Path::new(SYSFS), metadata.rdev(), metadata.len(), || {
+        loop_status(file)
+    })
+}
+
+fn block_identity_at(
+    sysfs: &Path,
+    rdev: u64,
+    len: u64,
+    read_status: impl FnOnce() -> io::Result<Option<LoopStatus>>,
+) -> Fingerprint {
     let Ok(topology) = block_topology(sysfs, rdev) else {
         return Fingerprint::unusable([0u8; 32]);
     };
@@ -671,9 +738,10 @@ fn block_identity_at(sysfs: &Path, rdev: u64, len: u64) -> Fingerprint {
     if let Some(fingerprint) = hardware_identity(&topology, len) {
         return fingerprint;
     }
-    // loop 设备没有 WWN/EUI/序列号，但它的承载文件是稳定事实：文件身份 + 映射
-    // 偏移/长度 + 分区起点与长度足以跨次识别同一目标。
-    if let Some(fingerprint) = loop_identity(&topology.disk, &topology, len) {
+    // loop 设备没有 WWN/EUI/序列号，但它的内核映射快照是稳定事实：承载文件身份 +
+    // 映射偏移/限长 + 分区起点与长度足以跨次识别同一目标。
+    let status = read_status().ok().flatten();
+    if let Some(fingerprint) = loop_identity(&topology, len, status) {
         return fingerprint;
     }
     Fingerprint::unusable([0u8; 32])
@@ -715,23 +783,22 @@ fn stable_serial(path: &Path) -> Option<String> {
     (first == second).then_some(first)
 }
 
-/// loop 设备：承载文件身份 + 映射偏移/限长 + 分区位置。
+/// loop 设备：内核映射快照 + 目标长度 + 分区位置。
 ///
-/// `sysfs` 是该设备的 sysfs 目录；映射事实缺失时返回 `None`，不按 0 猜。
-fn loop_identity(sysfs: &Path, topology: &Topology, target_len: u64) -> Option<Fingerprint> {
-    let backing = sysfs_text(&sysfs.join("loop/backing_file"))?;
-    let offset = sysfs_u64(&sysfs.join("loop/offset"))?;
-    let sizelimit = sysfs_u64(&sysfs.join("loop/sizelimit"))?;
-    // 承载文件的身份取自文件本身（设备号 + inode + 长度），不是 sysfs 路径字符串：
-    // 同一路径被换成另一个文件时必须识别为不同目标。
-    let file = std::fs::metadata(Path::new("/").join(&backing)).ok()?;
+/// 映射快照缺失或 ioctl 失败时返回 `None`，不按 0 猜；承载文件身份取自
+/// `LOOP_GET_STATUS64` 同一快照的 `(lo_device, lo_inode)`，不读路径文本。
+fn loop_identity(
+    topology: &Topology,
+    target_len: u64,
+    status: Option<LoopStatus>,
+) -> Option<Fingerprint> {
+    let status = status?;
     let mut hasher = Sha256::new();
-    hasher.update(b"loop\0");
-    hasher.update(file.dev().to_le_bytes());
-    hasher.update(file.ino().to_le_bytes());
-    hasher.update(file.len().to_le_bytes());
-    hasher.update(offset.to_le_bytes());
-    hasher.update(sizelimit.to_le_bytes());
+    hasher.update(b"loop-ioctl\0");
+    hasher.update(status.device.to_le_bytes());
+    hasher.update(status.inode.to_le_bytes());
+    hasher.update(status.offset.to_le_bytes());
+    hasher.update(status.sizelimit.to_le_bytes());
     hasher.update(target_len.to_le_bytes());
     let (start, size) = topology.partition.unwrap_or((0, 0));
     hasher.update(start.to_le_bytes());
@@ -1534,7 +1601,7 @@ mod tests {
         let topology = block_topology(&sysfs, make_dev(259, 7)).expect("按 rdev 可定位");
         assert_eq!(topology.disk, node);
         assert_eq!(topology.partition, None);
-        let identity = block_identity_at(&sysfs, make_dev(259, 7), 4096);
+        let identity = block_identity_at(&sysfs, make_dev(259, 7), 4096, || Ok(None));
         assert_eq!(
             identity.strength(),
             diskedit_core::fingerprint::Strength::Strong
@@ -1565,7 +1632,7 @@ mod tests {
         std::fs::create_dir_all(misleading.join("device")).expect("误导节点可建立");
         std::fs::write(misleading.join("dev"), "8:0\n").expect("别人的 dev 可写");
         std::fs::write(misleading.join("device/wwid"), "not-this-target\n").expect("wwid 可写");
-        let missing = block_identity_at(&wrong, make_dev(8, 1), 4096);
+        let missing = block_identity_at(&wrong, make_dev(8, 1), 4096, || Ok(None));
         assert_eq!(
             missing.strength(),
             diskedit_core::fingerprint::Strength::Unusable
@@ -1643,36 +1710,81 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_identity_without_its_mapping_facts_is_not_guessed() {
-        // sysfs 缺 `loop/sizelimit` 时，身份不能把缺失当成 0：映射偏移与限长是
-        // 跨次识别同一目标的依据，猜一个值继续就会把不同目标认成同一个。
-        let root = temporary_root("loop-identity");
-        let sysfs = root.join("sysfs");
-        std::fs::create_dir_all(sysfs.join("loop")).expect("临时 sysfs 可建立");
-        let backing = root.join("backing.img");
-        std::fs::write(&backing, b"x").expect("承载文件可写");
-        std::fs::write(
-            sysfs.join("loop/backing_file"),
-            format!("{}\n", backing.display()),
-        )
-        .expect("backing_file 可写");
-        std::fs::write(sysfs.join("loop/offset"), b"0\n").expect("offset 可写");
-        let metadata = std::fs::metadata(&backing).expect("元数据可读");
+    fn loop_identity_comes_from_the_kernel_status_snapshot_and_is_not_guessed() {
         let topology = Topology {
-            disk: sysfs.clone(),
+            disk: PathBuf::from("/sys/devices/virtual/block/loop0"),
             partition: None,
         };
-        assert!(
-            loop_identity(&sysfs, &topology, metadata.len()).is_none(),
-            "缺少 sizelimit 时不得按 0 拼出身份"
+        let base = LoopStatus {
+            device: 0x0801,
+            inode: 42,
+            offset: 4096,
+            sizelimit: 1_048_576,
+        };
+        let fingerprint =
+            loop_identity(&topology, 1_048_576, Some(base)).expect("内核状态快照应给出强身份");
+        assert_eq!(
+            fingerprint.strength(),
+            diskedit_core::fingerprint::Strength::Strong
         );
-
-        std::fs::write(sysfs.join("loop/sizelimit"), b"0\n").expect("sizelimit 可写");
+        for changed in [
+            LoopStatus { inode: 43, ..base },
+            LoopStatus {
+                device: 0x0802,
+                ..base
+            },
+            LoopStatus {
+                offset: 8192,
+                ..base
+            },
+            LoopStatus {
+                sizelimit: 2_097_152,
+                ..base
+            },
+        ] {
+            let other =
+                loop_identity(&topology, 1_048_576, Some(changed)).expect("字段变化仍应给出身份");
+            assert!(
+                !fingerprint.matches(other),
+                "承载文件身份与映射范围任一字段变化都必须得到不同指纹: {changed:?}"
+            );
+        }
+        let longer = loop_identity(&topology, 2_097_152, Some(base)).expect("目标长度变化");
+        assert!(!fingerprint.matches(longer));
+        let partitioned = Topology {
+            disk: topology.disk.clone(),
+            partition: Some((2048, 4096)),
+        };
+        let partition = loop_identity(&partitioned, 1_048_576, Some(base)).expect("分区快照");
+        assert!(!fingerprint.matches(partition));
         assert!(
-            loop_identity(&sysfs, &topology, metadata.len()).is_some(),
-            "映射事实齐全时应给出身份"
+            loop_identity(&topology, 1_048_576, None).is_none(),
+            "缺少内核状态时不得按 0 拼出身份"
         );
+    }
 
+    #[test]
+    fn loop_info64_matches_the_uapi_layout() {
+        assert_eq!(std::mem::size_of::<LoopInfo64>(), 232);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_device), 0);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_inode), 8);
+        assert_eq!(std::mem::offset_of!(LoopInfo64, lo_file_name), 56);
+    }
+
+    #[test]
+    fn loop_status_preserves_the_raw_ioctl_errno() {
+        let root = temporary_root("loop-status-errno");
+        let path = root.join("ordinary-file");
+        std::fs::write(&path, b"not a loop node").expect("普通文件可写");
+        let file = File::open(&path).expect("普通文件可打开");
+        let Err(error) = loop_status(&file) else {
+            panic!("普通文件不支持 LOOP_GET_STATUS64，必须报 ioctl 错误");
+        };
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ENOTTY),
+            "非 ENXIO 的 ioctl 失败必须保留内核原始 errno：{error}"
+        );
         std::fs::remove_dir_all(&root).expect("清理临时根");
     }
 

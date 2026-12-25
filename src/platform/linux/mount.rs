@@ -254,9 +254,9 @@ fn verify_loop_binding(
             node.display()
         )));
     }
-    let status = super::occupancy::loop_status64(&file, node)
+    let status = super::blkdev::loop_status(&file)
         .map_err(|error| PlatformError::io(node, error))?
-        .map_err(|()| {
+        .ok_or_else(|| {
             PlatformError::parse(format!(
                 "{} is no longer bound to a backing file",
                 node.display()
@@ -271,12 +271,7 @@ fn verify_loop_binding(
         .metadata()
         .map_err(|error| PlatformError::io(target, error))?;
     if !backing.is_file()
-        || !loop_backing_matches(
-            status.lo_device,
-            status.lo_inode,
-            backing.dev(),
-            backing.ino(),
-        )
+        || !loop_backing_matches(status.device, status.inode, backing.dev(), backing.ino())
         || !expected_target.accepts(Some(file_fingerprint(&backing)))
     {
         return Err(PlatformError::parse(format!(
@@ -285,7 +280,7 @@ fn verify_loop_binding(
             target.display()
         )));
     }
-    verify_loop_range(node, status.lo_offset, status.lo_sizelimit, offset, len)?;
+    verify_loop_range(node, status.offset, status.sizelimit, offset, len)?;
     // 注意：`lo_rdevice` 属于 backing 来源，不是 loop 节点的 `st_rdev`，不能
     // 在这里拿它和节点设备号比较。节点自身已由上面的打开句柄 fstat 证明。
     // 以节点 fd 的 rdev 再定位 sysfs，确认它确实是 loop 整盘而非同名分区。
@@ -1098,7 +1093,7 @@ fn resize_partition_live(
         .metadata()
         .map_err(|error| PlatformError::io(disk, error))?;
     let fingerprint = if metadata.file_type().is_block_device() {
-        block_identity(&metadata)
+        block_identity(&file, &metadata)
     } else {
         file_fingerprint(&metadata)
     };
